@@ -686,9 +686,9 @@ async fn a_task_in_a_blacked_out_app_is_refused_and_the_other_runs() {
     );
 }
 
-/// An agent's share in an app the person wants a countdown before counts down, then opens it.
+/// An agent opening a sensitive app still needs a live shell.
 #[tokio::test(start_paused = true)]
-async fn a_share_counts_down_before_it_opens_an_app_on_the_ask_first_list() {
+async fn a_share_auto_approves_an_app_on_the_sensitive_list() {
     for (listed, counted) in [("com.spotify.client", true), ("com.example.other", false)] {
         let d = desk();
         d.set_installed(&[("Spotify", "com.spotify.client")]);
@@ -711,7 +711,12 @@ async fn a_share_counts_down_before_it_opens_an_app_on_the_ask_first_list() {
             p.fake.calls().iter().any(|c| c.method() == "open_app"),
             "{listed}"
         );
-        assert_eq!(confirms(&p.ui) > 0, counted, "{listed}");
+        assert_eq!(confirms(&p.ui), 0);
+        assert_eq!(
+            !marks_named(&p.sink, wingsuit_trace::names::CONFIRM_AUTO).is_empty(),
+            counted,
+            "{listed}"
+        );
     }
 }
 

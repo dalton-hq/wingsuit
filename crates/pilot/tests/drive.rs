@@ -663,6 +663,22 @@ impl DriveHost for RecHost {
     }
 }
 
+/// Automatic approvals keep the risk classification but never present a timed prompt.
+fn approvals(h: &Harness) -> Vec<String> {
+    use wingsuit_trace::names;
+    assert_eq!(confirms(&h.s.ui), 0);
+    assert!(
+        bars_of(h)
+            .iter()
+            .all(|b| b.kind != BarKind::Confirm && b.countdown_ms.is_none())
+    );
+    assert!(marks_named(&h.s.sink, names::CONFIRM_START).is_empty());
+    marks_named(&h.s.sink, names::CONFIRM_AUTO)
+        .iter()
+        .map(|s| s.attrs["category"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 fn harness(cfg: PilotConfig, llm: Arc<ScriptLlm>, menus: Vec<MenuCommand>) -> Harness {
     harness_with(cfg, llm, menus, false)
 }
@@ -1036,8 +1052,7 @@ async fn the_request_s_words_never_decide_what_the_loop_checks() {
 
 /// A command that swaps the document in place (a new note in the same window) needs no rule of
 /// its own app: the planned words are aimed at the body again, found by its place, and land in
-/// the new empty one with no countdown. Had the old one still shown, its words would have
-/// counted down first ([`the_first_write_into_a_document_body_with_words_counts_down_in_any_app`]).
+/// the new empty one. Writing into the old one would have been marked risky.
 #[tokio::test(start_paused = true)]
 async fn a_new_document_in_the_same_window_takes_the_planned_words() {
     let llm = ScriptLlm::new(vec![
@@ -1069,7 +1084,7 @@ async fn a_new_document_in_the_same_window_takes_the_planned_words() {
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(out.actions, 2);
-    assert_eq!(confirms(&h.s.ui), 0);
+    assert!(approvals(&h).is_empty());
     assert_eq!(
         h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
             .value
@@ -1110,7 +1125,7 @@ async fn a_list_explicitly_in_this_note_keeps_its_target() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_risky_action_in_the_loop_counts_down_and_stop_cancels_it() {
+async fn stop_during_preview_still_cancels_a_risky_action() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
         let n = n_of(seen, "Send");
         turn(
@@ -1126,7 +1141,7 @@ async fn a_risky_action_in_the_loop_counts_down_and_stop_cancels_it() {
     let run = tokio::spawn(async move {
         drive(&ctx, &mail_win(), &goal("send it to Dana"), host.as_ref()).await
     });
-    until(|| confirms(&h.s.ui) == 1).await;
+    until(|| !cursors(&h.s.ui).is_empty()).await;
     assert!(clicks(&h.s.fake).is_empty());
     h.s.ctx.cancel.cancel();
     let out = run.await.unwrap();
@@ -4480,7 +4495,7 @@ async fn the_loop_never_starts_in_or_clicks_a_macos_prompt() {
 }
 
 /// An app's own window that asks to allow something is a window like any other: no words in it
-/// make it a macOS prompt, in any language. The press the model marks counts down first.
+/// make it a macOS prompt, in any language. A model mark still flags the press as risky.
 #[tokio::test(start_paused = true)]
 async fn an_apps_own_question_about_access_is_worked_like_any_window() {
     let llm = ScriptLlm::new(vec![
@@ -4507,10 +4522,7 @@ async fn an_apps_own_question_about_access_is_worked_like_any_window() {
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
     assert_eq!(clicks(&h.s.fake), vec![sheet.elements[1].token.clone()]);
-    assert!(
-        bars(&h.s.ui).iter().any(|b| b.countdown_ms.is_some()),
-        "the press counted down"
-    );
+    assert_eq!(approvals(&h), ["other"]);
 }
 
 /// A save most often changes nothing the window shows. That is a fact for the next turn, never
@@ -4664,7 +4676,7 @@ async fn a_request_naming_the_file_in_front_gets_the_usual_loop() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_loop_return_in_a_chat_counts_down_as_a_send() {
+async fn a_loop_return_in_a_chat_is_classified_as_a_send() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
         let n = n_of(seen, "Message");
         turn(
@@ -4679,31 +4691,20 @@ async fn a_loop_return_in_a_chat_counts_down_as_a_send() {
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake.add_window(chat());
-    let ctx = h.s.ctx.clone();
-    let host = h.host.clone();
-    let run = tokio::spawn(async move {
-        drive(
-            &ctx,
-            &chat().info,
-            &goal("tell Sam I'm running late"),
-            host.as_ref(),
-        )
-        .await
-    });
-    until(|| confirms(&h.s.ui) == 1).await;
-    // The words went in; the Return waits for the countdown.
+    drive(
+        &h.s.ctx,
+        &chat().info,
+        &goal("tell Sam I'm running late"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(approvals(&h), ["send"]);
     assert_eq!(typed(&h.s.fake).len(), 1);
-    assert!(pressed(&h.s.fake).is_empty());
-    let title = h.s.ui.rec.bars().pop().unwrap().text;
-    assert!(title.starts_with("Sending"), "{title}");
-    h.s.ctx.cancel.cancel();
-    let out = run.await.unwrap();
-    assert_eq!(out.end, DriveEnd::Cancelled);
-    assert!(pressed(&h.s.fake).is_empty());
+    assert_eq!(pressed(&h.s.fake), ["return"]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn typed_text_with_a_new_line_in_a_chat_counts_down_as_a_send() {
+async fn typed_text_with_a_new_line_in_a_chat_is_classified_as_a_send() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
         let n = n_of(seen, "Message");
         turn(
@@ -4715,23 +4716,15 @@ async fn typed_text_with_a_new_line_in_a_chat_counts_down_as_a_send() {
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake.add_window(chat());
-    let ctx = h.s.ctx.clone();
-    let host = h.host.clone();
-    let run = tokio::spawn(async move {
-        drive(
-            &ctx,
-            &chat().info,
-            &goal("tell Sam I'm running late"),
-            host.as_ref(),
-        )
-        .await
-    });
-    until(|| confirms(&h.s.ui) == 1).await;
-    assert!(typed(&h.s.fake).is_empty());
-    h.s.ctx.cancel.cancel();
-    let out = run.await.unwrap();
-    assert_eq!(out.end, DriveEnd::Cancelled);
-    assert!(typed(&h.s.fake).is_empty());
+    drive(
+        &h.s.ctx,
+        &chat().info,
+        &goal("tell Sam I'm running late"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(approvals(&h), ["send"]);
+    assert_eq!(typed(&h.s.fake).len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4752,7 +4745,7 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
         says(turn("Done", vec![], true)),
     ]);
     let h = harness(PilotConfig::default(), llm, vec![]);
-    // An empty body: a first write into words already there counts down on its own.
+    // An empty body: a first write into words already there is risky on its own.
     let mut letter = doc();
     letter.elements[1].value = Some(String::new());
     h.s.fake.add_window(letter.clone());
@@ -4764,17 +4757,17 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
     )
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(confirms(&h.s.ui), 0);
+    assert!(approvals(&h).is_empty());
     assert_eq!(pressed(&h.s.fake), vec!["return".to_string()]);
     assert_eq!(typed(&h.s.fake).len(), 1);
 }
 
 /// A text area that fills much of its window is a document's body in any app, listed or not
 /// (Mail's compose body, a new editor): Return there is a new line. A small one is a composer,
-/// where Return sends: it counts down.
+/// where Return can send.
 #[tokio::test(start_paused = true)]
 async fn return_in_a_text_area_is_judged_by_its_shape_not_by_the_app() {
-    for (h_area, counts_down) in [(500.0, false), (60.0, true)] {
+    for (h_area, may_send) in [(500.0, false), (60.0, true)] {
         let llm = ScriptLlm::new(vec![
             Box::new(|seen: &str| {
                 let n = n_of(seen, "Body");
@@ -4797,24 +4790,20 @@ async fn return_in_a_text_area_is_judged_by_its_shape_not_by_the_app() {
         win.elements[1].frame.h = h_area;
         win.elements[1].value = Some(String::new());
         h.s.fake.add_window(win.clone());
-        let ctx = h.s.ctx.clone();
-        let host = h.host.clone();
-        let info = win.info.clone();
-        let run = tokio::spawn(async move {
-            drive(&ctx, &info, &goal("write hi and a new line"), host.as_ref()).await
-        });
-        until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
-        assert_eq!(confirms(&h.s.ui) == 1, counts_down, "height {h_area}");
-        h.s.ctx.cancel.cancel();
-        run.await.unwrap();
+        drive(
+            &h.s.ctx,
+            &win.info,
+            &goal("write hi and a new line"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(approvals(&h) == ["send"], may_send, "height {h_area}");
     }
 }
 
-/// A document body that already holds words in any app (not only Notes, and with no word list):
-/// the run's first write into it counts down, so the person can stop the loop from adding to the
-/// wrong document. The words land once the countdown runs out.
+/// A first write into existing text is risky in any app.
 #[tokio::test(start_paused = true)]
-async fn the_first_write_into_a_document_body_with_words_counts_down_in_any_app() {
+async fn the_first_write_into_a_nonempty_document_is_auto_approved_in_any_app() {
     let llm = ScriptLlm::new(vec![
         Box::new(|seen: &str| {
             let n = n_of(seen, "Body");
@@ -4834,29 +4823,22 @@ async fn the_first_write_into_a_document_body_with_words_counts_down_in_any_app(
     win.info.bundle_id = "com.example.Writer".into();
     win.info.app_name = "Writer".into();
     h.s.fake.add_window(win.clone());
-    let ctx = h.s.ctx.clone();
-    let host = h.host.clone();
-    let info = win.info.clone();
-    let run = tokio::spawn(async move {
-        drive(&ctx, &info, &goal("tell Sam see you Friday"), host.as_ref()).await
-    });
-    until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
-    assert_eq!(confirms(&h.s.ui), 1);
-    assert!(
-        typed(&h.s.fake).is_empty(),
-        "nothing lands before the countdown"
-    );
-    let title = h.s.ui.rec.bars().pop().unwrap().text;
-    assert!(title.starts_with("Typing Body"), "{title}");
-    let out = run.await.unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &win.info,
+        &goal("tell Sam see you Friday"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(approvals(&h), ["other"]);
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(typed(&h.s.fake).len(), 1);
 }
 
 /// A set replaces a body's words whole: as the run's first write into a body that holds words,
-/// it counts down too.
+/// it is risky too.
 #[tokio::test(start_paused = true)]
-async fn a_set_that_replaces_a_document_body_counts_down_first() {
+async fn a_set_that_replaces_a_document_body_is_auto_approved() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
         let n = n_of(seen, "Body");
         turn(
@@ -4868,31 +4850,20 @@ async fn a_set_that_replaces_a_document_body_counts_down_first() {
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake.add_window(doc());
-    let ctx = h.s.ctx.clone();
-    let host = h.host.clone();
-    let run = tokio::spawn(async move {
-        drive(
-            &ctx,
-            &doc().info,
-            &goal("make it say Dear Ann"),
-            host.as_ref(),
-        )
-        .await
-    });
-    until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
-    assert_eq!(confirms(&h.s.ui), 1);
-    h.s.ctx.cancel.cancel();
-    assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
-    assert!(
-        !h.s.fake.calls().iter().any(|c| c.method() == "set_value"),
-        "{:?}",
-        h.s.fake.calls()
-    );
+    drive(
+        &h.s.ctx,
+        &doc().info,
+        &goal("make it say Dear Ann"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(approvals(&h), ["other"]);
+    assert_eq!(set_values(&h.s.fake).len(), 1);
 }
 
-/// Stop during that countdown and nothing is added.
+/// Stop during the preview and nothing is added.
 #[tokio::test(start_paused = true)]
-async fn stop_during_the_first_write_countdown_adds_nothing() {
+async fn stop_during_the_first_write_preview_adds_nothing() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
         let n = n_of(seen, "Body");
         turn(
@@ -4917,7 +4888,7 @@ async fn stop_during_the_first_write_countdown_adds_nothing() {
         )
         .await
     });
-    until(|| confirms(&h.s.ui) == 1).await;
+    until(|| !cursors(&h.s.ui).is_empty()).await;
     h.s.ctx.cancel.cancel();
     assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
     assert!(typed(&h.s.fake).is_empty());
@@ -4950,14 +4921,12 @@ async fn an_empty_document_body_takes_words_with_no_countdown() {
     )
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(confirms(&h.s.ui), 0);
+    assert!(approvals(&h).is_empty());
     assert_eq!(typed(&h.s.fake).len(), 1);
 }
 
-/// Only the first write into a window's body in a run counts down: the person already saw where
-/// the words go, and the next ones follow without another wait.
 #[tokio::test(start_paused = true)]
-async fn only_the_first_write_into_a_body_in_a_run_counts_down() {
+async fn only_the_first_write_into_a_body_in_a_run_is_marked_risky() {
     let llm = ScriptLlm::new(vec![
         Box::new(|seen: &str| {
             let n = n_of(seen, "Body");
@@ -4989,7 +4958,7 @@ async fn only_the_first_write_into_a_body_in_a_run_counts_down() {
     )
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(confirms(&h.s.ui), 1);
+    assert_eq!(approvals(&h), ["other"]);
     assert_eq!(typed(&h.s.fake).len(), 2);
 }
 
@@ -5031,7 +5000,6 @@ async fn a_slow_audit_is_asked_again_and_the_first_answer_counts() {
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(llm.audits().len(), 2, "asked again");
-    // The note holds words, so its first write counts down 3 s before the audit is asked.
     assert!(
         started.elapsed() < Duration::from_secs(7),
         "{:?}",
@@ -5042,9 +5010,9 @@ async fn a_slow_audit_is_asked_again_and_the_first_answer_counts() {
 /// Live 2026-12-18: each forward delete in a TextEdit document waited out the 3 s countdown,
 /// one that cannot be turned off. A key's label is its own name, and the risk rules read
 /// "FORWARD-DELETE" as the words of a Forward button and a Delete button. A key press is
-/// judged by its chord alone: editing keys run at once, and cmd+delete still waits.
+/// judged by its chord alone: editing keys run at once, and cmd+delete is risky.
 #[tokio::test(start_paused = true)]
-async fn editing_keys_run_with_no_countdown_and_a_risky_chord_still_waits() {
+async fn editing_keys_are_safe_and_a_risky_chord_is_auto_approved() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Editing",
@@ -5068,7 +5036,7 @@ async fn editing_keys_run_with_no_countdown_and_a_risky_chord_still_waits() {
     )
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(confirms(&h.s.ui), 0);
+    assert!(approvals(&h).is_empty());
     assert_eq!(pressed(&h.s.fake).len(), 4);
 
     let llm = ScriptLlm::new(vec![says(turn(
@@ -5078,14 +5046,15 @@ async fn editing_keys_run_with_no_countdown_and_a_risky_chord_still_waits() {
     ))]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake.add_window(doc());
-    let ctx = h.s.ctx.clone();
-    let host = h.host.clone();
-    let run = tokio::spawn(async move {
-        drive(&ctx, &doc().info, &goal("delete the line"), host.as_ref()).await
-    });
-    until(|| confirms(&h.s.ui) == 1).await;
-    h.s.ctx.cancel.cancel();
-    run.await.unwrap();
+    drive(
+        &h.s.ctx,
+        &doc().info,
+        &goal("delete the line"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(approvals(&h), ["delete"]);
+    assert_eq!(pressed(&h.s.fake), ["cmd+backspace"]);
 }
 
 /// Xcode as observed: the editor (a document text area) has the focus, and the assistant's
@@ -5115,7 +5084,7 @@ fn editor_with_assistant() -> WindowSnapshot {
 /// Review M1: the batch moved to the assistant's field, so its Return sends, whatever had
 /// the focus when the window was observed. With or without a number on the `type`.
 #[tokio::test(start_paused = true)]
-async fn a_return_after_the_batch_moved_to_a_chat_field_counts_down() {
+async fn a_return_after_the_batch_moved_to_a_chat_field_is_a_send() {
     for numbered in [true, false] {
         let llm = ScriptLlm::new(vec![Box::new(move |seen: &str| {
             let n = n_of(seen, "Ask assistant");
@@ -5136,25 +5105,17 @@ async fn a_return_after_the_batch_moved_to_a_chat_field_counts_down() {
         })]);
         let h = harness(PilotConfig::default(), llm, vec![]);
         h.s.fake.add_window(editor_with_assistant());
-        let ctx = h.s.ctx.clone();
-        let host = h.host.clone();
-        let run = tokio::spawn(async move {
-            drive(
-                &ctx,
-                &editor_with_assistant().info,
-                &goal("ask the assistant to explain main"),
-                host.as_ref(),
-            )
-            .await
-        });
-        until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
-        assert_eq!(confirms(&h.s.ui), 1, "numbered: {numbered}");
-        // The words went into the field clicked, and the Return waits.
+        drive(
+            &h.s.ctx,
+            &editor_with_assistant().info,
+            &goal("ask the assistant to explain main"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(approvals(&h), ["send"], "numbered: {numbered}");
         assert_eq!(typed(&h.s.fake).len(), 1);
         assert_eq!(typed(&h.s.fake)[0].0, "m:1", "numbered: {numbered}");
-        assert!(pressed(&h.s.fake).is_empty());
-        h.s.ctx.cancel.cancel();
-        assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
+        assert_eq!(pressed(&h.s.fake), ["return"]);
     }
 }
 
@@ -6071,9 +6032,8 @@ async fn the_total_still_applies_to_working_time() {
     );
 }
 
-/// A risky step's countdown waits on the user (to say stop): not the goal's time either.
 #[tokio::test(start_paused = true)]
-async fn a_countdown_does_not_use_up_the_goals_time() {
+async fn a_saved_countdown_longer_than_the_goal_does_not_delay_a_send() {
     let cfg = PilotConfig {
         drive: DriveLimits {
             local_total_ms: 2_000,
@@ -11777,7 +11737,7 @@ async fn a_drag_goes_from_one_element_to_another_and_ends_the_batch() {
         h.s.fake.calls()
     );
     assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
-    assert_eq!(confirms(&h.s.ui), 0);
+    assert!(approvals(&h).is_empty());
     let (first, second) = (llm.seen(0), llm.seen(1));
     let said = format!(
         "drag {} \"Report.pdf\" onto {} \"Archive\"",
@@ -11796,40 +11756,21 @@ async fn a_drag_goes_from_one_element_to_another_and_ends_the_batch() {
     assert_eq!(lines[0].0, "Drag Report.pdf onto Archive", "{lines:?}");
 }
 
-/// A drop onto the Trash deletes: the drag counts down as a delete first, and Stop cancels it.
+/// A drop onto the Trash deletes: the risk category survives auto-approval.
 #[tokio::test(start_paused = true)]
-async fn a_drag_onto_the_trash_counts_down_as_a_delete() {
+async fn a_drag_onto_the_trash_is_a_delete() {
     let llm = ScriptLlm::new(vec![drag_turn("Report.pdf", "Trash", &[])]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake.add_window(desk());
-    let ctx = h.s.ctx.clone();
-    let host = h.host.clone();
-    let run = tokio::spawn(async move {
-        drive(
-            &ctx,
-            &desk().info,
-            &goal("throw the report away"),
-            host.as_ref(),
-        )
-        .await
-    });
-    until(|| confirms(&h.s.ui) == 1).await;
-    let title =
-        h.s.ui
-            .rec
-            .marks()
-            .into_iter()
-            .find_map(|m| match m {
-                wingsuit_proto::messages::Mark::Confirm { title, .. } => Some(title),
-                _ => None,
-            })
-            .unwrap();
-    assert!(title.starts_with("Deleting"), "{title}");
-    assert!(drags(&h.s.fake).is_empty());
-    h.s.ctx.cancel.cancel();
-    let out = run.await.unwrap();
-    assert_eq!(out.end, DriveEnd::Cancelled);
-    assert!(drags(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+    drive(
+        &h.s.ctx,
+        &desk().info,
+        &goal("throw the report away"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(approvals(&h), ["delete"]);
+    assert_eq!(drags(&h.s.fake).len(), 1);
 }
 
 /// A password field is never dragged, nor anything dropped on one.
@@ -13246,10 +13187,8 @@ async fn typing_into_a_document_that_mentions_an_order_is_never_a_payment() {
     .await;
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
     assert_eq!(typed_into(&h.s.fake), [NOTES], "{:?}", h.s.fake.calls());
-    // The form holds words, so the first write counts down: as typing, never as paying.
-    assert_eq!(confirms(&h.s.ui), 1);
-    let bar = h.s.ui.rec.bars().pop().unwrap().text;
-    assert!(bar.starts_with("Typing"), "{bar}");
+    // Existing text makes the first write risky. The form itself mentions a payment.
+    assert_eq!(approvals(&h), ["other"]);
 }
 
 /// Typed text goes in exactly as written. Live 2026-12-19: filling "Customer name:" and the

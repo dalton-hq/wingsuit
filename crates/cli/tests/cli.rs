@@ -72,13 +72,19 @@ fn cli_parses_every_subcommand() {
         ("down", ModelsCmd::Down),
         ("status", ModelsCmd::Status),
         ("fetch", ModelsCmd::Fetch),
-        ("install", ModelsCmd::Install),
+        ("install", ModelsCmd::Install { dry_run: false }),
     ] {
         match parse(&["models", arg]).cmd {
             Cmd::Models { cmd } => assert_eq!(cmd, want),
             other => panic!("{other:?}"),
         }
     }
+    assert!(matches!(
+        parse(&["models", "install", "--dry-run"]).cmd,
+        Cmd::Models {
+            cmd: ModelsCmd::Install { dry_run: true }
+        }
+    ));
     match parse(&["config", "path"]).cmd {
         Cmd::Config { cmd } => assert_eq!(cmd, ConfigCmd::Path),
         other => panic!("{other:?}"),
@@ -156,6 +162,64 @@ fn stdout(o: &Output) -> String {
         String::from_utf8_lossy(&o.stderr)
     );
     String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[test]
+fn core_disables_onnx_telemetry_even_if_the_launcher_enabled_it() {
+    // Read the child's environment through a stub helper. No downloads or
+    // process-wide changes to the test runner's environment.
+    let home = tempfile::tempdir().unwrap();
+    let scripts = home.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    std::fs::write(
+        scripts.join("fetch-models.sh"),
+        r#"test "$ORT_DISABLE_TELEMETRY" = 1"#,
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_wingsuit"))
+        .args(["models", "fetch"])
+        .env("WINGSUIT_HOME", home.path())
+        .env("WINGSUIT_REPO", home.path())
+        .env("ORT_DISABLE_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    stdout(&result);
+}
+
+#[test]
+fn local_model_setup_uses_the_app_in_downloads_and_the_script_in_source_builds() {
+    for extra in [None, Some("--dry-run")] {
+        let home = tempfile::tempdir().unwrap();
+        let scripts = home.path().join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("install-local.sh"),
+            r#"printf '%s' "$*" > "$WINGSUIT_HOME/called""#,
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_wingsuit"))
+            .args(["models", "install"])
+            .args(extra)
+            .env("WINGSUIT_HOME", home.path())
+            .env("WINGSUIT_REPO", home.path())
+            .output()
+            .unwrap();
+        let output = stdout(&result);
+        let called = home.path().join("called");
+        if option_env!("WINGSUIT_PACKAGED") == Some("1") {
+            assert!(!called.exists(), "download ran the installer");
+            assert!(
+                output.contains("Settings") && output.contains("Models"),
+                "{output}"
+            );
+            assert_eq!(output.contains("dry run"), extra.is_some());
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(called).unwrap(),
+                extra.unwrap_or("")
+            );
+        }
+    }
 }
 
 #[test]

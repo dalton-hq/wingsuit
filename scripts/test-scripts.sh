@@ -91,6 +91,25 @@ out="$("$SIGN" 2>&1)" && fail "sign.sh with no args should fail"
 grep -q 'usage' <<<"$out" || fail "no usage line: $out"
 ok "sign.sh without arguments prints usage"
 
+# Developer ID builds enable library validation, but the installed signing helper
+# must still be usable on the second update of a locally signed copy.
+dist="$WORK/dist"
+mkdir -p "$dist"
+cp "$WORK/t" "$dist/Wingsuit"
+touch "$dist/AppIcon.icns"
+cp "$ROOT/shell/Resources/Wingsuit.entitlements" "$dist/Wingsuit.entitlements"
+plutil -remove 'com\.apple\.security\.cs\.disable-library-validation' "$dist/Wingsuit.entitlements"
+WINGSUIT_AD_HOC=1 WINGSUIT_DEVELOPER_ID='' make -s -C "$ROOT/shell" app \
+  BUILD="$dist" CORE='' ORT_DYLIB='' ENTITLEMENTS="$dist/Wingsuit.entitlements" \
+  -o "$dist/Wingsuit" -o "$dist/AppIcon.icns" >/dev/null
+if codesign -d --entitlements - --xml "$dist/Wingsuit.app" 2>/dev/null | grep -q 'disable-library-validation'; then
+  fail "distribution executable signed with local entitlements"
+fi
+cmp -s "$ROOT/shell/Resources/Wingsuit.entitlements" \
+  "$dist/Wingsuit.app/Contents/Resources/UpdateSigning/Wingsuit.entitlements" \
+  || fail "a locally signed update lost its entitlements for the following update"
+ok "the distribution executable and local update helper use separate entitlements"
+
 # --- a hang in `security` stops the scripts; it never mints a second identity -
 # A fake `security` stands in for the real one (WINGSUIT_SECURITY_BIN), so this
 # touches no keychain. find-identity hangs, as it would behind a GUI prompt.
@@ -144,6 +163,9 @@ grep -q 'docs/onboarding.md' <<<"$out" || fail "checklist does not point at docs
 grep -qi 'sudo' <<<"$(grep -v '^#' "$SETUP")" && fail "setup.sh mentions sudo"
 [[ -z "$(ls -A "$FAKE_HOME")" ]] || fail "dry run wrote into HOME: $(find "$FAKE_HOME")"
 ok "setup.sh --dry-run names all five steps, prints the four-grant checklist, writes nothing"
+
+"$ROOT/scripts/test-sign-interim.sh"
+ok "interim release signing checks"
 
 echo
 echo "PASS ($pass checks)"

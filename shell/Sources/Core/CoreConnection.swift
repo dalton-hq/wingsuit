@@ -688,6 +688,12 @@ final class CoreLauncher {
         run(plan.linkChanged(state, at: now()))
     }
 
+    /// An update waits only for the child this launcher owns.
+    var ownedPID: pid_t? {
+        guard let child = process as? Process, child.isRunning else { return nil }
+        return child.processIdentifier
+    }
+
     /// Stops a core this app launched (not one started from a terminal), and every retry.
     func terminate() {
         run(plan.terminate())

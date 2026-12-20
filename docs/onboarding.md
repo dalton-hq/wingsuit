@@ -1,8 +1,12 @@
-# Onboarding: everything you do once
+# Set up Wingsuit
 
-Wingsuit needs a few things from you exactly once. Do them in one sitting, in the order below, in about ten minutes. After that, building, rebuilding and running Wingsuit should never show you a macOS prompt.
+## Downloaded the Mac app?
 
-If a prompt ever repeats, it's a bug. See [If something asks again](#if-something-asks-again).
+Drag **Wingsuit.app** to Applications and open it. In Setup, download the local model or choose a provider in Settings → Models. Grant [the four permissions](permissions.md), then relaunch when prompted. The download includes the desktop driver and speech tools. You can skip the Terminal steps below. See [first launch](../README.md#quick-start) for details.
+
+If you switch from an older download to an interim release, macOS may ask you to approve access again. Interim updates and reinstalls use the same certificate, so those grants should carry over. Switching to the first Developer ID release may trigger one more round of approvals. Open **Setup…** from the Wingsuit menu to check access. See [If something asks again](#if-something-asks-again).
+
+## Building from source
 
 ## At a glance
 
@@ -147,9 +151,12 @@ macOS may ask for your login password once, because the identity is in your logi
 
 ## Why rebuilds stop asking
 
-macOS stores each privacy grant against the app's **designated requirement**, and keychain items record which apps may use them.
-- An ad-hoc signature, which is the default for local builds, makes that requirement the code's hash. The hash changes on every build, so macOS treats each build as a new app and asks again.
-- Wingsuit signs every build with the same "Wingsuit Dev" certificate. The requirement then reads `identifier "dev.wingsuit.app" and certificate leaf = H"…"`, which stays the same from one build to the next, so macOS keeps your grants.
+macOS uses the app’s **designated requirement** to recognize the app you granted access to. Run `codesign -d -r- /Applications/Wingsuit.app` to check your installed copy.
+
+- An ad-hoc build shows `cdhash H"…"`. A new build changes that hash and can trigger fresh prompts.
+- Interim downloads use a single “Wingsuit Interim” certificate. It is self-signed, so macOS may block first launch. You don’t need to install a certificate.
+- Developer ID releases use Wingsuit’s bundle identifier and Apple team. Updates from the same team can keep access even after the certificate is renewed.
+- After `make setup`, local builds use the same “Wingsuit Dev” certificate. The requirement reads `identifier "dev.wingsuit.app" and certificate leaf = H"…"`. Keep the dev keychain and use **Check for Updates…** to preserve that identity. Manually replacing a locally signed app with a public download switches identities.
 
 Signing itself is prompt-free too:
 - The identity's private key sits in a dedicated keychain, `~/Library/Keychains/wingsuit-dev.keychain-db`, not in your login keychain. It was imported with `codesign` on its access list, and `set-key-partition-list` lets Apple's tools use it without asking.
@@ -169,7 +176,8 @@ make test-signing                             # signs two builds and shows the r
 | What you see | What it means | What to do |
 |---|---|---|
 | "codesign wants to access key …" | Something signed with a login-keychain key, not Wingsuit's scripts | Click **Deny**. Run `make setup`, then build again. A build that hangs on a prompt stops by itself after 30 s and says so. |
-| A Wingsuit permission prompt after a rebuild | The build was signed ad-hoc, because the identity was missing | `codesign -d -r- shell/build/Wingsuit.app` shows `cdhash H"…"` instead of `certificate leaf`. Run `make setup` and rebuild. macOS asks once more, then never again. |
+| A Wingsuit permission prompt after a download or reinstall | The old build was ad-hoc signed or the signing identity changed | Open **Setup…** and approve missing access, then relaunch. If a switch is on but still fails after relaunch, remove just the stale Wingsuit entry in that pane and add the installed app again. |
+| Permission prompts after each local rebuild | The build may have fallen back to ad-hoc signing | Check `codesign -d -r- shell/build/Wingsuit.app`. If it shows `cdhash H"…"`, run `make setup` and rebuild. Keep the same dev keychain. |
 | A grant is on, but the feature still fails | macOS caches the answer per process | Quit and reopen Wingsuit. That also restarts the embedded cua-driver. |
 | Behaviour differs when you run the core from a terminal | A core started from a terminal (`make run`, `cargo run -p wingsuit`) uses the terminal's grants, not Wingsuit.app's | Expected. Test permissions through the app. |
 | A request for the "wingsuit-dev" keychain password | The dev keychain is locked after a restart until the next build unlocks it | Click **Cancel**. Nothing but the build needs it. To unlock it by hand: `security unlock-keychain -p "$(cat ~/Library/Application\ Support/Wingsuit/dev-keychain.pass)" ~/Library/Keychains/wingsuit-dev.keychain-db` |

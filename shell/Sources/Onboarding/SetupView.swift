@@ -84,6 +84,7 @@ enum SetupStatus: Equatable {
 
 struct SetupView: View {
     var state: SetupState
+    @ObservedObject var local = LocalModels.shared
     var onEvent: (SetupEvent) -> Void = { _ in }
 
     static let size = CGSize(width: 520, height: 600)
@@ -121,7 +122,9 @@ struct SetupView: View {
     private var list: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(SetupCopy.heading).font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.text)
-            Text(SetupCopy.intro).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+            Text(local.isBundled
+                 ? "Choose a model and grant access below. Actions, including sends and deletes, run without a countdown. Press Esc twice to stop pending work."
+                 : SetupCopy.intro).font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 3)
                 .padding(.bottom, SetupCopy.notice(state) == nil ? 14 : 6)
@@ -131,6 +134,7 @@ struct SetupView: View {
                     .padding(.bottom, 14)
             }
             VStack(spacing: 6) {
+                LocalModelCard(setup: true)
                 ForEach(rows(state), id: \.item) { row in
                     SetupRowView(row: row, primary: row.item == SetupActions.primaryItem(rows(state)),
                                  onEvent: onEvent)
@@ -142,13 +146,22 @@ struct SetupView: View {
         .padding(.bottom, 14)
     }
 
+    private var footerNote: String {
+        if local.downloading { return "Let the download finish before relaunching." }
+        if !relaunchOffered(state), local.phase != .hidden, local.phase != .ready {
+            return "Finish setting up a model here or later in Settings → Models."
+        }
+        return SetupCopy.footer(state) ?? ""
+    }
+
     private var footer: some View {
         HStack(spacing: 8) {
-            Text(SetupCopy.footer(state) ?? "").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+            Text(footerNote).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if relaunchOffered(state) {
                 PillButton.secondary(SetupCopy.relaunch) { onEvent(.relaunchTapped) }
+                    .disabled(local.downloading)
             }
             if allRequiredGreen(state) {
                 PillButton.primary(SetupCopy.done) { onEvent(.doneTapped) }

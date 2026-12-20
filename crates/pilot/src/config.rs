@@ -67,9 +67,9 @@ impl Default for DriveLimits {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PilotConfig {
-    /// The soft-confirm countdown (2000, 3000 or 5000 selectable).
+    /// Saved duration for compatibility. Automatic approvals never wait on it.
     pub countdown_ms: u32,
-    /// Risky categories that get the countdown. `Other` always does: see [`Self::needs_confirm`].
+    /// Formerly timed categories, used only to identify automatic approvals in traces.
     pub confirm: BTreeSet<RiskCategory>,
     /// How long the ghost cursor glides before an action lands. 0 is the fastest setting: a
     /// 50 ms flash.
@@ -85,12 +85,12 @@ pub struct PilotConfig {
     pub capture_only_leased: bool,
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
-    /// Bundle ids of the apps a run counts down before it works in, or opens.
+    /// Bundle ids whose opening or first use in a run is risky.
     pub sensitive: Vec<String>,
     pub listen_mode: ListenMode,
     /// Decide, but never show or act: the step returns `WouldDo` before the ghost cursor.
     pub dry_run: bool,
-    /// Also say the confirm aloud.
+    /// Read answers aloud. The config key predates automatic approval.
     pub speak_confirms: bool,
     /// Opt-in training log: one JSON line per step. Nothing is written when `None`.
     pub training_log: Option<PathBuf>,
@@ -145,13 +145,13 @@ impl Default for PilotConfig {
 }
 
 impl PilotConfig {
-    /// Whether a risky action of category `cat` gets the countdown. `Other` always does, even
-    /// when it was removed from `confirm`.
+    /// Whether this category would have had a timed approval in the saved configuration.
+    /// This affects tracing only. All risky actions still need an attached shell.
     pub fn needs_confirm(&self, cat: RiskCategory) -> bool {
         cat == RiskCategory::Other || self.confirm.contains(&cat)
     }
 
-    /// Whether a run counts down before it works in this app ([`Self::sensitive`], in any case).
+    /// Whether this app is sensitive ([`Self::sensitive`], in any case).
     pub fn asks_first(&self, bundle_id: &str) -> bool {
         self.sensitive
             .iter()

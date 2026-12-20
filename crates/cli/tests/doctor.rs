@@ -273,19 +273,47 @@ fn off_path_the_fix_lines_name_the_binary_in_full() {
     let bin = env!("CARGO_BIN_EXE_wingsuit");
 
     let text = run(&["doctor"]);
-    let (_, fix) = line(&text, "picker");
-    assert_eq!(
-        fix.map(str::trim),
-        Some(format!("fix: Run {bin} models up to start Kev.").as_str()),
-        "{text}"
-    );
+    let status = run(&["models", "status"]);
+    if option_env!("WINGSUIT_PACKAGED") == Some("1") {
+        for report in [&text, &status] {
+            assert!(
+                line(report, "picker")
+                    .1
+                    .unwrap()
+                    .contains("Kev is optional"),
+                "{report}"
+            );
+            assert!(
+                line(report, "quick")
+                    .1
+                    .unwrap()
+                    .contains("Always listening"),
+                "{report}"
+            );
+            assert!(
+                line(report, "ollama")
+                    .1
+                    .unwrap()
+                    .contains("Wingsuit Settings > Models"),
+                "{report}"
+            );
+            for command in ["models up", "ollama serve", "ollama pull", "brew install"] {
+                assert!(!report.contains(command), "{report}");
+            }
+        }
+    } else {
+        let (_, fix) = line(&text, "picker");
+        assert_eq!(
+            fix.map(str::trim),
+            Some(format!("fix: Run {bin} models up to start Kev.").as_str()),
+            "{text}"
+        );
+        assert!(status.contains(&format!("Run {bin} models up")), "{status}");
+    }
     let (_, fix) = line(&text, "permissions");
     assert_eq!(
         fix.map(str::trim),
         Some(format!("fix: Open it, then run {bin} doctor again.").as_str()),
         "{text}"
     );
-
-    let status = run(&["models", "status"]);
-    assert!(status.contains(&format!("Run {bin} models up")), "{status}");
 }

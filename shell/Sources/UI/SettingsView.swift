@@ -10,10 +10,10 @@ import SwiftUI
 
 /// One settable thing in the window. Exactly one control per config key.
 enum SettingsControl: String, CaseIterable {
-    case listenMode, speakConfirms, trainingLog
+    case listenMode, microphone, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
     case llmPlan, llmDeep, llmReason, localPlan, localDeep
-    case countdown, confirmSend, confirmDelete, confirmPay, confirmPost, sensitiveApps, captureOnlyLeased, blackout
+    case sensitiveApps, captureOnlyLeased, blackout
     case localOnly
     case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
     case customInstructions
@@ -27,6 +27,12 @@ extension SettingsControl {
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
         "evals.mail_test_address",
+        // Retained in config.toml for other builds. This build skips all timed prompts.
+        "safety.countdown_ms",
+        "safety.confirm_send",
+        "safety.confirm_delete",
+        "safety.confirm_pay",
+        "safety.confirm_post",
         // Set with Think's model, from whether it sees.
         "models.llm_reason_sees",
         // Set by the Backup row.
@@ -38,6 +44,7 @@ extension SettingsControl {
 func settingsKey(for control: SettingsControl) -> String {
     switch control {
     case .listenMode: return "general.listen_mode"
+    case .microphone: return "general.microphone_uid"
     case .speakConfirms: return "general.speak_confirms"
     case .trainingLog: return "general.training_log"
     case .stt: return "models.stt"
@@ -53,11 +60,6 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmReason: return "models.llm_reason"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
-    case .countdown: return "safety.countdown_ms"
-    case .confirmSend: return "safety.confirm_send"
-    case .confirmDelete: return "safety.confirm_delete"
-    case .confirmPay: return "safety.confirm_pay"
-    case .confirmPost: return "safety.confirm_post"
     case .captureOnlyLeased: return "safety.capture_only_leased"
     case .blackout: return "safety.blackout"
     case .sensitiveApps: return "safety.sensitive_apps"
@@ -83,12 +85,11 @@ struct SettingsOption: Equatable {
 
 /// How a control is drawn.
 enum ControlKind: Equatable {
-    /// A check with a word, one of several choices ("Send", "Delete").
-    case checkbox(label: String)
     /// A switch, for a setting that is simply on or off.
     case toggle
     /// A dropdown. A value that matches no option shows as itself.
     case choice([SettingsOption])
+    case microphone
     case segments([SettingsOption])
     case text(placeholder: String, monospaced: Bool)
     case stepper(min: Int, max: Int, step: Int, unit: String)
@@ -116,14 +117,12 @@ extension SettingsControl {
         switch self {
         case .listenMode:
             return .segments(options([("Hold", "hold"), ("Tap", "tap"), ("Always", "always")]))
+        case .microphone:
+            return .microphone
         case .speakConfirms, .trainingLog, .captureOnlyLeased:
             return .toggle
         case .localOnly:
             return .provider
-        case .confirmSend: return .checkbox(label: "Send")
-        case .confirmDelete: return .checkbox(label: "Delete")
-        case .confirmPay: return .checkbox(label: "Pay")
-        case .confirmPost: return .checkbox(label: "Post")
         case .stt:
             return .choice(options([("Apple · on device", "apple"), ("Voxtral Realtime · on device", "voxtral")]))
         case .endOfTurn:
@@ -141,8 +140,6 @@ extension SettingsControl {
                                     ("Top right", "top_right")]))
         case .barOrientation:
             return .segments(options([("Horizontal", "horizontal"), ("Vertical", "vertical")]))
-        case .countdown:
-            return .segments(intOptions([("2 s", 2000), ("3 s", 3000), ("5 s", 5000)]))
         case .cursorSpeed:
             return .segments(intOptions([("Instant", 0), ("Fast", 120), ("Normal", 180), ("Slow", 300)]))
         case .markTtl:
@@ -278,8 +275,9 @@ enum SettingsSection: String, CaseIterable {
         case .voice:
             return [
                 SettingsGroup(heading: "Voice", rows: [
+                    row("Microphone", "Changes the input for Wingsuit only", .microphone),
                     row("Talk with ⌥ Space", "Hold to talk, tap to start and stop, or always listen", .listenMode),
-                    row("Say confirms out loud", "Speaks the countdown before send, delete, pay, post", .speakConfirms),
+                    row("Read answers aloud", "Speaks the answer when you ask a question", .speakConfirms),
                     row("Speech to text", "Streams words as you talk", .stt),
                     row("End of turn", "Knows a pause from a finish", .endOfTurn),
                 ]),
@@ -287,7 +285,7 @@ enum SettingsSection: String, CaseIterable {
         case .models:
             return [
                 SettingsGroup(heading: "Model", rows: [
-                    row("Runs on", "On this Mac, nothing leaves it. Cloud asks you first", .localOnly),
+                    row("Runs on", "On this Mac keeps requests local. Cloud asks you first", .localOnly),
                 ] + ModelSlot.allCases.map(slotRow), kind: .model),
                 SettingsGroup(heading: "Providers", rows: [], kind: .providers),
                 SettingsGroup(heading: "Advanced", rows: [
@@ -301,10 +299,9 @@ enum SettingsSection: String, CaseIterable {
             ]
         case .safety:
             return [
-                SettingsGroup(heading: "Confirm and privacy", rows: [
-                    row("Confirm before", "Shows a countdown first", .confirmSend, .confirmDelete, .confirmPay, .confirmPost),
-                    row("Confirm before using", "An agent's first action in these apps counts down too", .sensitiveApps),
-                    row("Countdown", "Time to say stop", .countdown),
+                SettingsGroup(heading: "Actions and privacy", rows: [
+                    row("Automatic approval", "Send, delete, pay and post run without a countdown. Borrowing your mouse still requires your permission."),
+                    row("Sensitive apps", "Wingsuit must be open to launch or act in these apps", .sensitiveApps),
                     row("Only look at the window an agent is using", "Never the whole desktop", .captureOnlyLeased),
                     row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),
                 ]),
@@ -315,7 +312,7 @@ enum SettingsSection: String, CaseIterable {
                     row("Starting corner", "Where the pill starts. Drag it anywhere", .barCorner),
                     row("Pill layout", "Vertical fits along a side", .barOrientation),
                     row("Cursor speed", "How fast ghost cursors glide", .cursorSpeed),
-                    row("Marks fade after", "Badges and confirm stay until answered", .markTtl),
+                    row("Marks fade after", "Numbered choices stay until answered", .markTtl),
                 ]),
             ]
         case .instructions:
@@ -445,9 +442,55 @@ enum LatencyText {
 
 // MARK: - Model
 
+/// Keep a missing choice visible without exposing a hardware UID or overwriting it on unplug.
+struct MicrophoneMenu {
+    let options: [SettingsOption]
+    let label: String
+    let hint: String?
+
+    init(inputs: MicInputs, uid: String, failed: Bool) {
+        let counts = Dictionary(grouping: inputs.devices, by: \.name)
+        var seen: [String: Int] = [:]
+        var choices = [SettingsOption(label: "System Default", value: .string(""))]
+        for device in inputs.devices {
+            var name = device.name
+            if (counts[name]?.count ?? 0) > 1 {
+                seen[name, default: 0] += 1
+                name += " (\(seen[name, default: 0]))"
+            }
+            if device.id == inputs.defaultID { choices[0].label += " · \(name)" }
+            choices.append(SettingsOption(label: name, value: .string(device.uid)))
+        }
+        let selected = choices.first { $0.value == .string(uid) }
+        label = selected?.label ?? "Saved microphone unavailable"
+        if selected == nil {
+            choices.append(SettingsOption(label: label, value: .string(uid), enabled: false))
+        }
+        options = choices
+        if inputs.devices.isEmpty && inputs.defaultID == nil {
+            hint = "No microphone connected"
+        } else if uid.isEmpty && inputs.defaultID == nil {
+            hint = "No default input. Choose a microphone."
+        } else if selected == nil || failed {
+            hint = inputs.defaultID == nil ? "Choose an available microphone" : "Using \(choices[0].label)"
+        } else {
+            hint = nil
+        }
+    }
+}
+
 /// What the window shows: the core's settings, flattened to dotted keys, and the latency rows.
 /// A change shows at once and goes to the core as `settings.set`.
 final class SettingsModel: ObservableObject {
+    let updater = AppUpdater(version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Development build",
+                             automatic: UserDefaults.standard.bool(forKey: "checkForUpdatesAutomatically"))
+    @Published var inputs = MicInputs()
+    @Published var failedInputUID: String?
+    var microphone: MicrophoneMenu {
+        let uid = value(.microphone)?.stringValue ?? ""
+        return MicrophoneMenu(inputs: inputs, uid: uid, failed: uid == failedInputUID)
+    }
+
     @Published var values: [String: JSONValue]
     @Published var latency: [LatencyRow]
     /// The page shown. Models and safety first, as on page 5; "Fix it" on a toast opens it too.
@@ -672,7 +715,10 @@ final class SettingsModel: ObservableObject {
             adding = nil
         }
         section = s
-        if visible, s == .models { requestModels() }
+        if visible, s == .models {
+            LocalModels.shared.checkAgain()
+            requestModels()
+        }
     }
 
     /// The user picked a provider. The switch shows what the core saved, so nothing changes here
@@ -723,6 +769,7 @@ final class SettingsModel: ObservableObject {
                 prompt = .away  // nothing will answer
             }
         case .checkAgain:
+            LocalModels.shared.checkAgain()
             requestModels()
         }
     }
@@ -874,6 +921,10 @@ struct SettingsView: View {
                         }
                     }
                 }
+                if section == .general {
+                    Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24)
+                    UpdateControls(updater: model.updater)
+                }
             }
         }
         .padding(.horizontal, 44)
@@ -889,7 +940,8 @@ struct SettingsRowView: View {
 
     var body: some View {
         let shown = row.visible(model.values)
-        let hint = row.hint(model.values, report: model.ollamaReport)
+        let hint = row.controls == [.microphone] ? model.microphone.hint
+            : row.hint(model.values, report: model.ollamaReport)
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
@@ -897,7 +949,7 @@ struct SettingsRowView: View {
                     .foregroundStyle(hint == nil ? Theme.secondary : Theme.amberInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: SettingsView.titleColumn, alignment: .leading)
+            .frame(width: row.controls.isEmpty ? nil : SettingsView.titleColumn, alignment: .leading)
             HStack(spacing: shown.count > 1 ? 24 : 10) {
                 ForEach(shown, id: \.self) { control in
                     SettingsControlView(control: control, model: model, pickApp: pickApp, title: row.title)
@@ -933,16 +985,18 @@ struct SettingsControlView: View {
     var body: some View {
         let value = model.value(control)
         switch control.kind(with: model.values) {
-        case let .checkbox(label):
-            CheckBox(label: label, isOn: value?.boolValue ?? false) {
-                model.set(control, .bool(!(value?.boolValue ?? false)))
-            }
         case .toggle:
             SwitchToggle(label: title, isOn: value?.boolValue ?? false) {
                 model.set(control, .bool(!(value?.boolValue ?? false)))
             }
         case let .choice(options):
             Dropdown(label: SettingsOptions.label(for: value, in: options), options: options) { model.set(control, $0) }
+        case .microphone:
+            let menu = model.microphone
+            Dropdown(label: menu.label, options: menu.options, selected: value ?? .string("")) { model.set(control, $0) }
+                .accessibilityLabel(title)
+                .accessibilityValue(menu.label)
+                .help(menu.label)
         case let .segments(options):
             Segmented(options: options, selected: value) { model.set(control, $0) }
         case let .text(placeholder, monospaced):
@@ -1127,6 +1181,7 @@ struct ModelGroupView: View {
                     }
                 }
             } else {
+                LocalModelCard()
                 ForEach(Array(group.rows.dropFirst()), id: \.title) {
                     SettingsRowView(row: $0, model: model, pickApp: pickApp)
                 }
@@ -1591,34 +1646,6 @@ struct AddButton: View {
     }
 }
 
-struct CheckBox: View {
-    var label: String
-    var isOn: Bool
-    var enabled = true
-    var toggle: () -> Void
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(isOn ? Theme.accentInk : Theme.fieldFill)
-                    .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(isOn ? Color.clear : Theme.secondary.opacity(0.6), lineWidth: 1))
-                    .overlay(Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Theme.onPrimary).opacity(isOn ? 1 : 0))
-                    .frame(width: 17, height: 17)
-                Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).fixedSize()
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.6)
-        .accessibilityLabel(label)
-        .accessibilityValue(isOn ? "on" : "off")
-    }
-}
-
 struct Segmented: View {
     var options: [SettingsOption]
     var selected: JSONValue?
@@ -1660,11 +1687,12 @@ struct Segmented: View {
 struct Dropdown: View {
     var label: String
     var options: [SettingsOption]
+    var selected: JSONValue? = nil
     var onSelect: (JSONValue) -> Void
 
     var body: some View {
         Button {
-            ClosureMenu.popUp(MenuTree.build(options), onSelect: onSelect)
+            ClosureMenu.popUp(MenuTree.build(options), selected: selected, onSelect: onSelect)
         } label: {
             HStack {
                 Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).lineLimit(1)
@@ -1706,20 +1734,21 @@ final class ClosureMenu: NSObject {
     @objc private func run(_ sender: NSMenuItem) { actions[sender.tag]() }
 
     /// A menu of `tree`, its groups as submenus; a pick runs `onSelect` with the item's value.
-    static func popUp(_ tree: [MenuTree], onSelect: @escaping (JSONValue) -> Void) {
+    static func popUp(_ tree: [MenuTree], selected: JSONValue? = nil, onSelect: @escaping (JSONValue) -> Void) {
         let target = ClosureMenu()
         let menu = NSMenu()
         menu.autoenablesItems = false
-        target.add(tree, to: menu, onSelect: onSelect)
+        target.add(tree, to: menu, selected: selected, onSelect: onSelect)
         withExtendedLifetime(target) {
             _ = menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         }
     }
 
-    private func add(_ nodes: [MenuTree], to menu: NSMenu, onSelect: @escaping (JSONValue) -> Void) {
+    private func add(_ nodes: [MenuTree], to menu: NSMenu, selected: JSONValue?, onSelect: @escaping (JSONValue) -> Void) {
         for node in nodes {
             let mi = NSMenuItem(title: node.title, action: nil, keyEquivalent: "")
             if node.children.isEmpty {
+                if let selected, node.value == selected { mi.state = .on }
                 if let value = node.value, node.enabled {
                     mi.action = #selector(run(_:))
                     mi.target = self
@@ -1731,7 +1760,7 @@ final class ClosureMenu: NSObject {
             } else {
                 let sub = NSMenu(title: node.title)
                 sub.autoenablesItems = false
-                add(node.children, to: sub, onSelect: onSelect)
+                add(node.children, to: sub, selected: selected, onSelect: onSelect)
                 mi.submenu = sub
             }
             menu.addItem(mi)

@@ -1,5 +1,5 @@
 //! One action of the agent's loop: snapshot → the action the model chose → commit rules →
-//! show → confirm → act → check.
+//! show → check eligibility → act → check.
 //!
 //! The agent's model picks every action ([`crate::drive`]); a step only carries it out. There
 //! is no picker, rule or guess here that chooses what to act on. Cancellation is honoured at
@@ -9,15 +9,13 @@
 //! nothing landed: the loop looks again and plans afresh.
 //!
 //! A pause (barge-in, or the user taking the window back) holds the step before its commit
-//! point too: at the start, after the cursor glide, and during a confirm countdown, which then
-//! starts over in full on resume. Nothing after the commit point waits on the gate. A step
-//! that was held redraws its ghost cursor (same mark id, fresh TTL) before it goes on, and so
-//! does a step whose cursor was drawn more than half its TTL ago (a long countdown), so the
-//! cursor is on screen when the action lands.
+//! point, both at the start and after the cursor glide. A paused step redraws its ghost
+//! cursor on resume. A step whose cursor was drawn more than half its TTL ago refreshes
+//! it too, so the cursor is on screen when the action lands.
 //!
 //! Every read the action needs (whether an app runs) happens before the commit point, so
 //! nothing new starts after a stop. After a stale element, only a Safe action may follow the
-//! element into a re-read; a state change or a risky (confirmed) action is planned again.
+//! element into a re-read; a state change or a risky action is planned again.
 //!
 //! After the action, the check (`verify`): did the window change the way the action should
 //! change it? What it saw goes back to the loop, whose next turn sees the window as it is.
@@ -37,7 +35,7 @@ use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
 use crate::commit::{self, ActionClass};
-use crate::confirm::{ConfirmOutcome, countdown};
+use crate::confirm;
 use crate::copy;
 use crate::drive::observation::Standing;
 use crate::drive::{edit, link};
@@ -45,7 +43,7 @@ use crate::loopdet::LoopVerdict;
 use crate::risk::{self, RiskCategory};
 use crate::skills::{Selector, fingerprint};
 use crate::sysprompt;
-use crate::ui::{bar_confirm, bar_idle, bar_problem};
+use crate::ui::{bar_idle, bar_problem};
 use crate::verify;
 use crate::vision::{PressMark, press_mark};
 
@@ -137,8 +135,6 @@ const SCROLL_DELIVERY: Duration = Duration::from_millis(900);
 const SCROLL_READ: Duration = Duration::from_millis(500);
 /// How far (points) a re-rendered element's centre may move and still be the same element.
 const REFIND_RADIUS: f64 = 8.0;
-/// How often the countdown checks in.
-const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
 
 /// How many decide timeouts a step waits for a slow picker before it gives up. The HTTP
 /// client's own timeout is longer (see `wingsuit_core::runtime::http_decider_for`).
@@ -182,9 +178,7 @@ pub(crate) struct Stepped {
     pub verified: bool,
     /// The commit class the landed action had.
     pub class: Option<ActionClass>,
-    /// The landed action showed a confirm first.
-    pub confirmed: bool,
-    /// A risky or confirmed action whose check failed: the bar's "can't tell" text. It was
+    /// A risky action whose check failed: the bar's "can't tell" text. It was
     /// never tried again.
     pub cant_tell: Option<String>,
 }
@@ -197,7 +191,6 @@ impl From<StepOutcome> for Stepped {
             opened: None,
             verified: false,
             class: None,
-            confirmed: false,
             cant_tell: None,
         }
     }
@@ -215,10 +208,10 @@ enum Halt {
 struct Forced {
     action: ActionKind,
     aim: Aim,
-    /// The loop judged it risky on its own (a Return that may send): it counts down as this
+    /// The loop judged it risky on its own (a Return that may send): it has this
     /// category whatever its label says.
     risk: Option<RiskCategory>,
-    /// The loop's first write into this window's document body in the run: it counts down when
+    /// The loop's first write into this window's document body in the run: it is risky when
     /// the body, as read now, already holds words.
     first_write: bool,
 }
@@ -265,7 +258,7 @@ impl Aim {
 #[derive(Default)]
 struct Landed {
     /// Generic planner actions must retain the same observation through
-    /// the glide, any countdown and the last pre-dispatch check.
+    /// the glide and the last pre-dispatch check.
     ticket: Option<crate::drive::observation::Ticket>,
     role: Option<String>,
     opened: Option<WindowInfo>,
@@ -285,8 +278,6 @@ struct Landed {
     page_after: Option<WindowSnapshot>,
     /// The commit class of the action that landed.
     class: Option<ActionClass>,
-    /// The action that landed showed a confirm first.
-    confirmed: bool,
     /// The action the attempt chose.
     action: Option<ActionKind>,
     /// The attempt aimed the user's words at a password field: nothing of it may be logged or
@@ -475,21 +466,16 @@ async fn attempt(
         };
     }
 
-    // No shell to show a countdown or take a Stop: a risky step never lands unseen.
+    // A risky action still requires a live shell throughout the preview.
     let review = if risky {
-        if nobody_there(ctx) {
-            let text = copy::HEADLESS_RISKY.to_string();
-            show_problem(ctx, &text);
-            return StepOutcome::Blocked(text);
+        match confirm::begin(ctx) {
+            Ok(epoch) => Some(epoch),
+            Err(out) => return out,
         }
-        let Some(epoch) = ctx.ui.review_epoch() else {
-            return review_lost(ctx, &[]);
-        };
-        Some(epoch)
     } else {
         None
     };
-    // Bind a generic planner's countdown to the actual preview. A
+    // Bind a generic planner's approval to the actual preview. A
     // window can replace its document without a hand or wheel event.
     let reviewed = review.is_some()
         && landed.ticket.as_ref().is_some_and(|t| t.managed())
@@ -547,35 +533,19 @@ async fn attempt(
         } => before,
     };
 
-    // 9. Soft confirm for risky actions in a checked category. A pause (barge-in, or the
-    // user taking the window back) holds the step here, before the commit point; a pause
-    // during the countdown freezes it, and it starts over in full on resume because the
-    // user's attention was elsewhere.
-    let confirm = risky
-        .then(|| {
-            risk::both(risk::category(risk_words(&target), keys), forced.risk)
-                .unwrap_or(RiskCategory::Other)
-        })
-        .filter(|cat| ctx.cfg.needs_confirm(*cat));
-    let mut confirm_id = None;
+    // 9. A pause (barge-in or the user taking the window back) still holds the step
+    // before the commit point. There is no timed wait.
     // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
     let mut held = false;
     loop {
         held |= ctx.gate.is_paused();
         tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => {
-                let ids: Vec<u64> = [Some(cursor), confirm_id].into_iter().flatten().collect();
-                return cancelled(ctx, &ids);
-            }
+            () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
             () = ctx.gate.wait() => {}
         }
         if landed.outdated(ctx, action) {
-            let ids = [Some(cursor), confirm_id]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-            clear(ctx, &ids);
+            clear(ctx, &[cursor]);
             landed.halt = Some(Halt::Lost);
             return StepOutcome::Deferred;
         }
@@ -585,11 +555,7 @@ async fn attempt(
             if was_running.is_some() {
                 tokio::select! {
                     biased;
-                    () = ctx.cancel.cancelled() => {
-                        let ids: Vec<u64> =
-                            [Some(cursor), confirm_id].into_iter().flatten().collect();
-                        return cancelled(ctx, &ids);
-                    }
+                    () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
                     running = app_running(ctx, &target.label) => was_running = Some(running),
                 }
             }
@@ -598,7 +564,7 @@ async fn attempt(
             if viewport.is_some() {
                 viewport = scroll_position(ctx, win, &target).await;
             }
-            // In place, with a fresh TTL; the confirm (if any) is redrawn by its restart.
+            // Redraw in place with a fresh TTL.
             draw_cursor(ctx, cursor, win, intent, &target, action);
             drawn_at = Instant::now();
         }
@@ -644,35 +610,10 @@ async fn attempt(
                 continue;
             }
         }
-        if let Some(cat) = confirm {
-            if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
-                let ids = [Some(cursor), confirm_id]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
-                return review_lost(ctx, &ids);
-            }
-            match soft_confirm(
-                ctx,
-                win,
-                intent.utterance,
-                &target,
-                action,
-                cat,
-                &mut confirm_id,
-            )
-            .await
-            {
-                Confirmed::Proceed => {}
-                Confirmed::Lost => return review_lost(ctx, &[cursor]),
-                Confirmed::Cancelled => return cancelled(ctx, &[cursor]),
-                Confirmed::Paused => {
-                    held = true;
-                    continue;
-                }
-            }
+        if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
+            return review_lost(ctx, &[cursor]);
         }
-        // Recheck the browser origin after the glide, pause or countdown. Use the new
+        // Recheck the browser origin after the glide or pause. Use the new
         // element token only while the proof still holds.
         if page_link || reviewed {
             let f = forced;
@@ -711,11 +652,16 @@ async fn attempt(
             break;
         }
     }
-    // A long countdown outlasts the cursor's TTL: past half of it, redraw in place so the
+    // A slow read can outlast the cursor's TTL: past half of it, redraw in place so the
     // cursor is on screen when the action lands.
     let half_ttl = Duration::from_millis(u64::from(ctx.cfg.mark_ttl_ms) / 2);
     if drawn_at.elapsed() > half_ttl {
         draw_cursor(ctx, cursor, win, intent, &target, action);
+    }
+    if risky {
+        let category = risk::both(risk::category(risk_words(&target), keys), forced.risk)
+            .unwrap_or(RiskCategory::Other);
+        confirm::auto_approve(ctx, intent.utterance, category);
     }
     // The last look at the cancel token, right before the driver call.
     if ctx.cancel.is_cancelled() {
@@ -727,10 +673,9 @@ async fn attempt(
     // From here on nothing waits on the pause gate. Scroll can abandon the
     // receipt, but must still remember the attempt if speech changes.
 
-    // Only a Safe action may follow its element into a re-read. A state change, or a
-    // risky action the user saw confirmed, asks again: a re-layout can look like a re-read
-    // (a new row at the top of a fixed list), and the action must not land on another row.
-    let may_refind = class == ActionClass::Safe && confirm_id.is_none();
+    // Only a Safe action may follow its element into a re-read. A re-layout (a new row
+    // at the top of a fixed list) must never put a risky action on another row.
+    let may_refind = class == ActionClass::Safe;
 
     // 11–12. Act; one re-snapshot and retry on a stale element, then ask.
     let mut current = target;
@@ -799,16 +744,13 @@ async fn attempt(
             landed.role = current.element.is_some().then(|| current.role.clone());
             landed.sel = current.selector();
             landed.before = seen.clone();
-            // Never repeat what may already have landed for good: a risky action, or one the
-            // user confirmed (a second Send behind a second countdown).
-            // Nor a password: typed twice, it is wrong.
+            // Never repeat a risky action that may have landed, or type a password twice.
             landed.retry = current.element.is_some()
                 && !current.secure
                 && !risky
                 && (matches!(action, ActionKind::Click | ActionKind::Select)
                     || (action == ActionKind::Type && intent.dictation.is_some()));
             landed.class = Some(class);
-            landed.confirmed = confirm_id.is_some();
             // 13. Check what changed.
             let check = match (seen.as_ref(), was_running) {
                 (Some(before), _) => Check::Window(before),
@@ -945,12 +887,12 @@ pub(crate) struct DriveActed {
 }
 
 /// One action the task loop chose, through the step's own pipeline from the blackout check
-/// on: the commit rules (the risk floor and the countdown), the ghost cursor, background
+/// on: the commit rules (the risk floor and shell checks), the ghost cursor, background
 /// delivery, the check after it and the undo log. The model chose it, so it is taken at full
 /// confidence; it is never retried or composed: the loop looks
 /// again and decides. `risk` makes it risky in that category whatever its label says (a Return
 /// that may send). `first_write` is the run's first write into this window's document body: it
-/// counts down when the body, as read at the action, already holds words.
+/// is risky when the body, as read at the action, already holds words.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_planned_action(
     ctx: &AgentCtx,
@@ -1003,7 +945,7 @@ async fn drive_action_inner(
         StepOutcome::Done { action, label, .. }
             if *action != ActionKind::Open
                 && landed.passed != Some(true)
-                && (landed.class == Some(ActionClass::Risky) || landed.confirmed) =>
+                && landed.class == Some(ActionClass::Risky) =>
         {
             Some(copy::cant_tell(label))
         }
@@ -1025,7 +967,6 @@ async fn drive_action_inner(
             opened: landed.opened,
             verified,
             class: landed.class,
-            confirmed: landed.confirmed,
             cant_tell,
         },
         looped,
@@ -1054,7 +995,7 @@ struct Target {
     /// A password field ([`verify::is_secure`]).
     secure: bool,
     /// A point only pixels located, with no text under it: nothing says what it is, so it is
-    /// Risky and always counts down.
+    /// Always risky.
     unread: bool,
     /// A menu-bar command: its path, pressed with `press_menu`. Its label is the path as
     /// shown ("Playback › Play").
@@ -1306,7 +1247,7 @@ pub(crate) async fn detached(shell: &mut Option<tokio::sync::watch::Receiver<boo
     std::future::pending().await
 }
 
-// ---------------------------------------------------------------- show and confirm
+// ---------------------------------------------------------------- show and recheck
 
 /// Where the bar is. The core has no screen geometry, so it uses the bottom center of the
 /// window the agent works in: the bar sits bottom center, just above the Dock.
@@ -1397,44 +1338,7 @@ fn action_verb(action: ActionKind) -> &'static str {
     }
 }
 
-/// The verb and object of the confirm line. A Return that may send says "Sending it", a drop on
-/// the Trash "Deleting" what was dragged; a control
-/// named for what it does says that ("Send invite" → "Sending invite"); anything else names the
-/// action and its target as the app writes it ("Clicking Absenden", "Pressing Close Tab (⌘W)").
-fn confirm_words(cat: RiskCategory, action: ActionKind, label: &str) -> (String, Option<String>) {
-    let label = label.trim();
-    if cat == RiskCategory::Send && matches!(action, ActionKind::Shortcut | ActionKind::Type) {
-        return ("send".into(), Some("it".into()));
-    }
-    if cat == RiskCategory::Delete && action == ActionKind::Drag {
-        return ("delete".into(), Some(label.into()));
-    }
-    if let Some((first, rest)) = label.split_once(' ').or(Some((label, "")))
-        && cat != RiskCategory::Other
-        && cat.is(first)
-    {
-        let rest = rest.trim();
-        return (
-            first.to_lowercase(),
-            (!rest.is_empty()).then(|| rest.to_string()),
-        );
-    }
-    (
-        action_verb(action).to_string(),
-        (!label.is_empty()).then(|| label.to_string()),
-    )
-}
-
-/// How a soft confirm ended.
-enum Confirmed {
-    Proceed,
-    Cancelled,
-    Lost,
-    /// The gate paused mid-countdown. The mark stays up (its id is kept) for the restart.
-    Paused,
-}
-
-/// A new connection cannot complete a review shown by the previous one.
+/// A new connection cannot inherit approval from the previous one.
 /// A receiver keeps the generation from the start of this turn, even if a
 /// disconnect and reconnect are coalesced into a single notification.
 pub(crate) fn review_intact(ctx: &AgentCtx, epoch: u64) -> bool {
@@ -1444,7 +1348,7 @@ pub(crate) fn review_intact(ctx: &AgentCtx, epoch: u64) -> bool {
     }) && ctx.ui.review_epoch() == Some(epoch)
 }
 
-fn review_lost(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
+pub(crate) fn review_lost(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
     if ctx.cancel.is_cancelled() {
         return cancelled(ctx, ids);
     }
@@ -1453,7 +1357,7 @@ fn review_lost(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
     StepOutcome::Blocked(copy::REVIEW_LOST.into())
 }
 
-/// A countdown authorizes one unchanged view. Ignore opaque driver token
+/// An approval covers one unchanged view. Ignore opaque driver token
 /// churn, but reject a new recipient, field, button, focus or permission.
 fn same_review(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
     before.info == after.info
@@ -1468,143 +1372,6 @@ fn same_review(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
                 && a.focused == b.focused
                 && a.secure == b.secure
         })
-}
-
-/// Confirm mark, confirm bar, optional speech, then the countdown on a child token. `mark` is
-/// the confirm mark's id, kept across a pause so the restart redraws it in place; the speech
-/// is said once.
-async fn soft_confirm(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    utterance: u64,
-    target: &Target,
-    action: ActionKind,
-    cat: RiskCategory,
-    mark: &mut Option<u64>,
-) -> Confirmed {
-    let (verb, object) = confirm_words(cat, action, &target.label);
-    let ms = ctx.cfg.countdown_ms;
-    let title = copy::confirm_title(&verb, object.as_deref(), ms);
-    let rect = target.frame.unwrap_or_else(|| {
-        let (x, y) = bar_point(win);
-        Rect {
-            x,
-            y,
-            w: 0.0,
-            h: 0.0,
-        }
-    });
-    let first = mark.is_none();
-    let id = *mark.get_or_insert_with(|| ctx.ids.next());
-    // The bar counts down too; a ring where nobody sees the window would mark something else.
-    if !win.other_desktop {
-        ctx.ui.send(CoreMsg::OverlayDraw {
-            id,
-            mark: Mark::Confirm {
-                agent: ctx.name.clone(),
-                rect,
-                title: title.clone(),
-                subtitle: copy::CONFIRM_SUBTITLE.to_string(),
-                countdown_ms: ms,
-            },
-            ttl_ms: None,
-        });
-    }
-    ctx.ui
-        .send(CoreMsg::Bar(bar_confirm(&ctx.name, &title, ms)));
-    ctx.tracer.mark(
-        names::CONFIRM_START,
-        Some(utterance),
-        Some(&ctx.name),
-        json!({"category": cat, "label": target.label, "countdown_ms": ms}),
-    );
-    if ctx.cfg.speak_confirms && first {
-        ctx.ui.send(CoreMsg::Speak {
-            text: copy::spoken_confirm(&verb, object.as_deref()),
-        });
-    }
-    // A pause wins a tie with the countdown's end: the action never lands while paused. The
-    // user touching the window being counted down cancels the step (spec §7.4).
-    let touched = ctx.countdown.arm(win.win);
-    // The countdown is the user's time to say stop, not the goal's.
-    let _held = ctx.gate.hold();
-    let mut shell = ctx.shell.clone();
-    let out = tokio::select! {
-        biased;
-        () = ctx.cancel.cancelled() => ConfirmOutcome::Cancelled,
-        () = detached(&mut shell) => {
-            ctx.countdown.disarm();
-            clear(ctx, &[id]);
-            return Confirmed::Lost;
-        }
-        () = ctx.gate.wait_paused() => {
-            ctx.countdown.disarm();
-            return Confirmed::Paused;
-        }
-        () = touched => ConfirmOutcome::Cancelled,
-        out = countdown(
-            Duration::from_millis(u64::from(ms)),
-            COUNTDOWN_TICK,
-            ctx.cancel.child_token(),
-            |_| {},
-        ) => out,
-    };
-    ctx.countdown.disarm();
-    clear(ctx, &[id]);
-    match out {
-        ConfirmOutcome::Proceed => Confirmed::Proceed,
-        ConfirmOutcome::Cancelled => Confirmed::Cancelled,
-    }
-}
-
-/// The countdown of a risky action that lands outside [`attempt`] (a click at a spot or with
-/// the person's mouse, a page to open, a command of an app with no window): the same mark, bar
-/// and ways to stop as a step's. `Ok` says it may land now; `at` is where it will.
-pub(crate) async fn count_down(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    utterance: u64,
-    cat: RiskCategory,
-    action: ActionKind,
-    label: &str,
-    at: Option<Rect>,
-) -> Result<(), StepOutcome> {
-    if !ctx.cfg.needs_confirm(cat) {
-        return Ok(());
-    }
-    if nobody_there(ctx) {
-        show_problem(ctx, copy::HEADLESS_RISKY);
-        return Err(StepOutcome::Blocked(copy::HEADLESS_RISKY.into()));
-    }
-    let Some(epoch) = ctx.ui.review_epoch() else {
-        return Err(review_lost(ctx, &[]));
-    };
-    let target = Target {
-        frame: at,
-        ..Target::pixels(label, POINT_ROLE, at.unwrap_or_default())
-    };
-    let mut mark = None;
-    loop {
-        tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => {
-                return Err(cancelled(ctx, mark.as_slice()));
-            }
-            () = ctx.gate.wait() => {}
-        }
-        match soft_confirm(ctx, win, utterance, &target, action, cat, &mut mark).await {
-            Confirmed::Proceed if ctx.cancel.is_cancelled() => return Err(cancelled(ctx, &[])),
-            Confirmed::Proceed if !ctx.gate.is_paused() => break,
-            Confirmed::Proceed | Confirmed::Paused => {}
-            Confirmed::Cancelled => return Err(cancelled(ctx, &[])),
-            Confirmed::Lost => return Err(review_lost(ctx, &[])),
-        }
-    }
-    if review_intact(ctx, epoch) {
-        Ok(())
-    } else {
-        Err(review_lost(ctx, &[]))
-    }
 }
 
 // ---------------------------------------------------------------- act and check

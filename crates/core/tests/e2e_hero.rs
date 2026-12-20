@@ -1,3 +1,7 @@
+// This live test depends on stopping Send during a countdown. Never run it with
+// automatic approvals, including under `cargo test -- --ignored`.
+#![cfg(any())]
+
 //! The hero demo, live: "reply to Dana that I'm in and send it, then update the Q4 totals".
 //!
 //! Set up: a Mail draft to `evals.mail_test_address` (the test skips with a message when it is

@@ -12,7 +12,7 @@
 //! when the tree is thin. Pixels go to the Deep role only when the model asks to `look`.
 //!
 //! **Act.** Every action goes through the step's own pipeline ([`step::drive_planned_action`]): the
-//! blackout check, the commit rules with their risk floor and countdown, the ghost cursor,
+//! blackout check, the commit rules with their risk floor and shell checks, the ghost cursor,
 //! background delivery, the check after it and the undo log. Nothing here borrows the screen: an
 //! action the app refuses in the background is a failed action the model must route around.
 //!
@@ -20,7 +20,7 @@
 //! the pause gate), the same action meets the same screen once too often (`LoopDetector`), or a
 //! limit is reached ([`DriveLimits`](crate::config::DriveLimits): turns, actions, a deadline
 //! per model call, and one for the whole goal, which does not run while the user holds the
-//! agent: a pause, or a countdown). Every stop says what happened in plain words.
+//! agent on pause). Every stop says what happened in plain words.
 //!
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
@@ -402,7 +402,7 @@ pub struct Driven {
     pub win: WindowInfo,
     /// The web page the loop worked on, at its last verified address.
     pub page: Option<WebRequest>,
-    /// A risky or confirmed action whose check could not tell whether it landed.
+    /// A risky action whose check could not tell whether it landed.
     pub cant_tell: Option<String>,
 }
 
@@ -514,11 +514,11 @@ pub enum Verb {
     /// Open a web address in the background and work on that page.
     Go,
     /// Press element `n` (or the spot `at`), move it onto element `to` (or the spot `to_at`) and
-    /// let go: one drag in the background. A drop on the Trash is a delete, and counts down.
+    /// let go: one drag in the background. A drop on the Trash is a delete.
     Drag,
     /// Wingsuit's file tool, for folders directly under Home: `op` lists a folder, reads a
     /// text file (shown next turn), writes a new text file, copies files into a new folder or
-    /// converts an image. It never replaces or deletes, and what it creates counts down.
+    /// converts an image. It never replaces or deletes. Creation requires an attached shell.
     File,
 }
 
@@ -3263,15 +3263,13 @@ struct Scratch {
     worked: Vec<Rect>,
     /// The last step was a setback: the next observation shows more of the window.
     widen: bool,
-    /// A risky or confirmed action whose check could not tell.
+    /// A risky action whose check could not tell.
     cant_tell: Option<String>,
     /// The text field this batch last clicked or typed into: where a `type` with no number goes.
     field: Option<u32>,
-    /// The windows whose document body this run already added words to, after its countdown:
-    /// only the first write into a body that holds words counts down.
+    /// Windows already written to. Only the first write into existing text adds risk.
     added_to: std::collections::HashSet<wingsuit_proto::screen::WindowRef>,
-    /// The apps the person wants a countdown before (bundle ids, lowercase) that this run already
-    /// counted down for: it works on in them.
+    /// Sensitive apps (lowercase bundle ids) already approved in this run.
     let_into: std::collections::HashSet<String>,
     /// The element (snapshot index) under the spot this batch last clicked, when that click came
     /// after any numbered field: the keyboard went there, so a `type` with no number goes there.
@@ -3338,7 +3336,7 @@ fn is_bare_return(keys: &str) -> bool {
 
 /// Whether a Return the loop chose (a key, or a new line in typed text) may send what is in
 /// `field`: anywhere but a document's body. In a chat or compose field Return sends, so it
-/// counts down like a Send.
+/// gets the same risk classification as a Send.
 fn return_may_send(win: &WindowInfo, field: Option<&Element>) -> bool {
     !field.is_some_and(|e| is_document_body(win, e))
 }
@@ -3353,26 +3351,22 @@ fn command_of<'a>(obs: &'a Observed, keys: &str) -> Option<&'a MenuCommand> {
     })
 }
 
-/// The countdown before a risky action that lands outside the step (a click at a spot or with
-/// the person's mouse, a page to open, a command of an app with no window). `Err` says it must
-/// not land; with no risk there is nothing to wait for.
-async fn count_down(
+/// Apply the same shell and cancellation checks to actions outside the step pipeline.
+async fn approve_direct(
     ctx: &AgentCtx,
-    win: &WindowInfo,
     goal: &Goal,
     risk: Option<RiskCategory>,
-    (action, label, at): (ActionKind, &str, Option<Rect>),
 ) -> Result<(), Did> {
     let Some(kind) = risk else {
         return Ok(());
     };
-    step::count_down(ctx, win, goal.utterance, kind, action, label, at)
+    crate::confirm::direct(ctx, goal.utterance, kind)
         .await
         .map_err(|out| match out {
             StepOutcome::Cancelled => Did::end(false, "stopped", DriveEnd::Cancelled),
             out => Did::end(
                 false,
-                "stopped: nobody could confirm it",
+                "stopped: the action was blocked",
                 DriveEnd::Ended(out),
             ),
         })
@@ -3944,7 +3938,7 @@ pub(crate) async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
         .any(|a| !blackout.allows(&a.bundle_id))
 }
 
-/// Whether `app` names an app the person wants a countdown before ([`PilotConfig::sensitive`]).
+/// Whether `app` names a sensitive app ([`PilotConfig::sensitive`]).
 ///
 /// [`PilotConfig::sensitive`]: crate::config::PilotConfig::sensitive
 pub(crate) async fn asks_first(ctx: &AgentCtx, app: &str) -> bool {
@@ -4354,8 +4348,7 @@ async fn select_text(
     }
 }
 
-/// What `act` counts down as, and whether it is the run's first act in an app the person wants
-/// a countdown before ([`PilotConfig::sensitive`]), or opens one: then it always counts down.
+/// Opening or first acting in an app on [`PilotConfig::sensitive`] makes `act` risky.
 /// Reading, scrolling, waiting and switching windows change nothing there.
 ///
 /// [`PilotConfig::sensitive`]: crate::config::PilotConfig::sensitive
@@ -4487,11 +4480,9 @@ async fn act_one(
     }
     // The screen this act was planned on, as a later one is compared with it.
     let screen = obs.screen(&scratch.worked);
-    // What the model marked it as, and what the loop knows of it (a Return that may send, the
-    // menu command a chord stands for): it counts down.
+    // Start with the model mark. The loop can add risk from a Return or a menu command.
     let mut risk = marked;
-    // The run's first write into this window's document body: the step counts it down when the
-    // body holds words as it reads it then.
+    // The step checks whether this is the first write into a nonempty document body.
     let mut first_write = false;
     // Where a drag lets go, in screen points.
     let mut drop = None;
@@ -4557,10 +4548,7 @@ async fn act_one(
             };
         }
         Verb::Go => {
-            // Its address says what it would do: a link can unsubscribe or pay.
-            let url = act.url.as_deref().unwrap_or_default().trim();
-            let what = (ActionKind::Open, url, None);
-            if let Err(did) = count_down(ctx, win, goal, marked, what).await {
+            if let Err(did) = approve_direct(ctx, goal, marked).await {
                 return did;
             }
             return go(ctx, llm, win, goal, act, host, scratch).await;
@@ -4570,7 +4558,7 @@ async fn act_one(
         }
         // A drag goes through the step like a click: the blackout check, the commit rules, the
         // ghost cursor, the check and the undo log. A drop on a risky control is that control's
-        // risk: a drop on the Trash is a delete, and counts down.
+        // risk: a drop on the Trash is a delete.
         Verb::Drag => {
             let ends = match drag_ends(obs, act, scratch.picture) {
                 Ok(ends) => ends,
@@ -4686,7 +4674,7 @@ async fn act_one(
             // a click the model asked to make with it after seeing the window, and for every
             // click in a window they lent it for (a text field in an app's own window still
             // takes the press, which puts the caret where typing goes). No press first, which
-            // could land late and toggle twice. A risky control counts down first.
+            // could land late and toggle twice. A risky control requires an attached shell.
             let risky = crate::risk::both(risky, floor(&label));
             let in_lent = lent && (page.is_some() || !commit::is_text_role(&el.role));
             if repeat || asked || in_lent {
@@ -4754,7 +4742,7 @@ async fn act_one(
             (kind, Aim::Element(selector), intent(label))
         }
         // The whole value in one write: the step routes a `Value` aim to `set_value`, through
-        // the same commit rules, countdown, check and undo log as typed text.
+        // the same commit rules, check and undo log as typed text.
         Verb::Set => {
             // It changes the text: what the turn read of it is out of date, and the caret moves.
             scratch.wrote = true;
@@ -4794,12 +4782,7 @@ async fn act_one(
                 && let Some(target) = clicked_target(obs, at, act.n)
                 && target.is_none_or(|e| !commit::is_text_role(&e.role))
             {
-                let what = (
-                    ActionKind::Type,
-                    target.map_or(copy::THIS_SPOT, |e| e.label.as_str()),
-                    None,
-                );
-                if let Err(did) = count_down(ctx, win, goal, marked, what).await {
+                if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
                 return keys_in_front(ctx, win, host, scratch, goal, at, target, keys).await;
@@ -4870,7 +4853,7 @@ async fn act_one(
                 risk = crate::risk::both(risk, Some(RiskCategory::Send));
             }
             // Words added to a document that already holds some, in any app: the run's first
-            // write into a window's body counts down, so the person sees which document it is.
+            // write into a nonempty document body is risky.
             // The step reads the body when it acts: a command earlier in this batch may have
             // swapped it for a new, empty one.
             first_write = is_document_body(win, el) && !scratch.added_to.contains(&win.win);
@@ -4893,18 +4876,13 @@ async fn act_one(
                 && let Some(key) = front_key(&keys)
             {
                 let target = clicked_target(obs, at, None).flatten();
-                let what = (
-                    ActionKind::Type,
-                    target.map_or(copy::THIS_SPOT, |e| e.label.as_str()),
-                    None,
-                );
-                if let Err(did) = count_down(ctx, win, goal, marked, what).await {
+                if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
                 return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key]).await;
             }
             // In this app they stand for a menu command: it says what they do, in the app's own
-            // words, and they count down as it would.
+            // words, and they carry the same risk.
             let command = command_of(obs, &keys);
             risk = crate::risk::both(risk, command.and_then(crate::risk::command));
             // Where the Return lands: the field this batch moved to, else the one that had
@@ -4959,9 +4937,7 @@ async fn act_one(
             };
             risk = crate::risk::both(risk, crate::risk::command(m));
             if windowless(win) {
-                let label = copy::menu_label(&m.path);
-                let what = (ActionKind::Click, label.as_str(), None);
-                if let Err(did) = count_down(ctx, win, goal, risk, what).await {
+                if let Err(did) = approve_direct(ctx, goal, risk).await {
                     return did;
                 }
                 return windowless_menu(ctx, win, &m.path, host).await;
@@ -5129,9 +5105,8 @@ async fn act_one(
     if let Some(t) = acted.stepped.cant_tell.clone() {
         // The driver says the press did nothing, and the page showed no change: it did not go
         // through. A page control that takes no press in the background (Dia's buttons) takes a
-        // click: the same press goes once by the pointer, in the background, after the countdown
-        // it already had. A page that changed meanwhile was the press landing late: it is not
-        // clicked.
+        // click: the same press goes once by the pointer, in the background. A page that
+        // changed meanwhile was the press landing late: it is not clicked.
         if acted.noop
             && let Some(request) = &again
             && let Some(earlier) = Earlier::of(request, &acted)
@@ -5344,7 +5319,6 @@ async fn act_one(
                 && !into_field
                 && let Some(request) = &again
                 && acted.stepped.class != Some(commit::ActionClass::Risky)
-                && !acted.stepped.confirmed
             {
                 let earlier = Earlier::of(request, &acted);
                 let looked = scratch.pointer_looked;
@@ -5552,7 +5526,7 @@ const POINTER_POLL: Duration = Duration::from_millis(100);
 
 /// A click at a spot in this turn's picture, for what has no number: the point on screen the
 /// spot shows, clicked in the background, or with the user's mouse once they lent it for this
-/// window. A spot the model marked, or one over a risky control, counts down first. The next
+/// window. A spot the model marked, or one over a risky control, needs a shell. The next
 /// turn's picture shows what the click did.
 #[allow(clippy::too_many_arguments)]
 async fn click_at(
@@ -5588,19 +5562,8 @@ async fn click_at(
         .map(|e| e.label.trim())
         .filter(|label| !label.is_empty());
     let floor = label.and_then(|label| crate::risk::category(label, None));
-    let spot = Rect {
-        x,
-        y,
-        w: 0.0,
-        h: 0.0,
-    };
-    let what = (
-        ActionKind::Click,
-        label.unwrap_or(copy::THIS_SPOT),
-        Some(spot),
-    );
     let risk = crate::risk::both(marked, floor);
-    if let Err(did) = count_down(ctx, win, goal, risk, what).await {
+    if let Err(did) = approve_direct(ctx, goal, risk).await {
         return did;
     }
     let mut front = mouse_lent(scratch, host, win);
@@ -6104,7 +6067,7 @@ struct MouseTarget {
     select: bool,
     /// Where it was when read, in screen points: keys after the click go to what is there.
     at: Rect,
-    /// What it would do, when that can't be undone: it counts down before the click.
+    /// The risk category of the click, independent of the mouse loan.
     risk: Option<RiskCategory>,
 }
 
@@ -6135,8 +6098,7 @@ async fn mouse_click(
     } else {
         ActionKind::Click
     };
-    let what = (action, target.label.as_str(), Some(target.at));
-    if let Err(did) = count_down(ctx, win, goal, target.risk, what).await {
+    if let Err(did) = approve_direct(ctx, goal, target.risk).await {
         return did;
     }
     let how = Pointing {
@@ -6676,8 +6638,7 @@ fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
     }
 }
 
-/// When a goal's time is up. The time the user holds the agent (a pause, a countdown:
-/// [`PauseGate::held_for`]) is not the goal's, and moves the end back by as much.
+/// When a goal's time is up. Pausing the agent extends the deadline by [`PauseGate::held_for`].
 pub(crate) struct Deadline<'a> {
     gate: &'a PauseGate,
     /// The end with nothing held.

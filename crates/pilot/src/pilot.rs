@@ -11,7 +11,7 @@
 //! runs at a time. Within a request whose tasks span apps, one agent per app (A, B, …) works
 //! side by side, each in its own driver session with its own token, pause gate, inbox and undo
 //! log (`agents`). An agent takes a window's lease before it works there; the user's hand in a
-//! leased window cancels a countdown there or pauses that agent alone. A step the app refuses
+//! leased window pauses that agent alone. A step the app refuses
 //! in the background borrows the screen only after the user's yes, and always gives it back.
 //! Voice edits and dictation take no lease, so the user's hand in that window does not pause
 //! them (tracked for later).
@@ -1103,7 +1103,7 @@ fn session_of(name: &str) -> String {
 }
 
 /// A context of agent `name`, registered with the agent manager: its own session, gate,
-/// countdown and inbox (when `listens`), the shared lease table and mark ids. Returns
+/// inbox (when `listens`), the shared lease table and mark ids. Returns
 /// the registration id to unregister when the context is done.
 fn seat(
     shared: &Arc<Shared>,
@@ -1133,7 +1133,6 @@ fn seat(
     ctx.session = session_of(name);
     ctx.cancel = cancel;
     ctx.gate = reg.gate;
-    ctx.countdown = reg.countdown;
     ctx.leases = shared.agents.leases();
     ctx.ids = shared.ids.clone();
     ctx.ocr = shared.ocr.clone();
@@ -1397,8 +1396,8 @@ impl Controller {
             }
             PilotEvent::Shell { attached } => {
                 let was = self.shared.shell.send_replace(attached);
-                // A shell that was there leaves: an agent's running task can no longer show a
-                // countdown or take a Stop, so it stops. Queued ones read the flag when they
+                // A shell that was there leaves: an agent's running task can no longer take
+                // a Stop, so it stops. Queued ones read the flag when they
                 // start. The user's own work runs on. A second "no shell" (a refused shell
                 // while none is attached) changes nothing.
                 let running = lock(&self.shared.board).status.task.clone();
@@ -1976,7 +1975,7 @@ impl Controller {
     }
 
     /// The user's own mouse and keys. A click answers "Show me". Otherwise, in a window an
-    /// agent works in, they take it back (spec §7.4): a countdown there is cancelled, or the
+    /// agent works in, they take it back (spec §7.4). The
     /// agent pauses ("Agent B paused in Numbers") until Resume. The other agents go on. A
     /// window no agent holds is the user's own business, and so is one an agent has only looked
     /// at: the user goes on working where they asked from, and the agent reads it again.
@@ -2000,9 +1999,6 @@ impl Controller {
         let Some(holder) = self.shared.agents.holder(win) else {
             return;
         };
-        if self.shared.agents.touch(&holder, win) {
-            return;
-        }
         {
             let leases = self.shared.agents.leases();
             let mut leases = lock(&leases);
@@ -2218,7 +2214,7 @@ impl Turn {
         self.ctx.written = self.panel_task.is_some() || self.task.is_some();
         if let Some(task) = &self.task {
             self.shared.task_running(task);
-            // No shell to show it: an agent's risky step is refused, never counted down unseen.
+            // An agent needs an attached shell for risky steps.
             if !self.shared.shell_attached() && !self.cfg.headless {
                 let cfg = Arc::new(PilotConfig {
                     headless: true,
@@ -3351,30 +3347,7 @@ impl Turn {
             });
         }
         if drive::asks_first(&self.ctx, app).await {
-            // The app has no window yet: the countdown shows where the one in front is.
-            let place = WindowInfo {
-                win: WindowRef {
-                    pid: 0,
-                    window_id: 0,
-                },
-                app_name: app.to_owned(),
-                bundle_id: String::new(),
-                title: String::new(),
-                frame: windows.first().map(|w| w.frame).unwrap_or_default(),
-                on_screen: false,
-                other_desktop: false,
-                focused: false,
-            };
-            step::count_down(
-                &self.ctx,
-                &place,
-                self.utterance,
-                RiskCategory::Other,
-                ActionKind::Open,
-                app,
-                None,
-            )
-            .await?;
+            crate::confirm::direct(&self.ctx, self.utterance, RiskCategory::Other).await?;
         }
         let opened = tokio::select! {
             biased;

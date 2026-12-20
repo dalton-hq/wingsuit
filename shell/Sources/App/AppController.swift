@@ -53,7 +53,8 @@ struct ListenSession {
         self.mode = mode
     }
 
-    var micOpen: Bool { mode == .always || handsFree || holding || pressPending }
+    var inUse: Bool { handsFree || holding || pressPending }
+    var micOpen: Bool { mode == .always || inUse }
 
     /// When the hands-free session ends unless something is heard first.
     var quietDeadlineNs: UInt64? { handsFree ? lastHeardNs + Self.quietNs : nil }
@@ -253,6 +254,8 @@ final class AppController: NSObject {
     private var state = UIState()
 
     private var statusItem: NSStatusItem?
+    private let updateItem = NSMenuItem(title: AppUpdater.Phase.idle.menuTitle, action: nil, keyEquivalent: "")
+    private var hasDraft = false
     /// The one always-present surface: the three buttons when idle, the bar's states otherwise. The
     /// user drags it anywhere; the panel, toasts and cards with no target open from it.
     private var pill: PillWindow!
@@ -262,6 +265,7 @@ final class AppController: NSObject {
     private var consent: ConsentWindow!
     private var settingsModel: SettingsModel!
     private var settingsWindow: SettingsWindow?
+    private var updateWindow: UpdateWindow?
     private let setupStore = SetupStore()
     private var setupWindow: SetupWindow?
     /// ⌥Space could not be registered: the setup window says so too.
@@ -270,6 +274,8 @@ final class AppController: NSObject {
     private var hotkeyNotice = HotkeyNoticeShelf(registered: true)
 
     private let mic = MicCapture()
+    private var inputMonitor: MicInputMonitor?
+    private var microphoneUID = ""
     private let transcriber = Transcriber()
     /// Which engine transcribes (the core's `stt.engine`). Apple's runs only while it says apple.
     private var stt = SttSwitch()
@@ -341,9 +347,18 @@ final class AppController: NSObject {
             }
         })
 
+        configureUpdater()
+        LocalModels.shared.openSettings = { [weak self] in self?.showSettings(section: .models) }
+        LocalModels.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
+        LocalModels.shared.onChange = { [weak self] in
+            if let model = self?.settingsModel, model.visible { model.requestModels() }
+        }
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
+        inputMonitor = MicInputMonitor { [weak self] in self?.refreshInputs() }
+        settingsModel.inputs = MicInputs.current()
+        mic.onConfigurationChange = { [weak self] in self?.refreshInputs(force: true) }
         mic.onChunk = { [connection, transcriber, feedApple, meter = pill.model.micMeter] tNs, samples in
             meter.feed(samples, atNs: tNs)
             connection.sendAudio(tNs: tNs, samples: samples)
@@ -381,7 +396,7 @@ final class AppController: NSObject {
         inputTap.onActivity = { [weak self] in self?.send($0) }
         inputTap.ownPanelIsKey = { [weak self] in
             guard let self else { return false }
-            return panel.isKeyWindow || (settingsWindow?.isKeyWindow ?? false)
+            return panel.isKeyWindow || settingsWindow?.isKeyWindow == true || updateWindow?.isKeyWindow == true
         }
         inputTap.start()
 
@@ -401,9 +416,12 @@ final class AppController: NSObject {
     }
 
     func stop() {
+        LocalModels.shared.stop()
+        settingsModel.updater.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         pill.model.micMeter.setEnabled(false)
         switchStt(stt.set(nil))
+        inputMonitor = nil
         mic.stop()
         hotkeys.stop()
         inputTap.stop()
@@ -442,6 +460,7 @@ final class AppController: NSObject {
 
     /// Use Claude / Stay local, from the card or the setup window.
     private func answerConsent(_ cloud: Bool) {
+        if !cloud { settingsModel.updater.configure(settings: [:]) }
         state.consent = nil
         route(consentRoute.answered(cloud: cloud))
         send(ConsentActions.answer(useClaude: cloud))
@@ -541,6 +560,7 @@ final class AppController: NSObject {
         self.link.changed(link, nowNs: nowNs())
         let up = link == .connected
         if !up {
+            settingsModel.updater.configure(settings: [:])
             switchStt(stt.set(nil))
             inputTap.driverPid = nil
             state.note = PillNote()
@@ -579,6 +599,8 @@ final class AppController: NSObject {
         case let .sttEngine(engine):
             switchStt(stt.set(engine))
         case .settings:
+            LocalModels.shared.configure(settings: state.settings)
+            settingsModel.updater.configure(settings: state.settings)
             // The socket may connect before the driver starts. The initial settings
             // snapshot arrives after startup, including on a core restart.
             inputTap.driverPid = ActivityFilter.driverPid(home: Paths.home(), corePid: connection.peerPid)
@@ -590,9 +612,13 @@ final class AppController: NSObject {
             if state.settings["bar.orientation"] != nil {
                 pill.orientationChanged(PillOrientation(setting: state.settings["bar.orientation"]))
             }
+            let previousUID = microphoneUID
+            microphoneUID = state.settings[settingsKey(for: .microphone)]?.stringValue ?? ""
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
+            let wasOpen = session.micOpen
             if mode != session.mode { apply(session.setMode(mode), tNs: now, userInitiated: false) }
+            if previousUID != microphoneUID, wasOpen { refreshInputs(force: true) }
         default:
             break
         }
@@ -624,10 +650,29 @@ final class AppController: NSObject {
         // Queued behind the tail chunks `closeMic` just sent: one write queue, in order.
         micClosed: { [weak self] in self?.send(.micClosed(tNs: nowNs()), userInitiated: false) })
 
+    /// Switch only the audio source. Keep the current hold, hands-free session and transcriber.
+    private func refreshInputs(force: Bool = false) {
+        let inputs = MicInputs.current()
+        settingsModel.inputs = inputs
+        let route = inputs.route(microphoneUID)
+        guard session.micOpen,
+              force || !mic.isRunning || mic.deviceID != (route.preferredID ?? route.defaultID) else { return }
+        mic.stop()
+        openMic(userInitiated: false)
+        updateStatusTitle()
+    }
+
     private func openMic(userInitiated: Bool) {
         switch MicGate.decide(MicCapture.permission, userInitiated: userInitiated) {
         case .open:
-            do { try mic.start() } catch { log.error("mic failed to open: \(error)") }
+            let route = settingsModel.inputs.route(microphoneUID)
+            do {
+                try mic.start(route: route)
+                let fellBack = route.preferredID != nil && mic.deviceID != route.preferredID
+                settingsModel.failedInputUID = fellBack ? microphoneUID : nil
+            } catch {
+                log.error("mic failed to open: \(error)")
+            }
             if stt.appleActive, transcriber.currentStatus != .ready {
                 transcriber.prepare(on: sttJobs)
             }
@@ -783,6 +828,42 @@ final class AppController: NSObject {
         }
     }
 
+    private func configureUpdater() {
+        let updater = settingsModel.updater
+        updater.savePreference = { UserDefaults.standard.set($0, forKey: "checkForUpdatesAutomatically") }
+        updater.onChange = { [weak self] title, busy in
+            self?.updateItem.title = title
+            self?.updateItem.action = busy ? nil : #selector(AppController.updateFromMenu)
+        }
+        updater.prepare = { [weak self] release, progress in
+            let stage = try await UpdateInstaller.prepare(release) { fraction in
+                DispatchQueue.main.async { progress(fraction) }
+            }
+            return { [weak self] in
+                try stage.install(core: self?.launcher.ownedPID)
+                NSApp.terminate(nil)
+            }
+        }
+        panel.model.draftChanged = { [weak self] hasText in
+            self?.hasDraft = hasText
+            self?.updateRestartAvailability()
+        }
+    }
+
+    private func updateRestartAvailability() {
+        let reason = LocalModels.shared.downloading
+            ? "Finish or cancel the model download before restarting."
+            : AppUpdater.restartBlocker(state, session: session, hasDraft: hasDraft)
+        if settingsModel.updater.blocker != reason { settingsModel.updater.blocker = reason }
+    }
+
+    @objc private func updateFromMenu() {
+        let updater = settingsModel.updater
+        updater.perform()
+        if updateWindow == nil { updateWindow = UpdateWindow(updater: updater) }
+        updateWindow?.show()
+    }
+
     private func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = MenuBarIcon.image()  // a template: macOS tints it
@@ -799,6 +880,9 @@ final class AppController: NSObject {
         let setup = NSMenuItem(title: "Setup…", action: #selector(showSetup), keyEquivalent: "")
         setup.target = self
         menu.addItem(setup)
+        updateItem.target = self
+        updateItem.action = #selector(updateFromMenu)
+        menu.addItem(updateItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Wingsuit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
@@ -806,6 +890,7 @@ final class AppController: NSObject {
     }
 
     private func updateStatusTitle() {
+        updateRestartAvailability()
         let title = StatusTitle.text(activeAgents: StatusTitle.activeAgents(state.panel), micOpen: mic.isRunning)
         if statusItem?.button?.title != title { statusItem?.button?.title = title }
         pill?.setMicOpen(mic.isRunning)

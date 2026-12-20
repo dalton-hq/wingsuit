@@ -1,0 +1,23 @@
+Wingsuit for Apple silicon · macOS 26 or later
+
+1. Quit any running copy. Drag Wingsuit.app to Applications and open it.
+2. In Setup, choose Download for a local model or select a provider in
+   Settings → Models. The app reuses models you already have. A fresh
+   local setup downloads several GB. You can cancel and retry later.
+3. Follow the macOS permission prompts. Relaunch when Setup asks.
+4. Hold Option-Space, say “Open example.com in Safari and tell me the
+   page title”, then release. Press Escape twice to stop all agents.
+
+This version acts immediately, including when a request sends a message,
+deletes a file or makes a purchase. There is no countdown. Stopping an
+agent can’t undo actions it has already taken. Try the sample files in
+Examples first. Work on copies of the TextEdit documents.
+
+No Homebrew, Terminal or separate Ollama install is needed for normal
+use. The optional Always listening mode needs a separate picker service.
+
+To update, choose Check for Updates… from the Wingsuit menu,
+then Update and Restart. Your settings and models stay in place.
+
+Guide, permissions and source code
+https://github.com/dalton-hq/wingsuit

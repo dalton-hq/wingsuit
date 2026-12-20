@@ -347,6 +347,7 @@ struct PanelView: View {
     var workStartedNs: UInt64? = nil
     var jumpProblem: WindowRef? = nil
     var relayout: () -> Void = {}
+    var draftChanged: (Bool) -> Void = { _ in }
     /// Activity (the list button) shows or hides what was said and the agents.
     @State var showActivity = true
 
@@ -376,7 +377,8 @@ struct PanelView: View {
                 }
             }
             InputRow(send: send, sendTyped: sendTyped,
-                     prompt: PanelText.prompt(active: running, readout: readout, changesTask: panel?.changesTask == true))
+                     prompt: PanelText.prompt(active: running, readout: readout, changesTask: panel?.changesTask == true),
+                     draftChanged: draftChanged)
             hints.padding(.horizontal, 4).padding(.top, 8)
             if let footer = panel?.footer, !footer.isEmpty {
                 Text(footer).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(2)
@@ -761,6 +763,7 @@ struct InputRow: View {
     var send: (ShellMsg) -> Void
     var sendTyped: ((ShellMsg) -> Bool)? = nil
     var prompt = "Ask Wingsuit…"
+    var draftChanged: (Bool) -> Void = { _ in }
     @State private var text = ""
     @FocusState private var focused: Bool
     @Environment(\.snapshot) private var snapshot
@@ -788,6 +791,7 @@ struct InputRow: View {
                         .foregroundStyle(Theme.text)
                         .focused($focused)
                         .onChange(of: text) { old, new in
+                            if old.isEmpty != new.isEmpty { draftChanged(!new.isEmpty) }
                             if let msg = PanelActions.typing(from: old, to: new, tNs: nowNs()) { send(msg) }
                         }
                         .onSubmit(submit)
