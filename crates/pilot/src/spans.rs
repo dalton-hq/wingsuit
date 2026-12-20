@@ -48,17 +48,6 @@ fn quotations(text: &str) -> Vec<Quotation> {
     quotes
 }
 
-/// A value immediately after the verb in “open Notes then write ‘…’”.
-/// “Write a story about ‘…’” still asks for composition.
-pub(crate) fn quoted_after(text: &str, verb: &str) -> bool {
-    quotations(text).first().is_some_and(|q| {
-        text[..q.range.start]
-            .split_whitespace()
-            .next_back()
-            .is_some_and(|w| w.eq_ignore_ascii_case(verb))
-    })
-}
-
 /// Keep the shape of a command while testing its grammar. A button named
 /// “Review and Send” is one operand, even if the name contains more verbs.
 /// Collapse a quoted phrase into one word of the same byte length so the

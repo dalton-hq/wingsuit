@@ -940,18 +940,25 @@ async fn a_three_turn_goal_uses_a_menu_types_and_reports_done() {
     assert!(matches!(out.outcome(&g), StepOutcome::Done { .. }));
 }
 
+/// The loop never reads the request's words to decide what is left to check: the same plan on
+/// the same window ends the same way whatever the words. A closing "and save it", a question,
+/// "a new list" and "open … and …" each once set a check of their own, read from the words.
+/// What is left is the model's to judge, with its checklist, and the audit's.
 #[tokio::test(start_paused = true)]
-async fn new_list_cannot_land_in_the_previous_note_even_if_the_planner_claims_success() {
+async fn the_request_s_words_never_decide_what_the_loop_checks() {
     for text in [
-        "can you jot down a grocery list for me: eggs and milk",
-        "create a new note with eggs and milk",
+        "eggs pls",
+        "type eggs and save it",
+        "what's in this note",
+        "make a new list with eggs",
+        "open Notes and type eggs",
     ] {
         let llm = ScriptLlm::new(vec![
             Box::new(|seen: &str| {
                 let n = n_of(seen, "Note");
                 turn(
                     "Writing",
-                    vec![act(json!({"do":"type","n":n,"text":"eggs and milk"}))],
+                    vec![act(json!({"do":"type","n":n,"text":" eggs"}))],
                     false,
                 )
                 .to_string()
@@ -965,9 +972,16 @@ async fn new_list_cannot_land_in_the_previous_note_even_if_the_planner_claims_su
             vec![menu(&["File", "New Note"], Some("cmd+n"))],
         );
         let out = drive(&h.s.ctx, &notes_win(), &goal(text), h.host.as_ref()).await;
-        assert!(typed(&h.s.fake).is_empty(), "{text}");
-        assert!(llm.seen(0).contains("existing note"));
-        assert!(!matches!(out.end, DriveEnd::Done { .. }));
+        assert_eq!(out.end, DriveEnd::Done { answer: None }, "{text}");
+        assert_eq!(llm.requests().len(), 2, "{text}");
+        assert!(!llm.seen(0).contains("existing note"), "{text}");
+        assert_eq!(
+            h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
+                .value
+                .as_deref(),
+            Some("Old note eggs"),
+            "{text}"
+        );
     }
 }
 
@@ -1010,8 +1024,6 @@ async fn new_note_discards_the_previous_observations_field_number() {
     )
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert!(!llm.seen(1).contains("Protect the existing note"));
-    assert!(llm.seen(2).contains("verified in the new note"));
     assert_eq!(out.actions, 2);
     assert_eq!(
         h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
@@ -1537,6 +1549,50 @@ async fn a_question_goal_reads_the_window_and_returns_its_answer() {
             .iter()
             .any(|m| matches!(m, CoreMsg::Speak { text } if text == answer))
     );
+}
+
+/// A cloud harness on the Notes window: the planner, the audits and the reasoning model are
+/// all `llm`.
+fn audited_notes(llm: &Arc<ScriptLlm>) -> (S, RecHost) {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let router = llm_router(llm.clone(), ScriptLlm::new(vec![]), true);
+    let s = llm_step_harness_with_driver(fake, m, PilotConfig::default(), router);
+    (s, RecHost::default())
+}
+
+/// An answer is judged like any "done": after actions, the audit reads it with the screen,
+/// whatever the request's words. A request once read as a question skipped the audit.
+#[tokio::test(start_paused = true)]
+async fn an_answer_after_actions_goes_to_the_audit_with_the_answer() {
+    for text in ["what's in this note", "read me the note"] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Reading",
+                vec![act(json!({"do": "key", "keys": "down"}))],
+                false,
+            )),
+            says(answer_turn("It says Old note.")),
+        ]);
+        llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+        let (s, host) = audited_notes(&llm);
+        let out = drive(&s.ctx, &notes_win(), &goal(text), &host).await;
+        assert_eq!(
+            out.end,
+            DriveEnd::Done {
+                answer: Some("It says Old note.".into())
+            },
+            "{text}"
+        );
+        let audits = llm.audits();
+        assert_eq!(audits.len(), 1, "{text}");
+        let audit = text_of(&audits[0], 0);
+        assert!(
+            audit.contains("<answer>It says Old note.</answer>"),
+            "{text}: {audit}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3312,24 +3368,19 @@ async fn a_receipt_alone_does_not_complete_an_activity() {
     assert!(!matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
 }
 
+/// A page already open in the browser is pinned whatever the request says: its own controls
+/// only, every action checked against its address. Words about tabs or the address bar once
+/// showed the browser's whole window. The browser itself is reached with go (another address)
+/// and its keys.
 #[tokio::test(start_paused = true)]
-async fn explicit_browser_navigation_can_still_target_a_tab_or_address_bar() {
-    for (request, label, token) in [
-        ("switch to the Music practice tab", "Music practice", "m:3"),
-        ("click the address bar", "Address bar", "m:0"),
+async fn a_page_open_in_the_browser_is_pinned_whatever_the_words_say() {
+    for request in [
+        "switch to the Music practice tab",
+        "click the address bar",
+        "resume this activity",
     ] {
-        let llm = ScriptLlm::new(vec![
-            Box::new(move |seen| {
-                turn(
-                    "Navigating",
-                    vec![act(json!({"do":"click","n":n_of(seen,label)}))],
-                    false,
-                )
-                .to_string()
-            }),
-            says(turn("Done", vec![], true)),
-        ]);
-        let h = harness(PilotConfig::default(), llm, vec![]);
+        let llm = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
         let page = browser_with_tabs();
         h.s.fake.add_window(page.clone());
         h.s.ctx
@@ -3339,7 +3390,14 @@ async fn explicit_browser_navigation_can_still_target_a_tab_or_address_bar() {
             .acquire(&h.s.ctx.name, MAIL)
             .unwrap();
         drive(&h.s.ctx, &page.info, &goal(request), h.host.as_ref()).await;
-        assert_eq!(clicks(&h.s.fake), [token], "{request}");
+        let seen = llm.seen(0);
+        // The request's own words come back in the goal; the window is what follows it.
+        let window = seen
+            .split_once("</goal>")
+            .map_or(seen.as_str(), |(_, rest)| rest);
+        for chrome in ["Music practice", "Unrelated private tab"] {
+            assert!(!window.contains(chrome), "{request}: {window}");
+        }
     }
 }
 
@@ -3439,168 +3497,6 @@ async fn compound_goal_follows_a_same_site_result_but_stops_before_sharing_a_dif
             "{:?}",
             out.end
         );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn compound_goal_continues_after_open_instead_of_accepting_an_early_done() {
-    let request = "open Notes and start a new note";
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Opening Notes",
-            vec![act(json!({"do":"open","app":"Notes"}))],
-            false,
-        )),
-        says(turn("All finished", vec![], true)),
-        says(turn(
-            "Starting a note",
-            vec![act(json!({"do":"menu","path":["File","New Note"]}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(
-        PilotConfig::default(),
-        llm.clone(),
-        vec![menu(&["File", "New Note"], None)],
-    );
-    let out = drive(&h.s.ctx, &mail_win(), &goal(request), h.host.as_ref()).await;
-    assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
-    assert_eq!(llm.requests().len(), 4);
-    assert!(llm.seen(2).contains(request));
-    assert!(llm.seen(2).contains("App: Notes"));
-    assert!(!bars_of(&h).iter().any(|b| b.text == "All finished"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn compound_goal_stops_after_a_second_unearned_success_even_with_an_answer() {
-    let mut done = turn("Finished", vec![], true);
-    done["answer"] = json!("Notes is open.");
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Opening Notes",
-            vec![act(json!({"do":"open","app":"Notes"}))],
-            false,
-        )),
-        says(done.clone()),
-        says(done),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    let out = drive(
-        &h.s.ctx,
-        &mail_win(),
-        &goal("open Notes and organize the drafts"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert!(matches!(out.end, DriveEnd::Stopped(_)), "{:?}", out.end);
-    assert_eq!(llm.requests().len(), 3);
-    assert_eq!(out.actions, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_later_open_cannot_replace_a_requested_save_or_verify_one_in_a_different_window() {
-    for request in [
-        "Add the recipient to my contact list and save it, then open Notes",
-        "Set this template to landscape then save and launch Notes",
-    ] {
-        for wrong_window in [false, true] {
-            let done = || says(turn("Finished", vec![], true));
-            let mut reply = vec![says(turn(
-                "Opening Notes",
-                vec![act(json!({"do":"open","app":"Notes"}))],
-                false,
-            ))];
-            if wrong_window {
-                reply.push(says(turn(
-                    "Saving",
-                    vec![act(json!({"do":"key","keys":"cmd+s"}))],
-                    false,
-                )));
-            }
-            reply.extend([done(), done()]);
-            let llm = ScriptLlm::new(reply);
-            let h = harness(PilotConfig::default(), llm, vec![]);
-            h.s.fake.set_key_effect(NOTES, "cmd+s", Effect::Confirmed);
-            let out = drive(&h.s.ctx, &mail_win(), &goal(request), h.host.as_ref()).await;
-            assert!(
-                matches!(out.end, DriveEnd::Stopped(_)),
-                "{request}: {out:?}"
-            );
-            assert!(
-                pressed(&h.s.fake).is_empty(),
-                "don't save the wrong document"
-            );
-            assert!(!bars_of(&h).iter().any(|b| b.text == "Finished"));
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn saving_alone_does_not_satisfy_a_request_to_open_another_app_afterwards() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Saving",
-            vec![act(json!({"do":"key","keys":"cmd+s"}))],
-            false,
-        )),
-        says(turn("All done", vec![], true)),
-        says(turn("All done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm, vec![]);
-    h.s.fake.set_key_effect(MAIL, "cmd+s", Effect::Confirmed);
-    let g = goal("Save this document and then open Notes");
-    let out = drive(&h.s.ctx, &mail_win(), &g, h.host.as_ref()).await;
-    assert_eq!(pressed(&h.s.fake), ["cmd+s"]);
-    assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_later_launch_waits_for_evidence_that_save_landed() {
-    for (request, effect, save_allowed, succeeded) in [
-        (
-            "Save this document and then open Notes",
-            Effect::Unverifiable,
-            true,
-            false,
-        ),
-        (
-            "Save this document and then open Notes",
-            Effect::Confirmed,
-            true,
-            true,
-        ),
-        (
-            "Add a line to the bottom of my weekly doc and save it, then open Notes",
-            Effect::Confirmed,
-            false,
-            false,
-        ),
-    ] {
-        let llm = ScriptLlm::new(vec![
-            says(turn(
-                "Saving",
-                vec![
-                    act(json!({"do":"key","keys":"cmd+s"})),
-                    act(json!({"do":"open","app":"Notes"})),
-                ],
-                false,
-            )),
-            says(turn("Done", vec![], true)),
-        ]);
-        let h = harness(PilotConfig::default(), llm, vec![]);
-        h.s.fake.set_key_effect(MAIL, "cmd+s", effect);
-        let g = goal(request);
-        let out = drive(&h.s.ctx, &mail_win(), &g, h.host.as_ref()).await;
-        let keys = if save_allowed { vec!["cmd+s"] } else { vec![] };
-        assert_eq!(pressed(&h.s.fake), keys);
-        assert_eq!(
-            matches!(out.end, DriveEnd::Done { .. }),
-            succeeded,
-            "{out:?}"
-        );
-        assert_eq!(out.win.win == NOTES, succeeded, "{out:?}");
     }
 }
 
@@ -3855,7 +3751,7 @@ async fn the_users_reply_to_a_loop_question_goes_on_with_the_same_goal() {
             assert!(seen.contains("add eggs to my list"), "{seen}");
             assert!(seen.contains("Which list, groceries or chores?"), "{seen}");
             assert!(seen.contains("groceries"), "{seen}");
-            turn("Done", vec![], true).to_string()
+            answer_turn("Noted: groceries.").to_string()
         }),
     ]);
     let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
@@ -4233,7 +4129,7 @@ async fn a_reply_that_reads_as_an_answer_goes_to_the_loop_question() {
         let llm = ScriptLlm::new(vec![
             asks("What tip should I add?"),
             asks("What tip should I add?"),
-            says(turn("Done", vec![], true)),
+            says(answer_turn("Noted.")),
         ]);
         let (p, _) = pilot_with_facts(llm.clone(), vec![], picker(&[]), Some(test_mac()));
         type_in(&p, "yo add eggs to my list").await;
@@ -4368,60 +4264,6 @@ async fn the_loop_reads_this_mac_and_answers_in_one_turn() {
     );
     let traced = format!("{:?}", p.sink.spans());
     assert!(!traced.contains("Test Mac"), "{traced}");
-}
-
-/// A question's observation is short: the window's own text first, a few candidates, few
-/// menus. A busy unrelated window no longer fills the turn.
-#[tokio::test(start_paused = true)]
-async fn a_question_sees_a_trimmed_observation() {
-    let busy: Vec<MenuCommand> = (0..80)
-        .map(|i| menu(&["View", &format!("Option {i}")], None))
-        .collect();
-    let mut snap = notes();
-    for i in 0..160u32 {
-        snap.elements.push(el(
-            10 + i,
-            "AXButton",
-            &format!("Tool {i}"),
-            r(10.0 + f64::from(i), 600.0),
-        ));
-    }
-    let llm = ScriptLlm::new(vec![
-        says(answer_turn("Checked the window.")),
-        says(answer_turn("Checked the window.")),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), busy);
-    h.s.fake.add_window(snap);
-    drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("which macos am i even on"),
-        h.host.as_ref(),
-    )
-    .await;
-    let seen = llm.seen(0);
-    let elements = seen
-        .split("<elements>")
-        .nth(1)
-        .unwrap()
-        .split("</elements>")
-        .next()
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count();
-    assert!(elements <= 30, "{elements} elements");
-    let menus = seen.matches("View > Option").count();
-    assert!(menus <= 20, "{menus} menus");
-    // A goal that is no question keeps the full view.
-    drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("bump the font up a bit"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert!(llm.seen(1).matches("View > Option").count() > 20);
 }
 
 /// The local model answers a question about this Mac from `<this_mac>` in one turn, with fake
@@ -4834,6 +4676,54 @@ fn doc() -> WindowSnapshot {
     }
 }
 
+/// A request that names the file whose window the loop starts in gets the same loop as any
+/// other: the agent may act there (scroll, select, a menu) and sees the window's menus and the
+/// other windows. A request read as a question about one named file once froze the loop to
+/// that window's words, refused every action and hid the menus.
+#[tokio::test(start_paused = true)]
+async fn a_request_naming_the_file_in_front_gets_the_usual_loop() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            assert!(seen.contains("<menus>"), "{seen}");
+            turn(
+                "Reading",
+                vec![act(json!({"do": "key", "keys": "down"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("It starts Dear Sam.")),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["Edit", "Select All"], Some("cmd+a"))],
+    );
+    let mut letter = doc();
+    letter.info.title = "letter.txt".into();
+    h.s.fake.add_window(letter.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, DOC)
+        .unwrap();
+    let out = drive(
+        &h.s.ctx,
+        &letter.info,
+        &goal("what does letter.txt say"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("It starts Dear Sam.".into())
+        }
+    );
+    assert_eq!(llm.requests().len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_loop_return_in_a_chat_counts_down_as_a_send() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
@@ -5163,7 +5053,11 @@ async fn a_follow_up_already_done_on_screen_is_done_once_the_audit_agrees() {
     .await;
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
     assert_eq!(llm.audits().len(), 1);
-    assert!(llm.seen(1).contains("still unverified"), "{}", llm.seen(1));
+    assert!(
+        llm.seen(1).contains("Nothing you did has landed yet"),
+        "{}",
+        llm.seen(1)
+    );
 }
 
 /// The agent judged the window done from its picture (a board whose pieces show only in the
@@ -5288,19 +5182,13 @@ async fn a_finish_the_audit_rejects_hears_why_and_goes_on() {
     assert_eq!(words, ["hello"]);
 }
 
-/// What the agent tells the person is part of its claim: the audit reads it, so a goal that
-/// asks to be told something is not rejected for an answer the audit was never shown.
+/// An answer read off the screen with nothing to do is the whole run: one model call, no audit,
+/// whatever the request's words ask for.
 #[tokio::test(start_paused = true)]
-async fn the_audit_reads_what_the_agent_tells_the_person() {
-    let llm = ScriptLlm::new(vec![
-        says(answer_turn(
-            "It already says hello, and below it: eggs, bread",
-        )),
-        says(answer_turn(
-            "It already says hello, and below it: eggs, bread",
-        )),
-    ]);
-    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
+async fn an_answer_with_nothing_to_do_stands_in_one_call() {
+    let llm = ScriptLlm::new(vec![says(answer_turn(
+        "It already says hello, and below it: eggs, bread",
+    ))]);
     let h = cloud_harness(llm.clone());
     let out = drive(
         &h.s.ctx,
@@ -5309,12 +5197,14 @@ async fn the_audit_reads_what_the_agent_tells_the_person() {
         h.host.as_ref(),
     )
     .await;
-    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
-    let audit = text_of(&llm.audits()[0], 0);
-    assert!(
-        audit.contains("It already says hello, and below it: eggs, bread"),
-        "{audit}"
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("It already says hello, and below it: eggs, bread".into())
+        }
     );
+    assert_eq!(llm.requests().len(), 1);
+    assert!(llm.audits().is_empty());
 }
 
 /// The audit doesn't see it done, and neither does the reasoning model that said it: the agent
@@ -5480,9 +5370,8 @@ async fn a_batch_ends_after_open_so_the_new_window_is_observed_first() {
         h.host.as_ref(),
     )
     .await;
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into()));
-    assert_eq!(llm.requests().len(), 3);
-    assert!(llm.seen(2).contains("requested text has not been written"));
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(llm.requests().len(), 2);
     // Nothing was clicked or typed in Notes before Notes was observed.
     assert!(clicks(&h.s.fake).is_empty());
     assert!(typed(&h.s.fake).is_empty());
@@ -5833,7 +5722,7 @@ async fn words_not_for_the_pilot_leave_a_loop_question_waiting() {
     let llm = ScriptLlm::new(vec![
         asks_which_list(),
         asks_which_list(),
-        says(turn("Done", vec![], true)),
+        says(answer_turn("Noted: groceries.")),
     ]);
     // Always mode: only the overheard line is not for the pilot.
     let decider = wingsuit_decide::FakeDecider::new(|req| {
@@ -6357,30 +6246,6 @@ async fn a_look_or_wait_cannot_erase_an_unresolved_failure() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn creating_a_note_alone_is_not_writing_the_requested_contents() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Starting",
-            vec![act(json!({"do":"menu","path":["File","New Note"]}))],
-            false,
-        )),
-        says(turn("I've written it", vec![], true)),
-        says(turn("I've written it", vec![], true)),
-    ]);
-    let h = harness(
-        PilotConfig::default(),
-        llm,
-        vec![menu(&["File", "New Note"], None)],
-    );
-    let g = goal("open Notes and write a new note with two ideas for a birthday");
-    let out = drive(&h.s.ctx, &notes_win(), &g, h.host.as_ref()).await;
-    assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
-    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
-    assert!(typed(&h.s.fake).is_empty());
-    assert!(!bars_of(&h).iter().any(|b| b.text == "I've written it"));
-}
-
-#[tokio::test(start_paused = true)]
 async fn an_empty_completion_is_not_an_answer_to_a_question() {
     let llm = ScriptLlm::new(vec![
         says(turn("I did it", vec![], true)),
@@ -6498,69 +6363,6 @@ async fn no_retry_when_a_typing_receipt_is_lost() {
             1
         );
     }
-}
-
-fn agenda() -> WindowSnapshot {
-    let mut s = notes();
-    s.info = info(NOTES, "Preview", "com.apple.Preview", "agenda.pdf", true);
-    s.elements[1].value = Some("Meeting on Friday".into());
-    s
-}
-
-#[tokio::test(start_paused = true)]
-async fn named_document_reads_recheck_the_window_before_using_the_model() {
-    for update in ["title", "bundle", "hidden"] {
-        let llm = ScriptLlm::new(vec![says(answer_turn("No"))]);
-        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-        let mut snap = agenda();
-        match update {
-            "title" => snap.info.title = "other.pdf".into(),
-            "bundle" => snap.info.bundle_id = "unrelated.app".into(),
-            _ => snap.info.on_screen = false,
-        }
-        h.s.fake.add_window(snap);
-        let out = drive(
-            &h.s.ctx,
-            &agenda().info,
-            &goal("summarize agenda.pdf"),
-            h.host.as_ref(),
-        )
-        .await;
-        assert!(llm.requests().is_empty(), "{update}");
-        assert!(
-            !matches!(out.end, DriveEnd::Done { .. }),
-            "{update}: {out:?}"
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn named_document_reads_never_offer_other_apps_or_allow_embedded_instructions_to_act() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Making a new file",
-            vec![act(json!({"do":"key", "keys":"cmd+n"}))],
-            false,
-        )),
-        says(answer_turn("Friday")),
-    ]);
-    let h = harness(
-        PilotConfig::default(),
-        llm.clone(),
-        vec![menu(&["File", "New"], Some("cmd+n"))],
-    );
-    h.s.fake.add_window(agenda());
-    let out = drive(
-        &h.s.ctx,
-        &agenda().info,
-        &goal("summarize agenda.pdf"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert!(pressed(&h.s.fake).is_empty(), "{out:?}");
-    assert!(!llm.seen(0).contains("<windows>"));
-    assert!(!llm.seen(0).contains("<menus>"));
-    assert!(!bars_of(&h).iter().any(|b| b.text == "Making a new file"));
 }
 
 // ---------------------------------------------------------------- "done" has to be true
@@ -7354,92 +7156,8 @@ async fn the_audit_of_a_done_reads_the_goal_as_corrected() {
     );
 }
 
-/// Types hello and says done; sent back, presses ⌘S and says done again.
-fn type_done_save_done() -> Arc<ScriptLlm> {
-    ScriptLlm::new(vec![
-        Box::new(|seen: &str| {
-            turn(
-                "Typing",
-                vec![act(
-                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
-                )],
-                false,
-            )
-            .to_string()
-        }),
-        says(turn("Done", vec![], true)),
-        says(turn(
-            "Saving",
-            vec![act(json!({"do": "key", "keys": "cmd+s"}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ])
-}
-
-/// Breaks if a save the user asks for while the loop works is not part of the done check: a
-/// "done" before the save must go back to work.
-#[tokio::test(start_paused = true)]
-async fn a_save_the_user_adds_while_the_loop_works_comes_before_done() {
-    let llm = type_done_save_done();
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    h.s.fake.set_key_effect(NOTES, "cmd+s", Effect::Confirmed);
-    let host = adding_before_second_look("and save it");
-    let out = drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("type hello in the note"),
-        &host,
-    )
-    .await;
-
-    assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(pressed(&h.s.fake), vec!["cmd+s"]);
-    let third = llm.seen(2);
-    assert!(
-        third.contains("The requested save has not been verified"),
-        "{third}"
-    );
-}
-
-/// Breaks if the done check of a goal that opens an app first leaves out the words the user
-/// adds: it reads what follows the open, and an added "and save it" follows it too.
-#[tokio::test(start_paused = true)]
-async fn a_save_the_user_adds_to_a_goal_that_opens_an_app_first_comes_before_done() {
-    let llm = ScriptLlm::new(vec![
-        Box::new(|seen: &str| {
-            let n = n_of(seen, "Note");
-            turn("Sorting", vec![act(json!({"do": "click", "n": n}))], false).to_string()
-        }),
-        says(turn("Done", vec![], true)),
-        says(turn(
-            "Saving",
-            vec![act(json!({"do": "key", "keys": "cmd+s"}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    h.s.fake.set_key_effect(NOTES, "cmd+s", Effect::Confirmed);
-    let host = adding_before_second_look("and save it");
-    let out = drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("open Notes and organize the drafts"),
-        &host,
-    )
-    .await;
-
-    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
-    assert_eq!(pressed(&h.s.fake), vec!["cmd+s"]);
-    let third = llm.seen(2);
-    assert!(
-        third.contains("The requested save has not been verified"),
-        "{third}"
-    );
-}
-
-/// Breaks if a save the user takes back while the loop works still blocks its "done".
+/// Breaks if words the person adds while the loop works make the loop doubt a "done" the window
+/// backs: the model reads them, and nothing in the code holds the done back.
 #[tokio::test(start_paused = true)]
 async fn a_save_the_user_takes_back_while_the_loop_works_no_longer_blocks_done() {
     let llm = type_then_done(2);
@@ -7458,8 +7176,8 @@ async fn a_save_the_user_takes_back_while_the_loop_works_no_longer_blocks_done()
     assert!(pressed(&h.s.fake).is_empty());
 }
 
-/// Breaks if re-reading the goal after the user adds words forgets work already done: the app
-/// asked for after Save opened before they spoke, so it is not asked for again.
+/// Breaks if words the person adds after the work landed send the loop round again: the save
+/// and the open already ran, so the first done stands.
 #[tokio::test(start_paused = true)]
 async fn an_app_that_opened_after_the_save_stays_done_when_the_user_adds_words() {
     let llm = ScriptLlm::new(vec![
@@ -7488,76 +7206,6 @@ async fn an_app_that_opened_after_the_save_stays_done_when_the_user_adds_words()
     assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
     assert_eq!(out.win.win, NOTES);
     assert_eq!(llm.requests().len(), 2, "the first done stood");
-}
-
-/// Breaks if text the user asks for while the loop works is not part of the done check: a
-/// "done" before it is written must go back to work.
-#[tokio::test(start_paused = true)]
-async fn text_the_user_adds_while_the_loop_works_comes_before_done() {
-    let llm = ScriptLlm::new(vec![
-        Box::new(|seen: &str| {
-            let n = n_of(seen, "Note");
-            turn("Looking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
-        }),
-        says(turn("Done", vec![], true)),
-        Box::new(|seen: &str| {
-            turn(
-                "Typing",
-                vec![act(
-                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
-                )],
-                false,
-            )
-            .to_string()
-        }),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    let host = adding_before_second_look("and type hello at the end");
-    let out = drive(&h.s.ctx, &notes_win(), &goal("tidy up the note"), &host).await;
-
-    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
-    assert!(
-        typed(&h.s.fake).iter().any(|(_, text)| text == "hello"),
-        "done came before the text was written"
-    );
-    let third = llm.seen(2);
-    assert!(
-        third.contains("The requested text has not been written"),
-        "{third}"
-    );
-}
-
-/// Breaks if words the user adds before a save let the loop open the app asked for after it
-/// first: the save still comes first.
-#[tokio::test(start_paused = true)]
-async fn added_words_never_let_the_loop_open_the_next_app_before_the_save() {
-    let llm = ScriptLlm::new(vec![
-        says(turn("Looking", vec![act(json!({"do": "wait"}))], false)),
-        says(turn(
-            "Opening Notes",
-            vec![act(json!({"do": "open", "app": "Notes"}))],
-            false,
-        )),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    let host = adding_before_second_look("be quick");
-    let out = drive(
-        &h.s.ctx,
-        &mail_win(),
-        &goal("Save this document and then open Notes"),
-        &host,
-    )
-    .await;
-
-    assert_eq!(
-        out.end,
-        DriveEnd::Stopped(
-            "I couldn't verify the document was saved, so I stopped before switching apps.".into()
-        ),
-        "{out:?}"
-    );
-    assert_ne!(out.win.win, NOTES);
 }
 
 /// Breaks if words the loop took are lost when the look after them fails: no plan read them,
@@ -9618,12 +9266,8 @@ async fn typing_into_a_numbered_field_adds_at_its_end_and_never_types_over_a_sel
 #[tokio::test(start_paused = true)]
 async fn one_font_is_said_once_and_a_password_field_is_never_read() {
     let llm = ScriptLlm::new(vec![
-        says(turn("Look", vec![], true)),
-        says(turn("Look", vec![], true)),
-    ]);
-    llm.script_verdicts(&[
-        r#"{"verdict":"achieved","reason":""}"#,
-        r#"{"verdict":"achieved","reason":""}"#,
+        says(answer_turn("It says Old note.")),
+        says(answer_turn("It says Old note.")),
     ]);
     let h = cloud_harness(llm.clone());
     let fake = &h.menus.fake;
@@ -10328,6 +9972,22 @@ async fn other_windows_are_listed_by_title_when_the_goal_names_the_app() {
     .await;
     let seen = llm.seen(0);
     assert!(seen.contains(r#"Notes — "my-profile.txt""#), "{seen}");
+}
+
+/// Other apps' windows are listed by title whatever the request says: whether the words name
+/// the app the loop is in once kept them to their app names.
+#[tokio::test(start_paused = true)]
+async fn other_apps_windows_are_listed_by_title_whatever_the_words_say() {
+    for text in [
+        "fill in the form in Notes with my details",
+        "fill in the form",
+    ] {
+        let llm = ScriptLlm::new(vec![says(answer_turn("Read."))]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        let _ = drive(&h.s.ctx, &notes_win(), &goal(text), h.host.as_ref()).await;
+        let seen = llm.seen(0);
+        assert!(seen.contains(r#"Mail — "Re: Thursday""#), "{text}: {seen}");
+    }
 }
 
 /// "open" with a window as the windows block lists it works in that window: another document
@@ -13269,19 +12929,18 @@ fn typed_text_goes_in_exactly_as_written() {
     assert!(prompt.contains("never at its end"), "{prompt}");
 }
 
-/// A go with no browser opens the page in the browser the goal names, when it names one: the
-/// person chose it. Live 2026-12-19: "fill in the research notes … look it up in Safari" opened
-/// the page in Dia (the default) because the quick model left the browser out; the audit
-/// rejected it and the run took 77 s instead of 20.
+/// The browser a go opens is the model's choice, never one read from the request's words: a
+/// request that says "Safari" gets Safari when the model names it, and the person's own browser
+/// when it names none. (The prompt tells the model to name the browser the goal names on every
+/// go of that goal.)
 #[tokio::test(start_paused = true)]
-async fn a_page_with_no_browser_opens_in_the_browser_the_goal_names() {
+async fn the_browser_a_go_opens_is_the_model_s_choice_whatever_the_words_say() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Looking it up",
             vec![act(json!({"do": "go", "url": PRICING, "app": null}))],
             false,
         )),
-        // The person's words win over another browser the model names.
         says(turn(
             "Looking it up",
             vec![act(json!({"do": "go", "url": PRICING, "app": "Dia"}))],
@@ -13298,10 +12957,7 @@ async fn a_page_with_no_browser_opens_in_the_browser_the_goal_names() {
     )
     .await;
     use wingsuit_pilot::web::Browser;
-    assert_eq!(
-        *h.host.went_in.lock().unwrap(),
-        [Some(Browser::Safari), Some(Browser::Safari)]
-    );
+    assert_eq!(*h.host.went_in.lock().unwrap(), [None, Some(Browser::Dia)]);
 }
 
 /// A page a go opened is given a moment to show its controls before the next turn reads it.

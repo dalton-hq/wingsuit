@@ -134,7 +134,8 @@ async fn the_agent_opens_a_page_through_the_web_rule_in_the_background() {
         r#"{{"note":"Opening the pricing page","actions":[{{"do":"go","url":"{PRICING}","n":null,"text":null,"keys":null,"path":null,"app":null,"dir":null}}],"done":false,"answer":null,"ask":null}}"#
     );
     let answer = r#"{"note":"Found it","actions":[],"done":true,"answer":"The Pro plan is $12 a month.","ask":null}"#;
-    let (p, browser, brain) = go_pilot(&[&go, answer]);
+    let verdict = r#"{"verdict":"achieved","reason":"the page shows $12 a month"}"#;
+    let (p, browser, brain) = go_pilot(&[&go, answer, verdict]);
     type_in(&p, "how much is the pro plan on their pricing page").await;
     idle(&p).await;
     assert_eq!(
@@ -144,11 +145,17 @@ async fn the_agent_opens_a_page_through_the_web_rule_in_the_background() {
         status(&p)
     );
     assert_eq!(*browser.shown.lock().unwrap(), 0);
-    assert_eq!(brain.requests().len(), 2, "{:?}", status(&p));
+    // Two turns, then the audit checks the answer against the page.
+    assert_eq!(brain.requests().len(), 3, "{:?}", status(&p));
     let page = seen(&brain, 1);
     assert!(
         page.contains("Safari") && page.contains("$12 a month"),
         "{page}"
+    );
+    let audit = seen(&brain, 2);
+    assert!(
+        audit.contains("<answer>The Pro plan is $12 a month.</answer>"),
+        "{audit}"
     );
     assert!(
         matches!(

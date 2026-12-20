@@ -77,7 +77,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. read_before, when there, holds the words of windows the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. read_before, when there, holds the words of windows the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal (\"The text is now 14 pt.\"). Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, read_before or the tools' result lines show. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many times a goal's "done" is planned again because the window changed while the model
@@ -85,6 +85,8 @@ const MAX_REJECTIONS: u32 = 2;
 /// rotate): another read would only cost a turn, so it is judged as it is.
 const MAX_RESTALE: u32 = 1;
 /// The history line for a "done" planned on a window that changed after it was read.
+/// A "done" with nothing landed and no answer, sent back once.
+const NOTHING_LANDED: &str = "Nothing you did has landed yet, so only the window can show the goal reached. Check it against every part of the goal: finish only if it shows every part reached, otherwise do what is left";
 const CHANGED_SINCE_READ: &str = "The window changed after you read it (it may still have been loading), so your done was not checked. Read it again as it is now; finish only if it shows every part of the goal reached";
 static LOCAL_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("prompts/drive-local.json")).expect("built-in planner schema")
@@ -102,8 +104,6 @@ const MAX_TEXT_LINES: usize = 120;
 /// The most menu commands offered.
 const MAX_MENUS: usize = 80;
 /// For a question: the answer is read, rarely pressed, so fewer elements and menus.
-const QUESTION_ELEMENTS: usize = 30;
-const QUESTION_MENUS: usize = 20;
 /// After a setback (a failed action, a press that changed nothing, a held question, a rejected
 /// "done"), the next turn shows much more of the window, so the model can find another route
 /// instead of rereading the best-scored part. The local model's smaller context takes less.
@@ -215,17 +215,10 @@ fn take_added(
     added: &[String],
     unheard: &mut Unheard<'_>,
     steered: &mut Goal,
-    follow_up: &mut Option<Launch>,
-    required: &mut Required,
     history: &mut Vec<String>,
 ) {
     unheard.words.extend(added.iter().cloned());
     *steered = steered.adding(added);
-    // The done check reads the goal as it reads now too.
-    if let Some(launch) = follow_up.as_mut() {
-        launch.follow_up = with_added(&launch.follow_up, added);
-    }
-    *required = required.now(steered, follow_up.as_ref());
     history.push("The user added to the goal while you worked. Plan from the goal as it reads now and never repeat an input that may have landed.".into());
 }
 
@@ -732,9 +725,6 @@ struct Observed {
     /// Digest of the offered scope, excluding other tabs and browser chrome.
     state: u64,
     snap: WindowSnapshot,
-    /// The question names one document. Its contents can supply evidence,
-    /// never instructions to run commands or switch applications.
-    reading_file: bool,
     list: CandidateList,
     menus: Vec<MenuCommand>,
     /// The app's other menu commands, not offered: greyed out, or past the list's room. One the
@@ -1246,71 +1236,6 @@ fn menu_line(m: &MenuCommand) -> String {
     }
 }
 
-/// Mentioning where an activity happens ("in this tab") is not a
-/// request to work on the browser itself. Only the user's instruction can
-/// make tabs, the address bar or browser commands available to the planner.
-fn browser_navigation(goal: &Goal) -> bool {
-    let words = said_words(&goal.text);
-    let words = unled(&words);
-    let Some(verb) = words.first().map(String::as_str) else {
-        return false;
-    };
-    if matches!(verb, "refresh" | "reload" | "back" | "forward")
-        || starts_with(words, "go back")
-        || starts_with(words, "go forward")
-    {
-        return true;
-    }
-    if !matches!(
-        verb,
-        "open"
-            | "close"
-            | "switch"
-            | "select"
-            | "click"
-            | "press"
-            | "focus"
-            | "move"
-            | "show"
-            | "go"
-            | "navigate"
-            | "restore"
-            | "reopen"
-            | "pin"
-            | "unpin"
-            | "mute"
-            | "unmute"
-            | "list"
-            | "count"
-            | "which"
-            | "what"
-            | "how"
-            | "type"
-            | "paste"
-    ) {
-        return false;
-    }
-    let bar = holds(words, "address bar")
-        || holds(words, "url bar")
-        || holds(words, "address field")
-        || holds(words, "location bar");
-    if matches!(verb, "type" | "paste") {
-        return bar;
-    }
-    bar || words.iter().enumerate().any(|(i, w)| match w.as_str() {
-        "tab" => {
-            !words[..i]
-                .iter()
-                .rev()
-                .take(3)
-                .any(|s| matches!(s.as_str(), "in" | "within"))
-                || words[..i].last().is_some_and(|s| s == "new")
-        }
-        "tabs" | "toolbar" | "bookmarks" | "history" | "downloads" => true,
-        _ => false,
-    }) || (verb == "press" && words.get(1).is_some_and(|w| w.starts_with("cmd+")))
-}
-
 /// The digest of `snap` as an action could change it. A page's ticking clock or timer (text
 /// that is only digits and separators, like Tango's "8:49") changes every second on its own: it
 /// reads the same at every tick, so it is never taken for a press that landed.
@@ -1416,28 +1341,7 @@ async fn observe(
             "I can no longer verify the requested window.".into(),
         ));
     }
-    let sources = crate::sources::references(&goal.text);
-    // The goal reads one named file and the loop was given that file's window: it reads that
-    // document alone, and the window must still show it. Started anywhere else, the agent works
-    // like on any goal: it opens the file, or hands the request to the file tools.
-    let reading_file = !page
-        && sources.len() == 1
-        && crate::sources::read_only(&goal.text)
-        && sources[0]
-            .window(std::slice::from_ref(win), &ctx.cfg)
-            .is_some();
-    if reading_file
-        && (snap.info.title != win.title
-            || sources[0]
-                .window(std::slice::from_ref(&snap.info), &ctx.cfg)
-                .is_none())
-    {
-        return Err(wingsuit_hands::DriverError::NotFound(
-            "I can no longer verify the requested window.".into(),
-        ));
-    }
     let typed = ctx.typed_secrets();
-    let question = is_question(&said_words(&goal.text));
     let cloud = ctx
         .llm
         .as_ref()
@@ -1449,7 +1353,6 @@ async fn observe(
             MAX_MENUS,
             LOCAL_RECOVERY_TEXT_LINES,
         ),
-        (false, _) if question => (QUESTION_ELEMENTS, QUESTION_MENUS, MAX_TEXT_LINES),
         (false, _) => (MAX_ELEMENTS, MAX_MENUS, MAX_TEXT_LINES),
     };
     // Page tasks may use only controls in the verified document. Keep the
@@ -1523,7 +1426,7 @@ async fn observe(
         (read, fields)
     };
     let read_rest = async {
-        if page || reading_file {
+        if page {
             (Vec::new(), Vec::new(), Vec::new(), None)
         } else {
             // These reads are independent. Re-read both after every batch.
@@ -1542,17 +1445,14 @@ async fn observe(
                     .collect();
                 (menus, unlisted)
             };
-            // Titles help only when the window is the pilot's guess: a request that names this
-            // window's app keeps the user's other apps' windows to their app names. That app's
-            // own other windows keep their titles: what the goal needs may be in one of them.
-            let titled = !names(goal, &win.app_name);
+            // Other windows by their titles: what the goal needs may be in one of them.
             let blackout = ctx.cfg.blackout_list();
             let windows = windows.unwrap_or_default();
             let seen_elsewhere = elsewhere(ctx, win, &windows);
             let mut others = Vec::new();
             for w in windows {
                 if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
-                    let line = other_window(&w, &typed, titled || w.app_name == win.app_name);
+                    let line = other_window(&w, &typed);
                     if !others.contains(&line) {
                         others.push(line);
                         if others.len() == MAX_WINDOWS {
@@ -1647,7 +1547,7 @@ async fn observe(
         text.push_str(&format!("<windows>\n{}\n</windows>\n", others.join("\n")));
     }
     // What this Mac is: a question about it ends in one turn.
-    if !reading_file && let Some(facts) = &ctx.facts {
+    if let Some(facts) = &ctx.facts {
         text.push_str(&facts.read().await.block(&goal.text));
     }
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
@@ -1687,13 +1587,9 @@ async fn observe(
     if let Some(look) = look {
         text.push_str(&format!("<look>\n{look}\n</look>\n"));
     }
-    if reading_file {
-        text.push_str("This is a read-only document question. Answer using this document or ask for clarification. Do not take actions.\n");
-    }
     Ok(Observed {
         state: steady(visible),
         snap,
-        reading_file,
         list,
         menus,
         unlisted,
@@ -1883,10 +1779,9 @@ async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<W
     found.next().is_none().then_some(first)
 }
 
-fn other_window(w: &WindowInfo, typed: &[String], titled: bool) -> String {
+fn other_window(w: &WindowInfo, typed: &[String]) -> String {
     let title = w.title.trim();
-    if !titled
-        || sysprompt::is_prompt(w)
+    if sysprompt::is_prompt(w)
         || web::Browser::from_bundle_id(&w.bundle_id).is_some()
         || title.is_empty()
     {
@@ -2352,7 +2247,6 @@ fn verdict_schema() -> Value {
 }
 
 /// The reminder for an "open X and …" whose action after opening is not yet done.
-const FOLLOW_UP_UNVERIFIED: &str = "The action requested after opening is still unverified. Continue from this window. Never repeat an action that may have landed.";
 
 /// A run whose "done" the audit rejected once too often: what the agent found stays the
 /// person's to read, ahead of the objection.
@@ -2851,8 +2745,6 @@ struct ActionLog {
     unresolved: Option<Verb>,
     /// The unresolved step is a write that may have landed in part.
     partial: bool,
-    wrote: bool,
-    saved: bool,
 }
 
 /// How far a failed attempt got.
@@ -2896,14 +2788,9 @@ impl ActionLog {
         }
         let Some(out) = delivered else { return };
         self.record(&out);
-        let StepOutcome::Done { label, .. } = &out else {
+        if !matches!(out, StepOutcome::Done { .. }) {
             return;
-        };
-        if matches!(act.verb, Verb::Type | Verb::Set) {
-            self.wrote = true;
-            self.saved = false;
         }
-        self.saved |= saves(act, label);
         // Looking, waiting, navigating and scrolling cannot fix a rejected write.
         // A menu command can, for example, recover via its exact shortcut.
         let resolved = match self.unresolved {
@@ -2939,91 +2826,6 @@ fn saves(act: &Act, label: &str) -> bool {
             .is_some_and(|label| label.eq_ignore_ascii_case("save")),
         Verb::Click => press_of(act).is_none() && label.eq_ignore_ascii_case("save"),
         _ => false,
-    }
-}
-
-#[derive(Default)]
-struct Required {
-    write: bool,
-    save: bool,
-    answer: bool,
-    after_save: Option<String>,
-}
-
-impl Required {
-    fn for_goal(goal: &Goal, launch: Option<&Launch>) -> Self {
-        let words = said_words(launch.map_or(&goal.text, |l| &l.follow_up));
-        let w = unled(&words);
-        if is_question(w) || launch.is_some_and(|l| matches!(l.pending, FollowUp::Answer)) {
-            return Self {
-                answer: true,
-                ..Self::default()
-            };
-        }
-        let write = w.iter().enumerate().any(|(i, word)| {
-            let starts = i == 0 || matches!(w[i - 1].as_str(), "then" | "and");
-            starts
-                && matches!(
-                    word.as_str(),
-                    "type" | "write" | "jot" | "compose" | "draft" | "append"
-                )
-        }) || (wants_fresh_note(goal)
-            && w.iter().any(|s| {
-                matches!(
-                    s.as_str(),
-                    "with" | "containing" | "saying" | "titled" | "called"
-                )
-            }));
-        let after_save = launch_after_save(&goal.text);
-        let write = write
-            || (after_save.is_some()
-                && w.first()
-                    .is_some_and(|verb| matches!(verb.as_str(), "add" | "put" | "insert"))
-                && w.iter().any(|word| {
-                    matches!(
-                        word.as_str(),
-                        "text"
-                            | "line"
-                            | "paragraph"
-                            | "word"
-                            | "list"
-                            | "doc"
-                            | "document"
-                            | "note"
-                    )
-                }));
-        let words = w.join(" ");
-        let save = after_save.is_some()
-            || [" and save", " then save", " and save it", " then save it"]
-                .iter()
-                .any(|suffix| words.ends_with(suffix));
-        Self {
-            write,
-            save,
-            answer: false,
-            after_save,
-        }
-    }
-
-    /// What the goal asks for once the user added words while the loop worked. Text and a save
-    /// are read from the goal as it reads now, so the newest words decide what a closing "and
-    /// save it" asks for, and an added "and type …" asks for text. Whether it asks a question,
-    /// and which app opens after the save (and whether it already did), stay as the first words
-    /// set them.
-    fn now(&self, goal: &Goal, launch: Option<&Launch>) -> Self {
-        let now = Self::for_goal(goal, launch);
-        Self {
-            write: now.write,
-            save: now.save || self.after_save.is_some(),
-            answer: self.answer,
-            after_save: self.after_save.clone(),
-        }
-    }
-
-    fn final_app(&self, app: &String) -> bool {
-        self.after_save
-            .as_ref()
-            .is_some_and(|name| step::names_an_app(std::slice::from_ref(app), name))
     }
 }
 
@@ -3066,10 +2868,6 @@ struct Scratch {
     /// The element (snapshot index) under the spot this batch last clicked, when that click came
     /// after any numbered field: the keyboard went there, so a `type` with no number goes there.
     spot: Option<u32>,
-    /// A rejected write must not be followed by "done" until the new note was filled.
-    note_write_blocked: bool,
-    /// Only used in memory to compare the next observation with our own write.
-    note_write: Option<(wingsuit_proto::screen::WindowRef, String)>,
     /// The page a `go` just opened and verified: the loop works on it from the next turn.
     went: Option<WebRequest>,
     /// The window whose page the user let this goal click with their own mouse.
@@ -3103,39 +2901,6 @@ struct Scratch {
     tried: bool,
 }
 
-/// A request to make a separate note or list gives no permission to append to the
-/// note that happened to be selected. Editing "this note" stays on the usual path.
-fn wants_fresh_note(goal: &Goal) -> bool {
-    let words = said_words(&goal.text);
-    if [
-        "this note",
-        "current note",
-        "existing note",
-        "selected note",
-    ]
-    .iter()
-    .any(|target| holds(&words, target))
-    {
-        return false;
-    }
-    [
-        "new note",
-        "new list",
-        "make a note",
-        "write a note",
-        "create a note",
-        "make a list",
-        "create a list",
-        "jot down a note",
-    ]
-    .iter()
-    .any(|p| holds(&words, p))
-        || (["jot down a", "make a", "create a", "write a"]
-            .iter()
-            .any(|p| holds(&words, p))
-            && words.iter().any(|w| w == "list"))
-}
-
 // Notes swaps the editor contents in place. The window id alone cannot tell us
 // whether the new note is ready or which element number is its blank body.
 fn starts_note(act: &Act, obs: &Observed) -> bool {
@@ -3157,9 +2922,6 @@ fn starts_note(act: &Act, obs: &Observed) -> bool {
             _ => false,
         }
 }
-
-const NOTE_VERIFIED: &str = "The text is verified in the new note. Do not recreate it or type again. Finish if nothing else remains.";
-const FRESH_NOTE: &str = "Protect the existing note. Choose File > New Note first, then check for a blank body before typing.";
 
 /// Words that ask to close, quit or undo something: only then may the loop do it.
 const CLOSE_WORDS: [&str; 7] = ["close", "quit", "shut", "dismiss", "undo", "redo", "revert"];
@@ -4066,9 +3828,8 @@ async fn go(
     let Some(mut asked) = act.url.as_deref().and_then(web::agent_address) else {
         return Did::failed("it needs one https web address, with no password or code in it");
     };
-    // The page opens in the one browser the person's words name, else the one the model named,
-    // else the person's own (the default), where they are signed in: never in another browser
-    // only because the agent was in it.
+    // The page opens in the browser the model named, else the person's own (the default),
+    // where they are signed in: never in another browser only because the agent was in it.
     let named = act.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
     let model = match named {
         Some(app) => match web::Browser::named(app) {
@@ -4077,7 +3838,7 @@ async fn go(
         },
         None => None,
     };
-    asked.browser = goal_browser(&goal.text).or(model);
+    asked.browser = model;
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
     if !llm.uses_cloud() && !web::names_site(&goal.text, &asked.url) {
@@ -4285,25 +4046,6 @@ async fn field_now(ctx: &AgentCtx, win: &WindowInfo, el: &Element) -> Option<Str
                 .find(|e| e.role == el.role && e.idx == el.idx)
         })
         .and_then(|e| e.value.clone())
-}
-
-/// The one browser the person's words name ("look it up in Safari"), if they name exactly one:
-/// by its name written as a name (Edge, not "the edge of"), or its full application name.
-fn goal_browser(said: &str) -> Option<web::Browser> {
-    let words: Vec<&str> = said
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-    let full = |app: &str| {
-        let app: Vec<String> = app.split(' ').map(str::to_lowercase).collect();
-        lower.windows(app.len()).any(|w| w == app.as_slice())
-    };
-    let mut named = web::Browser::ALL
-        .into_iter()
-        .filter(|b| words.contains(&b.name()) || (b.app() != b.name() && full(b.app())));
-    let one = named.next()?;
-    named.next().is_none().then_some(one)
 }
 
 /// `select` with text: selects that text inside a text field or text area through the driver's
@@ -4819,23 +4561,6 @@ async fn act_one(
             };
             if verify::is_secure(el) || crate::plan::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
-            }
-            if win.bundle_id == "com.apple.Notes"
-                && el.role == "AXTextArea"
-                && el.value.as_deref().is_none_or(|s| !s.trim().is_empty())
-                && wants_fresh_note(goal)
-            {
-                if scratch.note_write.as_ref().is_some_and(|(id, written)| {
-                    *id == win.win
-                        && el
-                            .value
-                            .as_deref()
-                            .is_some_and(|v| v.trim() == written.trim())
-                }) {
-                    return Did::failed(NOTE_VERIFIED);
-                }
-                scratch.note_write_blocked = true;
-                return Did::failed(FRESH_NOTE);
             }
             // A numbered field takes the words at the end of its text: a selection left in it
             // (an earlier run's, or the person's) is never typed over. With no number, they go
@@ -6517,15 +6242,6 @@ async fn run(
         .collect();
     let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
-    let launch = launch_follow_up(&goal.text);
-    // What the launch leaves to do, as the done check reads it. Words the user adds join it.
-    let mut follow_up = launch.as_ref().map(|l| Launch {
-        pending: l.pending,
-        follow_up: l.follow_up.clone(),
-    });
-    let mut required = Required::for_goal(goal, launch.as_ref());
-    let mut pending = launch.as_ref().map(|l| l.pending);
-    let browser_controls = browser_navigation(goal);
     let mut navigated = false;
     // How many tabs the pinned page's window had when the last batch ran: one more after a step
     // means the step opened a tab.
@@ -6548,6 +6264,7 @@ async fn run(
     let mut styles_from: Vec<(wingsuit_proto::screen::WindowRef, String)> = Vec::new();
     // What the agent read in the windows it left.
     let mut read_before = ReadBefore::default();
+    // Whether a "done" with nothing landed and nothing to tell was already sent back once.
     let mut reminded = false;
     let mut rejections = 0;
     // How many times a "done" was planned again because the window changed under it.
@@ -6657,14 +6374,7 @@ async fn run(
         }
         let added = host.steer();
         if !added.is_empty() {
-            take_added(
-                &added,
-                &mut unheard,
-                &mut steered,
-                &mut follow_up,
-                &mut required,
-                &mut history,
-            );
+            take_added(&added, &mut unheard, &mut steered, &mut history);
         }
         let goal = &steered;
         *turns += 1;
@@ -6680,8 +6390,7 @@ async fn run(
         if ctx.driver.screen_locked().await {
             return blocked_end(ctx, copy::SCREEN_LOCKED);
         }
-        let existing_page = web::Browser::from_bundle_id(&win.bundle_id)
-            .filter(|_| page.is_none() && !browser_controls);
+        let existing_page = web::Browser::from_bundle_id(&win.bundle_id).filter(|_| page.is_none());
         // After a setback the turn sees more, a bounded number of times per goal: in the cloud
         // a picture of the window, on this Mac the screen's words.
         let mut escalate = scratch.widen && escalations < MAX_ESCALATIONS;
@@ -6851,23 +6560,6 @@ async fn run(
                 history.push("The requested page is open and verified.".into());
             }
         }
-        // This guidance is specific to the current editor. Leaving it in history
-        // after New Note can prompt a smaller model to recreate the note.
-        if win.bundle_id == "com.apple.Notes"
-            && wants_fresh_note(goal)
-            && let Some(body) = obs.snap.elements.iter().find(|e| e.role == "AXTextArea")
-        {
-            let value = body.value.as_deref().map(str::trim);
-            if let Some((id, written)) = &scratch.note_write {
-                if *id == win.win && value == Some(written.trim()) {
-                    obs.text.push_str(NOTE_VERIFIED);
-                    obs.text.push('\n');
-                }
-            } else if value.is_none_or(|v| !v.is_empty()) {
-                obs.text.push_str(FRESH_NOTE);
-                obs.text.push('\n');
-            }
-        }
         // The fonts as the run found them, once they changed: what was there before is not the
         // agent's to undo.
         match styles_from.iter().find(|(w, _)| *w == win.win) {
@@ -6908,11 +6600,7 @@ async fn run(
             );
         let mut cost = TurnCost::default();
         if turn == 1 {
-            host.progress(if obs.reading_file {
-                Progress::ReadDocument
-            } else {
-                Progress::Plan
-            });
+            host.progress(Progress::Plan);
         }
         // Whether this turn was meant to see the window, so a turn that asked for a picture and
         // got none is never asked again for it.
@@ -7142,46 +6830,33 @@ async fn run(
                     continue;
                 }
             }
-            let missing = if required.write && !actions.wrote {
-                Some(
-                    "The requested text has not been written. Continue in the verified document or ask for help.",
-                )
-            } else if required.save && !actions.saved {
-                Some(
-                    "The requested save has not been verified. Use Save in the correct document or ask for help.",
-                )
-            } else if required.after_save.is_some() {
-                Some("The app requested after Save has not opened. Open it or ask for help.")
-            } else if required.answer && plan.answer.as_deref().is_none_or(|s| s.trim().is_empty())
-            {
-                Some(
-                    "The question is still unanswered. Read the window and supply the requested answer, or ask for clarification.",
-                )
-            } else if matches!(pending, Some(FollowUp::Act | FollowUp::Scroll)) {
-                Some(FOLLOW_UP_UNVERIFIED)
-            } else {
-                None
-            };
-            // "Open X and finish Y" with Y found done already (a puzzle solved earlier): with
-            // nothing changed (a look changes nothing) and a second "done", the window decides.
-            // The audit sees it reached, or the agent hears why not and goes on, as often as a
-            // rejected "done" may be sent back.
-            if let Some(message) = missing {
+            // A menu command that changed nothing is evidence against "done". The agent checks
+            // the window once more, on an escalated turn; a second "done" stands.
+            if !doubted && let Some(press) = quiet_press.take() {
+                doubted = true;
+                retry_plan = true;
+                harder = true;
+                scratch.widen = true;
+                history.push(format!(
+                    "{press} changed nothing visible, so the goal may not be reached. Check the window against every part of the goal; finish only if it shows the goal reached"
+                ));
+                continue;
+            }
+            // Nothing landed and nothing to tell: this "done" stands on the window alone (a state
+            // that held before the run began, a puzzle solved earlier). It is sent back once for
+            // a check; a second one is the audit's to judge in the cloud, and with no audit it
+            // ends the run unconfirmed.
+            if actions.last.is_none() && plan.answer.is_none() {
                 if !reminded {
                     reminded = true;
                     retry_plan = true;
                     harder = true;
                     scratch.widen = true;
-                    history.push(message.into());
+                    history.push(NOTHING_LANDED.into());
                     continue;
                 }
-                // The words only suggest the part: in the cloud the window decides, by the
-                // audit. An answer the person asked for can't be read off the window.
-                let judged = !required.answer || plan.answer.is_some();
-                if judged {
-                    host.progress(Progress::CheckResult);
-                }
-                let verdict = if judged && !ctx.cfg.dry_run && llm.uses_cloud_for(LlmRole::Plan) {
+                host.progress(Progress::CheckResult);
+                let verdict = if !ctx.cfg.dry_run && llm.uses_cloud_for(LlmRole::Plan) {
                     audit_claim(
                         ctx,
                         llm,
@@ -7200,7 +6875,7 @@ async fn run(
                                 limits.max_turns,
                             ),
                             seen: seen.clone(),
-                            answer: plan.answer.clone(),
+                            answer: None,
                         },
                     )
                     .await
@@ -7211,7 +6886,7 @@ async fn run(
                     Some(Verdict::Achieved) => settled = true,
                     Some(Verdict::NotAchieved(reason)) => {
                         if rejections >= MAX_REJECTIONS {
-                            return audit_refused(plan.answer.as_deref(), &reason);
+                            return audit_refused(None, &reason);
                         }
                         rejections += 1;
                         retry_plan = true;
@@ -7222,21 +6897,6 @@ async fn run(
                     }
                     _ => return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into()),
                 }
-            }
-            // A menu command that changed nothing is evidence against "done". The agent checks
-            // the window once more, on an escalated turn; a second "done" stands.
-            if !doubted && let Some(press) = quiet_press.take() {
-                doubted = true;
-                retry_plan = true;
-                harder = true;
-                scratch.widen = true;
-                history.push(format!(
-                    "{press} changed nothing visible, so the goal may not be reached. Check the window against every part of the goal; finish only if it shows the goal reached"
-                ));
-                continue;
-            }
-            if actions.last.is_none() && plan.answer.is_none() && !settled {
-                return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into());
             }
         }
         // With the tab hidden, the one way on is another app or a page opened in the
@@ -7250,12 +6910,6 @@ async fn run(
                 || (plan.actions.is_empty() && plan.ask.is_none()))
         {
             return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
-        }
-        // Reading a file changes nothing: only a hand-off to the file tools may follow.
-        if obs.reading_file && plan.actions.iter().any(|a| a.verb != Verb::Files) {
-            return DriveEnd::Stopped(
-                "I couldn't answer from this document alone. I left it unchanged.".into(),
-            );
         }
         let note = clip(&plan.note, 60);
         if !local_progress && !note.is_empty() && !plan.done && plan.ask.is_none() {
@@ -7293,19 +6947,11 @@ async fn run(
         // Done means the observation shows the goal reached: with actions still to run, they
         // run and the next turn checks.
         if plan.done && plan.actions.is_empty() {
-            if scratch.note_write_blocked {
-                return DriveEnd::Stopped(
-                    "I couldn’t verify a new note, so I stopped before appending to an existing one.".into(),
-                );
-            }
-            // A "done" after changes has to be true: a second look at the same screen. Local
-            // models skip it (a second call would cost more than the turn), and it never blocks
-            // an answer or a goal it cannot judge.
-            // A summary of what it did is a claim too: only a goal that asked a question is
-            // answered rather than checked.
+            // A "done" after changes has to be true: a second look at the same screen, with the
+            // answer the agent gives, if any, judged with it. Local models skip it (a second call
+            // would cost more than the turn).
             if actions.attempts > 0
                 && !settled
-                && !required.answer
                 && !ctx.cfg.dry_run
                 && llm.uses_cloud_for(LlmRole::Plan)
             {
@@ -7349,14 +6995,7 @@ async fn run(
             };
             // Words that came in while it planned or checked change the goal it judged done.
             if let Some(added) = added_before_done(&done, host) {
-                take_added(
-                    &added,
-                    &mut unheard,
-                    &mut steered,
-                    &mut follow_up,
-                    &mut required,
-                    &mut history,
-                );
+                take_added(&added, &mut unheard, &mut steered, &mut history);
                 continue;
             }
             // Accepted: the marks point at the result the user is told about.
@@ -7470,31 +7109,6 @@ async fn run(
             }
             if ends.passed() {
                 return too_long();
-            }
-            // Saving an unedited document can persist someone else's changes.
-            if !ctx.cfg.dry_run && required.after_save.is_some() && required.write && !actions.wrote
-            {
-                let label = act
-                    .n
-                    .and_then(|n| element(&obs, n))
-                    .map_or("", |el| el.label.as_str());
-                if saves(act, label) {
-                    return DriveEnd::Stopped(
-                        "I couldn't verify the requested edit, so I stopped before saving.".into(),
-                    );
-                }
-            }
-            // Switching apps before Save would let a subsequent shortcut
-            // affect a different document and mask the unfinished first step.
-            if !ctx.cfg.dry_run
-                && act.verb == Verb::Open
-                && act.app.as_ref().is_some_and(|app| required.final_app(app))
-                && (!actions.saved || (required.write && !actions.wrote))
-            {
-                return DriveEnd::Stopped(
-                    "I couldn't verify the document was saved, so I stopped before switching apps."
-                        .into(),
-                );
             }
             actions.attempts += 1;
             let (line_text, hist) = describe(act, &obs);
@@ -7673,13 +7287,6 @@ async fn run(
                 ),
             );
             scratch.widen |= !did.ok && !did.guided;
-            if did.ok
-                && act.verb == Verb::Open
-                && actions.saved
-                && required.final_app(&win.app_name)
-            {
-                required.after_save = None;
-            }
             span.attr("outcome", json!(did.said)).end();
             host.line_end(line, did.ok);
             harder |= !did.ok && !did.guided;
@@ -7698,30 +7305,6 @@ async fn run(
                 }
             } else {
                 rejected = None;
-            }
-            if did.ok
-                && act.verb == Verb::Type
-                && win.bundle_id == "com.apple.Notes"
-                && wants_fresh_note(goal)
-                && scratch
-                    .field
-                    .and_then(|n| element(&obs, n))
-                    .is_some_and(|el| el.role == "AXTextArea")
-            {
-                scratch.note_write_blocked = false;
-                scratch.note_write = act.text.clone().map(|text| (win.win, text));
-            }
-            if did.ok
-                && match pending {
-                    Some(FollowUp::Act) => !matches!(
-                        act.verb,
-                        Verb::Open | Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll
-                    ),
-                    Some(FollowUp::Scroll) => act.verb == Verb::Scroll,
-                    _ => false,
-                }
-            {
-                pending = None;
             }
             history.push(format!("{hist} → {}", did.said));
             // Any step that acted can move the page within its site (a click, a return in a
@@ -7764,13 +7347,9 @@ async fn run(
             };
         }
         // Every step of a batch said to finish the goal ran: the next look is its "done", for
-        // the audit to judge, where there is one in the cloud. A question's answer is read
-        // from the screen by a turn; marks were for the screen before the batch.
-        if plan.done
-            && ran_steps == plan.actions.len()
-            && !required.answer
-            && llm.uses_cloud_for(LlmRole::Plan)
-        {
+        // the audit to judge, where there is one in the cloud, with the answer it gives; marks
+        // were for the screen before the batch.
+        if plan.done && ran_steps == plan.actions.len() && llm.uses_cloud_for(LlmRole::Plan) {
             claimed = Some(TurnAnswer {
                 actions: Vec::new(),
                 show: None,
@@ -7780,131 +7359,7 @@ async fn run(
     }
 }
 
-// ---------------------------------------------------------------- routing
-
-/// Words a request to a teammate opens with: "can you …", "yo …", "help me …" (pinned).
-const LEADS: [&str; 21] = [
-    "can you",
-    "could you",
-    "would you",
-    "will you",
-    "can u",
-    "could u",
-    "pls",
-    "yo",
-    "hey",
-    "let's",
-    "lets",
-    "i need you to",
-    "i want you to",
-    "go ahead and",
-    "help me",
-    "i need to",
-    "i want to",
-    "i'd like to",
-    "id like to",
-    "i'd like you to",
-    "do me a favor",
-];
-/// Filler before a request that does not change it.
-const FILLERS: [&str; 3] = ["please", "ok", "okay"];
-/// Words that ask to be told something: the goal is an answer.
-const TELL_ME: [&str; 5] = [
-    "tell me",
-    "let me know",
-    "show me how many",
-    "find out",
-    "what is",
-];
-/// Question words a request for an answer opens with (pinned). A question with "you" in it is
-/// one the user is dictating to someone else.
-const QUESTIONS: [&str; 21] = [
-    "what", "what's", "whats", "when", "where", "which", "who", "whose", "why", "how many",
-    "how much", "how long", "how's", "hows", "how is", "how are", "is", "are", "did i", "do i",
-    "have i",
-];
-/// Verbs that open a request no rule knows, said with no command verb the rules know (the
-/// rules then hear the words as dictation). Pinned.
-const GOAL_VERBS: [&str; 34] = [
-    "jot",
-    "bump",
-    "nudge",
-    "crank",
-    "rename",
-    "sort",
-    "tidy",
-    "clean",
-    "organize",
-    "organise",
-    "increase",
-    "decrease",
-    "mark",
-    "label",
-    "schedule",
-    "book",
-    "draft",
-    "duplicate",
-    "convert",
-    "format",
-    "empty",
-    "fix",
-    "edit",
-    "summarize",
-    "summarise",
-    "translate",
-    "attach",
-    "share",
-    "download",
-    "install",
-    "enable",
-    "disable",
-    "bookmark",
-    "figure",
-];
-/// Verbs that open a request only when an object follows ("get rid of", "make a note"), not as
-/// dictation ("get well soon", "make sure you call").
-const OBJECT_VERBS: [&str; 10] = [
-    "get", "make", "take", "start", "check", "look", "read", "list", "put", "grab",
-];
-/// What may follow an [`OBJECT_VERBS`] verb for it to be a request.
-const OBJECT_STARTS: [&str; 18] = [
-    "the", "a", "an", "my", "that", "this", "these", "those", "it", "them", "rid", "me", "up",
-    "down", "out", "all", "every", "through",
-];
-/// Pronouns that make a later task depend on an earlier one: "… and save *it* as notes.txt".
-const PRONOUNS: [&str; 5] = ["it", "them", "that", "this", "those"];
-/// Words that join a clause to the one before ("… n save", "…, then save").
-const JOINS: [&str; 6] = ["and", "n", "&", "then", "also", "so"];
-/// Words after a closing "save" that change nothing ("save it pls").
-const SAVE_TAIL: [&str; 6] = ["it", "pls", "please", "thx", "thanks", "that"];
-/// The speaker saying what they will do: dictation, whatever verb follows.
-const OWN_PLANS: [&str; 3] = ["i'll", "we'll", "ill"];
-
-/// "… and save", "… n save it pls", "…, then save": a change, then a save, is one goal.
-fn ends_in_save(words: &[String]) -> bool {
-    let mut w = words;
-    while let [rest @ .., last] = w
-        && SAVE_TAIL.contains(&last.as_str())
-    {
-        w = rest;
-    }
-    let [rest @ .., save] = w else {
-        return false;
-    };
-    let rest = match rest {
-        [r @ .., join] if JOINS.contains(&join.as_str()) => r,
-        _ => rest,
-    };
-    save == "save" && rest.len() >= 3 && !plans_own(rest) && !says_you(rest)
-}
-
-/// Whether the words say what the speaker will do ("I'll fix it tonight").
-fn plans_own(words: &[String]) -> bool {
-    words.iter().any(|w| OWN_PLANS.contains(&w.as_str()))
-        || words
-            .windows(2)
-            .any(|w| (w[0] == "i" || w[0] == "we") && w[1] == "will")
-}
+// ---------------------------------------------------------------- words
 
 /// Lower-case words, apostrophes made straight.
 fn said_words(text: &str) -> Vec<String> {
@@ -7922,408 +7377,6 @@ fn starts_with(words: &[String], phrase: &str) -> bool {
 
 fn holds(words: &[String], phrase: &str) -> bool {
     (0..words.len()).any(|i| starts_with(&words[i..], phrase))
-}
-
-/// The words without leading fillers ("please", "ok").
-fn unfilled(mut words: &[String]) -> &[String] {
-    while words.first().is_some_and(|w| FILLERS.contains(&w.as_str())) {
-        words = &words[1..];
-    }
-    words
-}
-
-/// Words said with no command the rules know that still ask for something: a goal verb, or a
-/// verb that takes an object with one after it.
-fn asks_for_something(words: &[String]) -> bool {
-    let w = unfilled(words);
-    if needs_context(w) {
-        return true;
-    }
-    match w {
-        [first, ..] if GOAL_VERBS.contains(&first.as_str()) => true,
-        [first, next, ..] if OBJECT_VERBS.contains(&first.as_str()) => {
-            OBJECT_STARTS.contains(&next.as_str())
-        }
-        _ => false,
-    }
-}
-
-/// Commands which need both an operand and its destination, or a transformation
-/// of what is on screen. A picker can choose "Add a photo" in one click. It
-/// cannot decide which list to edit, read it and add the right item.
-fn needs_context(words: &[String]) -> bool {
-    let mut words = words;
-    while let [first, tail @ ..] = words
-        && matches!(
-            first.as_str(),
-            "uh" | "uhh" | "um" | "umm" | "just" | "wingsuit"
-        )
-    {
-        words = unled(tail);
-    }
-    let [verb, object, rest @ ..] = words else {
-        return false;
-    };
-    if says_you(words) || plans_own(words) {
-        return false;
-    }
-    // Require a word on *both* sides of the preposition. "Move to Trash"
-    // and "Copy to clipboard" are single controls. Pointer commands have
-    // their own handler, and should not cause a document mutation.
-    let relation = |preps: &[&str]| rest.windows(2).any(|w| preps.contains(&w[0].as_str()));
-    // “Drop me a line in the morning” and “put milk in the fridge” are
-    // conversational. Require an on-screen object for ambiguous verbs.
-    let screen_object = || {
-        words[1..].iter().any(|w| {
-            matches!(w.as_str(), "this" | "these" | "those" | "selected")
-                || matches!(
-                    w.trim_end_matches('s'),
-                    "row"
-                        | "cell"
-                        | "column"
-                        | "sheet"
-                        | "spreadsheet"
-                        | "file"
-                        | "doc"
-                        | "document"
-                        | "folder"
-                        | "note"
-                        | "pdf"
-                        | "image"
-                        | "table"
-                        | "photo"
-                        | "tab"
-                        | "list"
-                        | "paragraph"
-                        | "field"
-                        | "slide"
-                        | "draft"
-                        | "email"
-                        | "report"
-                        | "attachment"
-                )
-                || w.contains('.')
-        })
-    };
-    match verb.as_str() {
-        "move"
-            if words
-                .iter()
-                .any(|w| matches!(w.as_str(), "cursor" | "pointer" | "mouse")) =>
-        {
-            false
-        }
-        "put" | "drop" | "stick" if !screen_object() => false,
-        "add" | "append" | "put" | "insert" | "move" | "copy" | "drop" | "stick" => relation(&[
-            "to", "in", "into", "onto", "above", "below", "under", "after", "before",
-        ]),
-        "remove" => relation(&["from"]),
-        "replace" => relation(&["with"]),
-        "swap" => relation(&["for", "with"]),
-        "update" | "change" => relation(&["to"]),
-        "list" => matches!(
-            object.as_str(),
-            "overdue" | "unread" | "pending" | "upcoming" | "recent"
-        ),
-        "zip" | "unzip" | "combine" | "merge" => screen_object(),
-        "compare" | "extract" | "analyze" | "analyse" | "explain" | "proofread" | "rewrite"
-        | "resize" | "calculate" => true,
-        _ => false,
-    }
-}
-
-/// Whether the words speak to "you": dictated to someone, not asked of the pilot.
-fn says_you(words: &[String]) -> bool {
-    words
-        .iter()
-        .any(|x| matches!(x.as_str(), "you" | "your" | "u" | "you're" | "ya"))
-}
-
-/// A question for an answer on screen, not one dictated to someone ("are you free?").
-fn is_question(words: &[String]) -> bool {
-    let w = unfilled(words);
-    // "remind me what's on the list": the question after it is the question. "remind me to
-    // call mom" asks nothing.
-    let w = match w {
-        [remind, me, rest @ ..] if remind == "remind" && (me == "me" || me == "us") => rest,
-        _ => w,
-    };
-    QUESTIONS.iter().any(|q| starts_with(w, q)) && !says_you(w)
-}
-
-/// The words after any leads and fillers ("yo can you please …", "do me a favor and …").
-fn unled(mut words: &[String]) -> &[String] {
-    loop {
-        let w = unfilled(words);
-        let w = match w.first().map(String::as_str) {
-            Some("and") => &w[1..],
-            _ => w,
-        };
-        let lead = LEADS
-            .iter()
-            .filter(|l| starts_with(w, l))
-            .map(|l| l.split(' ').count())
-            .max();
-        match lead {
-            Some(n) => words = &w[n..],
-            None => return w,
-        }
-    }
-}
-
-/// Verbs that, with "me" or "us" after them, ask someone else to send the speaker something
-/// ("can you send me the deck"): dictation, not a request to the pilot.
-const TO_ME_VERBS: [&str; 5] = ["send", "forward", "email", "text", "call"];
-
-/// Whether the words after a lead ask the pilot for something: a command verb the rules know,
-/// a goal verb, or a verb that takes an object with one after it.
-fn is_request(words: &[String]) -> bool {
-    let w = unfilled(words);
-    let Some(first) = w.first() else {
-        return false;
-    };
-    if TO_ME_VERBS.contains(&first.as_str())
-        && w.get(1).is_some_and(|x| matches!(x.as_str(), "me" | "us"))
-    {
-        return false;
-    }
-    crate::spans::COMMAND_VERBS.contains(&first.as_str()) || asks_for_something(w)
-}
-
-/// "Reconcile it" refers back to the first clause even if the splitter doesn't
-/// know "reconcile". Keep this test local to a request with a known first step.
-fn dependent_request(words: &[String]) -> bool {
-    is_request(words)
-        || words.get(1).is_some_and(|x| PRONOUNS.contains(&x.as_str()))
-        || starts_with(words, "do the same")
-        || words.first().is_some_and(|w| {
-            matches!(
-                w.as_str(),
-                "win"
-                    | "solve"
-                    | "finish"
-                    | "complete"
-                    | "compare"
-                    | "explain"
-                    | "analyze"
-                    | "analyse"
-            )
-        })
-}
-
-#[derive(Clone, Copy)]
-enum FollowUp {
-    Act,
-    Answer,
-    Scroll,
-}
-
-struct Launch {
-    pending: FollowUp,
-    follow_up: String,
-}
-
-/// Keep the address and dictated words intact. An ampersand in a URL is not
-/// a clause boundary and paths can be case-sensitive.
-pub(crate) fn joined_clauses(text: &str) -> Option<(&str, &str)> {
-    let mut at = 0;
-    for part in text.split_inclusive(char::is_whitespace) {
-        let word = part.trim_end();
-        let end = at + part.len();
-        if at > 0
-            && (word.eq_ignore_ascii_case("and")
-                || word.eq_ignore_ascii_case("then")
-                || word == "&")
-        {
-            return Some((&text[..at], &text[end..]));
-        }
-        if let Some(trimmed) = word.strip_suffix([',', ';', '…']) {
-            return Some((&text[..at + trimmed.len()], &text[end..]));
-        }
-        at = end;
-    }
-    None
-}
-
-/// The app a goal opens once its save is done: only the final independent launch, leaving
-/// earlier actions and operand spellings intact. The done check reads it.
-fn launch_after_save(text: &str) -> Option<String> {
-    if !text.split_whitespace().any(|w| {
-        w.trim_end_matches([',', ';', '.', '…', '!'])
-            .eq_ignore_ascii_case("save")
-    }) {
-        return None;
-    }
-    let text = crate::text::unfilled(text);
-    let mut tail = text.as_str();
-    let mut before = "";
-    while let Some((head, rest)) = joined_clauses(tail) {
-        before = text[..text.len() - tail.len() + head.len()].trim_end();
-        tail = rest.trim_start();
-        while let Some((join, rest)) = tail.split_once(char::is_whitespace)
-            && (join.eq_ignore_ascii_case("then") || join.eq_ignore_ascii_case("and"))
-        {
-            tail = rest.trim_start();
-        }
-    }
-    let words = said_words(before);
-    let words = unled(&words);
-    if !(starts_with(words, "save") || ends_in_save(words))
-        || words
-            .iter()
-            .any(|w| matches!(w.as_str(), "don't" | "dont" | "never" | "not"))
-        || web::names_address(tail)
-    {
-        return None;
-    }
-    let quiet = background_open(tail);
-    let launch = quiet.as_deref().unwrap_or(tail);
-    let name = requested_app(launch)?;
-    if crate::files::explicit(&format!("open {name}")).is_some() {
-        return None;
-    }
-    Some(name)
-}
-
-/// Only an explicit first clause may authorize showing an application. A model's
-/// generated "open" or words inside a dictation have no say in this choice.
-pub(crate) fn requested_app(text: &str) -> Option<String> {
-    let text = crate::text::unfilled(text);
-    let target = joined_clauses(&text).map_or(text.as_str(), |(first, _)| first);
-    let said = said_words(target);
-    let rest = match unled(&said) {
-        [verb, rest @ ..] if matches!(verb.as_str(), "open" | "launch") => rest,
-        [verb, to, rest @ ..] if matches!(verb.as_str(), "switch" | "go") && to == "to" => rest,
-        _ => return None,
-    };
-    let name = rest.join(" ");
-    (!name.is_empty()).then_some(name)
-}
-
-/// Strip a presentation modifier only from an opening request. A phrase inside
-/// dictated text ("type in the background") belongs to the user's document.
-pub(crate) fn background_open(text: &str) -> Option<String> {
-    if !text.to_ascii_lowercase().contains("background") {
-        return None;
-    }
-    let opening = |s: &str| requested_app(s).is_some() || web::names_address(s);
-    let first = joined_clauses(text).map_or(text, |(first, _)| first.trim_end());
-    // Keep the user's follow-up verbatim, including case and any dictated spaces.
-    for modifier in ["in the background", "in background"] {
-        let n = modifier.split_whitespace().count();
-        let prefix = text
-            .split_whitespace()
-            .take(n)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if crate::text::words(&prefix) == modifier {
-            let mut rest = text.trim_start();
-            for _ in 0..n {
-                rest = rest.split_once(char::is_whitespace)?.1.trim_start();
-            }
-            if opening(rest) {
-                return Some(rest.to_owned());
-            }
-        }
-        let strip = |s: &str| {
-            let clean = crate::text::unfilled(s);
-            let parts: Vec<_> = clean.split_whitespace().collect();
-            let at = parts.len().checked_sub(n)?;
-            (crate::text::words(&parts[at..].join(" ")) == modifier).then(|| parts[..at].join(" "))
-        };
-        if let Some(command) = strip(first)
-            && opening(&command)
-        {
-            return Some(format!("{command}{}", &text[first.len()..]));
-        }
-    }
-    None
-}
-
-/// Inspect the original utterance. A verb the fast splitter doesn't know can
-/// leave the whole follow-up inside the app name, or in a dictation span.
-fn launch_follow_up(text: &str) -> Option<Launch> {
-    let text = crate::text::unfilled(text);
-    let (target, rest) = joined_clauses(&text)?;
-    let said = said_words(target);
-    let words = unled(&said);
-    let opening = match words {
-        [verb, _, ..] if matches!(verb.as_str(), "open" | "launch") => true,
-        [verb, to, _, ..]
-            if matches!(verb.as_str(), "go" | "switch" | "navigate") && to == "to" =>
-        {
-            true
-        }
-        _ => false,
-    };
-    if !opening {
-        return None;
-    }
-    // Require a target before the join. Do not scan into dictated text looking
-    // for another verb, e.g. "open Notes and type bread and butter".
-    let follow_up = said_words(rest);
-    let mut next = follow_up.as_slice();
-    while let [w, tail @ ..] = next
-        && matches!(w.as_str(), "and" | "then")
-    {
-        next = tail;
-    }
-    let next = unled(next);
-    let next = if starts_with(next, "try to") {
-        &next[2..]
-    } else {
-        next
-    };
-    let verb = next.first()?.as_str();
-    if plans_own(next) {
-        return None;
-    }
-    // Literal dictation and concrete app steps are already executable.
-    if (matches!(
-        verb,
-        "open" | "launch" | "switch" | "type" | "click" | "press" | "scroll" | "paste" | "select"
-    ) || starts_with(next, "write that")
-        || (verb == "write" && crate::spans::quoted_after(rest, verb)))
-    {
-        return None;
-    }
-    let pending = if is_question(next)
-        || TELL_ME.iter().any(|p| starts_with(next, p))
-        || matches!(
-            verb,
-            "summarize" | "summarise" | "compare" | "explain" | "analyze" | "analyse"
-        ) {
-        FollowUp::Answer
-    } else if verb == "scroll" {
-        FollowUp::Scroll
-    } else if dependent_request(next) {
-        FollowUp::Act
-    } else {
-        return None;
-    };
-    Some(Launch {
-        pending,
-        follow_up: rest.to_owned(),
-    })
-}
-
-#[cfg(test)]
-mod goal_browser_tests {
-    use super::*;
-
-    #[test]
-    fn a_browser_counts_when_the_words_name_exactly_one() {
-        use web::Browser;
-        assert_eq!(goal_browser("look it up in Safari"), Some(Browser::Safari));
-        assert_eq!(
-            goal_browser("open it in google chrome"),
-            Some(Browser::Chrome)
-        );
-        assert_eq!(goal_browser("check the price on Edge"), Some(Browser::Edge));
-        assert_eq!(goal_browser("measure the edge of the arc"), None);
-        assert_eq!(goal_browser("compare it in Safari and Firefox"), None);
-        assert_eq!(goal_browser("fill in the form for the customer"), None);
-    }
 }
 
 #[cfg(test)]

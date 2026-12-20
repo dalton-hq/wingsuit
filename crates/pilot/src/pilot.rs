@@ -3120,20 +3120,7 @@ impl Turn {
         self.ui.set_line(Some(line.clone()));
         let out = match start {
             None => {
-                let named = crate::sources::references(&text);
-                let question = match named.as_slice() {
-                    [source]
-                        if !crate::sources::confidential(&source.name)
-                            && !source.name.contains(char::is_control)
-                            && source.name.chars().count() < 80 =>
-                    {
-                        format!(
-                            "I need one open window for “{}”. Open it or give me the full filename.",
-                            source.name
-                        )
-                    }
-                    _ => copy::WHICH_WINDOW.to_string(),
-                };
+                let question = copy::WHICH_WINDOW.to_string();
                 self.ui
                     .send(CoreMsg::Bar(bar_waiting(self.name(), &question)));
                 StepOutcome::Waiting(question)

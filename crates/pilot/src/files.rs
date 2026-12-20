@@ -349,19 +349,6 @@ pub fn parse(text: &str) -> Option<FileRequest> {
     })
 }
 
-/// An explicit file reference can be recognized even before a matching
-/// path or window is available. "Open Mail" alone still names an app.
-pub(crate) fn explicit(text: &str) -> Option<FileRequest> {
-    parse(text).filter(identified)
-}
-
-fn identified(req: &FileRequest) -> bool {
-    req.kind.is_some()
-        || req.ext.is_some()
-        || req.folder.is_some()
-        || req.app.as_deref().and_then(known_app).is_some()
-}
-
 // ---------------------------------------------------------------- finding
 
 /// One thing in a folder. A symlink is neither a file nor a folder: it is never followed.
