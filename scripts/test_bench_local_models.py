@@ -192,7 +192,7 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(any("open" in v["properties"]["do"]["enum"] for v in variants),
                                  proposed.get("action_app") != "Cards")
 
-    def test_4b_only_offers_the_field_first_or_after_one_successful_click(self):
+    def test_4b_field_skips_failed_or_unverified_history(self):
         screen = '<window>App: Forms — window "New"</window>\n<elements>\n1. text field "City"\n</elements>'
         action = {"do": "type", "n": 1, "text": "Lima"}
         for history in ["(nothing yet)", "click Add → done", "open Forms → done", "click Add → failed",
@@ -208,6 +208,54 @@ class BenchTests(unittest.TestCase):
                 full = send.call_args.args[2]
                 self.assertEqual(full["format"]["properties"]["actions"], {"const": []})
                 self.assertIn("answer from the window", full["messages"][1]["content"])
+
+    def test_4b_requires_a_different_verified_value_after_typing(self):
+        case = next(case for case in bench.MODES["holdout"] if "final_v2.pdf" in case[0])
+        task, history, screen, action = case
+        choice = {"intent": "type_text", "action_app": "Renamer", "actions": [action]}
+        for prior, observed, offered in [
+            (history, screen, True),
+            (history.replace("done", "failed"), screen, False),
+            (history, screen.replace("draft.pdf", "other.pdf"), False),
+            (history.replace("draft.pdf", "final_v2.pdf"), screen.replace("draft.pdf", "final_v2.pdf"), False),
+            (history.replace("draft.pdf", "draft.pdf final_v2.pdf"),
+             screen.replace("draft.pdf", "draft.pdf final_v2.pdf"), False),
+            (history, screen.replace('With"', 'With" = "old"'), False),
+            (history, screen.replace('2. text field', '3. text field'), False),
+            (history + "\nclick Swap → done", screen, False),
+        ]:
+            with self.subTest(prior=prior, screen=observed), patch.object(
+                bench, "request", return_value={"message": {"content": json.dumps(choice)}}
+            ) as send:
+                row = bench.measure("holdout", (task, prior, observed, action), bench.SMALL, 1)
+                self.assertEqual("Blank field:" in send.call_args_list[0].args[2]["messages"][1]["content"], offered)
+                if offered:
+                    self.assertTrue(row["correct"])
+                    send.assert_called_once()
+                    self.assertNotIn("draft.pdf", send.call_args.args[2]["messages"][1]["content"])
+        replies = [{"intent": "other"}, {"action_app": "Renamer", "actions": [action], "done": False}]
+        with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(r)}} for r in replies]) as send:
+            row = bench.measure("holdout", case, bench.SMALL, 1)
+        self.assertTrue(row["correct"])
+        second = send.call_args_list[1].args[2]
+        self.assertIn(history + " The typed words are content", second["messages"][1]["content"])
+        self.assertEqual(second["format"]["required"][0], "action_app")
+
+    def test_4b_keeps_an_earlier_named_field_in_view(self):
+        task, history, screen, action = next(case for case in bench.MODES["holdout"] if "final_v2.pdf" in case[0])
+        task = "First type draft.pdf in Find. " + task
+        for past, observed, expected in [
+            ("(nothing yet)", screen.replace(' = "draft.pdf"', ''), {"do": "type", "n": 2, "text": "draft.pdf"}),
+            (history, screen, action),
+        ]:
+            plan = {"action_app": "Renamer", "actions": [expected], "done": False}
+            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(plan)}}) as send:
+                row = bench.measure("holdout", (task, past, observed, expected), bench.SMALL, 1)
+                self.assertTrue(row["correct"])
+                send.assert_called_once()
+                prompt = send.call_args.args[2]["messages"][1]["content"]
+                self.assertIn("Never combine values.", prompt)
+                self.assertIn(observed, prompt)
 
     def test_4b_quoted_correction_keeps_the_previous_planner_reproducible(self):
         task = 'Put "Blue" in Name.\nThey added: Use Color instead.'

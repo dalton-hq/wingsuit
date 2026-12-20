@@ -6,7 +6,9 @@ The smaller download trades off some accuracy. For everyday work, keep the sugge
 
 ## Faster text entry with Qwen 4B
 
-The **3.97 GB** preset uses the same model files. For a short quoted value and one clearly named, empty native field, 4B sees only the current app, field number, label and request. It decides whether to type now. Wingsuit accepts exactly one write when the app, field number and text all match. It checks the result on a fresh observation. This works at the start of a task or after a single successful click in the same window.
+The **3.97 GB** preset uses the same model files. For a short quoted value and one clearly named, empty native field, 4B sees only the current app, field number, label and request. It decides whether to type now. Wingsuit accepts exactly one write when the app, field number and text all match. It checks the result on a fresh observation. This works at the start of a task, after one successful click or after one verified entry in a different field in the same window.
+
+After an entry, Wingsuit finds the first field again by its role, label and position in the accessibility tree. It checks that the field still contains the previous entry and that the new value is absent from it. If an earlier sentence names another field, the full planner sees both fields and their history. It handles one edit at a time. The field prompt also distinguishes filling a draft from creating a new item.
 
 The blank-field restrictions described for 2B below also apply to 4B. If the model names another app, Wingsuit asks the full planner to reconsider the destination. If it confirms this app but changes the words or field, the retry cannot launch an app. An update to a quoted request stays with the full planner, which sees both the original and the correction.
 
@@ -14,7 +16,18 @@ After a successful write, Wingsuit checks the field number, name and exact value
 
 For a short request ending in a question mark, 4B can check whether the user wants instructions. This can add a model call. When the model identifies a how-to question, the answer must contain no actions. A polite request to act still needs the normal app and action checks.
 
-### Results on 139 synthetic screens
+### Follow-up on the two remaining typing cases
+
+4B made **38/38 exact typing decisions** on the same 139 synthetic screens, up from 36/38 at `f73ef999`. It used 40 model calls for the 38 decisions. Both fixes also passed four additional runs each with one call per decision.
+
+- With Find already containing `draft.pdf`, 4B typed `final_v2.pdf` in Replace With and left Find unchanged.
+- 4B typed `Open the App Store` in the draft heading. It left the body untouched and opened no app.
+
+Across all screens, **135/139** first decisions were correct. One unrelated menu choice also passed on this run with unchanged instructions, so we attribute only the two typing gains to the fix. The four misses involved opening the App Store, choosing Safari's History menu, opening Stocks and honoring a canceled Keynote request. Requested switches stayed at 39/41 with one unwanted open in 98 other cases.
+
+All 14 full-loop tests passed with the real 4B model on simulated windows. Two checked the cases above. A third started with both filename fields blank and required two separate entries in order. The scripted driver tests also check that a repeated or combined value cannot authorize another quick entry. These are development cases. No new real-app accuracy or latency estimate follows from this run.
+
+### Earlier results on 139 synthetic screens
 
 | First decision | Previous 4B | Updated 4B |
 | --- | ---: | ---: |
@@ -202,7 +215,7 @@ do
 done
 ```
 
-The `typing_validation` mode adds 16 screens. The `field_checks` mode adds six exact writes and six controls for navigation, reading, replacement and clicking. For each mode, `text_entry` reports exact typing scores, single-call counts and median time. The harness represents known blank fields with no displayed value. The live driver requires an explicit empty value. For 4B the harness allows the short check only on a fresh screen or one with a single successful click in its history. The 2B comparison treats each fixture as an initial decision, even when history is present.
+The `typing_validation` mode adds 16 screens. The `field_checks` mode adds six exact writes and six controls for navigation, reading, replacement and clicking. For each mode, `text_entry` reports exact typing scores, single-call counts and median time. The harness represents known blank fields with no displayed value. The live driver requires an explicit empty value. For 4B the harness allows the short check on a fresh screen, after a single successful click or after a single successful entry in another field. The synthetic screens have stable field numbers, so the harness checks the recorded number and value against the screen. The 2B comparison treats each fixture as an initial decision, even when history is present.
 
 The text-entry baseline uses the prompt files and planner from `1434403b` with the extra validation cases registered. The older `--previous-2b` option reproduces the planner from before the app check was added. The 2B run reports `app_probe` and records the number of model calls per decision in `calls`. Elapsed time and token counts include both calls when needed.
 

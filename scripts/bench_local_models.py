@@ -228,6 +228,11 @@ def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_ap
                 format=json.loads(json.dumps(schema, sort_keys=True)))
 
 
+def native_fields(screen):
+    elements = screen.partition("<elements>")[2].partition("</elements>")[0]
+    return re.findall(r'^(\d+)\. (?:(?:text )?(?:field|area)|search(?: field)?) "([^"]+)"([^\n]*)$', elements, re.M)
+
+
 def literal_field(task, screen):
     """Synthetic fixtures use unvalued native fields for known blanks.
     A field with a separate <fields> value or an inline value is occupied.
@@ -240,17 +245,33 @@ def literal_field(task, screen):
     if len(value.encode()) > 96 or not value.strip() or not value.isprintable():
         return None
     left, right = re.split(r'[.!?;\n]', left)[-1], re.split(r'[.!?;\n]', right)[0]
-    elements = screen.partition("<elements>")[2].partition("</elements>")[0]
-    fields = re.findall(r'^(\d+)\. (?:(?:text )?(?:field|area)|search(?: field)?) "([^"]+)"([^\n]*)$', elements, re.M)
     separate = screen.partition("<fields>")[2].partition("</fields>")[0]
     options = []
-    for n, label, suffix in fields:
+    for n, label, suffix in native_fields(screen):
         name = r"(?<!\w)" + re.escape(label.lower()) + r"(?!\w)"
         if any(re.search(name, part.lower()) for part in (left, right)):
             if "=" in suffix or re.search(rf'^{n}\. ', separate, re.M) or "(hidden)" in label:
                 return None
             options.append((int(n), label, value))
     return options[0] if len(options) == 1 else None
+
+
+def follows_other_entry(history, screen, field):
+    """The fixtures keep field numbers stable. The driver re-finds the prior field by selector."""
+    prior = re.fullmatch(r'type (\d+) "([^"\n]+)" → done', history)
+    if not prior or not field:
+        return False
+    n, value = prior.groups()
+    if int(n) == field[0] or not value.strip() or field[2] in value:
+        return False
+    return any(number == n and suffix in (f' = "{value}"', f' = "{value}" · focused')
+               for number, _, suffix in native_fields(screen))
+
+
+def mentions_other_field(task, screen, field):
+    prefix = re.split(r'["“]', task, 1)[0].lower()
+    return any(label != field[1] and re.search(r"(?<!\w)" + re.escape(label.lower()) + r"(?!\w)", prefix)
+               for _, label, _ in native_fields(screen))
 
 
 def app_probe_body(current, latest, earlier="", field=None, model=COMPACT):
@@ -419,11 +440,18 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
             eligible = mode in LOCAL_MODES and not original_prompt and len(task.encode()) <= 512
             probe_2b = eligible and model == COMPACT and not previous_2b
             probe_4b = (eligible and model == SMALL and not previous_4b and not previous_app_check
-                        and "action_app" in body["format"]["properties"]
-                        and (history == "(nothing yet)" or re.fullmatch(r"click .+ → done", history)))
+                        and "action_app" in body["format"]["properties"])
             field = literal_field(task, screen) if probe_2b or probe_4b else None
-            question = probe_4b and task.rstrip().endswith("?") and "\nThey added: " not in task
-            if probe_2b or field or question:
+            initial = history == "(nothing yet)" or re.fullmatch(r"click .+ → done", history)
+            after_entry = probe_4b and follows_other_entry(history, screen, field)
+            question = probe_4b and initial and task.rstrip().endswith("?") and "\nThey added: " not in task
+            if after_entry:
+                hint = (PROMPTS / "drive-4b-typed.md").read_text().strip()
+                body["messages"][1]["content"] = body["messages"][1]["content"].replace(
+                    f"<history>\n{history}\n", f"<history>\n{history} {hint}\n", 1)
+            if probe_4b and field and (initial or after_entry) and mentions_other_field(task, screen, field):
+                body["messages"][1]["content"] += "\n" + (PROMPTS / "drive-4b-fields.md").read_text().strip()
+            elif probe_2b or question or (field and (initial or after_entry)):
                 earlier, _, latest = task.rpartition("\nThey added: ")
                 earlier = earlier.rsplit("\nThey added: ", 1)[-1]
                 probe = app_probe_body(current, latest, earlier, field, model)
