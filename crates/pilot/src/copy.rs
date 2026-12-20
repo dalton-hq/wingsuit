@@ -158,6 +158,16 @@ pub fn another_s_window(app: &str) -> String {
     )
 }
 
+/// Beside a window on a desktop that isn't showing, in the window line and the windows list.
+pub const ON_ANOTHER_DESKTOP: &str = "(on another desktop)";
+
+/// A step on a page in a browser window on a desktop that isn't showing, whose result the
+/// browser would not report.
+pub const PAGE_ON_ANOTHER_DESKTOP: &str = "this page is in a browser window on another desktop, which isn't showing, and there the browser doesn't report what typing or a press changes. Reading, links and go work. If the goal needs this step, end by asking the person to bring that window to the desktop they are on";
+
+/// The person's mouse was wanted in a window on a desktop that isn't showing.
+pub const MOUSE_ON_ANOTHER_DESKTOP: &str = "the person's mouse can't reach this window: it is on another desktop, which isn't showing. Everything else works here in the background. Go another way, or finish the rest and end by asking them to switch to that desktop";
+
 /// An app a step opened that shows no window to work in.
 pub fn opened_no_window(app: &str) -> String {
     format!("{app} opened but has no window yet.")

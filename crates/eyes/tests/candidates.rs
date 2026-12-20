@@ -46,6 +46,7 @@ fn snap(elements: Vec<Element>) -> WindowSnapshot {
                 h: 600.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused: true,
         },
         elements,

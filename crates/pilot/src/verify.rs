@@ -94,9 +94,12 @@ pub fn is_secure_role(role: &str) -> bool {
 }
 
 /// Whether this agent may take pixels of `win`: never an app on the blackout list, and, with
-/// `capture_only_leased` (the default), only a window this agent holds the lease on.
+/// `capture_only_leased` (the default), only a window this agent holds the lease on. Never a
+/// browser's on a desktop that isn't showing: it stops drawing there, and the picture is old.
 pub fn may_capture(ctx: &AgentCtx, win: &WindowInfo) -> bool {
-    if !ctx.cfg.blackout_list().allows(&win.bundle_id) {
+    if !ctx.cfg.blackout_list().allows(&win.bundle_id)
+        || (win.other_desktop && ctx.driver.opens_web(&win.bundle_id))
+    {
         return false;
     }
     !ctx.cfg.capture_only_leased

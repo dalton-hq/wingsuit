@@ -57,6 +57,7 @@ fn unrelated_window() -> WindowSnapshot {
                 h: 600.,
             },
             on_screen: true,
+            other_desktop: false,
             focused: true,
         },
         elements: ["Search", "Open in Finder", "Open project", "Commit"]

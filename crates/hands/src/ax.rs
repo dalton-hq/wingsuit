@@ -442,6 +442,27 @@ fn unique_window<T>(windows: &[T], id: u32, number: impl Fn(&T) -> Option<u32>) 
     matches.next().is_none().then_some(only)
 }
 
+/// The app's windows. `AXWindows` leaves out those on a desktop that isn't showing; the app's
+/// main and focused windows are told all the same, wherever they are.
+fn windows_of(get: impl Fn(&str) -> Option<Cf>) -> Vec<Cf> {
+    let mut windows = get("AXWindows").map_or_else(Vec::new, |list| array_items(list.0));
+    for name in ["AXMainWindow", "AXFocusedWindow"] {
+        if let Some(window) = get(name)
+            && let Some(id) = window_id(&window)
+            && !windows.iter().any(|w| window_id(w) == Some(id))
+        {
+            windows.push(window);
+        }
+    }
+    windows
+}
+
+/// Every window app `pid` has in WindowServer's list, on screen or not. Reads no window's
+/// contents or title, and asks the app nothing. `None` when the list is unreadable.
+pub fn app_windows(pid: i32) -> Option<std::collections::HashSet<u32>> {
+    reveal::ids_of(pid)
+}
+
 /// WindowServer ordering on the current Space, without reading any window's contents.
 /// A window outside this Space or an ambiguous identity is an error, never a covered window.
 pub fn window_exposed(win: &WindowInfo) -> Result<bool, DriverError> {

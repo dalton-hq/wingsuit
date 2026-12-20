@@ -80,6 +80,29 @@ pub(super) fn open_menus(pid: i32) -> Vec<Rect> {
         .collect()
 }
 
+/// The normal windows of app `pid`, on screen or not.
+pub(super) fn ids_of(pid: i32) -> Option<HashSet<u32>> {
+    const ALL: u32 = 0;
+    let mut ids = HashSet::new();
+    // SAFETY: as in `rows_at`.
+    unsafe {
+        let rows = Cf::owned(CGWindowListCopyWindowInfo(ALL, 0))?;
+        for row in array_items(rows.0) {
+            if CFGetTypeID(row.0) != CFDictionaryGetTypeID() {
+                return None;
+            }
+            let number = |key| borrowed_i64(CFDictionaryGetValue(row.0, key));
+            if number(kCGWindowOwnerPID) == Some(i64::from(pid))
+                && number(kCGWindowLayer) == Some(0)
+                && let Some(id) = number(kCGWindowNumber).and_then(|n| u32::try_from(n).ok())
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    Some(ids)
+}
+
 /// The normal windows on screen, front to back.
 fn stack() -> Option<Vec<Layer>> {
     rows_at(0)

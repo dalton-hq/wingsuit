@@ -79,6 +79,7 @@ fn mail() -> WindowSnapshot {
                 h: 600.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused: true,
         },
         elements: vec![el(0, "Send", 200.0), el(1, "Reply", 300.0)],

@@ -50,6 +50,8 @@ struct FakeBrowser {
     shown: Mutex<usize>,
     /// Where the site sends the tab on to, whatever address was asked.
     sends_to: Mutex<Option<&'static str>>,
+    /// The browser's window is on a desktop that isn't showing.
+    other_desktop: std::sync::atomic::AtomicBool,
     /// What changes on screen instead of the page opening.
     instead: Mutex<Option<WindowSnapshot>>,
 }
@@ -63,7 +65,12 @@ impl Opener for FakeBrowser {
             return Ok(());
         }
         let lands = self.sends_to.lock().unwrap().unwrap_or(url);
-        self.driver.add_window(page(lands));
+        let mut shown = page(lands);
+        if self.other_desktop.load(std::sync::atomic::Ordering::SeqCst) {
+            shown.info.on_screen = false;
+            shown.info.other_desktop = true;
+        }
+        self.driver.add_window(shown);
         Ok(())
     }
 
@@ -86,6 +93,7 @@ fn go_pilot(replies: &[&str]) -> (P, Arc<FakeBrowser>, Arc<FakeLlm>) {
         opened: Mutex::new(Vec::new()),
         shown: Mutex::new(0),
         sends_to: Mutex::new(None),
+        other_desktop: false.into(),
         instead: Mutex::new(None),
     });
     let brain = Arc::new(FakeLlm::new(replies.iter().map(|s| end_turn(s)).collect()));
@@ -326,4 +334,81 @@ async fn from_a_tab_that_cannot_be_verified_the_agent_still_opens_the_page_it_ne
         "{:?}",
         status(&p)
     );
+}
+
+/// The browser's only window is on a desktop that isn't showing: the page opens there and is
+/// read there. Live 2026-12-20: it had opened, and 12 s later the agent was told to have the
+/// window brought into view.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_opens_on_another_desktop_is_read_there() {
+    let (p, browser, brain) = go_pilot(&[
+        r#"{"note":"Opening the pricing page","question":true,"actions":[{"do":"go","url":"https://example.com/pricing"}],"answer":null,"ask":null,"done":false}"#,
+        r#"{"note":"Read it","question":true,"actions":[],"answer":"Pro is $12 a month.","ask":null,"done":true}"#,
+    ]);
+    browser
+        .other_desktop
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    type_in(&p, "how much is the Pro plan on example.com").await;
+    idle(&p).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let after = seen(&brain, 1);
+    assert!(after.contains("Pro: $12 a month"), "{after}");
+    assert!(after.contains("(on another desktop)"), "{after}");
+    assert_eq!(*browser.shown.lock().unwrap(), 0, "nothing is brought up");
+    assert!(
+        matches!(
+            status(&p).outcomes.as_slice(),
+            [(_, StepOutcome::Answered { .. })]
+        ),
+        "{:?}",
+        status(&p)
+    );
+}
+
+/// A browser stops reporting what changes on a page nobody can see, so a step there would be
+/// blind: typed words and presses wait for the window. A link loads a new page, which it does
+/// report. Live 2026-12-20: Chromium took a name and a choice on such a page, sent them with the
+/// form, and showed neither.
+#[tokio::test(start_paused = true)]
+async fn a_page_on_another_desktop_is_never_filled_in_blind() {
+    for (step, refused) in [
+        (r#"{"do":"type","n":1,"text":"Tal"}"#, true),
+        (r#"{"do":"click","n":2}"#, true),
+        (r#"{"do":"click","n":3}"#, false),
+    ] {
+        let act = format!(
+            r#"{{"note":"Working","question":false,"actions":[{step}],"answer":null,"ask":null,"done":false}}"#
+        );
+        let (p, browser, brain) = go_pilot(&[
+            r#"{"note":"Opening the form","question":false,"actions":[{"do":"go","url":"https://example.com/pricing"}],"answer":null,"ask":null,"done":false}"#,
+            &act,
+            r#"{"note":"Asking","question":false,"actions":[],"answer":null,"ask":"Could you bring Safari here?","done":false}"#,
+        ]);
+        let mut form = page(PRICING);
+        form.info.on_screen = false;
+        form.info.other_desktop = true;
+        for (at, role, label) in [
+            (3, "AXTextField", "Name"),
+            (4, "AXButton", "Choose Pro"),
+            (5, "AXLink", "Terms"),
+        ] {
+            let mut el = el(at, role, label, r(35., 200. + 40. * f64::from(at)));
+            el.path = format!("AXWindow/AXWebArea/{role}");
+            form.elements.push(el);
+        }
+        *browser.instead.lock().unwrap() = Some(form);
+        type_in(&p, "sign me up on example.com").await;
+        idle(&p).await;
+        let after = seen(&brain, 2);
+        assert_eq!(
+            after.contains(wingsuit_pilot::copy::PAGE_ON_ANOTHER_DESKTOP),
+            refused,
+            "{step}: {after}"
+        );
+    }
 }

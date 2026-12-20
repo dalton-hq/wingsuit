@@ -430,19 +430,28 @@ fn raw_windows_unordered(windows: &Value) -> Result<Vec<RawWindow>, DriverError>
         .filter(|w| w.get("kind").and_then(Value::as_str) != Some("window_sharing_indicator"))
         .map(|w| {
             let frame = bounds(w.get("bounds"));
+            let has_area = frame.w > 0.0 && frame.h > 0.0;
+            let flag = |key: &str| w.get(key).and_then(Value::as_bool);
+            let title = s(w, "title");
             Ok(RawWindow {
                 info: WindowInfo {
                     win: ids(w, "pid", "window_id")?,
                     app_name: s(w, "app_name"),
                     bundle_id: String::new(),
-                    title: s(w, "title"),
+                    // A minimised window and a hidden app's are on no other desktop: the driver
+                    // says so only of a window that a desktop not showing holds. An untitled one
+                    // there is a helper, never a window to work in.
+                    other_desktop: flag("is_on_screen") == Some(false)
+                        && flag("on_current_space") == Some(false)
+                        && flag("minimized") != Some(true)
+                        && has_area
+                        && !title.trim().is_empty(),
+                    title,
                     // A window with no area (Dia keeps a 0x0 helper beside the real one) is
                     // nothing to see or act in, whatever `is_on_screen` says. Bounds the driver
                     // did not send say nothing about size.
-                    on_screen: (w.get("bounds").is_none() || (frame.w > 0.0 && frame.h > 0.0))
-                        && w.get("is_on_screen")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                    on_screen: (w.get("bounds").is_none() || has_area)
+                        && flag("is_on_screen") == Some(true),
                     frame,
                     focused: false,
                 },
@@ -463,14 +472,20 @@ pub fn parse_window_list(structured: &Value) -> Result<Vec<WindowInfo>, DriverEr
     )
 }
 
-/// The app's main window from a `windows` array: on screen, titled if
-/// possible, frontmost by `z_index`. Never by array position.
+/// The app's main window from a `windows` array: on screen, titled if possible, frontmost by
+/// `z_index`; with none on screen, one on a desktop that isn't showing. Never by array position.
 pub fn pick_main_window(windows: &Value) -> Option<WindowInfo> {
     raw_windows(windows)
         .ok()?
         .into_iter()
-        .filter(|w| w.info.on_screen)
-        .max_by_key(|w| (!w.info.title.is_empty(), w.z.unwrap_or(i64::MIN)))
+        .filter(|w| w.info.workable())
+        .max_by_key(|w| {
+            (
+                w.info.on_screen,
+                !w.info.title.is_empty(),
+                w.z.unwrap_or(i64::MIN),
+            )
+        })
         .map(|w| w.info)
 }
 
@@ -649,6 +664,7 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
             title: s(structured, "window_title"),
             frame: window_frame,
             on_screen: true,
+            other_desktop: false,
             focused: false,
         },
         elements,
@@ -914,6 +930,8 @@ pub struct CuaMcpDriver {
     primed: Mutex<crate::menu::PrimedMenus>,
     /// The windows on screen that nobody can see ([`Unseen`]).
     unseen: Unseen,
+    /// Every window an app has, on any desktop ([`AppWindows`]).
+    app_windows: AppWindows,
     /// Tells a background app it is not active after a key action ([`Release`]).
     release: Release,
     /// Which apps open web links ([`Driver::opens_web`]).
@@ -924,6 +942,23 @@ pub struct CuaMcpDriver {
 /// helpers in front of their real window, and cua calls them on screen. `None` when it cannot
 /// tell. WindowServer in the app; nothing unless a test says so.
 type Unseen = Arc<dyn Fn() -> Option<HashSet<WindowRef>> + Send + Sync>;
+
+/// The ids of all the windows an app has, shown or not, at no cost to the app. `None` when it
+/// cannot tell. WindowServer in the app; nothing unless a test says so.
+type AppWindows = Arc<dyn Fn(i32) -> Option<HashSet<u32>> + Send + Sync>;
+
+/// [`AppWindows`] as WindowServer reports it.
+fn window_server_windows(pid: i32) -> Option<HashSet<u32>> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::ax::app_windows(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
 
 /// Tells the app of a window in the background that it is not active. To make a background
 /// window key, cua tells its app it is active, for any key it sends, and only its menu route
@@ -1367,6 +1402,7 @@ impl CuaMcpDriver {
             Box::pin(async move { McpClient::spawn(&binary, args, &EMBEDDED_ENV).await })
         })
         .with_unseen(window_server_unseen)
+        .with_app_windows(window_server_windows)
         .with_release(window_server_release)
         .with_web_handlers(Arc::new(launch_services_web_handlers));
         driver.daemon = Some(Daemon {
@@ -1387,6 +1423,7 @@ impl CuaMcpDriver {
             )
         })
         .with_unseen(window_server_unseen)
+        .with_app_windows(window_server_windows)
         .with_release(window_server_release)
         .with_web_handlers(Arc::new(launch_services_web_handlers))
     }
@@ -1402,6 +1439,7 @@ impl CuaMcpDriver {
             menus: Mutex::new(MenuCache::new(MENU_TTL)),
             primed: Mutex::new(crate::menu::PrimedMenus::default()),
             unseen: Arc::new(|| None),
+            app_windows: Arc::new(|_| None),
             release: Arc::new(|_| {}),
             web_apps: crate::web_apps::WebApps::new(Arc::new(Vec::new)),
         }
@@ -1417,6 +1455,15 @@ impl CuaMcpDriver {
     /// Use `release` to tell a background app it is not active after a key action ([`Release`]).
     pub fn with_release(mut self, release: impl Fn(WindowRef) + Send + Sync + 'static) -> Self {
         self.release = Arc::new(release);
+        self
+    }
+
+    /// Use `read` to list every window an app has ([`AppWindows`]).
+    pub fn with_app_windows(
+        mut self,
+        read: impl Fn(i32) -> Option<HashSet<u32>> + Send + Sync + 'static,
+    ) -> Self {
+        self.app_windows = Arc::new(read);
         self
     }
 
@@ -1901,6 +1948,11 @@ impl Driver for CuaMcpDriver {
         let (mut windows, _) = self.discover(json!({"on_screen_only":true})).await?;
         windows.retain(|w| w.on_screen);
         Ok(windows)
+    }
+
+    async fn window_ids(&self, pid: i32) -> Option<HashSet<u32>> {
+        let read = self.app_windows.clone();
+        tokio::task::spawn_blocking(move || read(pid)).await.ok()?
     }
 
     async fn windows_including_hidden(&self, bundle: &str) -> Result<Vec<WindowInfo>, DriverError> {
@@ -2449,6 +2501,7 @@ impl Driver for CuaMcpDriver {
             title: String::new(),
             frame: Rect::default(),
             on_screen: false,
+            other_desktop: false,
             focused: false,
         })
     }

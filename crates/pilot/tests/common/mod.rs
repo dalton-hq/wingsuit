@@ -86,6 +86,7 @@ pub fn info(win: WindowRef, app: &str, bundle: &str, title: &str, focused: bool)
             h: 600.0,
         },
         on_screen: true,
+        other_desktop: false,
         focused,
     }
 }

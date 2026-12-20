@@ -90,6 +90,7 @@ fn mail() -> WindowSnapshot {
             title: "Re: Thursday".into(),
             frame: frame(),
             on_screen: true,
+            other_desktop: false,
             focused: true,
         },
         elements: vec![
@@ -114,6 +115,7 @@ fn notes() -> WindowSnapshot {
             title: "Groceries".into(),
             frame: frame(),
             on_screen: true,
+            other_desktop: false,
             focused: false,
         },
         elements: vec![el(
@@ -142,6 +144,7 @@ fn vault(focused: bool) -> WindowSnapshot {
             title: "Vault".into(),
             frame: frame(),
             on_screen: true,
+            other_desktop: false,
             focused,
         },
         elements: vec![el("v1", 0, "AXButton", "Copy password", r(10.0, 10.0))],

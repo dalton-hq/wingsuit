@@ -42,6 +42,7 @@ fn snap(bundle: &str, buttons: u32) -> WindowSnapshot {
                 h: 2000.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused: true,
         },
         elements: (0..buttons).map(|i| button(i, &format!("B{i}"))).collect(),

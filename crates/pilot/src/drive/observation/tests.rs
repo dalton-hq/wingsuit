@@ -100,6 +100,7 @@ impl Window {
             },
             focused: true,
             on_screen: true,
+            other_desktop: false,
         };
         let mut input = element(3, "AXTextField", "Caption");
         input.value = Some("Private draft".into());

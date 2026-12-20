@@ -76,10 +76,10 @@ pub fn is_chrome(w: &WindowInfo) -> bool {
             .any(|a| a.eq_ignore_ascii_case(&w.app_name))
 }
 
-/// A window to work in: on screen, neither a macOS prompt nor chrome. (Blackout is the
+/// A window to work in: one an agent can reach, neither a macOS prompt nor chrome. (Blackout is the
 /// caller's: it depends on the user's list.)
 pub fn usable(w: &WindowInfo) -> bool {
-    w.on_screen && !is_prompt(w) && !is_chrome(w)
+    w.workable() && !is_prompt(w) && !is_chrome(w)
 }
 
 /// How a window's app is named to a model: a macOS prompt only as [`PROMPT_MENTION`].
@@ -112,6 +112,7 @@ mod tests {
                 h: 200.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused: true,
         }
     }

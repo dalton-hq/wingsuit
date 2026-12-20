@@ -18,6 +18,7 @@ fn snapshot() -> WindowSnapshot {
                 h: 700.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused: false,
         },
         elements: vec![

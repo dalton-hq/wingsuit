@@ -38,6 +38,7 @@ fn win(
         title: format!("{app} window"),
         frame: r(x, y, w, h),
         on_screen,
+        other_desktop: false,
         focused: false,
     }
 }

@@ -27,7 +27,7 @@ pub(super) async fn refresh(
     if next.info.win != win.win
         || next.info.bundle_id != before.info.bundle_id
         || next.info.title != before.info.title
-        || !next.info.on_screen
+        || !next.info.workable()
         || !edit::leased(ctx, win.win)
         || el.token.is_empty()
         || !el.enabled

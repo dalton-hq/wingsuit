@@ -46,6 +46,7 @@ fn notes_window() -> WindowSnapshot {
                 h: 300.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused: false,
         },
         elements: vec![

@@ -15,7 +15,7 @@ pub(super) fn summary(snap: &WindowSnapshot, png: Option<&[u8]>, secrets: &[Stri
 /// page-supplied text.
 fn rows(snap: &WindowSnapshot, image: Option<&Image>, secrets: &[String]) -> String {
     let win = snap.info.frame;
-    if !snap.info.on_screen || win.w <= 0. || win.h <= 0. {
+    if !snap.info.workable() || win.w <= 0. || win.h <= 0. {
         return String::new();
     }
     let mut roots = snap
@@ -258,6 +258,7 @@ mod tests {
                 title: String::new(),
                 frame,
                 on_screen: true,
+                other_desktop: false,
                 focused: false,
             },
             t_ns: 1,

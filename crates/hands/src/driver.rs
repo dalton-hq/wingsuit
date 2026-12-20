@@ -89,10 +89,10 @@ pub fn browser_window(win: &WindowInfo) -> bool {
 }
 
 /// Background AX actions require the same window shape, without focus: a bound, titled window
-/// on screen whose title marks no private mode. Whether its app opens web links is
+/// an agent can work in whose title marks no private mode. Whether its app opens web links is
 /// [`Driver::opens_web`]; the page itself is proved by its one top-level web document.
 pub(crate) fn web_window(win: &WindowInfo) -> bool {
-    if !win.on_screen
+    if !win.workable()
         || win.win.pid <= 0
         || win.win.window_id == 0
         || win.title.trim().is_empty()
@@ -205,6 +205,21 @@ pub trait Driver: Send + Sync {
         let mut windows = self.list_windows().await?;
         windows.retain(|win| win.on_screen);
         Ok(windows)
+    }
+
+    /// The windows an agent can work in: those on screen, and those on a desktop that isn't
+    /// showing. It asks every app about every desktop, so it costs more than
+    /// [`visible_windows`](Self::visible_windows).
+    async fn workable_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
+        let mut windows = self.list_windows().await?;
+        windows.retain(WindowInfo::workable);
+        Ok(windows)
+    }
+
+    /// The ids of all the windows app `pid` has, shown or not, cheaply: whether one came that
+    /// [`visible_windows`](Self::visible_windows) leaves out. `None` when it cannot tell.
+    async fn window_ids(&self, _pid: i32) -> Option<std::collections::HashSet<u32>> {
+        None
     }
 
     /// All visible windows, including system prompts, plus at least the hidden

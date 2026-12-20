@@ -446,7 +446,8 @@ impl Shared {
     }
 
     fn card(&self, name: &str, win: &WindowInfo, cfg: &PilotConfig) {
-        let visible = sysprompt::usable(win) && cfg.blackout_list().allows(&win.bundle_id);
+        let visible =
+            win.on_screen && sysprompt::usable(win) && cfg.blackout_list().allows(&win.bundle_id);
         self.board(|b| {
             let a = Self::agent(&mut b.status, name);
             a.app = win.app_name.clone();
@@ -2595,13 +2596,18 @@ impl Turn {
                         .as_ref()
                         .is_none_or(|want| want.is(&win.bundle_id))
             };
-            // The launch can succeed in a different Space. Never open another
-            // site over it just because we cannot see the new document here.
+            // A page opened in the background can load on a desktop that isn't showing, and is
+            // read there. One the person asked to see has to be where they look.
+            let reachable = |win: &WindowInfo| {
+                win.on_screen || (mode == OpenMode::Background && win.other_desktop)
+            };
+            // The launch can succeed where nothing can read it (another Space, minimised).
+            // Never open another site over it just because we cannot see the new document here.
             // Recompute this even if a loading tab was visible on a previous
             // poll. A Space change can hide it before its toolbar is ready.
             let offscreen = opened
                 && windows.iter().any(|win| {
-                    !win.on_screen
+                    !reachable(win)
                         && requested_browser(win)
                         && !before
                             .iter()
@@ -2636,7 +2642,8 @@ impl Turn {
             let mut candidates: Vec<_> = windows
                 .iter()
                 .filter(|win| {
-                    sysprompt::usable(win)
+                    reachable(win)
+                        && sysprompt::usable(win)
                         && self.cfg.blackout_list().allows(&win.bundle_id)
                         && requested_browser(win)
                         && !old_copies.contains(&win.win)
@@ -2710,12 +2717,12 @@ impl Turn {
                 && candidates.is_empty()
                 && opened_at.is_some_and(|at| at.elapsed() >= SAME_TITLE_WAIT)
                 && let Some(win) = windows.iter().find(|win| {
-                    win.on_screen
+                    reachable(win)
                         && requested_browser(win)
                         && sysprompt::usable(win)
                         && !web::private_window(&win.title)
                         && self.cfg.blackout_list().allows(&win.bundle_id)
-                        && before.iter().any(|b| b.on_screen && b.win == win.win)
+                        && before.iter().any(|b| reachable(b) && b.win == win.win)
                 })
                 && self
                     .ctx
@@ -2738,6 +2745,7 @@ impl Turn {
             let front = before
                 .iter()
                 .find(|w| w.on_screen && requested_browser(w))
+                .or_else(|| before.iter().find(|w| reachable(w) && requested_browser(w)))
                 .map(|w| w.win);
             let opens_into = |win: &WindowInfo| {
                 landed(win)
@@ -3351,6 +3359,7 @@ impl Turn {
                 title: String::new(),
                 frame: windows.first().map(|w| w.frame).unwrap_or_default(),
                 on_screen: false,
+                other_desktop: false,
                 focused: false,
             };
             step::count_down(
@@ -4207,16 +4216,19 @@ fn ignored(q: &QuickAnswers) -> bool {
     q.for_me < FOR_ME_MIN || (q.kind == SpeechKind::Chatter && q.kind_conf >= CHATTER_MIN)
 }
 
-/// An app's front window: its focused one, else its first on-screen one, matching its name in
-/// any case. Never an off-screen window: cua lists off-screen helpers for running apps
-/// (`cua-driver-mcp.md` §3).
+/// An app's front window: its focused one, else its first on screen, else one on a desktop that
+/// isn't showing, matching its name in any case. Never any other off-screen window: cua lists
+/// off-screen helpers for running apps (`cua-driver-mcp.md` §3).
 fn front_window<'a>(windows: &'a [WindowInfo], app: &str) -> Option<&'a WindowInfo> {
     let mine = || {
         windows
             .iter()
-            .filter(move |w| w.on_screen && w.app_name.eq_ignore_ascii_case(app))
+            .filter(move |w| w.workable() && w.app_name.eq_ignore_ascii_case(app))
     };
-    mine().find(|w| w.focused).or_else(|| mine().next())
+    mine()
+        .find(|w| w.focused)
+        .or_else(|| mine().find(|w| w.on_screen))
+        .or_else(|| mine().next())
 }
 
 fn is_stop(text: &str) -> bool {
@@ -4276,6 +4288,7 @@ mod tests {
                 h: 600.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused,
         }
     }

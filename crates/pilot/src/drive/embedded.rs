@@ -376,6 +376,7 @@ mod tests {
                 title: "Page".into(),
                 frame: at(0., 0., 800., 600.),
                 on_screen: true,
+                other_desktop: false,
                 focused: false,
             },
             elements,

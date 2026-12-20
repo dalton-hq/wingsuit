@@ -437,6 +437,16 @@ impl FakeDriver {
         }
     }
 
+    /// Moves every window of `app` (by name, any case) to a desktop that isn't showing.
+    pub fn set_other_desktop(&self, app: &str) {
+        for snap in self.lock().windows.values_mut() {
+            if snap.info.app_name.eq_ignore_ascii_case(app) {
+                snap.info.on_screen = false;
+                snap.info.other_desktop = true;
+            }
+        }
+    }
+
     /// Set the reported effect of one shortcut in one window. Other keys stay unverifiable.
     pub fn set_key_effect(&self, win: WindowRef, keys: &str, effect: Effect) {
         self.lock()
@@ -1327,6 +1337,7 @@ impl Driver for FakeDriver {
                 h: 600.0,
             },
             on_screen: true,
+            other_desktop: false,
             focused: false,
         };
         let how = s.on_open.get(app).cloned().unwrap_or_default();

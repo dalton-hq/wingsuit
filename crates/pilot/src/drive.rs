@@ -1507,7 +1507,7 @@ async fn observe(
     // Verify identity before building a prompt, including the first turn.
     if snap.info.win != win.win
         || snap.info.bundle_id != win.bundle_id
-        || (!snap.info.on_screen && !windowless(win))
+        || (!snap.info.workable() && !windowless(win))
         || sysprompt::is_chrome(&snap.info)
         || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id)
         || web::private_browser_window(&snap.info)
@@ -1623,7 +1623,7 @@ async fn observe(
             // These reads are independent. Re-read both after every batch.
             let (commands, windows) = tokio::join!(
                 ctx.driver.menu_commands(win.win),
-                ctx.driver.visible_windows()
+                ctx.driver.workable_windows()
             );
             let (menus, unlisted) = if hidden {
                 (Vec::new(), Vec::new())
@@ -1642,7 +1642,7 @@ async fn observe(
             let seen_elsewhere = elsewhere(ctx, win, &windows);
             let mut others = Vec::new();
             for w in windows {
-                if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
+                if w.win != win.win && blackout.allows(&w.bundle_id) {
                     let line = other_window(&w, &typed, ctx.driver.opens_web(&w.bundle_id));
                     if !others.contains(&line) {
                         others.push(line);
@@ -1673,9 +1673,10 @@ async fn observe(
         )
     } else {
         format!(
-            "<window>App: {} — window \"{}\"",
+            "<window>App: {} — window \"{}\"{}",
             info.app_name,
-            candidates::hide(&clip(&info.title, MAX_LINE_CHARS), &typed)
+            candidates::hide(&clip(&info.title, MAX_LINE_CHARS), &typed),
+            desktop_note(info)
         )
     };
     if let Some(f) = visible.elements.iter().find(|e| e.focused) {
@@ -1946,6 +1947,10 @@ async fn read_window(
 /// browser's (its tabs are not listed), a prompt, a private browser window or a blacked-out app.
 async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<WindowInfo> {
     let said = said.trim();
+    let said = said
+        .strip_suffix(copy::ON_ANOTHER_DESKTOP)
+        .unwrap_or(said)
+        .trim_end();
     let bare = |t: &str| t.trim().trim_matches(['"', '“', '”']).trim().to_lowercase();
     let (app, title) = match said.split_once(" — ").or_else(|| said.split_once(" - ")) {
         Some((app, title)) => (Some(app.trim().to_lowercase()), bare(title)),
@@ -1955,10 +1960,9 @@ async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<W
         return None;
     }
     let blackout = ctx.cfg.blackout_list();
-    let windows = ctx.driver.visible_windows().await.ok()?;
+    let windows = ctx.driver.workable_windows().await.ok()?;
     let mut found = windows.into_iter().filter(|w| {
-        w.on_screen
-            && w.win != win.win
+        w.win != win.win
             && blackout.allows(&w.bundle_id)
             && !sysprompt::is_prompt(w)
             && !ctx.driver.opens_web(&w.bundle_id)
@@ -1979,10 +1983,20 @@ fn other_window(w: &WindowInfo, typed: &[String], browser: bool) -> String {
         return sysprompt::mention(w);
     }
     format!(
-        "{} — \"{}\"",
+        "{} — \"{}\"{}",
         w.app_name,
-        candidates::hide(&clip(title, 60), typed)
+        candidates::hide(&clip(title, 60), typed),
+        desktop_note(w)
     )
+}
+
+/// What a window's line adds when nobody can see the window now.
+fn desktop_note(w: &WindowInfo) -> String {
+    if w.other_desktop {
+        format!(" {}", copy::ON_ANOTHER_DESKTOP)
+    } else {
+        String::new()
+    }
 }
 
 /// The OCR's words for `win` (with a cut, for that part of it only), when this agent may take
@@ -3616,14 +3630,14 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
     (line, hist)
 }
 
-/// The window of `app` on screen: its focused one, else the first. Waits up to
-/// [`OPEN_WAIT`] for a just-opened app's first window.
+/// The window of `app` to work in: its focused one, else the first on screen, else one on a
+/// desktop that isn't showing. Waits up to [`OPEN_WAIT`] for a just-opened app's first window.
 pub(crate) async fn app_window(
     ctx: &AgentCtx,
     app: &str,
     opened: Option<WindowInfo>,
 ) -> Option<WindowInfo> {
-    if let Some(w) = opened.filter(|w| w.on_screen) {
+    if let Some(w) = opened.filter(WindowInfo::workable) {
         return Some(w);
     }
     let until = Instant::now() + OPEN_WAIT;
@@ -3636,11 +3650,25 @@ pub(crate) async fn app_window(
         if let Some(w) = mine.iter().find(|w| w.focused).or(mine.first()) {
             return Some((*w).clone());
         }
+        if let Some(w) = on_another_desktop(ctx, app).await {
+            return Some(w);
+        }
         if Instant::now() >= until || ctx.cancel.is_cancelled() {
             return None;
         }
         sleep(OPEN_POLL).await;
     }
+}
+
+/// The window of `app` on a desktop that isn't showing, when the app has none on screen. (A
+/// window on screen is where the person would look for the work.)
+async fn on_another_desktop(ctx: &AgentCtx, app: &str) -> Option<WindowInfo> {
+    let mut mine = ctx.driver.workable_windows().await.ok()?;
+    mine.retain(|w| w.app_name.eq_ignore_ascii_case(app));
+    if mine.iter().any(|w| w.on_screen) {
+        return None;
+    }
+    mine.into_iter().next()
 }
 
 /// An app that runs with no window open: the stand-in `open_app` returns for it (window 0).
@@ -3650,7 +3678,8 @@ pub(crate) fn windowless(win: &WindowInfo) -> bool {
 
 /// A titled window the app of `win` opened since `known` was taken, front-most first. `known`
 /// then holds every window listed now. Untitled ones are pop-ups and suggestion lists, never
-/// followed; another app's windows are not this app's doing.
+/// followed; another app's windows are not this app's doing. With another app in full screen, a
+/// new document can open on the desktop behind it: that one is followed too.
 async fn opened_window(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -3660,22 +3689,40 @@ async fn opened_window(
         return None;
     }
     let ws = ctx.driver.visible_windows().await.ok()?;
-    let opened = ws
-        .iter()
-        .find(|w| {
-            w.on_screen
-                && w.win.pid == win.win.pid
-                && w.win != win.win
-                && !w.title.trim().is_empty()
-                && !known.contains(&w.win)
-        })
-        .cloned();
+    let new = |ws: &[WindowInfo], known: &HashSet<WindowRef>| {
+        ws.iter()
+            .find(|w| {
+                w.workable()
+                    && w.win.pid == win.win.pid
+                    && w.win != win.win
+                    && !w.title.trim().is_empty()
+                    && !known.contains(&w.win)
+            })
+            .cloned()
+    };
+    let opened = new(&ws, known);
+    known.extend(ws.iter().map(|w| w.win));
+    if opened.is_some() {
+        return opened;
+    }
+    // Asking about every desktop costs more than the rest of this: only when the app has a
+    // window that nothing listed yet.
+    let pid = win.win.pid;
+    let unlisted = ctx.driver.window_ids(pid).await.is_none_or(|ids| {
+        ids.into_iter()
+            .any(|window_id| !known.contains(&WindowRef { pid, window_id }))
+    });
+    if !unlisted {
+        return None;
+    }
+    let ws = ctx.driver.list_windows().await.ok()?;
+    let opened = new(&ws, known);
     known.extend(ws.iter().map(|w| w.win));
     opened
 }
 
 /// When `win` is no longer listed (closed by an action, the app or the user): the app's
-/// front-most other titled window on screen, where the loop goes on.
+/// front-most other titled window, one on screen first, where the loop goes on.
 async fn after_close(ctx: &AgentCtx, win: &WindowInfo) -> Option<WindowInfo> {
     if windowless(win) {
         return None;
@@ -3684,8 +3731,13 @@ async fn after_close(ctx: &AgentCtx, win: &WindowInfo) -> Option<WindowInfo> {
     if ws.iter().any(|w| w.win == win.win) {
         return None;
     }
-    ws.into_iter()
-        .find(|w| w.on_screen && w.win.pid == win.win.pid && !w.title.trim().is_empty())
+    let mine =
+        |w: &&WindowInfo| w.workable() && w.win.pid == win.win.pid && !w.title.trim().is_empty();
+    ws.iter()
+        .filter(mine)
+        .find(|w| w.on_screen)
+        .or_else(|| ws.iter().find(mine))
+        .cloned()
 }
 
 /// Why the loop could not enter `next`: a Stop, else another agent that works there and waits
@@ -3740,12 +3792,14 @@ async fn windowless_menu(
     let pid = win.win.pid;
     let until = Instant::now() + OPEN_WAIT;
     let next = loop {
-        let ws = ctx.driver.visible_windows().await.unwrap_or_default();
-        let mine: Vec<&WindowInfo> = ws
+        let ws = ctx.driver.workable_windows().await.unwrap_or_default();
+        let mine: Vec<&WindowInfo> = ws.iter().filter(|w| w.win.pid == pid).collect();
+        if let Some(w) = mine
             .iter()
-            .filter(|w| w.on_screen && w.win.pid == pid)
-            .collect();
-        if let Some(w) = mine.iter().find(|w| w.focused).or(mine.first()) {
+            .find(|w| w.focused)
+            .or_else(|| mine.iter().find(|w| w.on_screen))
+            .or(mine.first())
+        {
             break (*w).clone();
         }
         if Instant::now() >= until || ctx.cancel.is_cancelled() {
@@ -4147,25 +4201,28 @@ async fn select_text(
         () = ctx.gate.wait() => {}
     }
     let (x, y) = el.frame.center();
-    ctx.ui.send(CoreMsg::OverlayDraw {
-        id: ctx.ids.next(),
-        mark: Mark::GhostCursor {
-            agent: ctx.name.clone(),
-            x,
-            y,
-            label: format!(
-                "{} · {}",
-                ctx.name,
-                match caret {
-                    Some(true) => format!("Putting the caret after {}", clip(text, 40)),
-                    Some(false) => format!("Putting the caret before {}", clip(text, 40)),
-                    None => copy::step_text(ActionKind::Select, &clip(text, 40)),
-                }
-            ),
-            state: AgentState::Working,
-        },
-        ttl_ms: Some(ctx.cfg.mark_ttl_ms),
-    });
+    // Nobody sees a window on another desktop: see `step::draw_cursor`.
+    if !win.other_desktop {
+        ctx.ui.send(CoreMsg::OverlayDraw {
+            id: ctx.ids.next(),
+            mark: Mark::GhostCursor {
+                agent: ctx.name.clone(),
+                x,
+                y,
+                label: format!(
+                    "{} · {}",
+                    ctx.name,
+                    match caret {
+                        Some(true) => format!("Putting the caret after {}", clip(text, 40)),
+                        Some(false) => format!("Putting the caret before {}", clip(text, 40)),
+                        None => copy::step_text(ActionKind::Select, &clip(text, 40)),
+                    }
+                ),
+                state: AgentState::Working,
+            },
+            ttl_ms: Some(ctx.cfg.mark_ttl_ms),
+        });
+    }
     tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Did::end(false, "stopped", DriveEnd::Cancelled),
@@ -4331,6 +4388,21 @@ async fn act_one(
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
     };
+    // A browser stops reporting a page nobody can see: a step there would be blind, but for a
+    // link, which loads a new page.
+    if page.is_some() && win.other_desktop {
+        let blind = match act.verb {
+            Verb::Click => !act
+                .n
+                .and_then(|n| element(obs, n))
+                .is_some_and(|el| el.role == "AXLink"),
+            Verb::Type | Verb::Key | Verb::Set | Verb::Select | Verb::Drag => true,
+            _ => false,
+        };
+        if blind {
+            return Did::failed(copy::PAGE_ON_ANOTHER_DESKTOP);
+        }
+    }
     // What is in a hidden tab is not the agent's to use: it goes on elsewhere.
     if obs.unread
         && !matches!(
@@ -4436,6 +4508,9 @@ async fn act_one(
                 return did;
             }
             return go(ctx, llm, win, goal, act, host, scratch).await;
+        }
+        Verb::Click if wants_mouse(act) && win.other_desktop => {
+            return Did::failed(copy::MOUSE_ON_ANOTHER_DESKTOP);
         }
         // A drag goes through the step like a click: the blackout check, the commit rules, the
         // ghost cursor, the check and the undo log. A drop on a risky control is that control's
@@ -4885,9 +4960,18 @@ async fn act_one(
             let Some(app) = act.app.clone().filter(|a| !a.trim().is_empty()) else {
                 return Did::failed("it needs the app's name");
             };
-            // A window as the windows block lists it (another document of this app, say): the
-            // agent works in it from the next turn, with no menu and no focus taken.
-            if let Some(next) = listed_window(ctx, win, &app).await {
+            // A window as the windows block lists it (another document of this app, say), or the
+            // app's own on a desktop that isn't showing: the agent works in it from the next
+            // turn, with no launch, no menu and no focus taken.
+            let there = match listed_window(ctx, win, &app).await {
+                Some(next) => Some(next),
+                None => on_another_desktop(ctx, app.trim()).await.filter(|w| {
+                    w.win != win.win
+                        && ctx.cfg.blackout_list().allows(&w.bundle_id)
+                        && !web::private_browser_window(w)
+                }),
+            };
+            if let Some(next) = there {
                 if !host.enter(&next).await {
                     return not_entered(ctx, &next);
                 }
@@ -6232,6 +6316,9 @@ async fn by_pointer(
     scratch: &mut Scratch,
     goal: &Goal,
 ) -> Result<Pointed, Did> {
+    if win.other_desktop {
+        return Err(Did::failed(copy::MOUSE_ON_ANOTHER_DESKTOP));
+    }
     let front = how.front;
     let changed = || Did {
         ok: false,
@@ -6587,11 +6674,11 @@ async fn run(
         Ok(ticket) => ticket,
         Err(end) => return end,
     };
-    // The windows on screen when the run began: a titled one of the driven app that is not
-    // among them was opened by the loop, and the loop goes on in it.
+    // Every window when the run began, on any desktop: a titled one of the driven app that is
+    // not among them was opened by the loop, and the loop goes on in it.
     let mut known: HashSet<WindowRef> = ctx
         .driver
-        .visible_windows()
+        .list_windows()
         .await
         .unwrap_or_default()
         .iter()

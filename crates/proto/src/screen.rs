@@ -49,7 +49,20 @@ pub struct WindowInfo {
     pub title: String,
     pub frame: Rect,
     pub on_screen: bool,
+    /// On a desktop (a macOS Space) that isn't showing now: nobody sees the window, but it can
+    /// be read and worked in all the same. Never true of a window on screen, a minimised one or
+    /// a hidden app's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_desktop: bool,
     pub focused: bool,
+}
+
+impl WindowInfo {
+    /// Whether an agent can work in the window: it is on screen, or on a desktop that isn't
+    /// showing.
+    pub fn workable(&self) -> bool {
+        self.on_screen || self.other_desktop
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1152,13 +1152,13 @@ fn refind(before: &WindowSnapshot, after: &WindowSnapshot, old: &Target) -> Opti
     Some(Target::element(after.info.win, now[i]))
 }
 
-/// Whether `app` has an on-screen window. A running app with only off-screen windows (the
-/// user closed its last one) counts as not running, so "open X" asks it for a window.
+/// Whether `app` has a window to work in, on any desktop. A running app with only hidden
+/// windows (the user closed its last one) counts as not running, so "open X" asks it for one.
 pub(crate) async fn app_running(ctx: &AgentCtx, app: &str) -> bool {
-    ctx.driver.visible_windows().await.is_ok_and(|ws| {
-        ws.iter()
-            .any(|w| w.on_screen && w.app_name.eq_ignore_ascii_case(app))
-    })
+    let has = |ws: Vec<WindowInfo>| ws.iter().any(|w| w.app_name.eq_ignore_ascii_case(app));
+    // The listing of what is on screen is the cheap one.
+    ctx.driver.visible_windows().await.is_ok_and(has)
+        || ctx.driver.workable_windows().await.is_ok_and(has)
 }
 
 /// Do not leave later commands queued behind an abandoned RPC. The driver detaches
@@ -1349,6 +1349,11 @@ fn draw_cursor(
         (ActionKind::Shortcut, Some(keys)) => copy::keys_label(keys),
         _ => target.label.clone(),
     };
+    // Nobody sees a window on another desktop: a cursor there would point at whatever is on
+    // screen in its place.
+    if win.other_desktop {
+        return;
+    }
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
         mark: Mark::GhostCursor {
@@ -1481,17 +1486,20 @@ async fn soft_confirm(
     });
     let first = mark.is_none();
     let id = *mark.get_or_insert_with(|| ctx.ids.next());
-    ctx.ui.send(CoreMsg::OverlayDraw {
-        id,
-        mark: Mark::Confirm {
-            agent: ctx.name.clone(),
-            rect,
-            title: title.clone(),
-            subtitle: copy::CONFIRM_SUBTITLE.to_string(),
-            countdown_ms: ms,
-        },
-        ttl_ms: None,
-    });
+    // The bar counts down too; a ring where nobody sees the window would mark something else.
+    if !win.other_desktop {
+        ctx.ui.send(CoreMsg::OverlayDraw {
+            id,
+            mark: Mark::Confirm {
+                agent: ctx.name.clone(),
+                rect,
+                title: title.clone(),
+                subtitle: copy::CONFIRM_SUBTITLE.to_string(),
+                countdown_ms: ms,
+            },
+            ttl_ms: None,
+        });
+    }
     ctx.ui
         .send(CoreMsg::Bar(bar_confirm(&ctx.name, &title, ms)));
     ctx.tracer.mark(
@@ -1772,7 +1780,7 @@ struct Acted<'a> {
     menu: Option<Option<Vec<u32>>>,
 }
 
-/// The ids of app `pid`'s on-screen windows, sorted; `None` when they cannot be read.
+/// The ids of app `pid`'s windows on screen, sorted; `None` when they cannot be read.
 async fn app_windows(ctx: &AgentCtx, pid: i32) -> Option<Vec<u32>> {
     let mut ids: Vec<u32> = ctx
         .driver

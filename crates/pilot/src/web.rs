@@ -219,7 +219,7 @@ pub(crate) fn checked_address<'a>(
     snap: &'a WindowSnapshot,
     win: &WindowInfo,
 ) -> Result<&'a str, &'static str> {
-    if !snap.info.on_screen {
+    if !snap.info.workable() {
         return Err("window_hidden");
     }
     if snap.info.win != win.win || snap.info.bundle_id != win.bundle_id {
@@ -1087,6 +1087,7 @@ mod tests {
                 title: "Words".into(),
                 frame: rect(0., 0., 800., 600.),
                 on_screen: true,
+                other_desktop: false,
                 focused: true,
             },
             elements: all,
@@ -1325,6 +1326,7 @@ mod tests {
                 title: "Tango | LinkedIn".into(),
                 frame: wingsuit_proto::screen::Rect::default(),
                 on_screen: true,
+                other_desktop: false,
                 focused: true,
             },
             elements,

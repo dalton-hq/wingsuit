@@ -106,11 +106,7 @@ fn write_range(
         return Err(missing("text field"));
     }
     let app = AxMenus::new(win.win.pid, MESSAGE)?;
-    let windows = array_items(
-        read.get(&app.app, "AXWindows")
-            .ok_or_else(|| missing("window"))?
-            .0,
-    );
+    let windows = windows_of(|name| read.get(&app.app, name));
     let window = unique_window(&windows, win.win.window_id, |w| {
         read.prepare(w)?;
         window_id(w)
@@ -238,11 +234,7 @@ pub(crate) fn caret_to_end(win: &WindowInfo, role: &str, frame: Rect) -> Result<
         return Err(missing("text field"));
     }
     let app = AxMenus::new(win.win.pid, MESSAGE)?;
-    let windows = array_items(
-        read.get(&app.app, "AXWindows")
-            .ok_or_else(|| missing("window"))?
-            .0,
-    );
+    let windows = windows_of(|name| read.get(&app.app, name));
     let window = unique_window(&windows, win.win.window_id, |w| {
         read.prepare(w)?;
         window_id(w)
@@ -288,7 +280,7 @@ pub(crate) fn caret(win: &WindowInfo, role: &str, frame: Rect) -> Option<(usize,
         return None;
     }
     let app = AxMenus::new(win.win.pid, MESSAGE).ok()?;
-    let windows = array_items(read.get(&app.app, "AXWindows")?.0);
+    let windows = windows_of(|name| read.get(&app.app, name));
     let window = unique_window(&windows, win.win.window_id, |w| {
         read.prepare(w)?;
         window_id(w)
@@ -315,7 +307,7 @@ pub(crate) fn styles(win: &WindowInfo, role: &str, frame: Rect) -> Option<Vec<St
         return None;
     }
     let app = AxMenus::new(win.win.pid, MESSAGE).ok()?;
-    let windows = array_items(read.get(&app.app, "AXWindows")?.0);
+    let windows = windows_of(|name| read.get(&app.app, name));
     let window = unique_window(&windows, win.win.window_id, |w| {
         read.prepare(w)?;
         window_id(w)

@@ -6,6 +6,8 @@
 #[path = "drive/apps.rs"]
 mod apps;
 mod common;
+#[path = "drive/desktops.rs"]
+mod desktops;
 #[path = "drive/files.rs"]
 mod file_tool;
 #[path = "drive/pages.rs"]

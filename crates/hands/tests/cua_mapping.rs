@@ -320,6 +320,55 @@ fn a_zero_size_helper_window_is_never_on_screen() {
     );
 }
 
+/// A window the driver says is on no desktop that shows is one to work in; a minimised one, a
+/// hidden app's and an untitled helper there are not. Live 2026-12-20: a new TextEdit document
+/// opened on the desktop behind a full-screen app, and nothing could go to it.
+#[test]
+fn a_window_on_another_desktop_is_told_from_a_hidden_one() {
+    let mut sc = structured("list_windows_pid.json");
+    let base = sc["windows"][0].clone();
+    let row = |id: u32, title: &str, shown: bool, here: serde_json::Value, z: i64| {
+        let mut w = base.clone();
+        w["window_id"] = json!(id);
+        w["title"] = json!(title);
+        w["bounds"] = json!({"x": 2109.0, "y": -21.0, "width": 586.0, "height": 488.0});
+        w["is_on_screen"] = json!(shown);
+        w["on_current_space"] = here;
+        w["z_index"] = json!(z);
+        w
+    };
+    let mut minimised = row(4, "Minimised", false, json!(false), 9);
+    minimised["minimized"] = json!(true);
+    let elsewhere = row(2, "Untitled 2", false, json!(false), 8);
+    sc["windows"] = json!([
+        row(1, "Untitled", true, json!(true), 1),
+        elsewhere,
+        row(3, "A hidden app's", false, json!(null), 7),
+        minimised,
+        row(5, "", false, json!(false), 6),
+    ]);
+    let windows = cua::parse_window_list(&sc).unwrap();
+    let ids = |keep: fn(&wingsuit_proto::screen::WindowInfo) -> bool| {
+        let mut ids: Vec<u32> = windows
+            .iter()
+            .filter(|w| keep(w))
+            .map(|w| w.win.window_id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(ids(|w| w.on_screen), [1]);
+    assert_eq!(ids(|w| w.other_desktop), [2]);
+    assert_eq!(ids(|w| w.workable()), [1, 2]);
+
+    // The window on screen is the app's main one, however far back; with none, the other.
+    let main =
+        |windows: &serde_json::Value| cua::pick_main_window(windows).map(|w| w.win.window_id);
+    assert_eq!(main(&sc["windows"]), Some(1));
+    sc["windows"].as_array_mut().unwrap().remove(0);
+    assert_eq!(main(&sc["windows"]), Some(2));
+}
+
 /// QA 2026-12-17: an app in full screen keeps its title-bar strip as a separate, fully
 /// transparent window (T3 Code: 2560x32, alpha 0) ordered in front of its real window, and
 /// both cua and WindowServer call it on screen. It has an area, so only WindowServer can tell

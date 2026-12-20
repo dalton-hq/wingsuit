@@ -130,7 +130,7 @@ fn covers(target: Rect, view: Rect) -> bool {
 /// geometry. No focus, main-window or first-child fallback on ambiguous views.
 pub(crate) fn position(win: &WindowInfo, frame: Rect, deadline: Instant) -> Option<ScrollPosition> {
     let read = Read(deadline);
-    if !win.on_screen
+    if !win.workable()
         || win.win.pid <= 0
         || win.win.window_id == 0
         || win.title.is_empty()
@@ -140,7 +140,7 @@ pub(crate) fn position(win: &WindowInfo, frame: Rect, deadline: Instant) -> Opti
         return None;
     }
     let app = AxMenus::new(win.win.pid, MESSAGE).ok()?;
-    let windows = read.elements(&app.app, "AXWindows")?;
+    let windows = windows_of(|name| read.get(&app.app, name));
     let window = unique_window(&windows, win.win.window_id, |w| {
         read.prepare(w)?;
         window_id(w)

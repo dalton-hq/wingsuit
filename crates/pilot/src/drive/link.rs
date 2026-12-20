@@ -125,6 +125,7 @@ mod tests {
                     h: 600.,
                 },
                 on_screen: true,
+                other_desktop: false,
                 focused: true,
             },
             elements,
