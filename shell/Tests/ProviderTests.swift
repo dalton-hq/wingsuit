@@ -59,17 +59,15 @@ func providerTests() {
         expectEqual(Provider.current(saved(localOnly: false, consent: true)), .claude)
     }
 
-    test("provider: each job has a Claude slot, and an Ollama slot except hard steps") {
-        expectEqual(ModelJob.allCases.map(\.title), ["Writing", "Plans", "Deep think", "Hard steps"])
-        expectEqual(ModelJob.allCases.map(\.subtitle), [
-            "Short text typed into fields", "Splits requests, helps when unsure", "Reads the screen when stuck",
-            "Thinks harder after a failure or before asking you",
-        ])
-        expectEqual(ModelJob.allCases.map { $0.control(.claude) }, [.llmCompose, .llmPlan, .llmDeep, .llmReason])
-        expectEqual(ModelJob.allCases.map { $0.control(.local) }, [.localCompose, .localPlan, .localDeep, nil])
-        // On this Mac the task loop's hard steps run on the Plans model (wingsuit-core convert.rs).
-        expectEqual(ModelJob.hardSteps.localNote, "Uses the Plans model")
-        expectEqual(ModelJob.allCases.filter { $0.localNote != nil }, [.hardSteps])
+    test("provider: the same four slots on this Mac and in the cloud") {
+        expectEqual(ModelSlot.allCases.map(\.title), ["Fast", "Think", "Sees the screen", "Backup"])
+        expectEqual(ModelSlot.allCases.map { $0.control(.claude) }, [.llmPlan, .llmReason, .llmDeep, nil])
+        expectEqual(ModelSlot.allCases.map { $0.control(.local) }, [.localPlan, nil, .localDeep, nil])
+        // On this Mac Think runs on the Fast model (wingsuit-core convert.rs), and the backup only
+        // stands in for cloud models (wingsuit-llm's router).
+        expectEqual(ModelSlot.think.localNote, "Uses the Fast model")
+        expectEqual(ModelSlot.backup.localNote, "Only used with cloud models")
+        expectEqual(ModelSlot.allCases.filter { $0.localNote != nil }, [.think, .backup])
     }
 
     test("provider: the Claude models are Claude ids, Opus Fast marked for its pricing") {
@@ -79,23 +77,23 @@ func providerTests() {
         expectEqual(ModelCatalog.claude[3].detail, "Claude · smartest, quicker · premium pricing")
     }
 
-    test("provider: Ollama lists show what is installed, by short name, vision marked for deep think") {
-        let writing = ModelOptions.ollama(.writing, current: "qwen3.5:9b", report: report())
+    test("provider: Ollama lists show what is installed, by short name, vision marked for Sees the screen") {
+        let writing = ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: report())
         expectEqual(ids(writing), ["qwen3.5:9b", holo])
         expectEqual(labels(writing), ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M"])
-        let deep = ModelOptions.ollama(.deepThink, current: holo, report: report())
+        let deep = ModelOptions.ollama(.see, current: holo, report: report())
         expectEqual(ids(deep), ["qwen3.5:9b", holo])
         expectEqual(labels(deep), ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M · vision"])
         // A saved model that isn't installed stays first, marked.
-        let missing = ModelOptions.ollama(.plans, current: "qwen3.5:4b", report: report())
+        let missing = ModelOptions.ollama(.fast, current: "qwen3.5:4b", report: report())
         expectEqual(ids(missing), ["qwen3.5:4b", "qwen3.5:9b", holo])
         expectEqual(labels(missing), ["qwen3.5:4b · not installed", "qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M"])
         // With nothing known: the saved model and the defaults, once each.
         expectEqual(ModelOptions.localDefaults, ["qwen3.5:9b", holo])
-        expectEqual(ids(ModelOptions.ollama(.writing, current: "llama4", report: nil)), ["llama4", "qwen3.5:9b", holo])
-        expectEqual(ids(ModelOptions.ollama(.writing, current: "qwen3.5:9b", report: nil)), ["qwen3.5:9b", holo])
+        expectEqual(ids(ModelOptions.ollama(.fast, current: "llama4", report: nil)), ["llama4", "qwen3.5:9b", holo])
+        expectEqual(ids(ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: nil)), ["qwen3.5:9b", holo])
         let down = report(running: false, models: [])
-        expectEqual(ids(ModelOptions.ollama(.deepThink, current: holo, report: down)), [holo, "qwen3.5:9b"])
+        expectEqual(ids(ModelOptions.ollama(.see, current: holo, report: down)), [holo, "qwen3.5:9b"])
         expectEqual(ModelOptions.other, "Other…")
         expectEqual(ModelOptions.label("hf.co/a/b/c:Q8_0"), "c:Q8_0")
         expectEqual(ModelOptions.label("qwen3.5:9b"), "qwen3.5:9b")
@@ -107,7 +105,7 @@ func providerTests() {
         expect(!ModelOptions.installed("llama4:8b", in: latest), "a tagged name matches only itself")
         expect(!ModelOptions.installed("llama4", in: nil), "nothing is installed while nothing is known")
         expectEqual(ModelOptions.pullHint("llama4", report: latest), nil)
-        expectEqual(labels(ModelOptions.ollama(.writing, current: "llama4", report: latest)), ["llama4:latest"])
+        expectEqual(labels(ModelOptions.ollama(.fast, current: "llama4", report: latest)), ["llama4:latest"])
         expectEqual(ModelOptions.pullHint("qwen3.5:4b", report: latest), "Run ollama pull qwen3.5:4b")
         // Down or unknown: the status line speaks, not every row.
         expectEqual(ModelOptions.pullHint("qwen3.5:4b", report: report(running: false, models: [])), nil)
@@ -343,9 +341,9 @@ func providerTests() {
 
     test("provider: an Other… field closes when the switch moves") {
         let r = Recorder(saved(localOnly: true, consent: true))
-        r.model.editing = .localCompose  // "Other…" on Writing, on this Mac
+        r.model.editing = .localPlan  // "Other…" on Fast, on this Mac
         r.model.update(from: state(saved(localOnly: true, consent: true)))
-        expectEqual(r.model.editing, .localCompose)
+        expectEqual(r.model.editing, .localPlan)
         // The row now shows Claude's menu, and flipping back must not bring back a field that takes
         // the keyboard.
         r.model.update(from: state(saved(localOnly: false, consent: true)))
@@ -356,24 +354,24 @@ func providerTests() {
 
     test("provider: Other… saves the id without spaces, and an empty one not at all") {
         let r = Recorder(saved(localOnly: true, consent: true))
-        r.model.editing = .localCompose
-        r.model.setTyped(.localCompose, "  qwen3.5:4b \n")
-        expectEqual(r.take(), [.settingsSet(key: settingsKey(for: .localCompose), value: .string("qwen3.5:4b"))])
+        r.model.editing = .localPlan
+        r.model.setTyped(.localPlan, "  qwen3.5:4b \n")
+        expectEqual(r.take(), [.settingsSet(key: settingsKey(for: .localPlan), value: .string("qwen3.5:4b"))])
         // Cleared, or only spaces: the row keeps its model.
-        r.model.setTyped(.localCompose, "")
-        r.model.setTyped(.localCompose, "   ")
+        r.model.setTyped(.localPlan, "")
+        r.model.setTyped(.localPlan, "   ")
         expectEqual(r.take(), [])
-        expectEqual(r.model.value(.localCompose), .string("qwen3.5:4b"))
+        expectEqual(r.model.value(.localPlan), .string("qwen3.5:4b"))
     }
 
     test("provider: a closed Other… field saves nothing, so a late save can't undo a pick") {
         let r = Recorder(saved(localOnly: true, consent: true))
-        r.model.pick(.localCompose, .null)
-        r.model.pick(.localCompose, .string("qwen3.5:9b"))  // from the field's menu: the field closes
+        r.model.pick(.localPlan, .null)
+        r.model.pick(.localPlan, .string("qwen3.5:9b"))  // from the field's menu: the field closes
         _ = r.take()
-        r.model.setTyped(.localCompose, "qwen3.5:4b")  // the field's text, arriving as it goes
+        r.model.setTyped(.localPlan, "qwen3.5:4b")  // the field's text, arriving as it goes
         expectEqual(r.take(), [])
-        expectEqual(r.model.value(.localCompose), .string("qwen3.5:9b"))
+        expectEqual(r.model.value(.localPlan), .string("qwen3.5:9b"))
     }
 
     test("provider: right after a flip to Claude, the old report doesn't read as a failure") {
@@ -405,19 +403,19 @@ func providerTests() {
         let r = Recorder(saved(localOnly: true, consent: true), visible: true)
         r.model.show(.models)
         _ = r.take()
-        r.model.pick(.localCompose, .null)  // "Other…"
-        expectEqual(r.model.editing, .localCompose)
+        r.model.pick(.localPlan, .null)  // "Other…"
+        expectEqual(r.model.editing, .localPlan)
         expectEqual(r.take(), [])
         // The field's menu, picking the model the row already had: back to the menu, nothing sent.
-        r.model.values[settingsKey(for: .localCompose)] = .string("qwen3.5:9b")
-        r.model.pick(.localCompose, .string("qwen3.5:9b"))
+        r.model.values[settingsKey(for: .localPlan)] = .string("qwen3.5:9b")
+        r.model.pick(.localPlan, .string("qwen3.5:9b"))
         expectEqual(r.model.editing, nil)
         expectEqual(r.take(), [])
         // Another listed model: saved, and the field closes.
-        r.model.pick(.localCompose, .null)
-        r.model.pick(.localCompose, .string("qwen3.5:4b"))
+        r.model.pick(.localPlan, .null)
+        r.model.pick(.localPlan, .string("qwen3.5:4b"))
         expectEqual(r.model.editing, nil)
-        expectEqual(r.take(), [.settingsSet(key: settingsKey(for: .localCompose), value: .string("qwen3.5:4b"))])
+        expectEqual(r.take(), [.settingsSet(key: settingsKey(for: .localPlan), value: .string("qwen3.5:4b"))])
     }
 
     test("provider: the menu offers Other… until the field is open, then only the models") {
@@ -429,13 +427,13 @@ func providerTests() {
     test("provider: an Other… field closes when its page or the window does") {
         let r = Recorder(saved(localOnly: true, consent: true), visible: true)
         r.model.show(.models)
-        r.model.editing = .localCompose
+        r.model.editing = .localPlan
         r.model.show(.models)  // the same page again (a Fix it toast): the field stays
-        expectEqual(r.model.editing, .localCompose)
+        expectEqual(r.model.editing, .localPlan)
         r.model.show(.general)
         expectEqual(r.model.editing, nil)
         r.model.show(.models)
-        r.model.editing = .localCompose
+        r.model.editing = .localPlan
         r.model.closed()
         expectEqual(r.model.editing, nil)
     }

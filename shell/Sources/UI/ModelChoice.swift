@@ -50,13 +50,14 @@ enum ModelSlot: CaseIterable {
         }
     }
 
-    /// The cloud jobs this slot sets.
-    var cloud: [SettingsControl] {
+    /// Its cloud model's control. The backup has none: it is picked from the cloud list
+    /// (`key`).
+    var cloud: SettingsControl? {
         switch self {
-        case .fast: return [.llmCompose, .llmPlan]
-        case .think: return [.llmReason]
-        case .see: return [.llmDeep]
-        case .backup: return []
+        case .fast: return .llmPlan
+        case .think: return .llmReason
+        case .see: return .llmDeep
+        case .backup: return nil
         }
     }
 
@@ -66,15 +67,27 @@ enum ModelSlot: CaseIterable {
     /// Only models that see fill it: Sees the screen, and the backup, which stands in for it.
     var needsVision: Bool { self == .see || self == .backup }
 
-    /// The jobs it sets on this Mac. Think has none: hard steps use the Fast model there.
-    var local: [SettingsControl] {
+    /// Its Ollama model's control on this Mac. Think has none: it uses the Fast model there
+    /// (wingsuit-core `convert.rs`), and the backup only stands in for cloud models.
+    var local: SettingsControl? {
         switch self {
-        case .fast: return [.localCompose, .localPlan]
-        case .think: return []
-        case .see: return [.localDeep]
-        case .backup: return []
+        case .fast: return .localPlan
+        case .see: return .localDeep
+        case .think, .backup: return nil
         }
     }
+
+    /// What the row says on this Mac in place of a model of its own.
+    var localNote: String? {
+        switch self {
+        case .think: return "Uses the Fast model"
+        case .backup: return "Only used with cloud models"
+        case .fast, .see: return nil
+        }
+    }
+
+    /// The control the row shows for `p`, if it has one.
+    func control(_ p: Provider) -> SettingsControl? { p == .claude ? cloud : local }
 }
 
 enum ModelCatalog {

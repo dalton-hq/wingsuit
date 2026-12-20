@@ -12,7 +12,7 @@ import SwiftUI
 enum SettingsControl: String, CaseIterable {
     case listenMode, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
-    case llmCompose, llmPlan, llmDeep, llmReason, localCompose, localPlan, localDeep
+    case llmPlan, llmDeep, llmReason, localPlan, localDeep
     case safeThreshold, stateThreshold, askThreshold, riskyScore, countdown
     case confirmSend, confirmDelete, confirmPay, confirmPost, captureOnlyLeased, blackout
     case localOnly
@@ -52,11 +52,9 @@ func settingsKey(for control: SettingsControl) -> String {
     case .quickModel: return "models.quick_model"
     case .decideTimeout: return "models.decide_timeout_ms"
     case .ollamaURL: return "models.ollama_url"
-    case .llmCompose: return "models.llm_compose"
     case .llmPlan: return "models.llm_plan"
     case .llmDeep: return "models.llm_deep"
     case .llmReason: return "models.llm_reason"
-    case .localCompose: return "models.local_compose"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
     case .safeThreshold: return "safety.safe_threshold"
@@ -109,9 +107,9 @@ enum ControlKind: Equatable {
     /// The provider switch (`privacy.local_only`): "On this Mac | Claude", then the status line or the
     /// consent prompt.
     case provider
-    /// A job's model on one provider: the provider's list and "Other…". The row shows it only while
+    /// A slot's model on one provider: the provider's list and "Other…". The row shows it only while
     /// the switch is on that provider.
-    case model(ModelJob, Provider)
+    case model(ModelSlot, Provider)
 }
 
 private func options(_ pairs: [(String, String)]) -> [SettingsOption] {
@@ -141,13 +139,11 @@ extension SettingsControl {
             return .choice(options([("Smart Turn v3 · on device", "smart_turn_v3")]))
         case .quickEndpoint:
             return kind(with: [:])
-        case .llmCompose: return .model(.writing, .claude)
-        case .llmPlan: return .model(.plans, .claude)
-        case .llmDeep: return .model(.deepThink, .claude)
-        case .llmReason: return .model(.hardSteps, .claude)
-        case .localCompose: return .model(.writing, .local)
-        case .localPlan: return .model(.plans, .local)
-        case .localDeep: return .model(.deepThink, .local)
+        case .llmPlan: return .model(.fast, .claude)
+        case .llmDeep: return .model(.see, .claude)
+        case .llmReason: return .model(.think, .claude)
+        case .localPlan: return .model(.fast, .local)
+        case .localDeep: return .model(.see, .local)
         case .barCorner:
             return .choice(options([("Bottom center", "bottom_center"), ("Bottom left", "bottom_left"),
                                     ("Bottom right", "bottom_right"), ("Top left", "top_left"),
@@ -203,8 +199,10 @@ struct SettingsRow: Equatable {
     var title: String
     var subtitle: String
     var controls: [SettingsControl]
+    /// The model slot a Model row is for.
+    var slot: ModelSlot? = nil
 
-    /// The controls drawn with these settings. A job row holds both providers' models and shows the
+    /// The controls drawn with these settings. A slot row holds both providers' models and shows the
     /// switch's; every other row shows all it has.
     func visible(_ values: [String: JSONValue]) -> [SettingsControl] {
         let shown = Provider.current(values)
@@ -214,11 +212,11 @@ struct SettingsRow: Equatable {
         }
     }
 
-    /// What a job row says where its model would be, when the provider has none for it (hard steps
-    /// on this Mac).
+    /// What a slot row says where its model would be, when the provider has none for it (Think and
+    /// Backup on this Mac).
     func note(_ values: [String: JSONValue]) -> String? {
-        guard visible(values).isEmpty, case let .model(job, _)? = controls.first?.kind else { return nil }
-        return job.localNote
+        guard let slot, visible(values).isEmpty, Provider.current(values) == .local else { return nil }
+        return slot.localNote
     }
 
     /// The subtitle's stand-in when the row's Ollama model isn't installed: how to pull it.
@@ -254,9 +252,10 @@ private func row(_ title: String, _ subtitle: String, _ controls: SettingsContro
     SettingsRow(title: title, subtitle: subtitle, controls: controls)
 }
 
-/// A job's row: its Claude model, then its Ollama model when it has one.
-private func jobRow(_ job: ModelJob) -> SettingsRow {
-    SettingsRow(title: job.title, subtitle: job.subtitle, controls: [job.cloud] + [job.local].compactMap { $0 })
+/// A slot's row: its cloud model, then its Ollama model, as it has them.
+private func slotRow(_ slot: ModelSlot) -> SettingsRow {
+    SettingsRow(title: slot.title, subtitle: slot.subtitle, controls: [slot.cloud, slot.local].compactMap { $0 },
+                slot: slot)
 }
 
 /// The sidebar pages, in the PDF's order.
@@ -298,7 +297,7 @@ enum SettingsSection: String, CaseIterable {
             return [
                 SettingsGroup(heading: "Model", rows: [
                     row("Runs on", "On this Mac, nothing leaves it. Cloud asks you first", .localOnly),
-                ] + ModelJob.allCases.map(jobRow), kind: .model),
+                ] + ModelSlot.allCases.map(slotRow), kind: .model),
                 SettingsGroup(heading: "Providers", rows: [], kind: .providers),
                 SettingsGroup(heading: "Speech and picker", rows: [
                     row("Speech to text", "Streams words as you talk", .stt),
@@ -539,10 +538,10 @@ final class SettingsModel: ObservableObject {
         set(c, v)
     }
 
-    /// The cloud model a slot uses now (Fast: the plans model).
+    /// The cloud model a slot uses now.
     func current(_ slot: ModelSlot) -> String {
         if let key = slot.key { return values[key]?.stringValue ?? "" }
-        return slot.cloud.last.flatMap { value($0)?.stringValue } ?? ""
+        return slot.cloud.flatMap { value($0)?.stringValue } ?? ""
     }
 
     /// The slot's best model among those the providers list, if any. The backup's comes from
@@ -560,13 +559,13 @@ final class SettingsModel: ObservableObject {
         return String(id[..<colon])
     }
 
-    /// `id` for every job of `slot`. Sees the screen never takes a model the list says can't see;
+    /// `id` for `slot`. Sees the screen never takes a model the list says can't see;
     /// Think saves whether its model sees, so a text-only one hands pictures to Sees the screen.
     func choose(_ slot: ModelSlot, _ id: String) {
         let sees = ModelCatalog.vision(id, report: report) ?? true
         if slot.needsVision, !sees { return }
         if let key = slot.key { setKey(key, .string(id)) }
-        for c in slot.cloud { set(c, .string(id)) }
+        if let c = slot.cloud { set(c, .string(id)) }
         if slot == .think { setKey("models.llm_reason_sees", .bool(sees)) }
     }
 
@@ -639,7 +638,7 @@ final class SettingsModel: ObservableObject {
         if latency != state.latency { latency = state.latency }
         if report != state.models { report = state.models }
         // An "Other…" field stays open only while its row shows it: the switch moving closes it.
-        if let open = editing, !ModelJob.allCases.contains(where: { $0.control(Provider.current(values)) == open }) {
+        if let open = editing, !ModelSlot.allCases.contains(where: { $0.control(Provider.current(values)) == open }) {
             editing = nil
         }
         if cameBack {
@@ -965,8 +964,8 @@ struct SettingsControlView: View {
             LongTextField(text: value?.stringValue ?? "") { model.set(control, .string($0)) }
         case .provider:
             ProviderControl(model: model)
-        case let .model(job, provider):
-            ModelPicker(control: control, job: job, provider: provider, model: model)
+        case let .model(slot, provider):
+            ModelPicker(control: control, slot: slot, provider: provider, model: model)
         }
     }
 }
@@ -1480,12 +1479,12 @@ struct KeyCard: View {
     }
 }
 
-/// A job's model. In the cloud, the model list to search. On this Mac, a menu of Ollama's models and
+/// A slot's model. In the cloud, the model list to search. On this Mac, a menu of Ollama's models and
 /// "Other…", which swaps the menu for a text field holding the current id. The core checks what is
 /// typed, as for any setting. The full id shows on hover.
 struct ModelPicker: View {
     var control: SettingsControl
-    var job: ModelJob
+    var slot: ModelSlot
     var provider: Provider
     @ObservedObject var model: SettingsModel
 
@@ -1498,13 +1497,12 @@ struct ModelPicker: View {
     var body: some View {
         let current = model.value(control)?.stringValue ?? ""
         if provider == .claude {
-            ModelButton(label: ModelCatalog.title(current, report: model.report), current: current,
-                        slot: job == .writing || job == .plans ? .fast : job == .hardSteps ? .think : .see,
+            ModelButton(label: ModelCatalog.title(current, report: model.report), current: current, slot: slot,
                         model: model) {
                 model.set(control, .string($0))
             }
         } else {
-            let options = ModelOptions.ollama(job, current: current, report: model.ollamaReport)
+            let options = ModelOptions.ollama(slot, current: current, report: model.ollamaReport)
             if model.editing == control {
                 CommitField(text: current, placeholder: "an Ollama model",
                             autofocus: true,

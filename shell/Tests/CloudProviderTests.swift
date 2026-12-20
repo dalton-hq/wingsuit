@@ -27,7 +27,7 @@ private func cloudValues(reason: String = "claude-opus-5-5", plan: String = "cla
     -> [String: JSONValue] {
     ["privacy.local_only": .bool(false), "privacy.cloud_consent": .bool(true),
      "models.ollama_url": .string("http://127.0.0.1:11434"),
-     "models.llm_compose": .string("claude-haiku-5-5"), "models.llm_plan": .string(plan),
+     "models.llm_plan": .string(plan),
      "models.llm_deep": .string("claude-haiku-5-5"), "models.llm_reason": .string(reason)]
 }
 
@@ -59,15 +59,16 @@ func cloudProviderTests() {
         let r = cloudReport(providers: keyed)
         expectEqual(line(cloudValues(reason: "openrouter:google/gemini-3.5-flash"), r),
                     StatusLine(tone: .ok, text: "Using Claude · OpenRouter", checkAgain: false))
+        // In slot order: Fast and Think on Cerebras, then Sees the screen on Claude.
         expectEqual(line(cloudValues(reason: "cerebras:gpt-oss-120b", plan: "cerebras:gpt-oss-120b"), r).text,
-                    "Using Claude · Cerebras")
+                    "Using Cerebras · Claude")
         expectEqual(line(cloudValues(reason: "xai:grok-fast"), r),
                     StatusLine(tone: .warn,
-                               text: "xAI Grok has no key, so Hard steps runs on this Mac. Add one under Providers.",
+                               text: "xAI Grok has no key, so Think runs on this Mac. Add one under Providers.",
                                checkAgain: false))
         expectEqual(line(cloudValues(reason: "groq:m", plan: "groq:m"), r),
                     StatusLine(tone: .warn,
-                               text: "Groq didn't take its key, so Plans and Hard steps run on this Mac. Check the key under Providers, then Check again.",
+                               text: "Groq didn't take its key, so Fast and Think run on this Mac. Check the key under Providers, then Check again.",
                                checkAgain: true))
         // Only Claude: the words it always had.
         expectEqual(line(cloudValues(), cloudReport(claude: .signedOut, providers: keyed)).text,
@@ -75,7 +76,7 @@ func cloudProviderTests() {
         // Claude signed out while another provider works: only Claude's jobs stay home.
         expectEqual(line(cloudValues(reason: "openrouter:google/gemini-3.5-flash"),
                          cloudReport(claude: .signedOut, providers: keyed)).text,
-                    "Not signed in to Claude, so Writing, Plans and Deep think run on this Mac. Run ant auth login in Terminal, then Check again.")
+                    "Not signed in to Claude, so Fast and Sees the screen run on this Mac. Run ant auth login in Terminal, then Check again.")
         expectEqual(line(cloudValues(), nil), StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false))
     }
 

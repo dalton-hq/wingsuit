@@ -71,11 +71,9 @@ enum SettingsSamples {
         "models.quick_model": .string("jaredpalmer/kev-4b"),
         "models.decide_timeout_ms": .int(1500),
         "models.ollama_url": .string("http://127.0.0.1:11434"),
-        "models.llm_compose": .string("claude-haiku-5-5"),
         "models.llm_plan": .string("claude-haiku-5-5"),
         "models.llm_deep": .string("claude-haiku-5-5"),
         "models.llm_reason": .string("claude-opus-5-5"),
-        "models.local_compose": .string("qwen3.5:9b"),
         "models.local_plan": .string("qwen3.5:9b"),
         "models.local_deep": .string("hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"),
         "safety.safe_threshold": .double(0.8),
@@ -161,7 +159,7 @@ enum SettingsSamples {
         var empty = report
         empty.ollamaModels = []
         var one = claude
-        for key in ["models.llm_compose", "models.llm_plan", "models.llm_deep", "models.llm_reason"] {
+        for key in ["models.llm_plan", "models.llm_deep", "models.llm_reason"] {
             one[key] = .string("openrouter:google/gemini-3.5-flash")
         }
         return SettingsSection.allCases.map { ("settings-\($0.rawValue)", page($0)) } + [

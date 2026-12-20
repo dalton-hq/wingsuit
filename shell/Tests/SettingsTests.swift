@@ -17,13 +17,11 @@ private let coreConfigKeys = [
     "models.llm_pick_timeout_ms",
     "models.vision_timeout_ms",
     "models.ollama_url",
-    "models.llm_compose",
     "models.llm_plan",
     "models.llm_deep",
     "models.llm_reason",
     "models.llm_reason_sees",
     "models.llm_backup",
-    "models.local_compose",
     "models.local_plan",
     "models.local_deep",
     "safety.safe_threshold",
@@ -98,18 +96,18 @@ func settingsTests() {
         expectEqual(placed.count, SettingsControl.allCases.count)
     }
 
-    test("every model control is one job's dropdown for one provider") {
+    test("every model control is one slot's model for one provider") {
         // The lists themselves (Claude ids with effort labels, what Ollama has) are ProviderTests'.
-        for job in ModelJob.allCases {
-            expectEqual(job.cloud.kind, .model(job, .claude))
-            if let local = job.local { expectEqual(local.kind, .model(job, .local)) }
+        for slot in ModelSlot.allCases {
+            if let cloud = slot.cloud { expectEqual(cloud.kind, .model(slot, .claude)) }
+            if let local = slot.local { expectEqual(local.kind, .model(slot, .local)) }
         }
-        expectEqual(ModelJob.plans.control(.claude)?.kind, .model(.plans, .claude))
-        expectEqual(ModelJob.deepThink.control(.local)?.kind, .model(.deepThink, .local))
+        expectEqual(ModelSlot.fast.control(.claude)?.kind, .model(.fast, .claude))
+        expectEqual(ModelSlot.see.control(.local)?.kind, .model(.see, .local))
     }
 
     test("picking a model sends that model only, and privacy stays as it was") {
-        for role in ["compose", "plan", "deep"] {
+        for role in ["plan", "deep"] {
             expectEqual(SettingsSamples.values["models.llm_" + role], .string("claude-haiku-5-5"))
         }
         let fast = "claude-opus-5-5:fast"
@@ -122,29 +120,30 @@ func settingsTests() {
         expectEqual(model.values["privacy.cloud_consent"], .bool(false))
     }
 
-    test("job rows show the active provider's control") {
+    test("slot rows show the active provider's control") {
         let rows = SettingsSection.models.rows
         func row(_ title: String) -> SettingsRow? { rows.first { $0.title == title } }
         let local: [String: JSONValue] = ["privacy.local_only": .bool(true)]
         let claude: [String: JSONValue] = ["privacy.local_only": .bool(false)]
         // Both slots stay in the row, so each control is still placed once; one is shown.
-        expectEqual(row("Writing")?.controls, [.llmCompose, .localCompose])
-        expectEqual(row("Writing")?.visible(local), [.localCompose])
-        expectEqual(row("Writing")?.visible(claude), [.llmCompose])
-        expectEqual(row("Writing")?.visible([:]), [.localCompose])  // no snapshot yet reads as this Mac
-        expectEqual(row("Plans")?.visible(local), [.localPlan])
-        expectEqual(row("Plans")?.visible(claude), [.llmPlan])
-        expectEqual(row("Deep think")?.visible(local), [.localDeep])
-        expectEqual(row("Deep think")?.visible(claude), [.llmDeep])
-        // Hard steps has no model of its own on this Mac: the row says which one it uses.
-        expectEqual(row("Hard steps")?.controls, [.llmReason])
-        expectEqual(row("Hard steps")?.visible(local), [])
-        expectEqual(row("Hard steps")?.note(local), "Uses the Plans model")
-        expectEqual(row("Hard steps")?.visible(claude), [.llmReason])
-        expectEqual(row("Hard steps")?.note(claude), nil)
-        expectEqual(row("Writing")?.note(local), nil)
+        expectEqual(row("Fast")?.controls, [.llmPlan, .localPlan])
+        expectEqual(row("Fast")?.visible(local), [.localPlan])
+        expectEqual(row("Fast")?.visible(claude), [.llmPlan])
+        expectEqual(row("Fast")?.visible([:]), [.localPlan])  // no snapshot yet reads as this Mac
+        expectEqual(row("Sees the screen")?.visible(local), [.localDeep])
+        expectEqual(row("Sees the screen")?.visible(claude), [.llmDeep])
+        // Think has no model of its own on this Mac: the row says which one it uses.
+        expectEqual(row("Think")?.controls, [.llmReason])
+        expectEqual(row("Think")?.visible(local), [])
+        expectEqual(row("Think")?.note(local), "Uses the Fast model")
+        expectEqual(row("Think")?.visible(claude), [.llmReason])
+        expectEqual(row("Think")?.note(claude), nil)
+        expectEqual(row("Fast")?.note(local), nil)
+        // The backup is picked from the cloud list (models.llm_backup), and only stands in for cloud models.
+        expectEqual(row("Backup")?.controls, [])
+        expectEqual(row("Backup")?.note(local), "Only used with cloud models")
         // Every other row shows all it has, on either side.
-        for other in rows where !ModelJob.allCases.map(\.title).contains(other.title) {
+        for other in rows where !ModelSlot.allCases.map(\.title).contains(other.title) {
             expectEqual(other.visible(local), other.controls)
             expectEqual(other.visible(claude), other.controls)
             expectEqual(other.note(local), nil)
@@ -177,8 +176,8 @@ func settingsTests() {
         expectEqual(ollama?.subtitle, "Where local models run, on this Mac")
     }
 
-    test("a job row says how to pull a saved Ollama model that isn't installed") {
-        let plans = SettingsSection.models.rows.first { $0.title == "Plans" }
+    test("a slot row says how to pull a saved Ollama model that isn't installed") {
+        let plans = SettingsSection.models.rows.first { $0.title == "Fast" }
         let running = ModelsReport(id: 1, claude: .signedOut, ollamaRunning: true,
                                    ollamaModels: [OllamaModel(name: "qwen3.5:9b", vision: false)])
         var values: [String: JSONValue] = ["privacy.local_only": .bool(true),
@@ -342,7 +341,7 @@ func settingsTests() {
         // One provider switch, then a row per LLM job, then speech and the picker as before.
         let rows = SettingsSection.models.rows.map(\.title)
         expectEqual(Array(rows.prefix(9)), [
-            "Runs on", "Writing", "Plans", "Deep think", "Hard steps",
+            "Runs on", "Fast", "Think", "Sees the screen", "Backup",
             "Speech to text", "End of turn", "Quick questions", "Picker endpoint",
         ])
         expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")

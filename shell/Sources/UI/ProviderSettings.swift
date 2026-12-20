@@ -17,64 +17,16 @@ enum Provider: Equatable {
     }
 }
 
-/// An LLM job: a Claude slot, and an Ollama slot for this Mac.
-enum ModelJob: CaseIterable {
-    case writing, plans, deepThink, hardSteps
-
-    var title: String {
-        switch self {
-        case .writing: return "Writing"
-        case .plans: return "Plans"
-        case .deepThink: return "Deep think"
-        case .hardSteps: return "Hard steps"
-        }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .writing: return "Short text typed into fields"
-        case .plans: return "Splits requests, helps when unsure"
-        case .deepThink: return "Reads the screen when stuck"
-        case .hardSteps: return "Thinks harder after a failure or before asking you"
-        }
-    }
-
-    var cloud: SettingsControl {
-        switch self {
-        case .writing: return .llmCompose
-        case .plans: return .llmPlan
-        case .deepThink: return .llmDeep
-        case .hardSteps: return .llmReason
-        }
-    }
-
-    /// Nil for hard steps: on this Mac they run on the Plans model (wingsuit-core `convert.rs`).
-    var local: SettingsControl? {
-        switch self {
-        case .writing: return .localCompose
-        case .plans: return .localPlan
-        case .deepThink: return .localDeep
-        case .hardSteps: return nil
-        }
-    }
-
-    /// What the row says on this Mac in place of a model of its own.
-    var localNote: String? { self == .hardSteps ? "Uses the Plans model" : nil }
-
-    /// The control the row shows for `p`, if it has one.
-    func control(_ p: Provider) -> SettingsControl? { p == .claude ? cloud : local }
-}
-
 enum ModelOptions {
     /// The menu's last item: it swaps the menu for a text field.
     static let other = "Other…"
-    /// The core's Ollama defaults (`config.rs`): the writing and plans model, then deep think's.
+    /// The core's Ollama defaults (`config.rs`): Fast's model, then Sees the screen's.
     static let localDefaults = ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
 
-    /// The Ollama models for a job: what Ollama has, in its order, with deep think's vision models
-    /// marked. A saved model it doesn't have stays first, marked. With nothing known (no report yet,
+    /// The Ollama models for a slot: what Ollama has, in its order, with Sees the screen's vision
+    /// models marked. A saved model it doesn't have stays first, marked. With nothing known (no report yet,
     /// or Ollama down), the saved model and the defaults. Labels are short names; values are full tags.
-    static func ollama(_ job: ModelJob, current: String, report: ModelsReport?) -> [SettingsOption] {
+    static func ollama(_ slot: ModelSlot, current: String, report: ModelsReport?) -> [SettingsOption] {
         guard let report, report.ollamaRunning else {
             var names = current.isEmpty ? [] : [current]
             for name in localDefaults where !names.contains(name) { names.append(name) }
@@ -85,7 +37,7 @@ enum ModelOptions {
             out.append(SettingsOption(label: "\(label(current)) · not installed", value: .string(current)))
         }
         for model in report.ollamaModels {
-            let vision = job == .deepThink && model.vision ? " · vision" : ""
+            let vision = slot == .see && model.vision ? " · vision" : ""
             out.append(SettingsOption(label: label(model.name) + vision, value: .string(model.name)))
         }
         return out
@@ -146,33 +98,33 @@ struct StatusLine: Equatable {
     var checkAgain: Bool
 }
 
-/// The cloud model each job uses, from the saved settings.
+/// The cloud model each slot uses, from the saved settings.
 enum CloudJobs {
-    static func models(_ values: [String: JSONValue]) -> [(ModelJob, String)] {
-        ModelJob.allCases.compactMap { job in
-            values[settingsKey(for: job.cloud)]?.stringValue.map { (job, $0) }
+    static func models(_ values: [String: JSONValue]) -> [(ModelSlot, String)] {
+        ModelSlot.allCases.compactMap { slot in
+            slot.cloud.flatMap { values[settingsKey(for: $0)]?.stringValue }.map { (slot, $0) }
         }
     }
 }
 
 enum ProviderStatus {
-    /// "Plans", "Plans and Hard steps", "Writing, Plans and Deep think".
-    private static func list(_ jobs: [ModelJob]) -> String {
+    /// "Fast", "Fast and Think", "Fast, Think and Sees the screen".
+    private static func list(_ jobs: [ModelSlot]) -> String {
         let names = jobs.map(\.title)
         guard names.count > 1 else { return names.first ?? "" }
         return names.dropLast().joined(separator: ", ") + " and " + names.last!
     }
 
-    private static func run(_ jobs: [ModelJob]) -> String {
+    private static func run(_ jobs: [ModelSlot]) -> String {
         "\(list(jobs)) \(jobs.count == 1 ? "runs" : "run") on this Mac"
     }
 
     /// The cloud line when a job uses a provider besides Claude: the first provider that can't
     /// take its jobs, and which ones stay on this Mac; else every provider in use. Nil when every
     /// job is on Claude (Claude's own words say it).
-    private static func cloudLine(_ report: ModelsReport, models: [(ModelJob, String)]) -> StatusLine? {
+    private static func cloudLine(_ report: ModelsReport, models: [(ModelSlot, String)]) -> StatusLine? {
         var order: [String] = []
-        var jobs: [String: [ModelJob]] = [:]
+        var jobs: [String: [ModelSlot]] = [:]
         var named: [String: CloudProvider] = [:]
         for (job, id) in models {
             var key = "claude"
@@ -215,7 +167,7 @@ enum ProviderStatus {
     }
 
     static func line(_ p: Provider, report: ModelsReport?, ollamaURL: String,
-                     models: [(ModelJob, String)] = []) -> StatusLine {
+                     models: [(ModelSlot, String)] = []) -> StatusLine {
         switch p {
         case .local:
             guard let report else { return StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false) }

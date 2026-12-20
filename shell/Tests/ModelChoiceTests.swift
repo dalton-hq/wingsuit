@@ -25,9 +25,9 @@ private func report(claude: ClaudeState = .ready, _ ps: [CloudProvider] = provid
     ModelsReport(id: 1, claude: claude, ollamaRunning: false, ollamaModels: [], providers: ps)
 }
 
-private func jobs(_ compose: String, _ plan: String, _ deep: String, _ reason: String) -> [String: JSONValue] {
+private func jobs(_ plan: String, _ deep: String, _ reason: String) -> [String: JSONValue] {
     ["privacy.local_only": .bool(false), "privacy.cloud_consent": .bool(true),
-     "models.llm_compose": .string(compose), "models.llm_plan": .string(plan),
+     "models.llm_plan": .string(plan),
      "models.llm_deep": .string(deep), "models.llm_reason": .string(reason)]
 }
 
@@ -96,16 +96,16 @@ func modelChoiceTests() {
         expectEqual(ModelCatalog.title("", report: r), "Pick a model")
     }
 
-    test("slots: Fast, Think and Sees the screen, each with the jobs it runs") {
+    test("slots: Fast, Think, Sees the screen and Backup, each with its model setting") {
         expectEqual(ModelSlot.allCases.map(\.title), ["Fast", "Think", "Sees the screen", "Backup"])
-        expectEqual(ModelSlot.backup.cloud, [])
+        expectEqual(ModelSlot.backup.cloud, nil)
         expectEqual(ModelSlot.backup.key, "models.llm_backup")
-        expectEqual(ModelSlot.fast.cloud, [.llmCompose, .llmPlan])
-        expectEqual(ModelSlot.think.cloud, [.llmReason])
-        expectEqual(ModelSlot.see.cloud, [.llmDeep])
-        expectEqual(ModelSlot.fast.local, [.localCompose, .localPlan])
-        expectEqual(ModelSlot.think.local, [])
-        expectEqual(ModelSlot.see.local, [.localDeep])
+        expectEqual(ModelSlot.fast.cloud, .llmPlan)
+        expectEqual(ModelSlot.think.cloud, .llmReason)
+        expectEqual(ModelSlot.see.cloud, .llmDeep)
+        expectEqual(ModelSlot.fast.local, .localPlan)
+        expectEqual(ModelSlot.think.local, nil)
+        expectEqual(ModelSlot.see.local, .localDeep)
     }
 
     test("slots: suggestions rank your models for each slot; Sees the screen only offers models that see") {
@@ -138,7 +138,7 @@ func modelChoiceTests() {
 
     test("slots: the backup sees, is set by its key, and comes from another provider than Fast") {
         let o = Outbox()
-        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5")
+        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5")
         o.model.report = report()
         o.model.choose(.backup, "openrouter:openai/gpt-oss-120b")
         expectEqual(o.msgs, [])  // text only: it couldn't stand in for Sees the screen
@@ -165,10 +165,10 @@ func modelChoiceTests() {
 
     test("slots: picking sets the slot's jobs; Think also saves whether it sees") {
         let o = Outbox()
-        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5")
+        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5")
         o.model.report = report()
         o.model.choose(.fast, "groq:llama-4-scout")
-        expectEqual(o.sets, ["models.llm_compose=groq:llama-4-scout", "models.llm_plan=groq:llama-4-scout"])
+        expectEqual(o.sets, ["models.llm_plan=groq:llama-4-scout"])
         o.msgs = []
         o.model.choose(.think, "openrouter:openai/gpt-oss-120b")
         expectEqual(o.sets, ["models.llm_reason=openrouter:openai/gpt-oss-120b", "models.llm_reason_sees="])
@@ -184,7 +184,7 @@ func modelChoiceTests() {
 
     test("slots: Pick for me sets all three to the top suggestion") {
         let o = Outbox()
-        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5")
+        o.model.values = jobs("claude-haiku-5-5", "claude-haiku-5-5", "claude-haiku-5-5")
         o.model.report = report()
         o.model.pickForMe()
         let all = ModelCatalog.entries(report: o.model.report)
@@ -270,7 +270,7 @@ func modelChoiceTests() {
         let models = SettingsSection.models.groups
         expectEqual(models.map(\.heading), ["Model", "Providers", "Speech and picker", "Advanced"])
         expectEqual(models.map(\.kind), [.model, .providers, .rows, .rows])
-        expectEqual(models[0].rows.map(\.title), ["Runs on", "Writing", "Plans", "Deep think", "Hard steps"])
+        expectEqual(models[0].rows.map(\.title), ["Runs on", "Fast", "Think", "Sees the screen", "Backup"])
         expectEqual(models[1].rows, [])
         expectEqual(models[3].rows.map(\.title), ["Picker model", "Quick questions model", "Picker timeout", "Ollama address"])
         let safety = SettingsSection.safety.groups
