@@ -863,10 +863,10 @@ enum PanelSamples {
     static func views() -> [(String, AnyView)] {
         let progress = PanelState(youSaid: "", agents: [
             AgentCard(agent: "A", app: "Safari", win: WindowRef(pid: 412, windowId: 9001), title: "",
-                      state: .working, steps: [StepLine(text: "Opening", status: .done),
-                                               StepLine(text: "Reading", status: .active)], question: nil),
+                      state: .working, steps: [StepLine(text: "Opened", status: .done),
+                                               StepLine(text: "Reading the window", status: .active)], question: nil),
             AgentCard(agent: "B", app: "Notes", win: WindowRef(pid: 530, windowId: 9107), title: "",
-                      state: .paused, steps: [StepLine(text: "Typing", status: .done)], question: nil),
+                      state: .paused, steps: [StepLine(text: "Typed", status: .done)], question: nil),
         ], footer: "")
         let result = PanelReadout(BarState(kind: .waiting,
             text: "I saved the revised schedule. Both source documents are unchanged."))
