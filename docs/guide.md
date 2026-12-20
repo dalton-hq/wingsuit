@@ -102,6 +102,10 @@ Local-only is the default: **Runs on** in Settings › Models reads On this Mac.
 
 ## Quick start
 
+For the [prebuilt download](https://github.com/dalton-hq/wingsuit/releases/latest), follow [the install steps](../README.md#quick-start). You can preview setup from the extracted folder with `./install.sh --prebuilt --local --dry-run`. The downloaded app contains its own model scripts. After setup, `wingsuit models install --dry-run` previews the model downloads.
+
+### Build from source
+
 You need macOS 26 or later on Apple silicon, the Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
 
 ```sh
@@ -137,6 +141,7 @@ Options:
 
 | Option | What it does |
 |---|---|
+| `--prebuilt` | Install the verified app in the extracted release folder without compiling |
 | `--local` | Set up Ollama, local models, speech models and Kev where memory allows |
 | `--no-kev` | Skip the picker. Add it later with `./install.sh --with-kev` |
 | `--with-kev` | Set up the picker without asking |

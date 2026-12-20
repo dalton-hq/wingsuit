@@ -6,11 +6,12 @@
 
 <p align="center">
   <strong>Run AI agents side by side in your Mac apps.</strong><br>
-  Say what needs doing. Each agent gets a pointer. You keep yours.
+  Say it or type it. Each agent gets a pointer. You keep yours.
 </p>
 
 <p align="center">
-  <a href="#quick-start"><strong>Get Wingsuit</strong></a> ·
+  <a href="https://github.com/dalton-hq/wingsuit/releases/download/v0.1.0/Wingsuit-0.1.0-macOS-arm64.zip"><strong>Download for Mac ↓</strong></a> ·
+  <a href="#quick-start">Install</a> ·
   <a href="docs/demo/">Try both demos</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#models-and-privacy">Privacy</a> ·
@@ -19,7 +20,7 @@
 
 <a href="docs/demo/#design-night"><img src="docs/media/wingsuit-demo.gif" width="100%" alt="Agent A changes the venue, address and time in Chromium while agent B drafts a note to all 64 attendees in TextEdit."></a>
 
-**Design Night sold out. You found a bigger room, but 64 people have the wrong address.**
+**You’re still working on your slides when the venue calls. The new room is across town.**
 
 > We’re moving to The Foundry, 80 Water Street, at 7. Update the event page and draft a note to everyone coming. Leave it for me to send.
 
@@ -39,7 +40,21 @@ Both clips are screen recordings of a development build using Gemini and Claude.
 
 Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
 
-You’ll need an **Apple silicon Mac running macOS 26 or later**, [Homebrew](https://brew.sh) and Apple's Command Line Tools (`xcode-select --install`).
+**[Download Wingsuit v0.1.0 for Apple silicon ↓](https://github.com/dalton-hq/wingsuit/releases/download/v0.1.0/Wingsuit-0.1.0-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.0)
+
+You’ll need **macOS 26 or later** and [Homebrew](https://brew.sh). The ZIP includes the app, CLI and both demos. Setup downloads the driver, speech tools and local models separately. Allow several gigabytes of free space. On larger Macs the download can exceed 20 GB.
+
+1. Unzip the download. Quit any running copy of Wingsuit.
+2. Double-click **Install Wingsuit.command**, review the plan and type **y**. Keep Terminal open until setup finishes.
+3. Open **Wingsuit** from Applications. Grant [the four permissions](docs/permissions.md) in Setup, then quit and reopen Wingsuit. Choose your input under [Settings → Voice → Microphone](docs/guide.md#choose-a-microphone).
+4. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. You should hear or see **Example Domain**.
+
+**First launch.** The app is ad-hoc signed and hasn’t been notarized by Apple. macOS may block the installer or the app. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open it. You can also build it yourself.
+
+<details>
+<summary><strong>Build from source</strong></summary>
+
+Install Apple’s Command Line Tools with `xcode-select --install`, then run
 
 ```sh
 git clone https://github.com/dalton-hq/wingsuit.git
@@ -47,11 +62,9 @@ cd wingsuit
 ./install.sh --local
 ```
 
-The installer builds and signs Wingsuit on your Mac, installs the CLI and sets up Ollama. Model downloads take several gigabytes and depend on your Mac’s memory. Preview the steps with `./install.sh --local --dry-run`. Keep the clone for model management.
+The installer builds and signs Wingsuit on your Mac. Preview the steps with `./install.sh --local --dry-run`. Keep the clone for model management.
 
-1. Open **Wingsuit** from Applications.
-2. In **Setup**, grant [Microphone, Accessibility, Input Monitoring and Screen & System Audio Recording](docs/permissions.md). Relaunch Wingsuit once.
-3. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. The answer should be **Example Domain**.
+</details>
 
 If setup stalls, run `~/.local/bin/wingsuit doctor` with the app open. See [installer options](docs/guide.md#quick-start) and [permission troubleshooting](docs/onboarding.md#if-something-asks-again).
 
