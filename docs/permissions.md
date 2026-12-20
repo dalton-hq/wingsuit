@@ -30,7 +30,7 @@ All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded insi
 
 ## Files and folders
 
-Wingsuit asks for no file permission. The agent's file action reaches folders directly under your Home folder and one folder inside them. It skips Desktop, Documents, Downloads and Library, which macOS guards, and hidden folders. It can list a folder, read a plain-text file, write a new text file, copy `.txt` files into a new folder and turn a PNG into a JPEG. Anything that writes counts down on screen first, and nothing is ever replaced or deleted.
+Wingsuit asks for no file permission. The agent's file action reaches folders directly under your Home folder and one folder inside them. It skips Desktop, Documents, Downloads and Library, which macOS guards, and hidden folders. It can list a folder, read a plain-text file, write a new text file, copy `.txt` files into a new folder and turn a PNG into a JPEG. Writes require Wingsuit to be open and run without a countdown. The file tool never replaces or deletes existing files.
 
 With Cloud on, the folder listings and file text an agent asks for go to the provider you picked, like the text of a window. A file that looks like it holds a password, key or token is read only by a model on your Mac. Keep Runs on set to On this Mac if file contents should never leave it.
 

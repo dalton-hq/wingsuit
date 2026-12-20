@@ -177,9 +177,9 @@ eval-agent-real:
 	QA_ASK_CORE="$(CURDIR)/target/release/wingsuit" scripts/qa-teammate.sh \
 	  --wingsuit "$(CURDIR)/scripts/qa_ask.py" --tasks evals/teammate/unfamiliar $(TASKS)
 
-# The live end-to-end tests (Task 40): zero stolen focus with two agents, the hero demo
-# cancelled at its countdown, Esc Esc under 100 ms, and every action shown before it lands.
-# They drive TextEdit, Notes, Stickies, Mail and Numbers on this Mac, so run them only with
+# Live end-to-end tests: focus, Esc Esc and action previews. The Mail and Numbers
+# demo is disabled because Send no longer waits for a countdown.
+# They drive TextEdit, Notes and Stickies on this Mac, so run them only with
 # you present, Wingsuit.app running (open -g shell/build/Wingsuit.app) and the permissions in
 # docs/onboarding.md granted. Each test makes its own items under ~/WingsuitTests/ and removes
 # them. Builds the core, the app and the e2e tools first. Never part of `make test`.

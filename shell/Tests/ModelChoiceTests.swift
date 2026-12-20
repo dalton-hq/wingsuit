@@ -264,7 +264,7 @@ func modelChoiceTests() {
                     StatusLine(tone: .plain, text: "Checking…", checkAgain: false))
     }
 
-    test("pages: Models holds what thinks; Safety holds what asks first") {
+    test("Models and Safety have separate settings") {
         expectEqual(SettingsSection.allCases.map(\.title),
                     ["General", "Voice", "Models", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
         let models = SettingsSection.models.groups
@@ -274,9 +274,9 @@ func modelChoiceTests() {
         expectEqual(models[1].rows, [])
         expectEqual(models[2].rows.map(\.title), ["Quick questions", "Quick questions model", "Picker server", "Picker model", "Picker timeout", "Ollama address"])
         let safety = SettingsSection.safety.groups
-        expectEqual(safety.map(\.heading), ["Confirm and privacy"])
+        expectEqual(safety.map(\.heading), ["Actions and privacy"])
         expectEqual(safety[0].rows.map(\.title),
-                    ["Confirm before", "Confirm before using", "Countdown",
+                    ["Automatic approval", "Sensitive apps",
                      "Only look at the window an agent is using", "Never look at"])
     }
 

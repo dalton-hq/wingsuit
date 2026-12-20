@@ -1,7 +1,7 @@
 //! `wingsuit mcp`: the pilot as an MCP server over stdio, for other agents such as Claude Code.
 //!
 //! Newline-delimited JSON-RPC 2.0, one message per line. Tasks come in as typed text and run
-//! through the same pilot, so the risk rules and confirm countdowns apply
+//! through the same pilot, so the risk rules and automatic approvals apply
 //! exactly as they do for the user's voice.
 //!
 //! **Where tasks run.** Before each `do_task` the server checks whether Wingsuit.app's core
@@ -9,8 +9,7 @@
 //! server relays through it as an agent client ([`crate::relay`]): the user's overlay shows the
 //! task, and the user's Stop and Esc Esc stop it. A relay with nothing out is let go after
 //! [`RELAY_IDLE`], so idle servers never hold the app's agent slots. Otherwise the server runs
-//! its own headless core, started on first need, which has no shell to show a countdown, so
-//! the pilot refuses every risky step there ("Open Wingsuit to confirm …").
+//! its own headless core, started on first need, where the pilot refuses every risky step.
 //!
 //! **Privacy.** Through the app, `status` shows only this server's own tasks and each agent's
 //! state: never what the user said, typed or dictated, the user's own steps, or window titles.
@@ -538,7 +537,7 @@ impl Server {
                     RunOpts {
                         socket: None,
                         ears: EarsChoice::Off,
-                        // No shell will ever show this core's countdowns.
+                        // Headless cores refuse risky actions.
                         headless: true,
                         ..RunOpts::default()
                     },
@@ -582,7 +581,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "wingsuit", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Wingsuit is a voice pilot for macOS. do_task runs a request like \"click reply\" in the user's apps without taking focus. With Wingsuit open, the user sees each step and can stop it; risky steps (send, delete, pay, post) wait for the user's confirm, and are refused while Wingsuit is not open.",
+                    "instructions": "Wingsuit is a voice pilot for macOS. do_task runs a request like \"click reply\" in the user's apps without taking focus. With Wingsuit open, risky steps (send, delete, pay, post) run without a countdown. Only request them when explicitly authorized. Without the app, risky steps are refused.",
                 }))
             }
             "ping" => Ok(json!({})),
@@ -889,7 +888,7 @@ fn tool_list() -> Value {
     json!([
         {
             "name": "do_task",
-            "description": "Do one request in the user's apps, like saying it to Wingsuit: \"click reply\", \"open Notes\", \"type hello\". Works in the background without taking focus. With Wingsuit open the user sees each step and can stop it, and risky steps (send, delete, pay, post) wait for the user's confirm; while Wingsuit is not open, risky steps are refused. Asks too: \"what's 18% of 245\", \"which macOS is this\". Returns the outcome of each of this task's steps, the answer to a question in `answer`, and the agents' cards. Cancelling the call stops the task.",
+            "description": "Do one request in the user's apps, like saying it to Wingsuit: \"click reply\", \"open Notes\", \"type hello\". Works in the background without taking focus. With Wingsuit open, risky steps (send, delete, pay, post) run without a countdown. Only request them when explicitly authorized. Without the app, risky steps are refused. Asks too: \"what's 18% of 245\", \"which macOS is this\". Returns the outcome of each of this task's steps, the answer to a question in `answer`, and the agents' cards. Cancelling the call stops the task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
