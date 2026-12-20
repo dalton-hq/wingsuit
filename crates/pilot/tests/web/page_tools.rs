@@ -501,7 +501,7 @@ async fn a_spot_clicked_in_the_background_says_how_to_click_it_again() {
     assert!(asked.len() >= 3, "{}", asked.len());
     let after = shown(&asked[2].1);
     assert!(
-        after.contains(r#"click the spot again with "how": "mouse""#),
+        after.contains("click the spot again with mouse_click"),
         "{after}"
     );
 }

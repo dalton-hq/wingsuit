@@ -10,7 +10,12 @@
               "do": {
                 "enum": [
                   "click",
-                  "select"
+                  "double_click",
+                  "right_click",
+                  "mouse_click",
+                  "select",
+                  "scroll_up",
+                  "scroll_down"
                 ],
                 "type": "string"
               },
@@ -27,41 +32,13 @@
           {
             "additionalProperties": false,
             "properties": {
-              "caret": {
-                "enum": [
-                  "before",
-                  "after"
-                ],
-                "type": "string"
-              },
               "do": {
                 "enum": [
-                  "caret"
-                ],
-                "type": "string"
-              },
-              "n": {
-                "type": "integer"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "caret",
-              "do",
-              "n",
-              "text"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "do": {
-                "enum": [
+                  "type",
+                  "set",
                   "select",
-                  "set"
+                  "caret_before",
+                  "caret_after"
                 ],
                 "type": "string"
               },
@@ -90,7 +67,8 @@
               },
               "do": {
                 "enum": [
-                  "click"
+                  "click",
+                  "mouse_click"
                 ],
                 "type": "string"
               }
@@ -98,34 +76,6 @@
             "required": [
               "at",
               "do"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "do": {
-                "enum": [
-                  "click"
-                ],
-                "type": "string"
-              },
-              "how": {
-                "enum": [
-                  "double",
-                  "right",
-                  "mouse"
-                ],
-                "type": "string"
-              },
-              "n": {
-                "type": "integer"
-              }
-            },
-            "required": [
-              "do",
-              "how",
-              "n"
             ],
             "type": "object"
           },
@@ -186,36 +136,6 @@
             "properties": {
               "do": {
                 "enum": [
-                  "type"
-                ],
-                "type": "string"
-              },
-              "n": {
-                "anyOf": [
-                  {
-                    "type": "integer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "do",
-              "n",
-              "text"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "do": {
-                "enum": [
                   "key"
                 ],
                 "type": "string"
@@ -249,40 +169,6 @@
             "required": [
               "do",
               "path"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "dir": {
-                "enum": [
-                  "up",
-                  "down"
-                ],
-                "type": "string"
-              },
-              "do": {
-                "enum": [
-                  "scroll"
-                ],
-                "type": "string"
-              },
-              "n": {
-                "anyOf": [
-                  {
-                    "type": "integer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "dir",
-              "do",
-              "n"
             ],
             "type": "object"
           },
@@ -337,23 +223,7 @@
             "properties": {
               "do": {
                 "enum": [
-                  "wait",
-                  "look",
-                  "close"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "do"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "do": {
-                "enum": [
+                  "type",
                   "leave"
                 ],
                 "type": "string"
@@ -373,19 +243,31 @@
             "properties": {
               "do": {
                 "enum": [
+                  "scroll_up",
+                  "scroll_down",
+                  "wait",
+                  "look",
+                  "close"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "do"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
                   "file"
                 ],
                 "type": "string"
               },
               "into": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "type": "string"
               },
               "name": {
                 "type": "string"
@@ -401,14 +283,7 @@
                 "type": "string"
               },
               "text": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "type": "string"
               }
             },
             "required": [

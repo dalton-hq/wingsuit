@@ -1011,12 +1011,13 @@ async fn a_typed_request_the_rules_cannot_read_is_never_typed_as_text() {
     }
 }
 
-/// Strict structured output takes at most 16 variants in one union, and the grammar the
-/// provider compiles has a size limit of its own: live 2026-12-18, the action union at 16 was
-/// refused by Opus and Haiku ("the compiled grammar is too large") while 15 compiled. The live
-/// check is `schema_live`; this keeps the union where it last compiled.
+/// The grammar the provider compiles has a size limit of its own, which only the API knows:
+/// `schema_live` asks it, and is run whenever this schema changes. Live 2026-12-20: 15 kinds of
+/// action with `agents` and `show` beside them were refused by every Claude model ("the
+/// compiled grammar is too large"), so every cloud turn would have failed. With 11 kinds and
+/// plain strings it compiles with room for two more fields. These counts are where it last did.
 #[test]
-fn every_union_in_the_cloud_schema_has_at_most_fifteen_variants() {
+fn the_cloud_schema_stays_the_size_the_api_compiles() {
     fn walk(v: &serde_json::Value, widest: &mut usize) {
         match v {
             serde_json::Value::Object(map) => {
@@ -1031,5 +1032,9 @@ fn every_union_in_the_cloud_schema_has_at_most_fifteen_variants() {
     }
     let mut widest = 0;
     walk(&wingsuit_pilot::drive::drive_schema(), &mut widest);
-    assert!((2..=15).contains(&widest), "{widest}");
+    assert!((2..=11).contains(&widest), "{widest}");
+    // Nullable parts cost the most: answer, ask, checklist, agents (and its app), show (and
+    // its text), and the actions' own union.
+    let schema = wingsuit_pilot::drive::drive_schema().to_string();
+    assert!(schema.matches("anyOf").count() <= 8, "{schema}");
 }

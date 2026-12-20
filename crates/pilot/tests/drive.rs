@@ -5991,7 +5991,8 @@ async fn planner_speed_local_actions_have_only_applicable_fields() {
         ("key", vec!["do", "keys"]),
         ("menu", vec!["do", "path"]),
         ("open", vec!["app", "do", "front"]),
-        ("scroll", vec!["dir", "do", "n"]),
+        ("double_click", vec!["do", "n"]),
+        ("scroll_down", vec!["do", "n"]),
         ("wait", vec!["do"]),
         ("look", vec!["do"]),
         ("go", vec!["do", "front", "url"]),
@@ -8556,9 +8557,11 @@ fn each_kind_of_action_carries_only_its_fields() {
     assert_eq!(
         verbs,
         [
-            "caret",
+            "caret_after",
+            "caret_before",
             "click",
             "close",
+            "double_click",
             "drag",
             "file",
             "go",
@@ -8566,8 +8569,11 @@ fn each_kind_of_action_carries_only_its_fields() {
             "leave",
             "look",
             "menu",
+            "mouse_click",
             "open",
-            "scroll",
+            "right_click",
+            "scroll_down",
+            "scroll_up",
             "select",
             "set",
             "think",
@@ -8580,12 +8586,11 @@ fn each_kind_of_action_carries_only_its_fields() {
         .iter()
         .find(|k| k["properties"].get("at").is_some())
         .unwrap();
-    assert_eq!(spot["properties"]["do"]["enum"], json!(["click"]));
-    assert_eq!(spot["required"].as_array().unwrap().len(), 3, "{spot}");
     assert_eq!(
-        spot["properties"]["how"],
-        json!({"anyOf":[{"type":"string","enum":["mouse"]},{"type":"null"}]})
+        spot["properties"]["do"]["enum"],
+        json!(["click", "mouse_click"])
     );
+    assert_eq!(spot["required"], json!(["do", "at"]), "{spot}");
     // Inside Anthropic's limits: 24 optional and 16 union-typed parameters per request.
     fn unions(v: &serde_json::Value) -> usize {
         match v {
@@ -8599,28 +8604,59 @@ fn each_kind_of_action_carries_only_its_fields() {
     assert!(unions(&schema) <= 16, "{} unions", unions(&schema));
 }
 
-/// The caret option reaches the model as its own verb: the schema is closed, so a field it does
-/// not list can never be written, and no select carries a caret.
+/// The caret reaches the model as two verbs of its own, so no select carries a side, and a verb
+/// with an option built in costs no field: both planners are shown them.
 #[test]
-fn caret_puts_the_caret_before_or_after_words() {
-    let schema = wingsuit_pilot::drive::drive_schema();
-    let kinds = schema["properties"]["actions"]["items"]["anyOf"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{schema}"));
-    let caret = kinds
-        .iter()
-        .find(|k| k["properties"].get("caret").is_some())
-        .unwrap_or_else(|| panic!("{schema}"));
-    assert_eq!(caret["properties"]["do"]["enum"], json!(["caret"]));
+fn the_caret_goes_before_or_after_words_by_its_own_verbs() {
+    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, parse_turn};
+    for (verb, side) in [("caret_before", "before"), ("caret_after", "after")] {
+        let t = parse_turn(&format!(
+            r#"{{"actions":[{{"do":"{verb}","n":5,"text":"runs"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(t.actions[0].verb, wingsuit_pilot::drive::Verb::Select);
+        assert_eq!(t.actions[0].caret.as_deref(), Some(side));
+    }
+    assert!(DRIVE_PROMPT.contains(r#"{"do": "caret_after", "n": 5, "text": "runs"}"#));
+    assert!(LOCAL_DRIVE_PROMPT.contains(r#"{"do":"caret_after","n":5,"text":"runs"}"#));
+}
+
+/// The plain verbs read as the action they name, and the older forms still read the same.
+#[test]
+fn plain_verbs_read_as_their_action_and_option() {
+    use wingsuit_pilot::drive::{Verb, parse_turn};
+    let one = |action: &str| {
+        let t = parse_turn(&format!(r#"{{"actions":[{action}]}}"#)).unwrap();
+        let a = t.actions[0].clone();
+        (a.verb, a.n, a.how, a.dir)
+    };
+    for (plain, older) in [
+        (
+            r#"{"do":"double_click","n":4}"#,
+            r#"{"do":"click","n":4,"how":"double"}"#,
+        ),
+        (
+            r#"{"do":"right_click","n":4}"#,
+            r#"{"do":"click","n":4,"how":"right"}"#,
+        ),
+        (
+            r#"{"do":"mouse_click","at":[3,4]}"#,
+            r#"{"do":"click","at":[3,4],"how":"mouse"}"#,
+        ),
+        (
+            r#"{"do":"scroll_up"}"#,
+            r#"{"do":"scroll","n":null,"dir":"up"}"#,
+        ),
+        (
+            r#"{"do":"scroll_down","n":2}"#,
+            r#"{"do":"scroll","n":2,"dir":"down"}"#,
+        ),
+    ] {
+        assert_eq!(one(plain), one(older), "{plain}");
+    }
     assert_eq!(
-        caret["properties"]["caret"]["enum"],
-        json!(["before", "after"])
-    );
-    assert_eq!(caret["required"], json!(["do", "n", "text", "caret"]));
-    assert!(
-        wingsuit_pilot::drive::DRIVE_PROMPT
-            .contains(r#"{"do": "caret", "n": 5, "text": "runs", "caret": "after"}"#),
-        "the prompt shows it"
+        one(r#"{"do":"scroll_down","n":2}"#),
+        (Verb::Scroll, Some(2), None, Some("down".into()))
     );
 }
 
@@ -10583,21 +10619,20 @@ async fn local_mode_puts_the_caret_beside_the_words_too() {
     );
     assert!(
         wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT
-            .contains(r#"{"caret":"after","do":"caret","n":5,"text":"runs"}"#),
+            .contains(r#"{"do":"caret_after","n":5,"text":"runs"}"#),
         "the local prompt shows the form"
     );
     let schema = req.json_schema.clone().expect("a local schema");
-    let caret = schema["properties"]["actions"]["items"]["anyOf"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|k| k["properties"].get("caret").is_some())
-        .cloned()
-        .unwrap_or_else(|| panic!("{schema}"));
-    assert_eq!(caret["properties"]["do"]["enum"], json!(["caret"]));
-    assert_eq!(
-        caret["properties"]["caret"]["enum"],
-        json!(["before", "after"])
+    assert!(
+        schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["properties"]["do"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("caret_after"))),
+        "{schema}"
     );
     let calls = fake.calls();
     let placed = calls
@@ -10640,7 +10675,7 @@ async fn the_local_schema_takes_a_click_at_a_spot() {
     let spots = spot_kinds(&reqs[pictured].1);
     let at = spots
         .iter()
-        .find(|k| k["properties"]["do"]["enum"] == json!(["click"]))
+        .find(|k| k["properties"]["do"]["enum"] == json!(["click", "mouse_click"]))
         .unwrap_or_else(|| panic!("{spots:?}"));
     assert_eq!(at["required"], json!(["at", "do"]));
 }
@@ -11496,74 +11531,39 @@ async fn the_cloud_planner_double_clicks() {
     assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
 }
 
-/// Both planners are offered a click with `how`, with exactly the fields it takes, and both
-/// prompts show it and say what each press is for. A cmd- or shift-click is not offered while
-/// every one is refused in the background: a model given one flat object fills every enum it
-/// sees (flash-lite wrote a caret on every select), and would modify clicks by rote.
+/// Both planners are offered the double, right and mouse clicks, by number and the mouse's by
+/// spot too, and both prompts show them. A cmd- or shift-click is not offered while every one
+/// is refused in the background: a model given one flat object fills every enum it sees, and
+/// would modify clicks by rote.
 #[test]
-fn both_planners_can_double_and_right_click() {
+fn both_planners_can_double_right_and_mouse_click() {
     use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
     let local: serde_json::Value =
         serde_json::from_str(include_str!("../src/prompts/drive-local.json")).unwrap();
     for schema in [drive_schema(), local] {
-        let press = schema["properties"]["actions"]["items"]["anyOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|k| k["properties"].get("how").is_some())
-            .cloned()
-            .unwrap_or_else(|| panic!("{schema}"));
-        assert_eq!(
-            press["properties"]["do"]["enum"],
-            json!(["click"]),
-            "{press}"
-        );
-        assert_eq!(
-            press["properties"]["how"]["enum"],
-            json!(["double", "right", "mouse"]),
-            "{press}"
-        );
-        let mut required: Vec<&str> = press["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        required.sort_unstable();
-        assert_eq!(required, ["do", "how", "n"], "{press}");
-        assert_eq!(press["properties"]["n"]["type"], "integer", "{press}");
+        let taking = |field: &str, verb: &str| {
+            schema["properties"]["actions"]["items"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| {
+                    k["properties"].as_object().unwrap().len() == 2
+                        && k["properties"].get(field).is_some()
+                        && k["properties"]["do"]["enum"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(verb))
+                })
+        };
+        for verb in ["double_click", "right_click", "mouse_click"] {
+            assert!(taking("n", verb), "{verb}: {schema}");
+        }
+        assert!(taking("at", "mouse_click"), "{schema}");
     }
-    assert!(
-        DRIVE_PROMPT.contains(r#"{"do": "click", "n": 4, "how": "double"}"#),
-        "{DRIVE_PROMPT}"
-    );
-    // A spot in the picture can go by the person's mouse too, and both prompts say when.
-    let spot = drive_schema()["properties"]["actions"]["items"]["anyOf"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|k| {
-            k["properties"].get("at").is_some() && k["properties"]["do"]["enum"] == json!(["click"])
-        })
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        spot["properties"]["how"],
-        json!({"anyOf": [{"type": "string", "enum": ["mouse"]}, {"type": "null"}]}),
-        "{spot}"
-    );
-    assert!(DRIVE_PROMPT.contains(r#""how": "mouse""#), "{DRIVE_PROMPT}");
-    assert!(
-        LOCAL_DRIVE_PROMPT.contains(r#""how":"mouse""#),
-        "{LOCAL_DRIVE_PROMPT}"
-    );
-    assert!(
-        LOCAL_DRIVE_PROMPT.contains(r#"{"do":"click","how":"double","n":4}"#),
-        "{LOCAL_DRIVE_PROMPT}"
-    );
     for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
-        assert!(prompt.contains("double opens"), "{prompt}");
-        assert!(prompt.contains("right shows its menu"), "{prompt}");
+        for verb in ["double_click", "right_click", "mouse_click"] {
+            assert!(prompt.contains(verb), "{verb}: {prompt}");
+        }
         assert!(!prompt.contains("cmd adds"), "{prompt}");
         assert!(!prompt.contains("shift extends"), "{prompt}");
     }
@@ -12483,8 +12483,7 @@ async fn a_spot_clicked_after_the_person_kept_their_mouse_is_not_sent_to_the_mou
     assert_eq!(mouse_asks(&h), 1);
     let after = llm.seen(4);
     assert!(after.contains("done in the background"), "{after}");
-    assert!(!after.contains(r#"with \"how\": \"mouse\""#), "{after}");
-    assert!(!after.contains(r#"with "how": "mouse""#), "{after}");
+    assert!(!after.contains("again with mouse_click"), "{after}");
     assert!(after.contains("kept their mouse"), "{after}");
 }
 
@@ -13213,7 +13212,7 @@ fn a_time_field_in_parts_takes_typed_digits() {
         "{prompt}"
     );
     assert!(
-        prompt.contains(r#"click its first part with "how": "mouse""#),
+        prompt.contains("click its first part with mouse_click"),
         "{prompt}"
     );
     assert!(

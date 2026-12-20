@@ -432,13 +432,13 @@ pub struct Act {
     /// number (a cell of a drawn board, a point on a canvas).
     #[serde(default)]
     pub at: Option<[f64; 2]>,
-    /// Written as its own verb, `caret`, and read as a `select` with text: put the caret right
+    /// Written as its own verb, `caret_before` or `caret_after`, and read as a `select` with text: put the caret right
     /// "before" or "after" those words and select nothing, so typing with no number or a key
-    /// acts exactly there. A `select` never carries one ([`one_caret_verb`]).
+    /// acts exactly there. A `select` never carries one ([`plain_verbs`]).
     #[serde(default)]
     pub caret: Option<String>,
     /// For `wait`: words to wait to go from the window (`text` waits for words to show). Written
-    /// as its own verb, `wait_gone`, with `text` ([`one_caret_verb`]).
+    /// as its own verb, `wait_gone`, with `text` ([`plain_verbs`]).
     #[serde(default)]
     pub gone: Option<String>,
     /// For `file`: what the file tool does (list, read, write, copy or convert).
@@ -558,7 +558,7 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
         .or_else(|| t.strip_prefix("```"))
         .map_or(t, |rest| rest.trim_end().trim_end_matches("```"));
     let mut v = parse_json(t).ok_or_else(|| "it is not one JSON object".to_string())?;
-    one_caret_verb(&mut v);
+    plain_verbs(&mut v);
     let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| e.to_string())?;
     let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
     if blank(&turn.answer) {
@@ -600,28 +600,47 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
     Ok(turn)
 }
 
-/// The verb says what a select means: "caret" puts the caret beside the words, "select"
-/// selects them. A model given the actions as one flat object fills every field, so a caret on
-/// a select is noise and is dropped (flash-lite wrote "after" on every one). A caret with no
-/// side is never taken for a selection, which typing would replace: it is guided.
-fn one_caret_verb(turn: &mut Value) {
+/// What a verb means beside the action it is read as: `(verb, read as, field, value)`. The
+/// model writes one plain verb ("double_click", "scroll_down") instead of an action and an
+/// option: fewer words a turn, and a schema small enough for the provider's grammar.
+const PLAIN_VERBS: [(&str, &str, &str, &str); 7] = [
+    ("double_click", "click", "how", "double"),
+    ("right_click", "click", "how", "right"),
+    ("mouse_click", "click", "how", "mouse"),
+    ("caret_before", "select", "caret", "before"),
+    ("caret_after", "select", "caret", "after"),
+    ("scroll_up", "scroll", "dir", "up"),
+    ("scroll_down", "scroll", "dir", "down"),
+];
+
+/// Reads the plain verbs. "caret_before" and "caret_after" put the caret beside the words,
+/// "select" selects them: a model given the actions as one flat object fills every field, so a
+/// caret on a select is noise and is dropped (flash-lite wrote "after" on every one). A caret
+/// with no side is never taken for a selection, which typing would replace: it is guided.
+fn plain_verbs(turn: &mut Value) {
     let Some(actions) = turn.get_mut("actions").and_then(Value::as_array_mut) else {
         return;
     };
     for a in actions.iter_mut().filter_map(Value::as_object_mut) {
-        match a.get("do").and_then(Value::as_str) {
-            Some("caret") => {
+        let verb = a.get("do").and_then(Value::as_str).unwrap_or("").to_owned();
+        if let Some((_, read_as, field, value)) = PLAIN_VERBS.iter().find(|v| v.0 == verb) {
+            a.insert("do".into(), json!(read_as));
+            a.insert((*field).into(), json!(value));
+            continue;
+        }
+        match verb.as_str() {
+            "caret" => {
                 a.insert("do".into(), json!("select"));
                 if a.get("caret").is_none_or(Value::is_null) {
                     a.insert("caret".into(), json!("unsaid"));
                 }
             }
-            Some("select") => {
+            "select" => {
                 a.remove("caret");
             }
             // One kind of action with `text` in the schema: `wait_gone` is a wait for its words
             // to go.
-            Some("wait_gone") => {
+            "wait_gone" => {
                 a.insert("do".into(), json!("wait"));
                 let words = a.remove("text").unwrap_or(Value::Null);
                 a.insert("gone".into(), words);
@@ -634,7 +653,6 @@ fn one_caret_verb(turn: &mut Value) {
 /// The turn's JSON schema: every field present, `null` where unused.
 pub fn drive_schema() -> Value {
     let str_or_null = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
-    let int_or_null = json!({"anyOf": [{"type": "integer"}, {"type": "null"}]});
     // One variant per kind of action, every field of it required: the model writes only what
     // that kind takes. (Optional fields made Opus stop writing "at"; nine fields of nulls cost
     // half a 40-click turn.) The compatible providers get one flat object with nulls instead
@@ -659,35 +677,31 @@ pub fn drive_schema() -> Value {
             "actions": {
                 "type": "array",
                 "items": {"anyOf": [
-                    kind(&["click", "select"], json!({"n": n})),
-                    kind(&["select", "set"], json!({"n": n, "text": string})),
-                    kind(&["caret"], json!({"n": n, "text": string, "caret": {"type": "string", "enum": ["before", "after"]}})),
-                    // cmd and shift are not offered while a background press refuses them: a
-                    // model given one flat object fills every enum, and would ⌘-click by rote.
-                    // "mouse" clicks with the person's own mouse, on their yes. Ahead of the
-                    // spot's kind: a flat object takes the first "how" it meets, and keeps all
-                    // three.
-                    kind(&["click"], json!({"n": n, "how": {"type": "string", "enum": ["double", "right", "mouse"]}})),
-                    kind(&["click"], json!({"at": spot, "how": {"anyOf": [{"type": "string", "enum": ["mouse"]}, {"type": "null"}]}})),
+                    // "mouse_click" clicks with the person's own mouse, on their yes. cmd and shift
+                    // are not offered while a background press refuses them.
+                    kind(
+                        &["click", "double_click", "right_click", "mouse_click", "select", "scroll_up", "scroll_down"],
+                        json!({"n": n}),
+                    ),
+                    kind(&["type", "set", "select", "caret_before", "caret_after"], json!({"n": n, "text": string})),
+                    kind(&["click", "mouse_click"], json!({"at": spot})),
                     // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
                     // a grammar the Claude models refuse as too large (tests/schema_live.rs).
                     // Local models still have it.
                     kind(&["drag"], json!({"n": n, "to": n})),
-                    kind(&["type"], json!({"n": int_or_null, "text": string})),
                     kind(&["key"], json!({"keys": string})),
                     kind(&["menu"], json!({"path": {"type": "array", "items": {"type": "string"}}})),
-                    kind(&["scroll"], json!({"n": int_or_null, "dir": {"type": "string", "enum": ["up", "down"]}})),
                     kind(&["open"], json!({"app": string, "front": boolean})),
-                    kind(&["go"], json!({"url": string, "app": str_or_null, "front": boolean})),
-                    // A union holds at most 16 variants: kinds with the same fields share one.
-                    kind(&["leave", "wait", "wait_gone"], json!({"text": string})),
-                    kind(&["wait", "look", "think", "close"], json!({})),
+                    kind(&["go"], json!({"url": string, "app": string, "front": boolean})),
+                    // Kinds with the same fields share one: the grammar has room for few.
+                    kind(&["type", "leave", "wait", "wait_gone"], json!({"text": string})),
+                    kind(&["scroll_up", "scroll_down", "wait", "look", "think", "close"], json!({})),
                     // Fields no other kind has: a flat object keeps the first type it meets.
                     kind(&["file"], json!({
                         "op": {"type": "string", "enum": ["list", "read", "write", "copy", "convert"]},
                         "name": string,
-                        "into": str_or_null,
-                        "text": str_or_null,
+                        "into": string,
+                        "text": string,
                     })),
                 ]}
             },
@@ -4093,9 +4107,7 @@ async fn select_text(
                 .filter(|&b| value[b..].starts_with(['\n', '\r']))
                 .map(|_| el.idx);
             let at = caret_said(&value, caret, &ctx.typed_secrets());
-            Did::ok(format!(
-                "done: {at}; a key or typing with n null acts there"
-            ))
+            Did::ok(format!("done: {at}; a key or typing with no n acts there"))
         }
         Ok(_) if caret.is_some() => Did::failed("the caret did not land there"),
         Ok(out) if out.ok => {
@@ -5460,7 +5472,7 @@ async fn changed_elsewhere(ctx: &AgentCtx, win: &WindowInfo, scratch: &mut Scrat
 }
 
 /// A spot clicked in the background, and what to do when the picture shows it did nothing.
-const SPOT_IN_BACKGROUND: &str = "done in the background: the next picture shows what it did. If it shows nothing changed, click the spot again with \"how\": \"mouse\"";
+const SPOT_IN_BACKGROUND: &str = "done in the background: the next picture shows what it did. If it shows nothing changed, click the spot again with mouse_click";
 /// The same, in a window where the person kept their mouse.
 const SPOT_KEPT: &str = "done in the background: the next picture shows what it did. The person kept their mouse for this window: if it shows nothing changed, the background can't reach that spot, so never click it again. Go another way, or finish the rest and end by asking them to do that part";
 

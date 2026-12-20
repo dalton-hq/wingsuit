@@ -462,5 +462,5 @@ fn both_planners_are_offered_the_file_tool() {
     }
     assert!(DRIVE_PROMPT.contains(r#"{"do": "file", "op": "list""#));
     assert!(DRIVE_PROMPT.contains(r#"{"do": "wait_gone", "text": "Loading"}"#));
-    assert!(LOCAL_DRIVE_PROMPT.contains(r#"{"do":"file","op":"list","name":"Work"}"#));
+    assert!(LOCAL_DRIVE_PROMPT.contains(r#"{"do":"file","op":"list","name":"Work""#));
 }
