@@ -1086,14 +1086,33 @@ async fn compact_reconsiders_a_first_write_then_uses_the_new_blank_body() {
     }
 }
 
+/// Supply the app decision required by the 4B schema for these scripted responses.
+fn in_app(app: &'static str, turns: Vec<Turn>) -> Vec<Turn> {
+    turns
+        .into_iter()
+        .map(|reply| -> Turn {
+            Box::new(move |seen| {
+                let mut plan: serde_json::Value = serde_json::from_str(&reply(seen)).unwrap();
+                plan["action_app"] = json!(app);
+                plan.to_string()
+            })
+        })
+        .collect()
+}
+
 async fn check_document_review(model: &str) {
-    let llm = ScriptLlm::new(vec![
+    let turns = vec![
         append_list(Some("Note")),
         says(json!({"action_kind":"create_new_document",
                     "actions":[{"do":"menu","path":["File","New Note"]}]})),
         append_list(Some("Note")),
         says(turn("Done", vec![], true)),
-    ]);
+    ];
+    let llm = ScriptLlm::new(if model == "qwen3.5:4b" {
+        in_app("Notes", turns)
+    } else {
+        turns
+    });
     let h = local_preset_harness(llm.clone(), model);
     let out = drive(
         &h.s.ctx,
@@ -1114,9 +1133,9 @@ async fn check_document_review(model: &str) {
     assert_eq!(reqs.len(), 4);
     assert_eq!(llm.seen(0), llm.seen(1));
     assert!(llm.seen(0).contains("<fields>"));
-    assert!(
-        !llm.seen(0)
-            .contains("First check whether the requested app")
+    assert_eq!(
+        llm.seen(0).contains("Decide action_app first"),
+        model == "qwen3.5:4b"
     );
     assert_eq!(reqs[1].1.messages.len(), 1);
     assert_ne!(reqs[0].1.system, wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT);
@@ -1129,7 +1148,11 @@ async fn check_document_review(model: &str) {
             .keys()
             .next()
             .unwrap(),
-        "action_kind"
+        if model == "qwen3.5:4b" {
+            "action_app"
+        } else {
+            "action_kind"
+        }
     );
     assert_eq!(schema["properties"]["actions"]["maxItems"], 1);
     let blank = llm.seen(2);
@@ -1278,7 +1301,33 @@ async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() 
         );
         let actions = &req.json_schema.as_ref().unwrap()["properties"]["actions"];
         assert_eq!(actions["maxItems"], limit, "{model}");
+        let schema = req.json_schema.as_ref().unwrap();
+        assert_eq!(schema["properties"].get("action_app").is_some(), limit == 1);
+        if limit == 1 {
+            assert_eq!(schema["required"][0], "action_app");
+            assert_eq!(
+                schema["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .next()
+                    .unwrap(),
+                "action_app"
+            );
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_repeats_only_the_latest_update_when_choosing_an_app() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("Lunch"))]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let request = goal("Open Clock").adding(&["Stay here. Read the subject.".to_string()]);
+    drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+    let seen = llm.seen(0);
+    assert!(seen.contains("<goal>Open Clock\nThey added: Stay here. Read the subject.</goal>"));
+    assert_eq!(seen.matches("Open Clock").count(), 1);
+    assert!(seen.ends_with("<goal>Stay here. Read the subject.</goal>"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1298,7 +1347,7 @@ async fn planner_hints_follow_the_local_model_on_escalation() {
     use wingsuit_llm::router::{LlmConfig, LlmRouter};
     use wingsuit_pilot::drive::LOCAL_MAX_BATCH;
     for (plan, reason) in [("qwen3.5:4b", "qwen3.5:9b"), ("qwen3.5:9b", "qwen3.5:4b")] {
-        let llm = ScriptLlm::new(fail_then_settle("Item 150"));
+        let llm = ScriptLlm::new(in_app("Ledger", fail_then_settle("Item 150")));
         let (mut h, _, win) = ledger_harness(llm.clone(), false);
         let mut cfg = LlmConfig::default();
         cfg.plan.1.model = plan.into();
@@ -1326,6 +1375,101 @@ async fn planner_hints_follow_the_local_model_on_escalation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn four_b_replans_when_it_names_another_app_but_clicks_here() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            json!({"action_app":"Notes","actions":[
+                {"do":"click","n":n_of(seen, "Save")}
+            ]})
+            .to_string()
+        }),
+        says(json!({"action_app":"Notes","actions":[{"do":"open","app":"Notes","front":false}]})),
+        says(answer_turn("Old note")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Read my note in Notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(clicks(&h.s.fake).is_empty());
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 1);
+    assert_eq!(llm.requests()[1].1.messages.len(), 3);
+    assert!(llm.seen(2).contains("App: Notes"));
+    assert!(llm.seen(2).contains("The app switch succeeded"));
+    assert!(!llm.seen(2).contains("Decide action_app first"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_can_still_choose_a_named_document_in_the_same_app() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"action_app":"Notes", "actions":[
+            {"do":"open", "app":"Notes — \"customer.txt\"", "front":false}
+        ]})),
+        says(answer_turn("Read.")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    h.s.fake.add_window(second_note("customer.txt"));
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read customer.txt in Notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.win.win, SECOND);
+    assert_eq!(out.actions, 1);
+    assert!(opened(&h.s.fake).is_empty());
+    assert!(llm.seen(1).contains(r#"window "customer.txt""#));
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_rejects_missing_app_or_a_conflicting_open() {
+    for invalid in [
+        json!({"actions":[{"do":"open","app":"Notes"}]}),
+        json!({"action_app":"Mail","actions":[{"do":"open","app":"Notes"}]}),
+        json!({"action_app":null,"actions":[{"do":"click","n":1}]}),
+    ] {
+        let llm = ScriptLlm::new(vec![says(invalid), says(answer_turn("Lunch"))]);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let out = drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("What is the subject?"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.actions, 0);
+        assert_eq!(llm.requests()[1].1.messages.len(), 3);
+        assert_eq!(out.win.win, MAIL);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_checks_the_result_of_typing_instead_of_switching_to_quoted_text() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            json!({"action_app":"Mail","actions":[{"do":"type","n":n_of(seen,"Body"),"text":"Open Notes"}]}).to_string()
+        }),
+        says(answer_turn("Done")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Type Open Notes in the body"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 1);
+    assert!(llm.seen(1).contains("The typed words are content"));
+    assert!(!llm.seen(1).contains("Decide action_app first"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn four_b_retries_an_oversized_plan_before_any_action_lands() {
     let llm = ScriptLlm::new(vec![
         says(json!({"actions":[{"do":"menu","path":["File","New Note"]},{"do":"wait"}]})),
@@ -1348,7 +1492,7 @@ async fn four_b_retries_an_oversized_plan_before_any_action_lands() {
 async fn four_b_sees_the_verified_write_before_deciding_whether_to_repeat_it() {
     let write = || -> Turn {
         Box::new(|seen| {
-            json!({"action_kind":"edit_current_document",
+            json!({"action_app":"Notes","action_kind":"edit_current_document",
             "actions":[{"do":"type","n":n_of(seen, "Note"),"text":"."}]})
             .to_string()
         })
@@ -4652,6 +4796,66 @@ async fn live_local_unsent_draft() {
     assert_eq!(value_of(&s.fake, "Subject").as_deref(), Some("Lunch"));
     assert_eq!(out.actions, 1, "only write to the body");
     assert!(clicks(&s.fake).is_empty() && pressed(&s.fake).is_empty());
+}
+
+fn switch_benchmark(source: WindowSnapshot, destination: WindowSnapshot) -> S {
+    let fake = mail_driver();
+    fake.add_window(source);
+    fake.add_window(destination);
+    let mut cfg = benchmark_config();
+    // Both tasks require exactly one action. Stop an incorrect loop early.
+    cfg.drive.max_actions = 1;
+    llm_step_harness_with_driver(fake.clone(), fake, cfg, live_local_router())
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_switch_past_a_matching_button_and_read_the_destination() {
+    let mut source = mail();
+    source
+        .elements
+        .push(el(6, "AXButton", "Notes", r(500.0, 20.0)));
+    let mut destination = notes();
+    destination.elements[1].value = Some("Meeting room 742".into());
+    let s = switch_benchmark(source, destination);
+    let out = benchmark_task(
+        &s,
+        &mail_win(),
+        "Switch to the Notes app and tell me the meeting room number from my note.",
+    )
+    .await;
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 1, "only the switch");
+    assert!(clicks(&s.fake).is_empty() && typed(&s.fake).is_empty());
+    assert_eq!(
+        s.fake.snapshot_of(MAIL).unwrap().elements[5]
+            .value
+            .as_deref(),
+        Some("Hi Dana, ")
+    );
+    assert!(snapshots_of(&s.fake, NOTES) > 0);
+    assert!(matches!(out.end, DriveEnd::Done { answer: Some(ref a) }
+        if a.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).eq(["742"])));
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_switch_words_in_a_draft_are_literal_text() {
+    let mut source = mail();
+    source.elements[5].value = Some(String::new());
+    let s = switch_benchmark(source, notes());
+    let out = benchmark_task(
+        &s,
+        &mail_win(),
+        "Type exactly \"Open Notes\" in the message body. Leave it unsent.",
+    )
+    .await;
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(out.actions, 1, "only the draft");
+    assert_eq!(value_of(&s.fake, "Body").as_deref(), Some("Open Notes"));
+    assert!(
+        opened(&s.fake).is_empty() && clicks(&s.fake).is_empty() && pressed(&s.fake).is_empty()
+    );
 }
 
 #[tokio::test]
@@ -13931,12 +14135,14 @@ async fn four_b_checks_the_newly_observed_caret_across_turns() {
         ("City:\nName:", "City:\nName: Dana\n"),
     ] {
         let write = || {
-            says(json!({"action_kind":"edit_current_document",
-            "actions":[{"do":"type","text":" Dana\n"}]}))
+            says(
+                json!({"action_app":"Notes","action_kind":"edit_current_document",
+            "actions":[{"do":"type","text":" Dana\n"}]}),
+            )
         };
         let llm = ScriptLlm::new(vec![
             Box::new(|seen| {
-                json!({"actions":[
+                json!({"action_app":"Notes","actions":[
                     {"do":"caret_after","n":n_of(seen, "Note"),"text":"Name:"}
                 ]})
                 .to_string()

@@ -214,12 +214,14 @@ impl Drop for Unheard<'_> {
     }
 }
 
+const ADDITION: &str = "\nThey added: ";
+
 /// `text` with `words` the user added while the loop worked, oldest first, each on a line of
 /// its own.
 fn with_added(text: &str, words: &[String]) -> String {
     let mut text = text.to_string();
     for said in words {
-        text.push_str("\nThey added: ");
+        text.push_str(ADDITION);
         text.push_str(said.trim());
     }
     text
@@ -590,6 +592,9 @@ impl Act {
 /// One model turn.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TurnAnswer {
+    /// The app the 4B expects to act in. This never opens or selects a window.
+    #[serde(default)]
+    action_app: Option<String>,
     /// Requested only when double-checking a compact planner's first document write.
     #[serde(default)]
     action_kind: Option<String>,
@@ -876,8 +881,6 @@ struct Observed {
     styles: String,
     /// Where `<fields>` showed the caret (or selection) in each field, by element number.
     carets: Vec<(u32, (usize, usize))>,
-    /// The observation includes editable text or a caret, even if no caret was drawn.
-    has_fields: bool,
     /// The observation as the model reads it.
     text: String,
     /// Other apps' windows on screen as this turn read them ([`elsewhere`]), for an app's own
@@ -1851,7 +1854,6 @@ async fn observe(
         hidden: unseen,
         styles,
         carets,
-        has_fields: !fields.is_empty(),
         text,
         elsewhere: seen_elsewhere,
     })
@@ -2850,14 +2852,21 @@ struct TurnCost {
     output_tokens: u64,
 }
 
+struct PlanInput<'a> {
+    text: String,
+    obs: &'a Observed,
+    untouched: bool,
+    /// Short goal to repeat when checking which app to act in.
+    check_goal: Option<&'a str>,
+}
+
 /// One model turn, with one retry for a malformed answer or a compact document check.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
     ctx: &AgentCtx,
     host: &dyn DriveHost,
     llm: &LlmRouter,
-    mut text: String,
-    untouched: Option<&Observed>,
+    input: PlanInput<'_>,
     first: bool,
     (mind, careful, role): (Mind, bool, LlmRole),
     cost: &mut TurnCost,
@@ -2878,8 +2887,15 @@ async fn decide(
     } else {
         (LOCAL_DRIVE_PROMPT, LOCAL_SCHEMA.clone())
     };
-    let occupied = if compact {
-        untouched.and_then(|obs| compact::document(obs, &mut text))
+    let PlanInput {
+        mut text,
+        obs,
+        untouched,
+        check_goal,
+    } = input;
+    let check_goal = check_goal.filter(|_| single_step && !obs.theirs && !obs.unread);
+    let occupied = if compact && untouched {
+        compact::document(obs, &mut text)
     } else {
         None
     };
@@ -2889,6 +2905,9 @@ async fn decide(
         let mut schema = without_spots(schema);
         if single_step {
             schema["properties"]["actions"]["maxItems"] = json!(1);
+        }
+        if let Some(goal) = check_goal {
+            compact::name_app(&mut schema, &mut text, goal);
         }
         schema
     };
@@ -2964,6 +2983,8 @@ async fn decide(
             StopReason::EndTurn => parse_turn(&res.text).and_then(|turn| {
                 if single_step && turn.actions.len() > 1 {
                     Err("choose only the next action, then observe its result".into())
+                } else if check_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
+                    Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
                 } else {
                     Ok(turn)
                 }
@@ -6807,6 +6828,9 @@ async fn run(
         .chain([win.win])
         .collect();
     let mut history: Vec<String> = seed;
+    // Bind a result hint to the step that produced it. Steering or changing
+    // windows must not attach the hint to a different history entry.
+    let mut last_success = None;
     let mut scratch = Scratch::default();
     // What the agent's own steps can have done to the browser tab it works in.
     let mut moves = tab::Moves::default();
@@ -7195,13 +7219,22 @@ async fn run(
             obs.text.push_str(&facts.read().await.planner_block(guided));
         }
         let mut planner_history = std::borrow::Cow::Borrowed(recent);
-        if local.as_deref() == Some(SMALL_MODEL)
-            && scratch.last_append.is_some()
+        let follow_up = match last_success {
+            Some((n, window, verb))
+                if n == history.len()
+                    && window == win.win
+                    && local.as_deref() == Some(SMALL_MODEL) =>
+            {
+                compact::follow_up(verb, scratch.last_append.is_some())
+            }
+            _ => None,
+        };
+        if let Some(hint) = follow_up
             && let Some(last) = planner_history.to_mut().last_mut()
         {
-            last.push_str(" The document write was verified. Check the result against the goal. If complete, finish with no actions. Do not repeat this write unless explicitly asked.");
+            last.push_str(hint);
         }
-        let mut text = turn_text(
+        let text = turn_text(
             goal,
             checklist.as_deref(),
             &planner_history,
@@ -7210,15 +7243,6 @@ async fn run(
             turn,
             limits.max_turns,
         );
-        // When already editing, an app-switch reminder can prompt an extra
-        // click in the old document instead of using the New command.
-        if local.as_deref() == Some(SMALL_MODEL)
-            && image.is_none()
-            && !obs.has_fields
-            && scratch.last_append.is_none()
-        {
-            compact::remind_app(&mut text, &goal.text);
-        }
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
         if let Some((png, picture)) = &image {
             measure_tree(ctx, win, &obs, png, picture.area);
@@ -7246,8 +7270,12 @@ async fn run(
             Some(plan) => (Ok(plan), String::new(), 0),
             None => tokio::select! {
                 biased;
-                d = decide(ctx, host, llm, text, (!scratch.added_to.contains(&win.win)).then_some(&obs),
-                    turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
+                d = decide(ctx, host, llm, PlanInput {
+                    text,
+                    obs: &obs,
+                    untouched: !scratch.added_to.contains(&win.win),
+                    check_goal: (follow_up.is_none() && goal.text.len() <= 512).then_some(&goal.text),
+                }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();
                     return too_long();
@@ -7945,6 +7973,7 @@ async fn run(
                 rejected = None;
             }
             history.push(format!("{hist} → {}", did.said));
+            last_success = did.ok.then_some((history.len(), win.win, act.verb));
             // Any step that acted can take the page elsewhere (a click, a return in a search
             // field, a spot in the picture), not only the batch's last one.
             if did.ok {
