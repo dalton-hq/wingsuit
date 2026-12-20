@@ -380,13 +380,26 @@ fn a_voxtral_that_reads_no_audio_is_stalled_once_its_start_allowance_is_over() {
     // Alive, but it never reads stdin (a hung GPU): the pipe and then the queue fill up.
     let bin = raw_fake(dir.path(), "exec sleep 60");
     let model = model_dir(dir.path());
-    let opts = watchdog(100, Duration::from_millis(300));
+    let opts = watchdog(100, Duration::from_secs(1));
+    let earliest_stall = opts.start + opts.stall;
+    let started = Instant::now();
     let mut stt = VoxtralStt::spawn_with(&bin, &model, opts).unwrap();
+    // Fill in one burst. Sleeping between batches can let the blocked write trip
+    // the watchdog before the queue fills, especially on a busy runner.
+    let audio = chunk(0);
+    while stt.dropped() == 0 && stt.failure().is_none() && started.elapsed() < earliest_stall {
+        stt.push(&audio);
+    }
+    assert!(stt.dropped() > 0, "expected the writer queue to fill");
+    assert_eq!(stt.failure(), None, "still starting");
     feed_until_failed(&mut stt, Duration::from_secs(20));
     assert_eq!(stt.failure().as_deref(), Some("stalled"));
+    assert!(
+        started.elapsed() >= earliest_stall,
+        "stalled during startup"
+    );
     let why = stt.stall_reason().unwrap_or_default();
     assert!(why.contains("read") || why.contains("full"), "{why}");
-    assert!(stt.dropped() > 0, "the queue filled: {}", stt.dropped());
     assert!(!stt.pending());
 }
 
