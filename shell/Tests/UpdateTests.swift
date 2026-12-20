@@ -121,10 +121,23 @@ func updateTests() {
         try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", package.path, zip.path])
         let archive = try Data(contentsOf: zip)
         let signature = try signer.signature(for: archive)
-        func stage(_ build: String) throws -> StagedUpdate {
-            try UpdateInstaller.stage(archive, signature: signature, version: "0.2.0", app: app, runningBuild: build)
+        do {
+            let update = try StagedUpdate(app: app, runningBuild: "0.1.0", version: "0.2.0")
+            try archive.write(to: update.archive)
+            do {
+                try UpdateInstaller.unpack(update, signature: Data(repeating: 0, count: 64))
+                expect(false, "untrusted file accepted")
+            } catch UpdateInstaller.Problem.untrusted {}
+            expect(!fs.fileExists(atPath: update.candidate.path), "reject before extraction")
         }
-        expect((try? stage("other")) == nil, "changed before download finished")
+        func stage(_ build: String) throws -> StagedUpdate {
+            let update = try StagedUpdate(app: app, runningBuild: build, version: "0.2.0")
+            try archive.write(to: update.archive)
+            try UpdateInstaller.unpack(update, signature: signature)
+            expect(!fs.fileExists(atPath: update.archive.path), "archive removed after verification and extraction")
+            return update
+        }
+        expect((try? stage("other")) == nil, "changed before download started")
         var prepared: StagedUpdate? = try stage("0.1.0")
         let folder = prepared!.folder
         expect(fs.isExecutableFile(atPath: prepared!.candidate.appendingPathComponent("Contents/MacOS/wingsuit-core").path),

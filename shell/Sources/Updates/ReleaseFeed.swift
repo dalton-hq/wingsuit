@@ -33,9 +33,13 @@ enum ReleaseFeed {
         try parse(await fetch(endpoint, limit: 1_048_576), installed: installed)
     }
 
-    static func download(_ release: AppRelease) async throws -> (archive: Data, signature: Data) {
+    // Leave room for releases that include the local runtimes in the app.
+    static let archiveLimit = 512 * 1_048_576
+
+    static func download(_ release: AppRelease, to file: URL) async throws -> Data {
         let sig = try signature(await fetch(release.signatureURL, limit: 256))
-        return (try await fetch(release.archiveURL, limit: 128 * 1_048_576), sig)
+        try await fetchArchive(release.archiveURL, to: file, limit: archiveLimit)
+        return sig
     }
 
     private struct Release: Decodable {
@@ -104,12 +108,34 @@ enum ReleaseFeed {
     }
 
     static func fetch(_ url: URL, limit: Int, config: URLSessionConfiguration = .ephemeral) async throws -> Data {
+        var data = Data()
+        try await stream(url, limit: limit, config: config, timeout: 30) { data.append($0) }
+        return data
+    }
+
+    static func fetchArchive(_ url: URL, to file: URL, limit: Int,
+                             config: URLSessionConfiguration = .ephemeral) async throws {
+        try Data().write(to: file, options: .withoutOverwriting)
+        do {
+            let output = try FileHandle(forWritingTo: file)
+            defer { try? output.close() }
+            try await stream(url, limit: limit, config: config, timeout: 30 * 60) {
+                try output.write(contentsOf: $0)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+
+    private static func stream(_ url: URL, limit: Int, config: URLSessionConfiguration, timeout: TimeInterval,
+                               receive: (Data) throws -> Void) async throws {
         try Task.checkCancellation()
         guard url == endpoint || (url.host == "github.com" && allowsRedirect(to: url)) else { throw Problem.request }
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
-        config.timeoutIntervalForResource = url == endpoint ? 30 : 300
+        config.timeoutIntervalForResource = timeout
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url)
@@ -121,13 +147,21 @@ enum ReleaseFeed {
         guard status == 200 else { throw Problem.request }
         guard response.expectedContentLength <= limit else { throw Problem.tooLarge }
         // Content-Length can be absent or refer to compressed bytes. Enforce the limit while reading.
-        var data = Data()
-        if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
+        let chunkSize = 64 * 1024
+        var chunk = [UInt8]()
+        chunk.reserveCapacity(chunkSize)
+        var count = 0
         for try await byte in bytes {
-            guard data.count < limit else { throw Problem.tooLarge }
-            data.append(byte)
+            guard count < limit else { throw Problem.tooLarge }
+            count += 1
+            chunk.append(byte)
+            if chunk.count == chunkSize {
+                try Task.checkCancellation()
+                try receive(Data(chunk))
+                chunk.removeAll(keepingCapacity: true)
+            }
         }
         try Task.checkCancellation()
-        return data
+        if !chunk.isEmpty { try receive(Data(chunk)) }
     }
 }

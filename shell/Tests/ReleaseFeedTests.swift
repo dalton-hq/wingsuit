@@ -1,15 +1,20 @@
 import Foundation
 
-/// Deliberately omit Content-Length. The body has to enforce its own cap.
+/// Omit Content-Length except for an oversized header. The body must enforce its own cap.
 private final class FeedStub: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!
-        let status = url.lastPathComponent == "latest" ? 404 : 200
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        let status = ["latest", "missing"].contains(url.lastPathComponent) ? 404 : 200
+        let headers = url.lastPathComponent == "oversized" ? ["Content-Length": "536870913"] : nil
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("body".utf8))
+        if url.lastPathComponent == "partial" {
+            client?.urlProtocol(self, didLoad: Data(repeating: 42, count: 65_536))
+        }
+        client?.urlProtocol(self, didLoad: Data("bo".utf8))
+        client?.urlProtocol(self, didLoad: Data("dy".utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -102,5 +107,32 @@ func releaseFeedTests() {
             }
         }
         expect(done.wait(timeout: .now() + 5) == .success, "stub timed out")
+    }
+
+    test("update streams archives to disk and refuses oversize headers, bodies and HTTP errors") {
+        expectEqual(ReleaseFeed.archiveLimit, 512 * 1_048_576)
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            defer { done.signal() }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [FeedStub.self]
+            let fs = FileManager.default
+            for (name, limit, expected) in [("archive", 4, "body"), ("archive", 3, "larger"),
+                                             ("partial", 65_539, "larger"),
+                                             ("oversized", ReleaseFeed.archiveLimit, "larger"),
+                                             ("missing", 4, "GitHub")] {
+                let url = URL(string: path + "v1.10.0/" + name)!
+                let zip = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? fs.removeItem(at: zip) }
+                do {
+                    try await ReleaseFeed.fetchArchive(url, to: zip, limit: limit, config: config)
+                    expectEqual(try String(contentsOf: zip, encoding: .utf8), expected)
+                } catch {
+                    expect(error.localizedDescription.contains(expected), error.localizedDescription)
+                    expect(!fs.fileExists(atPath: zip.path), "no partial archive after rejection")
+                }
+            }
+        }
+        expect(done.wait(timeout: .now() + 5) == .success, "download timed out")
     }
 }

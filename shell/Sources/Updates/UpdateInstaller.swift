@@ -70,24 +70,26 @@ enum UpdateInstaller {
 
     /// Keep network, verification and disk work off the main actor.
     static func prepare(_ release: AppRelease) async throws -> StagedUpdate {
-        let download = try await ReleaseFeed.download(release)
+        let stage = try StagedUpdate(app: Bundle.main.bundleURL,
+                                     runningBuild: Bundle.main.infoDictionary?["WingsuitBuildID"] as? String,
+                                     version: release.version)
+        let signature = try await ReleaseFeed.download(release, to: stage.archive)
         try Task.checkCancellation()
-        return try stage(download.archive, signature: download.signature, version: release.version)
+        try unpack(stage, signature: signature)
+        return stage
     }
 
-    static func stage(_ archive: Data, signature: Data, version: String, app: URL = Bundle.main.bundleURL,
-                      runningBuild: String? = Bundle.main.infoDictionary?["WingsuitBuildID"] as? String) throws -> StagedUpdate {
+    static func unpack(_ stage: StagedUpdate, signature: Data) throws {
+        let app = stage.app
         let pin = try key(in: app)
-        try authenticate(archive, signature: signature, publicKey: pin)
-        let stage = try StagedUpdate(app: app, runningBuild: runningBuild, version: version)
-        let zip = stage.folder.appendingPathComponent("update.zip")
-        try archive.write(to: zip)
+        let zip = stage.archive
+        try authenticate(Data(contentsOf: zip, options: .mappedIfSafe), signature: signature, publicKey: pin)
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, stage.folder.path])
         try FileManager.default.removeItem(at: zip)
         let next = stage.candidate
         let plist = next.appendingPathComponent("Contents/Info.plist")
         guard let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
-                as? [String: Any], accepts(info, version: version, key: try key(in: next), pinned: pin)
+                as? [String: Any], accepts(info, version: stage.version, key: try key(in: next), pinned: pin)
         else { throw Problem.invalid }
         for name in ["Wingsuit", "wingsuit-core"] {
             let binary = next.appendingPathComponent("Contents/MacOS/\(name)")
@@ -105,7 +107,6 @@ enum UpdateInstaller {
                 guard try signer(next) == original else { throw Problem.signing }
             } catch { throw Problem.signing }
         }
-        return stage
     }
 
     /// Both directories are on the same volume. There is no interval without a working CLI or app.
@@ -164,11 +165,14 @@ final class StagedUpdate {
     static let prefix = ".wingsuit-update-"
     static let path = "Wingsuit/Wingsuit.app"
     let app, folder: URL
+    let version: String
+    var archive: URL { folder.appendingPathComponent("update.zip") }
     var candidate: URL { folder.appendingPathComponent(Self.path) }
     private let original: Data
     private var handedOff = false
 
     init(app: URL, runningBuild: String?, version: String) throws {
+        self.version = version
         self.app = app.resolvingSymlinksInPath()
         let parent = self.app.deletingLastPathComponent()
         guard self.app.lastPathComponent == "Wingsuit.app", !self.app.pathComponents.contains("AppTranslocation"),
