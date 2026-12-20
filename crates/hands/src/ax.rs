@@ -151,6 +151,7 @@ unsafe extern "C" {
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
     fn LSCopyAllHandlersForURLScheme(scheme: CFTypeRef) -> CFTypeRef;
+    fn LSCopyApplicationURLsForURL(url: CFTypeRef, roles: u32) -> CFTypeRef;
     fn LSCopyDefaultApplicationURLForURL(
         url: CFTypeRef,
         roles: u32,
@@ -191,11 +192,42 @@ pub fn web_handlers() -> Vec<String> {
     }
 }
 
+const ALL_ROLES: u32 = u32::MAX;
+const POSIX: CFIndex = 0;
+
+/// Where each app macOS can open an `https` link in is installed. Read from LaunchServices'
+/// database: no app is launched or asked.
+pub fn web_app_paths() -> Vec<String> {
+    let any = Cf::string("https://example.com/");
+    // SAFETY: each Create or Copy result (+1) is owned by a `Cf` and released once; the array's
+    // URLs are borrowed from it while it lives.
+    unsafe {
+        let Some(url) = Cf::owned(CFURLCreateWithString(
+            std::ptr::null(),
+            any.0,
+            std::ptr::null(),
+        )) else {
+            return Vec::new();
+        };
+        let Some(list) = Cf::owned(LSCopyApplicationURLsForURL(url.0, ALL_ROLES)) else {
+            return Vec::new();
+        };
+        if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        (0..CFArrayGetCount(list.0))
+            .filter_map(|i| {
+                let app = CFArrayGetValueAtIndex(list.0, i);
+                let path = Cf::owned(CFURLCopyFileSystemPath(app, POSIX))?;
+                borrowed_string(path.0)
+            })
+            .collect()
+    }
+}
+
 /// Where the app macOS opens `https` links in is installed. Read from LaunchServices' database:
 /// no app is launched or asked.
 pub fn default_web_app() -> Option<String> {
-    const ALL_ROLES: u32 = u32::MAX;
-    const POSIX: CFIndex = 0;
     // Only the scheme counts: the address is never opened.
     let any = Cf::string("https://example.com/");
     // SAFETY: each Create or Copy result (+1) is owned by a `Cf` and released once; `any` and

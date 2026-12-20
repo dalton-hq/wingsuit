@@ -4151,6 +4151,7 @@ fn test_mac() -> Arc<dyn MacFacts> {
             charging: false,
         }),
         default_browser: Some("Dia".into()),
+        other_browsers: vec!["Safari".into()],
     }))
 }
 

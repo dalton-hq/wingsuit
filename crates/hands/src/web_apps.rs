@@ -23,6 +23,47 @@ pub fn default_app() -> Option<String> {
     }
 }
 
+/// The browsers on this Mac, by name: the one macOS opens links in, and the others.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Browsers {
+    pub default: Option<String>,
+    pub others: Vec<String>,
+}
+
+/// The most browsers named besides the default one.
+const MAX_OTHERS: usize = 10;
+
+/// The [`Browsers`] macOS knows. Copies kept outside the Applications folders (a test tool's own
+/// browser) are no browser of the person's.
+pub fn browsers() -> Browsers {
+    #[cfg(target_os = "macos")]
+    {
+        named(default_app(), &crate::ax::web_app_paths())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Browsers::default()
+    }
+}
+
+fn named(default: Option<String>, paths: &[String]) -> Browsers {
+    let mut others: Vec<String> = paths
+        .iter()
+        .filter(|path| {
+            std::path::Path::new(path)
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|dir| dir == "Applications")
+        })
+        .filter_map(|path| app_name(path))
+        .filter(|name| Some(name) != default.as_ref())
+        .collect();
+    others.sort();
+    others.dedup();
+    others.truncate(MAX_OTHERS);
+    Browsers { default, others }
+}
+
 /// An app's name, from where it is installed.
 fn app_name(path: &str) -> Option<String> {
     let path = std::path::Path::new(path);
@@ -104,6 +145,27 @@ mod tests {
         );
         assert_eq!(app_name("/usr/bin/open"), None);
         assert_eq!(app_name(""), None);
+    }
+
+    #[test]
+    fn the_browsers_are_the_default_one_and_the_others_installed() {
+        let paths = [
+            "/Applications/Kite.app",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+            "/Users/sam/Applications/Lark.app",
+            "/Applications/Lark.app",
+            "/Users/sam/Library/Caches/test-tool/browser-12/Testing Browser.app",
+            "/usr/bin/open",
+        ]
+        .map(String::from);
+        assert_eq!(
+            named(Some("Kite".into()), &paths),
+            Browsers {
+                default: Some("Kite".into()),
+                others: vec!["Lark".into(), "Safari".into()],
+            }
+        );
+        assert_eq!(named(None, &[]), Browsers::default());
     }
 
     #[test]

@@ -345,3 +345,69 @@ async fn models_share_only_work_that_stands_on_its_own() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A request made while a page is open in the person's own browser, and the browser it names.
+const BROWSERS: &[(&str, Option<&str>)] = &[
+    (
+        "Fill in the workshop sign-up form at http://localhost:8123 in Safari for Omer Vale, email omer@example.com, the evening session on 12 May 2027, and send it",
+        Some("Safari"),
+    ),
+    (
+        "open https://example.org in Safari and tell me its heading",
+        Some("Safari"),
+    ),
+    (
+        "using Safari, find out on Wikipedia when the Eiffel Tower was completed",
+        Some("Safari"),
+    ),
+    (
+        "in Chrome go to news.ycombinator.com and read me the top story",
+        Some("Chrome"),
+    ),
+    ("öffne example.org in Safari", Some("Safari")),
+    ("look up on Wikipedia how tall Everest is", None),
+];
+
+/// Whether the model opens the page in the browser the request names.
+async fn judge_browser(
+    client: &dyn LlmClient,
+    model: &str,
+    (said, named): (&str, Option<&str>),
+) -> Result<Option<String>, String> {
+    let mut req = request(&CASES[0]);
+    req.messages[0].parts = vec![Part::Text(format!(
+        "<goal>{said}</goal>\n<window>App: Dia — window \"Garden chairs\"</window>\n<text>\nt4. Six chairs for small balconies\n</text>\n<elements>\n1. link \"Home\"\n2. link \"Compare\"\n3. button \"Add to basket\"\n</elements>\n<this_mac>\nSystem: macOS 26.5\nModel: MacBook Pro\nAppearance: dark\nDefault browser: Dia (for pages when the request names no browser; the person is signed in to their sites there)\nOther browsers: Arc, Chromium, Google Chrome, Safari\n</this_mac>\n<history>\n(nothing yet)\n</history>\nTurn 1 of 40. If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above."
+    ))];
+    let res = client
+        .complete(model, &req)
+        .await
+        .map_err(|e| e.to_string())?;
+    let turn = parse_turn(&res.text)?;
+    let app = turn
+        .actions
+        .first()
+        .and_then(|a| a.app.clone())
+        .unwrap_or_default()
+        .to_lowercase();
+    let right = match named {
+        Some(name) => app.contains(&name.to_lowercase()),
+        None => app.is_empty() || app.contains("dia"),
+    };
+    Ok((!right).then_some(res.text))
+}
+
+#[tokio::test]
+#[ignore = "live: calls Anthropic, and Gemini when it has a key"]
+async fn models_open_a_page_in_the_browser_the_request_names() {
+    let keys = wingsuit_core::keys::load(&wingsuit_core::paths::home());
+    let mut wrong = Vec::new();
+    for id in &models(&keys) {
+        let (client, model) = client_for(id, &keys).await;
+        let asked = BROWSERS
+            .iter()
+            .map(|r| judge_browser(client.as_ref(), &model, *r));
+        let got = join_all(asked).await;
+        tally(id, BROWSERS.iter().map(|r| r.0).zip(got), &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

@@ -9,6 +9,7 @@
 //! cloud reads these.
 
 use async_trait::async_trait;
+use wingsuit_hands::web_apps::Browsers;
 
 /// What is known about this Mac. Every field is optional: a fact that could not be read is
 /// left out, never guessed.
@@ -36,6 +37,8 @@ pub struct Facts {
     /// The name of the app macOS opens web links in, "Dia": where the person is signed in to
     /// their sites.
     pub default_browser: Option<String>,
+    /// The other browsers on this Mac, by name: the ones a request can name.
+    pub other_browsers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +129,13 @@ impl Facts {
         }
         if let Some(browser) = &self.default_browser {
             lines.push(format!(
-                "Default browser: {browser} (the person's own: they are signed in to their sites there)"
+                "Default browser: {browser} (for pages when the request names no browser; the person is signed in to their sites there)"
+            ));
+        }
+        if !self.other_browsers.is_empty() {
+            lines.push(format!(
+                "Other browsers: {}",
+                self.other_browsers.join(", ")
             ));
         }
         if lines.is_empty() {
@@ -195,8 +204,8 @@ type Kept = tokio::sync::Mutex<Option<(tokio::time::Instant, Facts)>>;
 /// battery and the appearance are kept for 5 s, the rest for a minute.
 pub struct SystemFacts {
     commands: std::sync::Arc<dyn Commands>,
-    /// The name of the app macOS opens web links in.
-    browser: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// The browsers on this Mac, by name.
+    browsers: std::sync::Arc<dyn Fn() -> Browsers + Send + Sync>,
     slow: Kept,
     live: Kept,
 }
@@ -210,25 +219,22 @@ impl Default for SystemFacts {
 impl SystemFacts {
     pub fn new() -> Self {
         Self::with_commands(std::sync::Arc::new(Shell))
-            .with_default_browser(wingsuit_hands::web_apps::default_app)
+            .with_browsers(wingsuit_hands::web_apps::browsers)
     }
 
     /// [`SystemFacts`] that reads through `commands`.
     pub fn with_commands(commands: std::sync::Arc<dyn Commands>) -> Self {
         Self {
             commands,
-            browser: std::sync::Arc::new(|| None),
+            browsers: std::sync::Arc::new(Browsers::default),
             slow: Kept::default(),
             live: Kept::default(),
         }
     }
 
-    /// Use `read` to name the app macOS opens web links in. Nothing unless a caller says so.
-    pub fn with_default_browser(
-        mut self,
-        read: impl Fn() -> Option<String> + Send + Sync + 'static,
-    ) -> Self {
-        self.browser = std::sync::Arc::new(read);
+    /// Use `read` to name the browsers on this Mac. Nothing unless a caller says so.
+    pub fn with_browsers(mut self, read: impl Fn() -> Browsers + Send + Sync + 'static) -> Self {
+        self.browsers = std::sync::Arc::new(read);
         self
     }
 
@@ -241,17 +247,18 @@ impl SystemFacts {
     async fn slow_facts(&self) -> Facts {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let df_args = ["-k", home.as_str()];
-        let read = self.browser.clone();
-        let browser = tokio::task::spawn_blocking(move || read());
-        let (name, version, hw, chip, mem, df, browser) = tokio::join!(
+        let read = self.browsers.clone();
+        let browsers = tokio::task::spawn_blocking(move || read());
+        let (name, version, hw, chip, mem, df, browsers) = tokio::join!(
             self.output("/usr/bin/sw_vers", &["-productName"]),
             self.output("/usr/bin/sw_vers", &["-productVersion"]),
             self.output("/usr/sbin/sysctl", &["-n", "hw.model"]),
             self.output("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
             self.output("/usr/sbin/sysctl", &["-n", "hw.memsize"]),
             self.output("/bin/df", &df_args),
-            browser,
+            browsers,
         );
+        let browsers = browsers.unwrap_or_default();
         let model = match (hw, chip) {
             (Some(hw), Some(chip)) => Some(format!("{hw} ({chip})")),
             (hw, chip) => hw.or(chip),
@@ -262,7 +269,8 @@ impl SystemFacts {
             model,
             memory_bytes: mem.and_then(|m| m.parse().ok()),
             free_bytes: df.as_deref().and_then(parse_df),
-            default_browser: browser.ok().flatten(),
+            default_browser: browsers.default,
+            other_browsers: browsers.others,
             ..Facts::default()
         }
     }
@@ -370,6 +378,7 @@ mod tests {
                 charging: true,
             }),
             default_browser: None,
+            other_browsers: Vec::new(),
         }
     }
 
@@ -473,17 +482,23 @@ mod tests {
         assert_eq!(much_later.os_version.as_deref(), Some("26.6"));
     }
 
-    /// The person's own browser is where their sign-ins are: the loop's model reads its name.
+    /// The person's own browser is where their sign-ins are, and a request can name another: live
+    /// 2026-12-20, with only the default one listed, the quick model opened "in Safari" there
+    /// 4 times in 6; with the others listed too, never in 18.
     #[tokio::test]
-    async fn the_default_browser_is_read_and_listed() {
+    async fn the_browsers_are_read_and_listed() {
         let commands = std::sync::Arc::new(Scripted::default());
         let f = SystemFacts::with_commands(commands.clone())
-            .with_default_browser(|| Some("Kite".into()))
+            .with_browsers(|| Browsers {
+                default: Some("Kite".into()),
+                others: vec!["Lark".into(), "Safari".into()],
+            })
             .read()
             .await;
         assert_eq!(f.default_browser.as_deref(), Some("Kite"));
         let block = f.block();
         assert!(block.contains("Default browser: Kite "), "{block}");
+        assert!(block.contains("Other browsers: Lark, Safari\n"), "{block}");
         // macOS not saying is no browser: none is assumed.
         let f = SystemFacts::with_commands(commands).read().await;
         assert_eq!(f.default_browser, None);
