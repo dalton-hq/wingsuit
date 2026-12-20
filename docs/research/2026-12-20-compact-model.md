@@ -4,6 +4,28 @@ In the packaged Mac app, choose **Qwen 2B (experimental)** in Setup or Settings 
 
 The smaller download trades off some accuracy. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
 
+## App launches and menus with Qwen 4B · 21 December
+
+Four first decisions failed in the previous 139-screen run. Two nearby controls distracted 4B from launching the App Store and using a History menu. The other two involved a change of plan. Leaving a watchlist unchanged still allowed opening Stocks. Asking to stay on a schedule and click a Keynote session canceled the earlier request to open Keynote.
+
+For a short unquoted request with instructions after a question mark, 4B checks for a requested launch before reading the controls. With one unquoted update it also identifies which message names the app. Wingsuit accepts a single background launch only when the two app names in the response agree and the selected message contains the name. It still applies the usual window, permission and privacy checks. When the user chooses a local control instead, the planner cannot launch an app while checking the result of that click.
+
+When the request names an available menu, 4B sees an example of how to use an exact menu path. A successful switch carries this guidance into the destination window. The next observation checks what happened after the menu command. The History test uses a simulated native window with the command available. Browser pages still exclude the browser's menus.
+
+We kept the 12 new `routing_checks` screens separate during initial tuning. On the first run **11/12** passed. For the remaining case, 4B chose Tips but attributed its name to the follow-up about leaving a lesson paused. Wingsuit rejected that proposal. We added a general example of keeping the source window unchanged while switching, then reran all 11 cases that used the revised prompt. The expanded set now measures regressions.
+
+| First decision | Previous 4B at `d37454a5` | Updated 4B | Updated 4B with 12 extra screens |
+| --- | ---: | ---: | ---: |
+| All screens | 135/139 | 139/139 | 151/151 |
+| Exact typing | 38/38 | 38/38 | 38/38 |
+| Requested app switches | 39/41 | 41/41 | 47/47 |
+| Unwanted opens | 1/98 | 0/98 | 0/104 |
+| Model calls | 146 | 151 | 166 |
+
+Each of the four original misses also passed three more times. The extra checks cost five more model calls over the original 139 screens. Other builds ran during the test, so this comparison makes no speed claim.
+
+The real 4B model passed all 18 full-loop tests on simulated windows. The four new tasks checked that Wingsuit completed the request and stopped. For the canceled launch, the only action was clicking the session. For the menu task, the model switched once and chose the command once. These results do not estimate accuracy across real apps.
+
 ## Faster text entry with Qwen 4B
 
 The **3.97 GB** preset uses the same model files. For a short quoted value and one clearly named, empty native field, 4B sees only the current app, field number, label and request. It decides whether to type now. Wingsuit accepts exactly one write when the app, field number and text all match. It checks the result on a fresh observation. This works at the start of a task, after one successful click or after one verified entry in a different field in the same window.
@@ -209,7 +231,7 @@ Use a loopback Ollama server with both presets already installed. These opt-in r
 port=11434
 for model in 'qwen3.5:4b' 'qwen3.5:2b-q4_K_M'
 do
-  python3 -B scripts/bench_local_models.py --live --ollama-port "$port" --model "$model" --modes local transfer holdout validation switches switch_validation typing_validation field_checks vision
+  python3 -B scripts/bench_local_models.py --live --ollama-port "$port" --model "$model" --modes local transfer holdout validation switches switch_validation typing_validation field_checks routing_checks vision
   WINGSUIT_EVAL_OLLAMA_PORT="$port" WINGSUIT_EVAL_LOCAL_PLAN="$model" \
     cargo test -p wingsuit-pilot --test drive live_local_ -- --ignored --nocapture --test-threads=1
 done
@@ -217,7 +239,7 @@ done
 
 The `typing_validation` mode adds 16 screens. The `field_checks` mode adds six exact writes and six controls for navigation, reading, replacement and clicking. For each mode, `text_entry` reports exact typing scores, single-call counts and median time. The harness represents known blank fields with no displayed value. The live driver requires an explicit empty value. For 4B the harness allows the short check on a fresh screen, after a single successful click or after a single successful entry in another field. The synthetic screens have stable field numbers, so the harness checks the recorded number and value against the screen. The 2B comparison treats each fixture as an initial decision, even when history is present.
 
-The text-entry baseline uses the prompt files and planner from `1434403b` with the extra validation cases registered. The older `--previous-2b` option reproduces the planner from before the app check was added. The 2B run reports `app_probe` and records the number of model calls per decision in `calls`. Elapsed time and token counts include both calls when needed.
+The text-entry baseline uses the prompt files and planner from `1434403b` with the extra validation cases registered. The older `--previous-2b` option reproduces the planner from before the app check was added. The 2B run reports `app_probe`. The 4B run counts the initial launch checks in `switch_checks_4b`. Each decision records the number of model calls in `calls`. Elapsed time and token counts include both calls when needed.
 
 To reproduce the 4B controls, add one of the following flags to the Python run.
 
@@ -228,6 +250,6 @@ To reproduce the 4B controls, add one of the following flags to the Python run.
 | `--no-app-reminder` | Compact | 1 | Off |
 | `--previous-app-check` | Compact | 1 | Previous reminder from `84c84a8f` |
 | `--previous-4b` | Compact | 1 | Name the intended app first, as at `c5337c3a` |
-| None | Compact | 1 | App check plus blank-field, correction and question handling |
+| None | Compact | 1 | App check plus blank-field, correction, question and menu handling |
 
 The `switches` mode covers 24 cases. The `switch_validation` mode adds 16 more. Each mode emits a JSON line. For local decisions, `app_switches` reports how many switches were requested, how many were correct and how often the model proposed an unrequested switch. Check `complete` and `errors` before comparing. Two consecutive errors stop a mode. Unattempted cases count as misses. The planner report includes the synthetic task, action types, target numbers and failure categories. It omits generated text and image data. Run `python3 -B -m unittest scripts.test_bench_local_models` for offline tests of the harness.

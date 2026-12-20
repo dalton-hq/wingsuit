@@ -281,6 +281,47 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(send.call_args_list[0].args[2]["format"]["required"], ["intent"])
             self.assertEqual(send.call_args.args[2]["format"]["required"][0], "action_app")
 
+    def test_4b_checks_mixed_questions_and_updated_destinations_before_controls(self):
+        launch = {"do": "open", "app": "Notes", "front": False}
+        for goal, source in [
+            ("Could you bring up Notes? Don't edit any files.", None),
+            ("Open Notes.\nThey added: Leave the folders unchanged.", "original"),
+            ("Open Maps.\nThey added: Open Notes instead.", "latest"),
+        ]:
+            case = (goal, *bench.PLANS[4][1:3], launch)
+            choice = {"intent": "switch_app", "actions": [launch], "action_app": "Notes"}
+            if source:
+                choice["source"] = source
+            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(choice)}}) as send:
+                result = bench.measure("local", case, bench.SMALL, 1)
+            self.assertTrue(result["correct"])
+            self.assertTrue(result["switch_check"])
+            send.assert_called_once()
+            req = send.call_args.args[2]
+            self.assertNotIn("<elements>", req["messages"][1]["content"])
+            required = ["intent", "action_app", "actions"] + (["source"] if source else [])
+            self.assertEqual(req["format"]["anyOf"][1]["required"], required)
+            for invalid in [dict(choice, action_app="Maps"), dict(choice, actions=[dict(launch, front=True)]),
+                            dict(choice, source="original" if source == "latest" else "latest")]:
+                replies = [invalid, {"actions": [], "done": True}]
+                with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(r)}} for r in replies]):
+                    result = bench.measure("local", case, bench.SMALL, 1)
+                self.assertFalse(result["correct"])
+                self.assertEqual(result["calls"], 2)
+
+    def test_4b_menu_hint_uses_a_named_menu_and_preserves_the_baseline(self):
+        screen = '<window>App: Editor — window "Draft"</window>\n<menus>\nView > Zoom In\n</menus>'
+        for model, previous, task, hint in [
+            (bench.SMALL, False, "Use the View menu.", True),
+            (bench.SMALL, False, "Review my work.", False),
+            (bench.SMALL, False, 'Type "View > Zoom In" in the draft.', False),
+            (bench.SMALL, True, "Use the View menu.", False),
+            (bench.COMPACT, False, "Use the View menu.", False),
+        ]:
+            case = (task, "open Editor → done", screen, {})
+            req = bench.plan_body("local", model, case, previous_4b=previous)
+            self.assertEqual("exact path from <menus>" in req["messages"][1]["content"], hint)
+
     def test_typing_summary_counts_all_requests_and_times_both_calls(self):
         rows = [{"correct": True, "ms": 12, "calls": 1}, {"correct": False, "ms": 65, "calls": 2},
                 {"correct": True, "ms": 32, "calls": 2}, {"correct": True, "ms": 34, "calls": 1},
