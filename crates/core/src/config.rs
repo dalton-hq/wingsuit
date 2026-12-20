@@ -30,7 +30,7 @@ pub const LOCAL_WRITER_LARGE: &str = "qwen3.5:9b";
 /// Kev's `/v1/systemone` server. Quick questions go here too unless the user opts into
 /// Laya on 8081 (`docs/reference/systemone.md` §8).
 pub const KEV_ENDPOINT: &str = "http://127.0.0.1:8080/v1/systemone";
-/// The countdowns the settings UI offers.
+/// Accepted legacy durations so existing settings files round-trip unchanged.
 pub const COUNTDOWNS_MS: [u32; 3] = [2000, 3000, 5000];
 
 /// Every settable key, in the order of the settings table.
@@ -223,6 +223,7 @@ impl Default for Models {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Safety {
+    /// Retained for compatibility. Timed approvals never wait in this build.
     pub countdown_ms: u32,
     pub confirm_send: bool,
     pub confirm_delete: bool,
@@ -231,7 +232,7 @@ pub struct Safety {
     pub capture_only_leased: bool,
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
-    /// Bundle ids of the apps Wingsuit counts down before it works in, or opens.
+    /// Opening or first acting in one of these apps requires an attached shell.
     pub sensitive_apps: Vec<String>,
 }
 

@@ -17,9 +17,11 @@ pub const SCREEN_LOCKED: &str =
 /// macOS has not yet confirmed that Wingsuit may capture windows without its picker.
 pub const SCREEN_CONSENT: &str =
     "macOS is asking whether Wingsuit may see your screen. Choose Allow in its alert.";
-/// A risky step with no shell attached to show its countdown (`wingsuit mcp` without the app).
-pub const HEADLESS_RISKY: &str = "Open Wingsuit to confirm a send, delete, pay or post.";
-pub const REVIEW_LOST: &str = "I lost the confirmation. Nothing went through. Please ask again.";
+/// A risky step with no shell attached (`wingsuit mcp` without the app).
+pub const HEADLESS_RISKY: &str =
+    "Open Wingsuit and ask again. This action runs without a countdown.";
+pub const REVIEW_LOST: &str =
+    "I couldn't verify the connection to Wingsuit. Nothing went through. Please ask again.";
 /// An agent's task that is only a stop or resume word: those are the user's to say.
 pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
 /// The cloud consent question. With the cloud on, every step's request and window text go to the
@@ -116,7 +118,7 @@ pub fn paused(agent: &str, app: &str) -> String {
     format!("Agent {agent} paused in {app}")
 }
 
-/// A risky or confirmed step whose check could not tell whether it landed. It is never tried
+/// A risky step whose check could not tell whether it landed. It is never tried
 /// again on its own.
 pub fn cant_tell(label: &str) -> String {
     format!("I can't tell if {label} went through. Check it before trying again.")
@@ -194,7 +196,7 @@ pub const DRIVE_POINTER: &str = "Clicking with your mouse";
 /// The same, for keys typed in front after that click.
 pub const DRIVE_KEYS: &str = "Typing with your keyboard";
 
-/// What the pilot says aloud before a risky action: "Sending to Dana. Say stop to cancel."
+/// Legacy spoken countdown copy: "Sending to Dana. Say stop to cancel."
 pub fn spoken_confirm(verb: &str, object: Option<&str>) -> String {
     match object {
         Some(o) if !o.trim().is_empty() => {
@@ -310,8 +312,6 @@ pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
 
 /// The app's menus cannot be pressed in the background.
 pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
-/// What a countdown calls a click on something with no name of its own.
-pub const THIS_SPOT: &str = "this spot";
 /// On this Mac alone, the agent opens only sites the request named.
 pub const GO_NAMED_SITES: &str =
     "Working on this Mac only, I open just the sites the request names.";

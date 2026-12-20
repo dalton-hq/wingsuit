@@ -14,11 +14,10 @@ code named in each item. Each item says what to do and what must happen.
 
 ## Overlay
 
-- [ ] **Interactive cards take clicks on the card only** (`OverlayLayout.panelFrame`, `CardShadow`).
-  The confirm panels are now exactly the card's size, and the click-through layer draws the
-  shadow under them. With a confirm toast up, click just outside the card (in its shadow, 2–10 pt
-  away): the app underneath gets the click. Click Stop: it stops the agent. Check the shadow sits
-  under the card with no gap or double edge, and the card's rounded corners show no square edges.
+- [ ] **Automatic approval shows no countdown.** Ask Wingsuit to add a word to a disposable
+  document that already contains text. Check that the cursor preview appears, the text is
+  added once and there is no countdown, spoken warning or confirmation card. Do not use a
+  live Send or payment for this check.
 
 ## Input
 

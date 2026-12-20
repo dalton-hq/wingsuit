@@ -40,6 +40,8 @@ Both clips are screen recordings of a development build using Gemini and Claude.
 
 Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
 
+The v0.1.0 download and recorded demos use countdowns. To try [automatic approval](docs/guide.md#automatic-approval-on-this-branch), build this branch from source.
+
 **[Download Wingsuit v0.1.0 for Apple silicon ↓](https://github.com/dalton-hq/wingsuit/releases/download/v0.1.0/Wingsuit-0.1.0-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.0)
 
 You’ll need **macOS 26 or later** and [Homebrew](https://brew.sh). The ZIP includes the app, CLI and both demos. Setup downloads the driver, speech tools and local models separately. Allow several gigabytes of free space. On larger Macs the download can exceed 20 GB.
@@ -54,7 +56,7 @@ You’ll need **macOS 26 or later** and [Homebrew](https://brew.sh). The ZIP inc
 <details>
 <summary><strong>Build from source</strong></summary>
 
-Install Apple’s Command Line Tools with `xcode-select --install`, then run
+Install Apple’s Command Line Tools with `xcode-select --install`. The commands below build the default branch. For automatic approval, run `git switch feature/instant-countdown-approval` after `cd wingsuit`.
 
 ```sh
 git clone https://github.com/dalton-hq/wingsuit.git
@@ -100,10 +102,6 @@ wingsuit do "Read the current Safari page and put its three main points in a new
         <img src="docs/media/ghost-cursors-dark.png" alt="Agent pointers labeled Replying, Waiting for you and Done">
       </picture>
       <picture>
-        <source media="(prefers-color-scheme: light)" srcset="docs/media/pill-confirm-light.png">
-        <img src="docs/media/pill-confirm-dark.png" alt="Three-second countdown with a Stop button before sending a message">
-      </picture>
-      <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/media/pill-allow-light.png">
         <img src="docs/media/pill-allow-dark.png" alt="Wingsuit asking to borrow the mouse">
       </picture>
@@ -119,7 +117,7 @@ wingsuit do "Read the current Safari page and put its three main points in a new
 | Stop one agent | Click **Stop** on its row |
 | Stop all agents | Press <kbd>Esc</kbd> twice quickly |
 
-**When the countdown ends, the action goes ahead.** By default, Wingsuit gives you three seconds to stop an action it recognizes as sending, deleting, paying or posting. Adjust the timer in **Settings → Safety**. Agents can miss a risky action, so supervise tasks that affect other people, money or important data.
+**This branch approves timed actions immediately.** Sending, deleting, paying and posting can happen without a countdown or spoken warning. Check the recipient, amount or file before asking. **Stop** cancels pending work and cannot undo an action already sent to an app. See [automatic approval](docs/guide.md#automatic-approval-on-this-branch) for details.
 
 Some controls only respond to a real mouse. Wingsuit asks before borrowing yours. You can decline.
 

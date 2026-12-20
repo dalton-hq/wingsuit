@@ -1,10 +1,7 @@
-//! What counts down before it lands. The model marks the actions of its turn that send, delete,
-//! pay, post or can't be undone, in any language; the rule floor (risky words and chords) still
-//! counts down what it misses, and nothing is refused for words the person did not say.
+//! Risk classification still applies to automatic approvals, in every language.
 
 use wingsuit_pilot::drive::{TurnAnswer, parse_turn};
 use wingsuit_pilot::risk::RiskCategory;
-use wingsuit_trace::names;
 
 use super::*;
 
@@ -20,14 +17,6 @@ fn marked(note: &str, actions: Vec<serde_json::Value>, risky: &[(i64, &str)]) ->
 
 fn done() -> Turn {
     says(turn("Done", vec![], true))
-}
-
-/// The countdowns that started, as their categories.
-fn countdowns(h: &Harness) -> Vec<String> {
-    marks_named(&h.s.sink, names::CONFIRM_START)
-        .iter()
-        .map(|s| s.attrs["category"].as_str().unwrap().to_string())
-        .collect()
 }
 
 /// Mail with one more button, named in another language.
@@ -49,10 +38,38 @@ async fn run(h: &Harness, win: &WindowInfo, said: &str) -> DriveEnd {
     drive(&h.s.ctx, win, &goal(said), h.host.as_ref()).await.end
 }
 
-/// Closing, quitting and undoing count down, whatever the person's words: never refused for a
+#[tokio::test(start_paused = true)]
+async fn send_is_immediate_even_with_a_saved_spoken_countdown() {
+    let cfg = PilotConfig {
+        countdown_ms: 5000,
+        speak_confirms: true,
+        ..PilotConfig::default()
+    };
+    let glide = Duration::from_millis(u64::from(cfg.cursor_speed_ms));
+    let h = harness(
+        cfg,
+        ScriptLlm::new(vec![click_on("Send", &[]), done()]),
+        vec![],
+    );
+    let start = tokio::time::Instant::now();
+    run(&h, &mail_win(), "send it").await;
+    assert_eq!(clicks(&h.s.fake), [token_of("Send")]);
+    assert_eq!(start.elapsed(), glide);
+    assert!(!cursors(&h.s.ui).is_empty());
+    assert_eq!(approvals(&h), ["send"]);
+    assert!(
+        !h.s.ui
+            .rec
+            .msgs()
+            .iter()
+            .any(|m| matches!(m, CoreMsg::Speak { .. }))
+    );
+}
+
+/// Closing, quitting and undoing are risky, whatever the person's words: never refused for a
 /// word they did not say, in any language.
 #[tokio::test(start_paused = true)]
-async fn close_quit_and_undo_keys_count_down_and_are_never_refused() {
+async fn close_quit_and_undo_keys_are_auto_approved() {
     for said in ["get back to Dana about lunch", "mach das Fenster zu"] {
         for keys in ["cmd+w", "cmd+q", "cmd+z", "⌘W", "cmd+shift+w", "command+q"] {
             let llm = ScriptLlm::new(vec![
@@ -66,14 +83,14 @@ async fn close_quit_and_undo_keys_count_down_and_are_never_refused() {
             let h = harness(PilotConfig::default(), llm, vec![]);
             run(&h, &notes_win(), said).await;
             assert_eq!(pressed(&h.s.fake), [keys], "{said}");
-            assert_eq!(countdowns(&h), ["other"], "{said}: {keys}");
+            assert_eq!(approvals(&h), ["other"], "{said}: {keys}");
         }
     }
 }
 
-/// A stop during that countdown keeps the window open.
+/// A stop during the cursor preview keeps the window open.
 #[tokio::test(start_paused = true)]
-async fn a_stop_in_the_countdown_keeps_the_window_open() {
+async fn a_stop_during_preview_keeps_the_window_open() {
     let llm = ScriptLlm::new(vec![says(turn(
         "Closing",
         vec![act(json!({"do": "key", "keys": "cmd+w"}))],
@@ -85,14 +102,13 @@ async fn a_stop_in_the_countdown_keeps_the_window_open() {
         tokio::spawn(
             async move { drive(&ctx, &notes_win(), &goal("close it"), host.as_ref()).await },
         );
-    until(|| confirms(&h.s.ui) == 1).await;
+    until(|| !cursors(&h.s.ui).is_empty()).await;
     h.s.ctx.cancel.cancel();
     assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
     assert!(pressed(&h.s.fake).is_empty());
 }
 
-/// Keys are judged by the menu command they stand for in this app: a chord the floor does not
-/// know counts down when its command is risky, and ⌘K that only adds a link does not.
+/// An unfamiliar chord inherits the risk of its menu command. Adding a link is safe.
 #[tokio::test(start_paused = true)]
 async fn a_chord_is_judged_by_its_menu_command() {
     for (path, shortcut, keys, counts) in [
@@ -125,7 +141,7 @@ async fn a_chord_is_judged_by_its_menu_command() {
         );
         run(&h, &mail_win(), "which macos am i on").await;
         assert_eq!(pressed(&h.s.fake), [keys]);
-        assert_eq!(countdowns(&h), counts, "{path:?}");
+        assert_eq!(approvals(&h), counts, "{path:?}");
     }
 }
 
@@ -154,14 +170,13 @@ async fn a_menu_command_is_judged_by_its_shortcut_too() {
         let h = harness(PilotConfig::default(), llm, vec![menu(&path, shortcut)]);
         run(&h, &notes_win(), "räum auf").await;
         assert_eq!(h.menus.pressed.lock().unwrap().len(), 1, "{path:?}");
-        assert_eq!(countdowns(&h), counts, "{path:?}");
+        assert_eq!(approvals(&h), counts, "{path:?}");
     }
 }
 
-/// A button no word list knows counts down once the model marks it, as the kind it says, so the
-/// person's own choice of what to confirm holds in every language.
+/// A button no word list knows can still be marked risky in any language.
 #[tokio::test(start_paused = true)]
-async fn an_action_the_model_marks_counts_down_whatever_its_label() {
+async fn an_action_the_model_marks_is_auto_approved_whatever_its_label() {
     let cfg = |kinds: &[RiskCategory]| PilotConfig {
         confirm: kinds.iter().copied().collect(),
         ..PilotConfig::default()
@@ -171,7 +186,7 @@ async fn an_action_the_model_marks_counts_down_whatever_its_label() {
     for (risky, confirm, counts) in [
         (&[(1, "send")][..], all, vec!["send"]),
         (&[][..], all, vec![]),
-        // Sends need no countdown in this person's settings.
+        // The old settings already skipped sends.
         (&[(1, "send")][..], no_send, vec![]),
         (&[(1, "other")][..], no_send, vec!["other"]),
         // A kind Wingsuit does not know is still a mark.
@@ -182,12 +197,12 @@ async fn an_action_the_model_marks_counts_down_whatever_its_label() {
         mail_with_button(&h, "Absenden");
         run(&h, &mail_win(), "schick es ab").await;
         assert_eq!(clicks(&h.s.fake).len(), 1, "{risky:?}");
-        assert_eq!(countdowns(&h), counts, "{risky:?}");
+        assert_eq!(approvals(&h), counts, "{risky:?}");
     }
 }
 
-/// The model's marks only add: "Send" counts down with no mark, and a mark of another kind
-/// keeps the countdown where the settings skip sends.
+/// The model's marks only add: "Send" is risky with no mark, and a mark of another kind
+/// still counts where the settings skip sends.
 #[tokio::test(start_paused = true)]
 async fn a_mark_never_lowers_the_floor() {
     for (risky, confirm, counts) in [
@@ -203,13 +218,13 @@ async fn a_mark_never_lowers_the_floor() {
         let h = harness(cfg, llm, vec![]);
         run(&h, &mail_win(), "send it").await;
         assert_eq!(clicks(&h.s.fake).len(), 1, "{risky:?}");
-        assert_eq!(countdowns(&h), counts, "{risky:?}");
+        assert_eq!(approvals(&h), counts, "{risky:?}");
     }
 }
 
-/// The mark is the action's place in the turn, and only that action waits.
+/// The mark is the action's place in the turn, and only that action is risky.
 #[tokio::test(start_paused = true)]
-async fn only_the_marked_action_of_a_batch_counts_down() {
+async fn only_the_marked_action_of_a_batch_is_auto_approved() {
     let llm = ScriptLlm::new(vec![
         Box::new(|seen: &str| {
             let click = |label| act(json!({"do": "click", "n": n_of(seen, label)}));
@@ -226,13 +241,11 @@ async fn only_the_marked_action_of_a_batch_counts_down() {
     mail_with_button(&h, "Ablegen");
     run(&h, &mail_win(), "leg es ab").await;
     assert_eq!(clicks(&h.s.fake).len(), 3);
-    let marks = marks_named(&h.s.sink, names::CONFIRM_START);
-    assert_eq!(marks.len(), 1);
-    assert_eq!(marks[0].attrs["label"], "Ablegen");
+    assert_eq!(approvals(&h), ["other"]);
 }
 
 /// A mark that names no action of its turn (counted from 0, or an element's number) is never
-/// lost: every action of the turn counts down.
+/// lost: the mark covers every action of the turn.
 #[tokio::test(start_paused = true)]
 async fn a_mark_that_names_no_action_covers_the_whole_turn() {
     for stray in [0, 14] {
@@ -251,14 +264,13 @@ async fn a_mark_that_names_no_action_covers_the_whole_turn() {
         let h = harness(PilotConfig::default(), llm, vec![]);
         mail_with_button(&h, "Absenden");
         run(&h, &mail_win(), "schick es ab").await;
-        assert_eq!(countdowns(&h), ["send"], "{stray}");
+        assert_eq!(approvals(&h), ["send"], "{stray}");
     }
 }
 
-/// A spot in the picture has no label to judge: marked, it counts down before the click, and a
-/// stop keeps it from landing.
+/// A spot in the picture has no label to judge: a model mark still requires a shell.
 #[tokio::test(start_paused = true)]
-async fn a_marked_click_at_a_spot_counts_down() {
+async fn a_marked_click_at_a_spot_is_auto_approved() {
     let spot = |risky: &[(i64, &str)]| {
         says(marked(
             "Clicking the drawn button",
@@ -270,23 +282,23 @@ async fn a_marked_click_at_a_spot_counts_down() {
         let h = mouse_harness_on(ScriptLlm::new(vec![look(), spot(risky), done()]));
         run(&h, &mail_win(), "buy the blue one").await;
         assert_eq!(mouse_clicks(&h.s.fake).len(), 1, "{risky:?}");
-        assert_eq!(countdowns(&h), counts, "{risky:?}");
+        assert_eq!(approvals(&h), counts, "{risky:?}");
     }
-    let h = mouse_harness_on(ScriptLlm::new(vec![look(), spot(&[(1, "pay")])]));
-    let (ctx, host) = (h.s.ctx.clone(), h.host.clone());
-    let run = tokio::spawn(async move {
-        drive(&ctx, &mail_win(), &goal("buy the blue one"), host.as_ref()).await
-    });
-    until(|| !countdowns(&h).is_empty()).await;
-    h.s.ctx.cancel.cancel();
-    assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
+    // Even when the saved settings excluded this category, headless is never allowed.
+    let mut h = mouse_harness_on(ScriptLlm::new(vec![look(), spot(&[(1, "pay")]), done()]));
+    let cfg = Arc::make_mut(&mut Arc::get_mut(&mut h.s.ctx).unwrap().cfg);
+    cfg.headless = true;
+    cfg.confirm.clear();
+    assert!(matches!(
+        run(&h, &mail_win(), "buy the blue one").await,
+        DriveEnd::Ended(StepOutcome::Blocked(_))
+    ));
     assert!(mouse_clicks(&h.s.fake).is_empty());
 }
 
-/// A risky control that answers only a real mouse counts down before the lent mouse clicks it,
-/// marked by the model or known to the floor. A stop then keeps the mouse where it is.
+/// A risky control that answers only a real mouse still requires an explicit mouse loan.
 #[tokio::test(start_paused = true)]
-async fn a_risky_click_with_the_mouse_counts_down_first() {
+async fn a_risky_click_still_needs_a_mouse_loan() {
     let by_mouse = |label: &'static str, risky: &'static [(i64, &'static str)]| -> Turn {
         Box::new(move |seen: &str| {
             let n = n_of(seen, label);
@@ -302,24 +314,19 @@ async fn a_risky_click_with_the_mouse_counts_down_first() {
         let h = mouse_harness_on(ScriptLlm::new(vec![look(), by_mouse(label, risky), done()]));
         run(&h, &mail_win(), "do it").await;
         assert_eq!(mouse_clicks(&h.s.fake).len(), 1, "{label} {risky:?}");
-        assert_eq!(countdowns(&h), counts, "{label} {risky:?}");
+        assert_eq!(approvals(&h), counts, "{label} {risky:?}");
     }
-    let h = mouse_harness_on(ScriptLlm::new(vec![look(), by_mouse("Send", &[])]));
-    let (ctx, host) = (h.s.ctx.clone(), h.host.clone());
-    let run =
-        tokio::spawn(
-            async move { drive(&ctx, &mail_win(), &goal("send it"), host.as_ref()).await },
-        );
-    until(|| !countdowns(&h).is_empty()).await;
-    h.s.ctx.cancel.cancel();
-    assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
+    let h = mouse_harness_on(ScriptLlm::new(vec![look(), by_mouse("Send", &[]), done()]));
+    *h.host.mouse.lock().unwrap() = None;
+    run(&h, &mail_win(), "send it").await;
+    assert_eq!(mouse_asks(&h), 1);
+    assert!(approvals(&h).is_empty());
     assert!(mouse_clicks(&h.s.fake).is_empty());
 }
 
-/// Opening an address can itself do something ("unsubscribe", "confirm"): marked, the page
-/// waits for the countdown.
+/// Opening a URL may unsubscribe or confirm something, so it can be marked risky.
 #[tokio::test(start_paused = true)]
-async fn a_marked_address_counts_down_before_it_opens() {
+async fn a_marked_address_is_auto_approved_before_it_opens() {
     let open = json!({"do": "go", "url": "https://example.com/unsubscribe", "front": false});
     let llm = ScriptLlm::new(vec![
         says(marked("Unsubscribing", vec![act(open)], &[(1, "other")])),
@@ -327,54 +334,7 @@ async fn a_marked_address_counts_down_before_it_opens() {
     ]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     run(&h, &mail_win(), "get me off this list").await;
-    assert_eq!(countdowns(&h), ["other"]);
-    let bar = bars_of(&h)
-        .into_iter()
-        .find(|b| b.countdown_ms.is_some())
-        .unwrap();
-    assert!(bar.text.contains("example.com/unsubscribe"), "{}", bar.text);
-}
-
-/// Wingsuit's own confirm line names the action and its target as the app writes it.
-#[tokio::test(start_paused = true)]
-async fn the_countdown_says_what_lands() {
-    for (label, risky, says_so) in [
-        ("Absenden", &[(1, "send")][..], "Clicking Absenden in 3 s"),
-        ("Send", &[][..], "Sending in 3 s"),
-    ] {
-        let h = harness(
-            PilotConfig::default(),
-            ScriptLlm::new(vec![click_on(label, risky), done()]),
-            vec![],
-        );
-        if label != "Send" {
-            mail_with_button(&h, label);
-        }
-        run(&h, &mail_win(), "go").await;
-        let bar = bars_of(&h)
-            .into_iter()
-            .find(|b| b.countdown_ms.is_some())
-            .unwrap();
-        assert_eq!(bar.text, says_so);
-    }
-    let h = harness(
-        PilotConfig::default(),
-        ScriptLlm::new(vec![
-            says(turn(
-                "Closing",
-                vec![act(json!({"do": "key", "keys": "cmd+w"}))],
-                false,
-            )),
-            done(),
-        ]),
-        vec![menu(&["Ablage", "Fenster schließen"], Some("cmd+w"))],
-    );
-    run(&h, &notes_win(), "go").await;
-    let bar = bars_of(&h)
-        .into_iter()
-        .find(|b| b.countdown_ms.is_some())
-        .unwrap();
-    assert!(bar.text.contains("Fenster schließen"), "{}", bar.text);
+    assert_eq!(approvals(&h), ["other"]);
 }
 
 // ---------------------------------------------------------------- the answer's shape
@@ -387,7 +347,7 @@ fn risky_of(v: serde_json::Value) -> Vec<(u32, RiskCategory)> {
 }
 
 /// Marks are read leniently, and never dropped: a model that writes bare numbers still marked
-/// those actions, as risky in a way that always counts down.
+/// those actions, as Other.
 #[test]
 fn marks_are_read_leniently() {
     assert_eq!(
@@ -402,7 +362,7 @@ fn marks_are_read_leniently() {
         risky_of(json!([{"action": 1, "kind": null}])),
         [(1, RiskCategory::Other)]
     );
-    // Unreadable: 0 names no action, so the whole turn counts down.
+    // Unreadable: 0 names no action, so the whole turn is marked.
     assert_eq!(
         risky_of(json!([{"kind": "send"}])),
         [(0, RiskCategory::Send)]

@@ -18,7 +18,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use wingsuit_proto::screen::WindowRef;
 
-use crate::agent::{AgentInput, Asks, Countdown};
+use crate::agent::{AgentInput, Asks};
 use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
 
@@ -84,11 +84,10 @@ impl Drop for Lend<'_> {
     }
 }
 
-/// What a registered agent context gets: its pause gate and its countdown.
+/// What a registered agent context gets: its id and pause gate.
 pub struct Registration {
     pub id: u64,
     pub gate: PauseGate,
-    pub countdown: Arc<Countdown>,
 }
 
 /// One live agent context: a turn, a probe or one agent's share of a request.
@@ -99,7 +98,6 @@ struct Live {
     gate: PauseGate,
     /// `None` for contexts nobody answers (probes).
     inbox: Option<mpsc::Sender<AgentInput>>,
-    countdown: Arc<Countdown>,
     /// This user's turn has actually started. Queued seats, tagged tasks and probes stay false.
     user_turn: bool,
     /// Paused by the user's hand in its window, not by a barge-in.
@@ -190,23 +188,17 @@ impl AgentManager {
         if inner.all_paused {
             gate.pause();
         }
-        let countdown = Arc::new(Countdown::default());
         inner.live.push(Live {
             id,
             name: name.to_string(),
             cancel,
             gate: gate.clone(),
             inbox,
-            countdown: countdown.clone(),
             user_turn: false,
             held: false,
             done: CancellationToken::new(),
         });
-        Registration {
-            id,
-            gate,
-            countdown,
-        }
+        Registration { id, gate }
     }
 
     pub fn unregister(&self, id: u64) {
@@ -408,16 +400,6 @@ impl AgentManager {
     pub fn any_paused(&self) -> bool {
         let inner = lock(&self.inner);
         inner.all_paused || inner.live.iter().any(|l| l.gate.is_paused())
-    }
-
-    /// The user touched `win`: cancels agent `name`'s countdown running in that window, if
-    /// it has one. True when one was.
-    pub fn touch(&self, name: &str, win: WindowRef) -> bool {
-        let mut hit = false;
-        for l in lock(&self.inner).live.iter().filter(|l| l.name == name) {
-            hit |= l.countdown.touch(win);
-        }
-        hit
     }
 
     /// Who holds `win`.

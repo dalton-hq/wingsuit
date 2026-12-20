@@ -347,7 +347,7 @@ async fn stale_verification_never_resends_an_action_or_uses_a_stale_answer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn glide_and_countdown_cannot_dispatch_after_a_quick_takeover_or_wheel() {
+async fn safe_and_risky_steps_cannot_dispatch_after_a_quick_takeover_or_wheel() {
     for risky in [false, true] {
         for pause in [false, true] {
             let w = Window::new(&[CLICK, ASK, ASK]);
@@ -355,16 +355,11 @@ async fn glide_and_countdown_cannot_dispatch_after_a_quick_takeover_or_wheel() {
                 w.update(|s| s.elements[0].label = "Send".into());
             }
             let (end, ()) = tokio::join!(w.run(if risky { "Send" } else { TASK }), async {
-                if risky {
-                    until(|| w.ctx.countdown.is_counting()).await;
-                } else {
-                    until(|| w.snapshots() >= 2).await;
-                }
+                until(|| w.snapshots() >= 2).await;
                 if pause { w.pause() } else { w.wheel() }
             });
             assert!(matches!(end, DriveEnd::Asked(_)), "{end:?}");
             assert!(w.clicks().is_empty());
-            assert!(!w.ctx.countdown.is_counting());
         }
     }
 }
@@ -406,12 +401,12 @@ async fn a_lost_receipt_during_takeover_still_ends_the_batch() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_changed_recipient_during_review_cannot_inherit_the_countdown() {
+async fn a_changed_recipient_during_preview_invalidates_approval() {
     for change in [false, true] {
         let w = Window::new(&[CLICK, ASK, ASK]);
         w.update(|s| s.elements[0].label = "Send".into());
         let (end, ()) = tokio::join!(w.run("Send"), async {
-            until(|| w.ctx.countdown.is_counting()).await;
+            until(|| w.snapshots() >= 2).await;
             if change {
                 w.update(|s| s.elements[3].value = Some("Other recipient".into()));
             }

@@ -13,7 +13,7 @@ enum SettingsControl: String, CaseIterable {
     case listenMode, microphone, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
     case llmPlan, llmDeep, llmReason, localPlan, localDeep
-    case countdown, confirmSend, confirmDelete, confirmPay, confirmPost, sensitiveApps, captureOnlyLeased, blackout
+    case sensitiveApps, captureOnlyLeased, blackout
     case localOnly
     case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
     case customInstructions
@@ -27,6 +27,12 @@ extension SettingsControl {
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
         "evals.mail_test_address",
+        // Retained in config.toml for other builds. This build skips all timed prompts.
+        "safety.countdown_ms",
+        "safety.confirm_send",
+        "safety.confirm_delete",
+        "safety.confirm_pay",
+        "safety.confirm_post",
         // Set with Think's model, from whether it sees.
         "models.llm_reason_sees",
         // Set by the Backup row.
@@ -54,11 +60,6 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmReason: return "models.llm_reason"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
-    case .countdown: return "safety.countdown_ms"
-    case .confirmSend: return "safety.confirm_send"
-    case .confirmDelete: return "safety.confirm_delete"
-    case .confirmPay: return "safety.confirm_pay"
-    case .confirmPost: return "safety.confirm_post"
     case .captureOnlyLeased: return "safety.capture_only_leased"
     case .blackout: return "safety.blackout"
     case .sensitiveApps: return "safety.sensitive_apps"
@@ -84,8 +85,6 @@ struct SettingsOption: Equatable {
 
 /// How a control is drawn.
 enum ControlKind: Equatable {
-    /// A check with a word, one of several choices ("Send", "Delete").
-    case checkbox(label: String)
     /// A switch, for a setting that is simply on or off.
     case toggle
     /// A dropdown. A value that matches no option shows as itself.
@@ -124,10 +123,6 @@ extension SettingsControl {
             return .toggle
         case .localOnly:
             return .provider
-        case .confirmSend: return .checkbox(label: "Send")
-        case .confirmDelete: return .checkbox(label: "Delete")
-        case .confirmPay: return .checkbox(label: "Pay")
-        case .confirmPost: return .checkbox(label: "Post")
         case .stt:
             return .choice(options([("Apple · on device", "apple"), ("Voxtral Realtime · on device", "voxtral")]))
         case .endOfTurn:
@@ -145,8 +140,6 @@ extension SettingsControl {
                                     ("Top right", "top_right")]))
         case .barOrientation:
             return .segments(options([("Horizontal", "horizontal"), ("Vertical", "vertical")]))
-        case .countdown:
-            return .segments(intOptions([("2 s", 2000), ("3 s", 3000), ("5 s", 5000)]))
         case .cursorSpeed:
             return .segments(intOptions([("Instant", 0), ("Fast", 120), ("Normal", 180), ("Slow", 300)]))
         case .markTtl:
@@ -284,7 +277,7 @@ enum SettingsSection: String, CaseIterable {
                 SettingsGroup(heading: "Voice", rows: [
                     row("Microphone", "Changes the input for Wingsuit only", .microphone),
                     row("Talk with ⌥ Space", "Hold to talk, tap to start and stop, or always listen", .listenMode),
-                    row("Say confirms out loud", "Speaks the countdown before send, delete, pay, post", .speakConfirms),
+                    row("Read answers aloud", "Speaks the answer when you ask a question", .speakConfirms),
                     row("Speech to text", "Streams words as you talk", .stt),
                     row("End of turn", "Knows a pause from a finish", .endOfTurn),
                 ]),
@@ -306,10 +299,9 @@ enum SettingsSection: String, CaseIterable {
             ]
         case .safety:
             return [
-                SettingsGroup(heading: "Confirm and privacy", rows: [
-                    row("Confirm before", "Shows a countdown first", .confirmSend, .confirmDelete, .confirmPay, .confirmPost),
-                    row("Confirm before using", "An agent's first action in these apps counts down too", .sensitiveApps),
-                    row("Countdown", "Time to say stop", .countdown),
+                SettingsGroup(heading: "Actions and privacy", rows: [
+                    row("Automatic approval", "Send, delete, pay and post run without a countdown. Borrowing your mouse still requires your permission."),
+                    row("Sensitive apps", "Wingsuit must be open to launch or act in these apps", .sensitiveApps),
                     row("Only look at the window an agent is using", "Never the whole desktop", .captureOnlyLeased),
                     row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),
                 ]),
@@ -320,7 +312,7 @@ enum SettingsSection: String, CaseIterable {
                     row("Starting corner", "Where the pill starts. Drag it anywhere", .barCorner),
                     row("Pill layout", "Vertical fits along a side", .barOrientation),
                     row("Cursor speed", "How fast ghost cursors glide", .cursorSpeed),
-                    row("Marks fade after", "Badges and confirm stay until answered", .markTtl),
+                    row("Marks fade after", "Numbered choices stay until answered", .markTtl),
                 ]),
             ]
         case .instructions:
@@ -947,7 +939,7 @@ struct SettingsRowView: View {
                     .foregroundStyle(hint == nil ? Theme.secondary : Theme.amberInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: SettingsView.titleColumn, alignment: .leading)
+            .frame(width: row.controls.isEmpty ? nil : SettingsView.titleColumn, alignment: .leading)
             HStack(spacing: shown.count > 1 ? 24 : 10) {
                 ForEach(shown, id: \.self) { control in
                     SettingsControlView(control: control, model: model, pickApp: pickApp, title: row.title)
@@ -983,10 +975,6 @@ struct SettingsControlView: View {
     var body: some View {
         let value = model.value(control)
         switch control.kind(with: model.values) {
-        case let .checkbox(label):
-            CheckBox(label: label, isOn: value?.boolValue ?? false) {
-                model.set(control, .bool(!(value?.boolValue ?? false)))
-            }
         case .toggle:
             SwitchToggle(label: title, isOn: value?.boolValue ?? false) {
                 model.set(control, .bool(!(value?.boolValue ?? false)))
@@ -1644,34 +1632,6 @@ struct AddButton: View {
             .contentShape(Capsule())
         }
         .buttonStyle(HoverButtonStyle(radius: 14))
-    }
-}
-
-struct CheckBox: View {
-    var label: String
-    var isOn: Bool
-    var enabled = true
-    var toggle: () -> Void
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(isOn ? Theme.accentInk : Theme.fieldFill)
-                    .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(isOn ? Color.clear : Theme.secondary.opacity(0.6), lineWidth: 1))
-                    .overlay(Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Theme.onPrimary).opacity(isOn ? 1 : 0))
-                    .frame(width: 17, height: 17)
-                Text(label).font(.system(size: 13)).foregroundStyle(Theme.text).fixedSize()
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.6)
-        .accessibilityLabel(label)
-        .accessibilityValue(isOn ? "on" : "off")
     }
 }
 
