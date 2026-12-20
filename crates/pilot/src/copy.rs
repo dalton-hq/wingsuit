@@ -215,17 +215,36 @@ pub const DRIVE_LOOPED: &str = "I kept doing the same thing, so I stopped.";
 pub const DRIVE_INCOMPLETE: &str = "I couldn't verify the rest of your request, so I stopped.";
 /// The browser no longer proves the requested page is open.
 pub const DRIVE_PAGE_CHANGED: &str = "I couldn't verify the requested page, so I stopped.";
-/// A tab that showed no page after a step and stayed blank through its reloads.
-pub const DRIVE_PAGE_LOST: &str =
-    "The page went blank and reloading it didn't bring it back, so I stopped.";
-/// What the agent is told after the loop closed a tab its own step opened on another site.
-pub const DRIVE_TAB_CLOSED: &str = "The last step opened another site in a new tab. That tab was closed, and the requested page below is in front again. Stay on the requested site; to use another site, go to its address.";
+/// What the agent is told when its own step took the tab to another site.
+pub fn drive_tab_moved(place: &str) -> String {
+    format!("The tab is now on {place}: the last steps led there. Work on it as on any page.")
+}
+/// The same, when the step opened a tab of its own in front.
+pub fn drive_new_tab(place: &str) -> String {
+    format!(
+        "The last step opened a new tab in front of the page before: the tab is now on {place}. Work on it as on any page, or press cmd+w to close it and go back."
+    )
+}
+/// What the agent is told when the person picked another tab: what is in it is theirs.
+pub fn drive_tab_switched(address: &str) -> String {
+    format!(
+        "The person switched the browser to another tab, so it is hidden: what is in it is theirs. The page you were on is {address}: if the goal still needs it, go to that address again. If the goal is reached, finish."
+    )
+}
+/// What the agent is told when its tab went blank and stayed blank through its reloads.
+pub fn drive_page_lost(address: &str) -> String {
+    format!(
+        "The tab went blank, and reloading it did not bring the page back. Go to {address} again, or reach the goal another way."
+    )
+}
 /// What the agent is told after the loop reloaded a tab that lost its page.
 pub const DRIVE_PAGE_RELOADED: &str = "After the last step the tab showed no page at all (as when a tab crashes), so it was reloaded. The page below is the reloaded one: check whether the last step took effect before going on.";
 /// The task loop left a page that cannot do the request, without saying why.
 pub const DRIVE_UNSUITABLE: &str = "This page can't do that, so I left it alone.";
 /// History for the agent when the focused browser tab could not be verified and is hidden.
-pub const DRIVE_TAB_HIDDEN: &str = "The focused browser tab's page could not be verified, so it is hidden and nothing in it can be used. If the request needs a web page, go to its address; if it is about another window, open that app. Otherwise ask.";
+pub const DRIVE_TAB_HIDDEN: &str = "The focused browser tab's page could not be verified, so it is hidden and nothing in it can be used. If the request needs a web page, go to its address; if it is about another window, open that app; a file needs neither. Otherwise ask.";
+/// A step aimed at a tab that is hidden from the agent.
+pub const DRIVE_HIDDEN_STEP: &str = "the tab is hidden, so nothing in it was used. Go to an address, open an app, use a file, or finish with what you have";
 /// The model did not answer within the loop's deadline.
 pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
 /// The task loop ran past its time for one goal.
@@ -263,6 +282,11 @@ pub const THIS_SPOT: &str = "this spot";
 /// On this Mac alone, the agent opens only sites the request named.
 pub const GO_NAMED_SITES: &str =
     "Working on this Mac only, I open just the sites the request names.";
+/// The browser did not show the page a `go` asked for, in the agent's words.
+pub const GO_NOT_SHOWN: &str = "the browser did not show that page in time, so nothing was used on it. Check the address, or reach the page another way";
+/// A page on this Mac or its network that the person's words did not name.
+pub const GO_NAMED_LOCAL: &str =
+    "a page on this Mac or its network opens only when the request names its address";
 /// `go` named an app that is not a browser it can open a page in: the apps on this Mac that open
 /// web links, by name.
 pub fn go_unknown_browser(browsers: &[&str]) -> String {

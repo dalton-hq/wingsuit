@@ -66,6 +66,7 @@ pub(crate) mod link;
 pub(crate) mod observation;
 pub mod risky;
 pub mod show;
+mod tab;
 
 /// The loop's stable instructions (byte-stable, so the prompt cache applies).
 pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
@@ -77,6 +78,8 @@ pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. read_before, when there, holds the words of windows the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something new to happen (a message sent, a row added) needs this new one on the screen. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, read_before or the tools' result lines show. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
+/// How many turns in a row the agent may stay in a browser tab that is hidden from it.
+const MAX_UNREAD: u32 = 3;
 /// How many times a goal's "done" is planned again because the window changed while the model
 /// planned it. A window that changed again after that re-read never settles (a feed, ads that
 /// rotate): another read would only cost a turn, so it is judged as it is.
@@ -768,6 +771,8 @@ struct Observed {
     text_frames: Vec<(u32, Rect)>,
     /// Read as a page: `show` reads it again the same way.
     page: bool,
+    /// A browser tab that may not be shown: nothing of it is here, and nothing in it is used.
+    unread: bool,
     /// Where the documents sit that the page's tree puts over the whole page.
     fronts: Vec<Rect>,
     /// Those of them the window's pixels showed nobody sees.
@@ -1636,6 +1641,7 @@ async fn observe(
         unlisted,
         text_frames,
         page,
+        unread: hidden,
         fronts,
         hidden: unseen,
         styles,
@@ -1873,6 +1879,9 @@ async fn turn_image(
     obs: &Observed,
     page: bool,
 ) -> Option<(Vec<u8>, Picture)> {
+    if obs.unread {
+        return None;
+    }
     let cut = if page {
         Some(Cut {
             window: obs.snap.info.frame,
@@ -1898,7 +1907,7 @@ async fn pixels(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<(V
 /// What a tree is measured for: the app, and on a page its site too, since a browser shows many.
 fn tree_place(snap: &WindowSnapshot, win: &WindowInfo, page: bool) -> String {
     let site = page
-        .then(|| web::https_address(snap, win))
+        .then(|| web::page_address(snap, win))
         .flatten()
         .and_then(|url| url.split('/').nth(2));
     format!("{} {}", win.bundle_id, site.unwrap_or_default())
@@ -2904,6 +2913,8 @@ impl Reread {
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
+    /// The page the agent worked on when its tab was hidden, so it can be opened again.
+    left: Option<WebRequest>,
     /// The presses that changed nothing, each with the batch that planned it (the latest
     /// [`MAX_UNCHANGED`]). A driver receipt is not evidence that pressing the same control
     /// again is useful: a later turn that picks it on the same screen would undo or redo it
@@ -3408,180 +3419,6 @@ async fn opened_window(
     opened
 }
 
-/// How many times a pinned page that shows no document is looked at again: the first look only
-/// gives a page still loading a moment, each later one reloads the tab first.
-const PAGE_LOOKS: u32 = 3;
-/// How long a lost page is given before it is looked at again: after a plain wait, after a reload.
-const PAGE_SETTLE: Duration = Duration::from_millis(1500);
-const PAGE_RELOAD_WAIT: Duration = Duration::from_millis(3000);
-
-/// Whether `win` itself, on screen, shows no page at all: its bars but no document. The title is
-/// not asked: a crashed tab can take the browser's own.
-fn lost_document(snap: &wingsuit_proto::screen::WindowSnapshot, win: &WindowInfo) -> bool {
-    let mut seen = win.clone();
-    seen.title.clone_from(&snap.info.title);
-    web::checked_address(snap, &seen) == Err("document_missing")
-}
-
-/// The browser's own tab buttons in a window: radio buttons outside any page. A step that adds
-/// one opened a tab.
-fn tab_buttons(snap: &wingsuit_proto::screen::WindowSnapshot) -> usize {
-    snap.elements
-        .iter()
-        .filter(|e| e.role == "AXRadioButton" && !e.path.split('/').any(|p| p == "AXWebArea"))
-        .count()
-}
-
-/// Why the pinned page is not in front after a step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PageGone {
-    /// The window shows its bars but no document: the tab crashed (or is still loading).
-    Blank,
-    /// The step opened a new tab, in front, on another site. `before` is how many tabs the
-    /// window had when the step ran.
-    NewTab { before: usize },
-}
-
-/// What became of a pinned page that was not in front after a step.
-enum LostPage {
-    /// It shows again, on its own site; `note` tells the agent what was done to bring it back.
-    Back {
-        obs: Box<Observed>,
-        note: Option<&'static str>,
-    },
-    /// It never came back: why the run ends.
-    Gone(&'static str),
-    /// The user took the window back while it was looked at: the loop reads it again.
-    Paused,
-}
-
-/// The pinned page as one more look finds it.
-struct Looked {
-    obs: Observed,
-    /// The requested site is in front again.
-    back: bool,
-}
-
-/// A step can leave the pinned page out of view without the agent moving it anywhere it meant
-/// to go. A tab crashed under it: the window keeps its bars and title but shows no document
-/// (Dia's "This tab needs to reload" after a page changed its route in the background); nothing
-/// on such a page can be lost, so it gets a moment, then the browser's reload chord. A link
-/// opened another site in a new tab: it gets a moment (a new tab on the same site is followed),
-/// then the tab the step opened is closed, which brings back the tab that opened it. Every key
-/// goes to the window in the background, a bounded number of times, and a page on the same site
-/// is pinned again, as a move within the site is.
-#[allow(clippy::too_many_arguments)]
-async fn recover_page(
-    ctx: &AgentCtx,
-    ticket: &observation::Ticket,
-    win: &mut WindowInfo,
-    goal: &Goal,
-    target: &mut WebRequest,
-    (scope, wide, read_screen): (Scope, bool, bool),
-    gone: PageGone,
-) -> Result<LostPage, DriveEnd> {
-    let (looks, keys, cause) = match gone {
-        PageGone::Blank => (PAGE_LOOKS, "cmd+r", "blank"),
-        PageGone::NewTab { .. } => (2, "cmd+w", "new_tab"),
-    };
-    let mut seen: Option<Observed> = None;
-    for attempt in 0..looks {
-        if attempt > 0 {
-            if !ticket.current(ctx)? {
-                return Ok(LostPage::Paused);
-            }
-            // Only the tab the step opened is closed: it must still be in front, on another
-            // site, with the window's tab count still above what it was.
-            if let PageGone::NewTab { before } = gone
-                && !seen.as_ref().is_some_and(|obs| {
-                    obs.snap.info.win == win.win && tab_buttons(&obs.snap) > before
-                })
-            {
-                break;
-            }
-            // A key that failed shows on the next look as a page still gone.
-            let _ = ctx.driver.press_keys(&ctx.session, win.win, keys).await;
-        }
-        let wait = if attempt == 0 || gone != PageGone::Blank {
-            PAGE_SETTLE
-        } else {
-            PAGE_RELOAD_WAIT
-        };
-        let looked = match look_again(
-            ctx,
-            ticket,
-            win,
-            goal,
-            target,
-            (scope, wide, read_screen),
-            wait,
-        )
-        .await?
-        {
-            Ok(looked) => looked,
-            Err(lost) => return Ok(lost),
-        };
-        ctx.tracer.mark(
-            names::DRIVE_PAGE_RECOVER,
-            Some(goal.utterance),
-            Some(&ctx.name),
-            json!({"cause": cause, "attempt": attempt, "back": looked.back}),
-        );
-        if looked.back {
-            let note = match gone {
-                _ if attempt == 0 => None,
-                PageGone::Blank => Some(copy::DRIVE_PAGE_RELOADED),
-                PageGone::NewTab { .. } => Some(copy::DRIVE_TAB_CLOSED),
-            };
-            return Ok(LostPage::Back {
-                obs: Box::new(looked.obs),
-                note,
-            });
-        }
-        // A blank page that shows something else now (another site, a prompt) is no lost page.
-        if gone == PageGone::Blank && !lost_document(&looked.obs.snap, win) {
-            return Ok(LostPage::Gone(copy::DRIVE_PAGE_CHANGED));
-        }
-        seen = Some(looked.obs);
-    }
-    Ok(LostPage::Gone(match gone {
-        PageGone::Blank => copy::DRIVE_PAGE_LOST,
-        PageGone::NewTab { .. } => copy::DRIVE_PAGE_CHANGED,
-    }))
-}
-
-/// One more look at the pinned page's window after `wait`. The window's title follows the page
-/// it shows, and a page on the same site is pinned again.
-async fn look_again(
-    ctx: &AgentCtx,
-    ticket: &observation::Ticket,
-    win: &mut WindowInfo,
-    goal: &Goal,
-    target: &mut WebRequest,
-    (scope, wide, read_screen): (Scope, bool, bool),
-    wait: Duration,
-) -> Result<Result<Looked, LostPage>, DriveEnd> {
-    tokio::time::sleep(wait).await;
-    let read = observe(ctx, win, goal, None, scope, wide, read_screen);
-    let obs = match ticket.read_only(ctx, read).await? {
-        Some(Ok(obs)) => obs,
-        Some(Err(_)) => return Ok(Err(LostPage::Gone(copy::DRIVE_PAGE_CHANGED))),
-        None => return Ok(Err(LostPage::Paused)),
-    };
-    if obs.snap.info.win == win.win && obs.snap.info.bundle_id == win.bundle_id {
-        win.title.clone_from(&obs.snap.info.title);
-    }
-    if let Some(address) = web::https_address(&obs.snap, win)
-        && let Some((host, _)) = web::https_parts(&target.url)
-        && let Some((actual, _)) = web::https_parts(address)
-        && host.eq_ignore_ascii_case(actual)
-    {
-        target.url = address.to_owned();
-    }
-    let back = target.loaded_address(&obs.snap, win).is_some();
-    Ok(Ok(Looked { obs, back }))
-}
-
 /// When `win` is no longer listed (closed by an action, the app or the user): the app's
 /// front-most other titled window on screen, where the loop goes on.
 async fn after_close(ctx: &AgentCtx, win: &WindowInfo) -> Option<WindowInfo> {
@@ -3752,8 +3589,14 @@ async fn go(
     scratch: &mut Scratch,
 ) -> Did {
     let Some(mut asked) = act.url.as_deref().and_then(web::agent_address) else {
-        return Did::failed("it needs one https web address, with no password or code in it");
+        return Did::failed("it needs one web address, with no password or code in it");
     };
+    // The agent's own page, opened again: its whole address, in the browser it was in.
+    let again = scratch
+        .left
+        .as_ref()
+        .filter(|left| web::plain_address(&left.url) == asked.url)
+        .cloned();
     // The page opens in the browser the model named, else the person's own (the default),
     // where they are signed in: never in another browser only because the agent was in it.
     let named = act.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
@@ -3770,11 +3613,19 @@ async fn go(
         }
         None => None,
     };
-    asked.browser = model;
+    asked.browser = model.or_else(|| again.as_ref()?.browser.clone());
     // On this Mac alone, an address of the agent's own choosing could carry what it read on
     // screen to a site the person never named.
     if !llm.uses_cloud() && !web::names_site(&goal.text, &asked.url) {
         return Did::failed(copy::GO_NAMED_SITES);
+    }
+    // Nor does a page on this Mac or its network (a router, a server at home) open on a word
+    // from the screen.
+    if web::on_this_network(&asked.url) && !web::names_site(&goal.text, &asked.url) {
+        return Did::failed(copy::GO_NAMED_LOCAL);
+    }
+    if let Some(again) = again {
+        asked.url = again.url;
     }
     if ctx
         .typed_secrets()
@@ -4202,6 +4053,15 @@ async fn act_one(
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
     };
+    // What is in a hidden tab is not the agent's to use: it goes on elsewhere.
+    if obs.unread
+        && !matches!(
+            act.verb,
+            Verb::Open | Verb::Go | Verb::File | Verb::Wait | Verb::Think
+        )
+    {
+        return Did::failed(copy::DRIVE_HIDDEN_STEP);
+    }
     // Acting in a document the page embeds: from here on, what changes there counts.
     if obs.page {
         for el in [act.n, act.to].into_iter().flatten() {
@@ -6261,10 +6121,8 @@ async fn run(
         .collect();
     let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
-    let mut navigated = false;
-    // How many tabs the pinned page's window had when the last batch ran: one more after a step
-    // means the step opened a tab.
-    let mut tabs_before: Option<usize> = None;
+    // What the agent's own steps can have done to the browser tab it works in.
+    let mut moves = tab::Moves::default();
     let mut rejected = None;
     let mut repeats = 0;
     // Each batch that ran, with the screen it ran on (its state and styles), and the last one.
@@ -6321,9 +6179,8 @@ async fn run(
     let mut doubted = false;
     // Whether a "done" after a failed step was already sent back for a check.
     let mut failure_doubted = false;
-    // Whether the browser tab the agent is in, which could not be verified, was already hidden
-    // once since it came to that window.
-    let mut hid_tab = false;
+    // Turns in a row with the browser tab the agent is in hidden and nothing done elsewhere.
+    let mut unread = 0;
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
     let total = if ctx
@@ -6359,7 +6216,7 @@ async fn run(
                 // Keep completed actions, never a picture or permission to
                 // follow a changed page from the interrupted observation.
                 scratch.looked = None;
-                navigated = false;
+                moves.held();
                 retry_plan = true;
                 if *turns > 0 {
                     history.push("The user changed the view. Read it again. Keep completed steps and never repeat an input that may have landed.".into());
@@ -6388,9 +6245,6 @@ async fn run(
         // The reasoning model thinks hard where something must be worked out: its first turn,
         // and a turn after a setback. Carrying on after a step that worked, it thinks less.
         let careful = setback || last_mind != Some(Mind::Deep);
-        if page.is_some() && !ctx.driver.opens_web(&win.bundle_id) {
-            return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
-        }
         let added = host.steer();
         if !added.is_empty() {
             take_added(&added, &mut unheard, &mut steered, &mut history);
@@ -6409,27 +6263,20 @@ async fn run(
         if ctx.driver.screen_locked().await {
             return blocked_end(ctx, copy::SCREEN_LOCKED);
         }
-        let existing_page = web::Browser::of(ctx.driver.as_ref(), win).filter(|_| page.is_none());
+        let browser = web::Browser::of(ctx.driver.as_ref(), win);
         // After a setback the turn sees more, a bounded number of times per goal: in the cloud
         // a picture of the window, on this Mac the screen's words.
         let mut escalate = scratch.widen && escalations < MAX_ESCALATIONS;
         let mut deep =
             escalate && llm.uses_cloud_for(mind.role()) && llm.uses_cloud_for(LlmRole::Deep);
-        let scope = if page.is_some() || existing_page.is_some() {
+        let scope = if browser.is_some() {
             Scope::Page
         } else {
             Scope::Window
         };
         let (wide, read_screen) = (scratch.widen, escalate && !deep);
-        let read = observe(
-            ctx,
-            win,
-            goal,
-            scratch.looked.take(),
-            scope,
-            wide,
-            read_screen,
-        );
+        let look = scratch.looked.take();
+        let read = observe(ctx, win, goal, look.clone(), scope, wide, read_screen);
         let mut obs = match ticket.read_only(ctx, read).await {
             Ok(Some(Ok(o))) => o,
             Ok(Some(Err(wingsuit_hands::DriverError::ScreenLocked))) => {
@@ -6481,25 +6328,44 @@ async fn run(
             continue;
         }
         scratch.widen = false;
-        // The user can start an activity in a page that was already open.
-        // Pin it exactly as we do a page opened in this turn, before any
-        // observation is sent or a model-provided action can be attempted.
-        // A tab whose address cannot be read is never shown or acted in. Each time the agent
-        // comes to it, it gets one turn with it hidden, to go to an address or open the window
-        // the request is about.
+        // In a browser the turn works on the page its tab shows, when that page is the agent's:
+        // the one the person had in front when the run began, or the one its steps led to. Any
+        // other tab is hidden, and the agent goes on elsewhere, a bounded number of times.
         let mut hidden = false;
-        if let Some(browser) = existing_page {
-            match web::https_address(&obs.snap, win) {
-                Some(address) => {
+        if let Some(browser) = browser {
+            let looking = tab::Looking {
+                look,
+                wide,
+                read_screen,
+                patient: unread == 0,
+            };
+            let found = tab::sight(
+                ctx,
+                &ticket,
+                win,
+                goal,
+                page.as_ref(),
+                &mut obs,
+                looking,
+                &mut moves,
+            );
+            match found.await {
+                Ok(Some(tab::Sight::Page { address, note })) => {
+                    unread = 0;
                     *page = Some(WebRequest {
                         browser: Some(browser),
-                        url: address.to_owned(),
+                        url: address,
                     });
+                    history.extend(note);
                 }
-                None if !hid_tab => {
-                    hid_tab = true;
+                Ok(Some(tab::Sight::Hidden(why))) => {
+                    if unread >= MAX_UNREAD {
+                        return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
+                    }
+                    unread += 1;
                     hidden = true;
                     (escalate, deep) = (false, false);
+                    scratch.left.clone_from(page);
                     let read = observe(ctx, win, goal, None, Scope::Hidden, false, false);
                     obs = match ticket.read_only(ctx, read).await {
                         Ok(Some(Ok(o))) => o,
@@ -6509,71 +6375,16 @@ async fn run(
                         Ok(None) => continue,
                         Err(end) => return end,
                     };
-                    history.push(copy::DRIVE_TAB_HIDDEN.into());
-                }
-                None => return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into()),
-            }
-        }
-        if let Some(target) = page.as_mut() {
-            // A click can navigate within this site. Pin the next action to
-            // the newly observed URL. Never send an unrelated tab to Plan.
-            if navigated {
-                win.title.clone_from(&obs.snap.info.title);
-                if let Some(address) = web::https_address(&obs.snap, win)
-                    && let Some((host, _)) = web::https_parts(&target.url)
-                    && let Some((actual, _)) = web::https_parts(address)
-                    && host.eq_ignore_ascii_case(actual)
-                {
-                    target.url = address.to_owned();
-                }
-            } else if obs.snap.info.win == win.win && obs.snap.info.title != win.title {
-                // A page's title changes as it loads, or with its own news ("(1) Inbox"): the
-                // same address in the same window is the same page. Another tab is not.
-                let mut retitled = win.clone();
-                retitled.title.clone_from(&obs.snap.info.title);
-                if target.matches_exactly(&obs.snap, &retitled) {
-                    *win = retitled;
-                }
-            }
-            // A tab that crashed under a step shows no page at all: it gets a moment, then a
-            // reload. A step that opened another site in a new tab, in front of the page: that
-            // tab is closed. Either way the run goes on when the same site shows again.
-            let gone = if target.loaded_address(&obs.snap, win).is_some() {
-                None
-            } else if navigated
-                && obs.snap.info.win == win.win
-                && let Some(before) = tabs_before
-                && tab_buttons(&obs.snap) > before
-            {
-                Some(PageGone::NewTab { before })
-            } else if lost_document(&obs.snap, win) {
-                Some(PageGone::Blank)
-            } else {
-                None
-            };
-            if let Some(gone) = gone {
-                let looking = (scope, wide, read_screen);
-                match recover_page(ctx, &ticket, win, goal, target, looking, gone).await {
-                    Ok(LostPage::Back { obs: fresh, note }) => {
-                        obs = *fresh;
-                        history.extend(note.map(String::from));
+                    if history.last() != Some(&why) {
+                        history.push(why);
                     }
-                    Ok(LostPage::Gone(why)) => return DriveEnd::Stopped(why.into()),
-                    Ok(LostPage::Paused) => continue,
-                    Err(end) => return end,
                 }
-            }
-            let Some(address) = target.loaded_address(&obs.snap, win) else {
-                return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
-            };
-            // A known redirect can change the origin or article path on load.
-            // Pin the plan and its commit check to the actual document.
-            target.url = address.to_owned();
-            tabs_before = Some(tab_buttons(&obs.snap));
-            if turn == 1 {
-                history.push("The requested page is open and verified.".into());
+                Ok(None) => continue,
+                Err(end) => return end,
             }
         }
+        // The page this turn works on: none while the tab is hidden.
+        let here = page.clone().filter(|_| !hidden);
         // The fonts as the run found them, once they changed: what was there before is not the
         // agent's to undo.
         match styles_from.iter().find(|(w, _)| *w == win.win) {
@@ -6633,9 +6444,9 @@ async fn run(
             .collect();
         let came_in_front = in_front.iter().any(|f| !scratch.in_front.contains(f));
         scratch.in_front = in_front;
-        let seeing = claim.is_none() && (deep || scratch.pictures || came_in_front);
+        let seeing = claim.is_none() && !hidden && (deep || scratch.pictures || came_in_front);
         let image = if seeing {
-            turn_image(ctx, win, &obs, page.is_some()).await
+            turn_image(ctx, win, &obs, here.is_some()).await
         } else {
             None
         };
@@ -6646,7 +6457,7 @@ async fn run(
         // What this turn saw, for the audit of a "done" judged from it.
         let seen = image.as_ref().map(|(png, _)| png.clone());
         let mut span = span.attr("image", json!(image.is_some()));
-        if page.is_some() {
+        if here.is_some() {
             span = span.attr(
                 "page_area",
                 json!(web::document_cut(&obs.snap).map_or_else(|why| why, |_| "ok".into())),
@@ -6810,9 +6621,11 @@ async fn run(
         let mut settled = false;
         if plan.done && plan.actions.is_empty() && plan.ask.is_none() {
             if let Some(verb) = actions.unresolved {
-                // A write that failed may have landed in part, and a run with no real result
-                // has nothing to stand on: either ends here.
-                if (verb == Verb::Type && actions.partial) || actions.last.is_none() {
+                // A write that failed may have landed in part, and a run with no real result and
+                // nothing to tell has nothing to stand on: either ends here.
+                if (verb == Verb::Type && actions.partial)
+                    || (actions.last.is_none() && plan.answer.is_none())
+                {
                     return DriveEnd::Stopped(
                         "I couldn't verify the last step. I stopped without repeating it.".into(),
                     );
@@ -6896,7 +6709,7 @@ async fn run(
                         llm,
                         win,
                         &obs,
-                        page.is_some(),
+                        here.is_some(),
                         goal,
                         mind,
                         Claim {
@@ -6932,18 +6745,6 @@ async fn run(
                     _ => return DriveEnd::Stopped(copy::DRIVE_INCOMPLETE.into()),
                 }
             }
-        }
-        // With the tab hidden, the one way on is another app or a page opened in the
-        // background (`go` opens it beside the tab, never in it): anything else stays in a
-        // page that cannot be verified.
-        if hidden
-            && (plan
-                .actions
-                .iter()
-                .any(|a| !matches!(a.verb, Verb::Open | Verb::Go))
-                || (plan.actions.is_empty() && plan.ask.is_none()))
-        {
-            return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
         let note = clip(&plan.note, 60);
         if !local_progress && !note.is_empty() && !plan.done && plan.ask.is_none() {
@@ -6996,7 +6797,7 @@ async fn run(
                     llm,
                     win,
                     &obs,
-                    page.is_some(),
+                    here.is_some(),
                     goal,
                     mind,
                     Claim {
@@ -7090,14 +6891,13 @@ async fn run(
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
         let mut ran_steps = 0;
-        // Whether a step of this batch acted on the page, so it may have moved within its site.
-        navigated = false;
+        moves.batch();
         for (i, act) in plan.actions.iter().enumerate() {
             looked_elsewhere |= matches!(act.verb, Verb::Open | Verb::Go);
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             if act.verb == Verb::Leave {
                 // The activity names the gap: the page lacks the controls the goal needs.
-                if page.is_some() {
+                if here.is_some() {
                     host.progress(Progress::CheckPageControls);
                 }
                 return DriveEnd::Unsuitable(leave_reason(act, &plan.note));
@@ -7136,7 +6936,7 @@ async fn run(
             actions.attempts += 1;
             let (line_text, hist) = describe(act, &obs);
             let line = if local_progress {
-                host.line(progress_action(act, &obs, page.is_some()).unwrap_or(&line_text))
+                host.line(progress_action(act, &obs, here.is_some()).unwrap_or(&line_text))
             } else {
                 host.line(&line_text)
             };
@@ -7208,7 +7008,7 @@ async fn run(
                 marked,
                 host,
                 &mut scratch,
-                page.as_ref(),
+                here.as_ref(),
                 &ticket,
             )
             .await;
@@ -7335,13 +7135,14 @@ async fn run(
                 rejected = None;
             }
             history.push(format!("{hist} → {}", did.said));
-            // Any step that acted can move the page within its site (a click, a return in a
-            // search field, a spot in the picture), not only the batch's last one.
-            navigated |= did.ok
-                && !matches!(
-                    act.verb,
-                    Verb::Wait | Verb::Look | Verb::Think | Verb::Scroll
-                );
+            // Any step that acted can take the page elsewhere (a click, a return in a search
+            // field, a spot in the picture), not only the batch's last one.
+            if did.ok {
+                moves.step(act.verb);
+                if !matches!(act.verb, Verb::Wait | Verb::Look | Verb::Think) {
+                    unread = 0;
+                }
+            }
             // The page goes with its window: a `go` pins the page it opened; another app's
             // window has none (a browser there is pinned afresh to what it shows).
             if let Some(went) = scratch.went.take() {
@@ -7349,12 +7150,9 @@ async fn run(
             } else if win.win != was {
                 *page = None;
             }
-            // A browser tab with no page to verify gets its hidden turn each time the agent comes
-            // to it, not once per goal.
             if win.win != was {
-                hid_tab = false;
-            }
-            if win.win != was {
+                moves.window();
+                unread = 0;
                 ticket = match observation::Ticket::new(ctx, win, leased) {
                     Ok(ticket) => ticket,
                     Err(end) => return end,

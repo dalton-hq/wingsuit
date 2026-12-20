@@ -1012,7 +1012,11 @@ pub fn toolbar_host_conflicts(loaded: &str, shown: &str) -> bool {
     fn authority(s: &str) -> &str {
         s.split(['/', '?', '#']).next().unwrap_or_default()
     }
-    let Some(rest) = loaded.strip_prefix("https://") else {
+    let Some((rest, usual_port)) = loaded
+        .strip_prefix("https://")
+        .map(|rest| (rest, "443"))
+        .or_else(|| loaded.strip_prefix("http://").map(|rest| (rest, "80")))
+    else {
         return false;
     };
     let shown = authority(shown.trim());
@@ -1026,7 +1030,7 @@ pub fn toolbar_host_conflicts(loaded: &str, shown: &str) -> bool {
         return false;
     }
     let loaded = authority(rest);
-    let (actual, actual_port) = loaded.split_once(':').unwrap_or((loaded, "443"));
+    let (actual, actual_port) = loaded.split_once(':').unwrap_or((loaded, usual_port));
     let mut labels = actual.strip_suffix('.').unwrap_or(actual).rsplit('.');
     (!port.is_empty() && port != actual_port)
         || host.rsplit('.').any(|label| {
@@ -1040,33 +1044,36 @@ pub fn toolbar_host_conflicts(loaded: &str, shown: &str) -> bool {
 /// toolbar value. This only vetoes a snapshot. The caller still checks the
 /// original document URL against the requested destination.
 fn toolbar_agrees(loaded: &str, shown: &str) -> bool {
-    fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
+    fn parts(url: &str) -> Option<(String, &str, &str, &str, &str)> {
         let (scheme, rest) = url.split_once("://")?;
-        if !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
+        let scheme = scheme.to_ascii_lowercase();
         let (host, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-        if host.is_empty() || host.contains(['@', '\\']) {
+        // Only a page with no server behind it (a file) has no host.
+        let web = matches!(scheme.as_str(), "https" | "http");
+        if (web && host.is_empty()) || host.contains(['@', '\\']) {
             return None;
         }
-        let host = host.strip_suffix(":443").unwrap_or(host);
+        let port = if scheme == "http" { ":80" } else { ":443" };
+        let host = host.strip_suffix(port).unwrap_or(host);
         let (resource, fragment) = tail.split_once('#').unwrap_or((tail, ""));
         let (path, query) = resource.split_at(resource.find('?').unwrap_or(resource.len()));
         Some((
+            scheme,
             host,
             path.strip_suffix('/').unwrap_or(path),
             query,
             fragment,
         ))
     }
-    let (Some((host, path, query, fragment)), Some((other, target, search, anchor))) =
+    let (Some((scheme, host, path, query, fragment)), Some((by, other, target, search, anchor))) =
         (parts(loaded), parts(shown))
     else {
         return false;
     };
     // Safari may omit the fragment. Never fold path case, decode escapes,
     // discard query parameters or accept an explicitly different fragment.
-    host.eq_ignore_ascii_case(other)
+    scheme == by
+        && host.eq_ignore_ascii_case(other)
         && path == target
         && query == search
         && (anchor.is_empty() || fragment == anchor)

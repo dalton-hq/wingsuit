@@ -106,10 +106,13 @@ pub(crate) fn web_window(win: &WindowInfo) -> bool {
         .any(|part| matches!(part, "incognito" | "inprivate" | "private"))
 }
 
-/// Keep the exact URL for the caller's destination check. Do not expose
-/// non-web documents, credentials, or malformed authority strings.
+/// Keep the exact URL for the caller's destination check: a page served over the web or from
+/// this Mac. Do not expose non-web documents, credentials, or malformed authority strings.
 pub(crate) fn browser_url(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("https://") else {
+    let Some(rest) = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| value.strip_prefix(scheme))
+    else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();

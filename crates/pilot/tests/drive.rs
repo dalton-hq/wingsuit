@@ -8,6 +8,8 @@ mod apps;
 mod common;
 #[path = "drive/files.rs"]
 mod file_tool;
+#[path = "drive/pages.rs"]
+mod pages;
 #[path = "drive/risky.rs"]
 mod risky;
 
@@ -3526,11 +3528,16 @@ async fn compound_goal_rechecks_the_exact_url_before_clicking_an_identical_contr
     assert!(clicks(&h.s.fake).is_empty());
 }
 
+/// The page the agent's own click led to is the page it works on next, on the same site or on
+/// another: there it is told the site's whole name, so a look-alike shows for what it is.
 #[tokio::test(start_paused = true)]
-async fn compound_goal_follows_a_same_site_result_but_stops_before_sharing_a_different_site() {
-    for (dest, same_site) in [
-        ("https://example.com/Reply", true),
-        ("https://example.com.evil.net/", false),
+async fn a_goal_goes_on_where_its_click_led_and_a_new_site_is_named() {
+    for (dest, named) in [
+        ("https://example.com/Reply", None),
+        (
+            "https://example.com.evil.net/",
+            Some("now on example.com.evil.net:"),
+        ),
     ] {
         let llm = ScriptLlm::new(vec![click_reply(), says(turn("Done", vec![], true))]);
         let h = harness(PilotConfig::default(), llm.clone(), vec![]);
@@ -3554,13 +3561,12 @@ async fn compound_goal_follows_a_same_site_result_but_stops_before_sharing_a_dif
         )
         .await;
         assert_eq!(clicks(&h.s.fake), ["m:2"]);
-        assert_eq!(llm.requests().len(), if same_site { 2 } else { 1 });
-        assert_eq!(
-            matches!(out.end, DriveEnd::Done { .. }),
-            same_site,
-            "{:?}",
-            out.end
-        );
+        assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+        let second = llm.seen(1);
+        match named {
+            Some(named) => assert!(second.contains(named), "{second}"),
+            None => assert!(!second.contains("The tab is now on"), "{second}"),
+        }
     }
 }
 
@@ -5649,27 +5655,6 @@ async fn a_browser_tab_it_cannot_verify_hides_its_page_and_leaves_other_windows_
     assert_eq!(llm.requests().len(), 2, "{:?}", out.end);
     assert!(llm.seen(1).contains("App: Mail"), "{}", llm.seen(1));
     assert_eq!(out.end, DriveEnd::Done { answer: None });
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_unverified_browser_tab_still_stops_when_the_agent_stays_in_it() {
-    let llm = ScriptLlm::new(vec![
-        says(turn("Looking", vec![act(json!({"do":"wait"}))], false)),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    let mut tab = browser_page("");
-    tab.info.win = WindowRef {
-        pid: 77,
-        window_id: 77,
-    };
-    h.s.fake.add_window(tab.clone());
-    let out = drive(&h.s.ctx, &tab.info, &goal("click reply"), h.host.as_ref()).await;
-    assert_eq!(
-        out.end,
-        DriveEnd::Stopped("I couldn't verify the requested page, so I stopped.".into())
-    );
-    assert_eq!(llm.requests().len(), 1);
 }
 
 /// Both prompts put working out the app on the agent, and keep questions for

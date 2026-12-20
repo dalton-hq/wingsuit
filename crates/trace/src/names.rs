@@ -55,9 +55,8 @@ pub const DRIVE_POINTER: &str = "drive.pointer";
 /// `ladder`: a page press and a background click at its point both changed nothing; `lent`) and
 /// whether they said `yes`. Never the words of the window.
 pub const DRIVE_MOUSE_ASK: &str = "drive.mouse_ask";
-/// A pinned page not in front after a step, looked at again. Attrs: `cause` (`blank`: a crashed
-/// tab, reloaded; `new_tab`: another site opened in a new tab, closed), `attempt` (0 only waits,
-/// later ones press the key first), `back` (the same site shows again).
+/// The agent's browser tab showed no document and was reloaded. Attrs: `attempt`, and whether a
+/// page came `back`.
 pub const DRIVE_PAGE_RECOVER: &str = "drive.page_recover";
 /// The second look at a loop's "done".
 pub const DRIVE_VERIFY: &str = "drive.verify";

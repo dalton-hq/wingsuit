@@ -2511,8 +2511,8 @@ impl Turn {
         before: &[WindowInfo],
         mode: OpenMode,
     ) -> Result<Option<(WindowInfo, String)>, StepOutcome> {
-        let failed = || StepOutcome::Failed(copy::DRIVE_PAGE_CHANGED.into());
-        if !page.url.starts_with("https://") {
+        let failed = || StepOutcome::Failed(copy::GO_NOT_SHOWN.into());
+        if !web::may_open(&page.url) {
             return Err(failed());
         }
         let note = |text: &str| {
@@ -2547,6 +2547,10 @@ impl Turn {
         // Tabs Wingsuit opened lately for this very page: whatever their title says, each is
         // checked, and is the page while it shows where it was verified or a page within it.
         let ours = lock(&self.shared.worked).windows(&page.url);
+        // An address can send the tab on to another site (a short link, a sign-in). Where it
+        // settles is the page that opened, when the window is one the open can have landed in:
+        // a new one, or the browser's front one. Any other that changes is the person's.
+        let mut sent_on: Option<(WindowRef, String, tokio::time::Instant)> = None;
         let deadline = drive::Deadline::new(&self.ctx.gate, Duration::from_secs(12));
         // A warm tab can appear in tens of milliseconds. Back off while the
         // site loads so a slow network doesn't keep the driver busy.
@@ -2692,6 +2696,16 @@ impl Turn {
             if prefer_focus {
                 candidates.sort_by_key(|w| !w.focused);
             }
+            let front = before
+                .iter()
+                .find(|w| w.on_screen && requested_browser(w))
+                .map(|w| w.win);
+            let opens_into = |win: &WindowInfo| {
+                landed(win)
+                    && (front == Some(win.win) || !before.iter().any(|w| w.win == win.win))
+                    && !web::private_browser_window(win)
+            };
+            let mut elsewhere: Vec<(WindowInfo, String)> = Vec::new();
             let mut found = None;
             let mut ambiguous = candidates.len() > 4;
             let mut checks = BTreeMap::<&'static str, u8>::new();
@@ -2732,8 +2746,14 @@ impl Turn {
                     }
                 }
                 if opened {
+                    if let Ok(snap) = &snap
+                        && opens_into(win)
+                        && let Some(address) = web::page_address(snap, win)
+                    {
+                        elsewhere.push((win.clone(), address.to_owned()));
+                    }
                     // Use only the same, verified window metadata we already
-                    // requested. A different URL never authorizes a redirect.
+                    // requested.
                     let reason = match &snap {
                         Ok(snap) => match web::checked_address(snap, win) {
                             Ok(address) if !web::matches_destination(&page.url, address) => {
@@ -2756,7 +2776,7 @@ impl Turn {
                         .or_else(|| {
                             // A tab Wingsuit opened for this page, which the site may have
                             // moved on within it (`/games/tango/` → `…/results/`).
-                            let address = web::https_address(&snap, win)?;
+                            let address = web::page_address(&snap, win)?;
                             (ours.contains(&win.win)
                                 && lock(&self.shared.worked).left_at(&page.url, win.win, address))
                             .then_some(address)
@@ -2770,7 +2790,7 @@ impl Turn {
                             if !landed(win) {
                                 return None;
                             }
-                            web::https_address(&snap, win)
+                            web::page_address(&snap, win)
                                 .filter(|address| web::same_site(&page.url, address))
                         })
                 {
@@ -2782,6 +2802,21 @@ impl Turn {
                         ambiguous = false;
                         break;
                     }
+                }
+            }
+            if found.is_none() && !ambiguous {
+                match (elsewhere.as_slice(), &sent_on) {
+                    ([(win, address)], Some((was, at, since)))
+                        if win.win == *was && address == at =>
+                    {
+                        if since.elapsed() >= SENT_ON_SETTLE {
+                            found = Some((win.clone(), address.clone()));
+                        }
+                    }
+                    ([(win, address)], _) => {
+                        sent_on = Some((win.win, address.clone(), tokio::time::Instant::now()));
+                    }
+                    _ => sent_on = None,
                 }
             }
             // Only local categories from this observation belong in the
@@ -3987,6 +4022,10 @@ async fn list_windows(
 
 /// Preserve hidden copies of the requested app. With an unknown target
 /// (including the default browser), keep the full cross-app inventory.
+/// How long a tab that was sent on to another site must stay at one address to be the page that
+/// opened.
+const SENT_ON_SETTLE: Duration = Duration::from_millis(1200);
+
 async fn windows_for(
     shared: &Shared,
     cancel: &CancellationToken,

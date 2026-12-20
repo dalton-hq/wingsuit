@@ -1,0 +1,470 @@
+//! The browser tab the loop works in: which pages it can work in, what it does when the tab
+//! shows another page, and that a tab it cannot read never ends a goal that does not need it.
+
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use wingsuit_pilot::files::MacFiles;
+
+use super::*;
+
+const NEWS: &str = "https://news.example/today";
+const SHOP: &str = "https://shop.example/checkout?cart=77";
+
+/// A browser window on `url` that says `words` and has one link, with `tabs` tabs of which the
+/// one at `front` is selected.
+fn tab(url: &str, words: &str, link: &str, tabs: usize, front: usize) -> WindowSnapshot {
+    let mut page = browser_page(url);
+    page.info.win = SAFARI;
+    page.info.title = words.into();
+    page.elements[1].value = Some(url.into());
+    page.elements[2].role = "AXLink".into();
+    page.elements[2].path = "AXWindow/AXWebArea/AXLink".into();
+    page.elements[2].label = link.into();
+    let mut said = el(3, "AXStaticText", words, r(35., 240.));
+    said.path = "AXWindow/AXWebArea/AXStaticText".into();
+    page.elements.push(said);
+    for i in 0..tabs {
+        let mut button = el(
+            20 + i as u32,
+            "AXRadioButton",
+            "a tab",
+            r(20. + 60. * i as f64, 10.),
+        );
+        button.path = "AXWindow/AXTabGroup/AXRadioButton".into();
+        button.selected = i == front;
+        page.elements.push(button);
+    }
+    page
+}
+
+/// Clicks the page's link: the only control the page has.
+fn clicks_the_link(link: &'static str) -> Turn {
+    Box::new(move |seen: &str| {
+        let n = number_of(seen, link);
+        turn(
+            "Opening it",
+            vec![act(json!({"do": "click", "n": n}))],
+            false,
+        )
+        .to_string()
+    })
+}
+
+/// The number the elements list gives the control named `label`.
+fn number_of(seen: &str, label: &str) -> u32 {
+    seen.lines()
+        .find(|l| l.contains(&format!("\"{label}\"")) && l.contains(". link"))
+        .and_then(|l| l.split('.').next()?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no {label} in {seen}"))
+}
+
+/// A harness whose agent works in the browser window `page`, with a model in the cloud.
+fn on_page(llm: &Arc<ScriptLlm>, page: &WindowSnapshot) -> Harness {
+    let h = cloud_harness(llm.clone());
+    h.s.fake.add_window(page.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, page.info.win)
+        .unwrap();
+    h
+}
+
+async fn run(h: &Harness, front: &WindowSnapshot, text: &str) -> DriveEnd {
+    drive(&h.s.ctx, &front.info, &goal(text), h.host.as_ref())
+        .await
+        .end
+}
+
+/// Live 2026-12-20: "list who is an admin in my team file" ended in five seconds with "I
+/// couldn't verify the requested page", because a tab that could not be read was in front. The
+/// goal had nothing to do with it.
+#[tokio::test(start_paused = true)]
+async fn a_tab_that_cannot_be_read_does_not_stop_a_goal_about_a_file() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Reading the file",
+            vec![act(
+                json!({"do": "file", "op": "read", "name": "Work/team.csv"}),
+            )],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Robin,admin"), "{seen}");
+            assert!(!seen.contains("Favorites"), "{seen}");
+            answer_turn("Robin is the admin.").to_string()
+        }),
+    ]);
+    let h = cloud_harness(llm.clone());
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("Work")).unwrap();
+    fs::write(
+        home.path().join("Work/team.csv"),
+        "name,role\nRobin,admin\n",
+    )
+    .unwrap();
+    *h.host.files.lock().unwrap() = Some(Arc::new(MacFiles::at(home.path().to_owned())));
+    h.s.fake.add_window(safari_start());
+    assert_eq!(
+        run(&h, &safari_start(), "who is an admin in my team file").await,
+        DriveEnd::Done {
+            answer: Some("Robin is the admin.".into())
+        }
+    );
+}
+
+/// A step in the hidden tab is refused and said, so the agent goes another way.
+#[tokio::test(start_paused = true)]
+async fn a_step_in_a_hidden_tab_is_refused_and_the_agent_goes_on() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Pressing it",
+            vec![act(json!({"do": "key", "keys": "return"}))],
+            false,
+        )),
+        Box::new(|seen: &str| {
+            assert!(
+                seen.contains("RETURN → failed: the tab is hidden"),
+                "{seen}"
+            );
+            turn(
+                "To the note",
+                vec![act(json!({"do": "open", "app": "Notes"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("The note says hello.")),
+        // The refused step failed, so the first "done" is checked once more.
+        says(answer_turn("The note says hello.")),
+    ]);
+    let h = cloud_harness(llm.clone());
+    h.s.fake.add_window(safari_start());
+    assert_eq!(
+        run(&h, &safari_start(), "what does my note say").await,
+        DriveEnd::Done {
+            answer: Some("The note says hello.".into())
+        }
+    );
+    assert!(
+        !h.s.fake.calls().iter().any(|c| c.method() == "press_keys"),
+        "a key went to a hidden tab"
+    );
+}
+
+/// An agent that only tries the hidden tab, turn after turn, stops and says why.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_stays_in_a_hidden_tab_stops() {
+    let wait = || says(turn("Looking", vec![act(json!({"do":"wait"}))], false));
+    let llm = ScriptLlm::new((0..12).map(|_| wait()).collect());
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(safari_start());
+    assert_eq!(
+        run(&h, &safari_start(), "click reply").await,
+        DriveEnd::Stopped("I couldn't verify the requested page, so I stopped.".into())
+    );
+    assert!(llm.requests().len() <= 4, "{}", llm.requests().len());
+}
+
+/// A page still loading, or one whose title changed since the windows were listed, is read
+/// again before it is taken for one that cannot be read.
+#[tokio::test(start_paused = true)]
+async fn a_page_still_loading_is_looked_at_again_before_it_is_hidden() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        assert!(seen.contains("Rain by noon"), "{seen}");
+        answer_turn("Rain by noon.").to_string()
+    })]);
+    let page = tab(NEWS, "Rain by noon", "More", 1, 0);
+    let h = on_page(&llm, &page);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    h.s.fake.on_read(page.info.win, move |s| {
+        // The first read finds the old document gone and the new one not there yet.
+        let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+        s.elements[1].value = (!first).then(|| NEWS.to_string());
+        s.elements[0].value = (!first).then(|| NEWS.to_string());
+    });
+    let mut listed = page.clone();
+    listed.info.title = "Loading…".into();
+    assert_eq!(
+        run(&h, &listed, "what's the weather on this page").await,
+        DriveEnd::Done {
+            answer: Some("Rain by noon.".into())
+        }
+    );
+    assert_eq!(llm.requests().len(), 1);
+}
+
+/// A page on this Mac, one served over plain http and a file open in the browser are worked in
+/// like any other: their controls are listed and pressed.
+#[tokio::test(start_paused = true)]
+async fn a_local_page_a_plain_http_page_and_a_file_are_worked_like_any_page() {
+    for url in [
+        "http://localhost:3000/signup",
+        "http://192.168.1.20/status",
+        "http://plain.example/",
+        "file:///Users/sam/Reports/index.html",
+    ] {
+        let llm = ScriptLlm::new(vec![
+            clicks_the_link("Continue"),
+            Box::new(|seen: &str| {
+                assert!(seen.contains("Step two"), "{seen}");
+                answer_turn("On step two.").to_string()
+            }),
+        ]);
+        let page = tab(url, "Step one", "Continue", 1, 0);
+        let h = on_page(&llm, &page);
+        h.s.fake
+            .on_click("m:2", |s| s.elements[3].label = "Step two".into());
+        assert_eq!(
+            run(&h, &page, "go to the next step").await,
+            DriveEnd::Done {
+                answer: Some("On step two.".into())
+            },
+            "{url}"
+        );
+    }
+}
+
+/// A link or a button that takes the tab to another site (a search result, a checkout, a
+/// sign-in) is followed: the agent is told where it is and works there.
+#[tokio::test(start_paused = true)]
+async fn a_link_to_another_site_is_followed() {
+    let llm = ScriptLlm::new(vec![
+        clicks_the_link("Buy"),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Your cart"), "{seen}");
+            assert!(seen.contains("now on shop.example"), "{seen}");
+            assert!(!seen.contains("new tab"), "{seen}");
+            turn(
+                "Paying",
+                vec![act(json!({"do": "click", "n": number_of(seen, "Next")}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("All set"), "{seen}");
+            answer_turn("It is ordered.").to_string()
+        }),
+    ]);
+    let page = tab(NEWS, "Today", "Buy", 2, 0);
+    let h = on_page(&llm, &page);
+    let there = AtomicBool::new(false);
+    h.s.fake.on_click("m:2", move |s| {
+        let next = if there.swap(true, Ordering::SeqCst) {
+            tab(SHOP, "All set", "Home", 2, 0)
+        } else {
+            tab(SHOP, "Your cart", "Next", 2, 0)
+        };
+        (s.info.title, s.elements) = (next.info.title, next.elements);
+    });
+    assert_eq!(
+        run(&h, &page, "buy today's special").await,
+        DriveEnd::Done {
+            answer: Some("It is ordered.".into())
+        }
+    );
+}
+
+/// The same when it opens a tab of its own, in front: the agent is told, and can close it with
+/// the browser's own key to go back. Nothing is closed for it.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_opens_a_new_tab_is_followed_and_the_agent_can_go_back() {
+    let llm = ScriptLlm::new(vec![
+        clicks_the_link("Watch"),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Now playing"), "{seen}");
+            assert!(seen.contains("new tab"), "{seen}");
+            assert!(seen.contains("cmd+w"), "{seen}");
+            turn(
+                "Going back",
+                vec![act(json!({"do": "key", "keys": "cmd+w"}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(
+                seen.contains("\"Today\"") || seen.contains("Today"),
+                "{seen}"
+            );
+            assert!(seen.contains("now on news.example"), "{seen}");
+            answer_turn("Watched it.").to_string()
+        }),
+    ]);
+    let page = tab(NEWS, "Today", "Watch", 1, 0);
+    let h = on_page(&llm, &page);
+    h.s.fake.on_click("m:2", |s| {
+        let next = tab("https://video.example/1", "Now playing", "Pause", 2, 1);
+        (s.info.title, s.elements) = (next.info.title, next.elements);
+    });
+    h.s.fake.on_keys(page.info.win, "cmd+w", |s| {
+        let back = tab(NEWS, "Today", "Watch", 1, 0);
+        (s.info.title, s.elements) = (back.info.title, back.elements);
+    });
+    assert_eq!(
+        run(&h, &page, "watch the video and come back").await,
+        DriveEnd::Done {
+            answer: Some("Watched it.".into())
+        }
+    );
+}
+
+/// A page that sends the tab on by itself a moment after a step (a sign-in that answers late)
+/// is followed too: the same tab is still the one in front.
+#[tokio::test(start_paused = true)]
+async fn a_tab_that_moves_on_a_moment_after_a_step_is_followed() {
+    let late = Arc::new(AtomicBool::new(false));
+    let moves = Arc::clone(&late);
+    let llm = ScriptLlm::new(vec![
+        clicks_the_link("Sign in"),
+        Box::new(move |_: &str| {
+            moves.store(true, Ordering::SeqCst);
+            turn("Waiting for it", vec![act(json!({"do": "wait"}))], false).to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Choose an account"), "{seen}");
+            answer_turn("It asks for an account.").to_string()
+        }),
+    ]);
+    let page = tab(NEWS, "Today", "Sign in", 3, 1);
+    let h = on_page(&llm, &page);
+    h.s.fake
+        .on_click("m:2", |s| s.elements[3].label = "One moment".into());
+    h.s.fake.on_read(page.info.win, move |s| {
+        if late.load(Ordering::SeqCst) {
+            let next = tab("https://id.example/pick", "Choose an account", "Use", 3, 1);
+            (s.info.title, s.elements) = (next.info.title, next.elements);
+        }
+    });
+    assert_eq!(
+        run(&h, &page, "sign in").await,
+        DriveEnd::Done {
+            answer: Some("It asks for an account.".into())
+        }
+    );
+}
+
+/// The person picks another of their tabs while the agent works: what is in it is theirs, so it
+/// is never shown. The agent is told, and opens its own page again.
+#[tokio::test(start_paused = true)]
+async fn a_tab_the_person_switched_to_is_never_shown_and_the_agent_opens_its_page_again() {
+    let switched = Arc::new(AtomicBool::new(false));
+    let switch = Arc::clone(&switched);
+    let llm = ScriptLlm::new(vec![
+        Box::new(move |_: &str| {
+            switch.store(true, Ordering::SeqCst);
+            turn("Reading down", vec![act(json!({"do": "wait"}))], false).to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(!seen.contains("Bank balance"), "{seen}");
+            assert!(seen.contains("another tab"), "{seen}");
+            assert!(seen.contains(NEWS), "{seen}");
+            turn(
+                "Opening my page again",
+                vec![act(json!({"do": "go", "url": NEWS}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Rain by noon"), "{seen}");
+            answer_turn("Rain by noon.").to_string()
+        }),
+    ]);
+    let page = tab(NEWS, "Rain by noon", "More", 3, 0);
+    let h = on_page(&llm, &page);
+    let off = Arc::clone(&switched);
+    h.s.fake.on_read(page.info.win, move |s| {
+        if off.load(Ordering::SeqCst) {
+            let next = tab("https://bank.example/", "Bank balance", "Pay", 3, 2);
+            (s.info.title, s.elements) = (next.info.title, next.elements);
+        }
+    });
+    // The page the agent opens again comes up in a window of its own.
+    let mut again = page.clone();
+    again.info.win = WindowRef {
+        pid: SAFARI.pid,
+        window_id: 901,
+    };
+    h.s.fake.add_window(again.clone());
+    *h.host.loads.lock().unwrap() = Some((again.info.clone(), NEWS.into()));
+    assert_eq!(
+        run(&h, &page, "what's the weather on this page").await,
+        DriveEnd::Done {
+            answer: Some("Rain by noon.".into())
+        }
+    );
+    assert_eq!(*h.host.went.lock().unwrap(), [NEWS]);
+}
+
+/// A tab that crashed under a step (its bars, and no document) is loaded again, and the agent is
+/// told to check whether its step took effect.
+#[tokio::test(start_paused = true)]
+async fn a_tab_that_crashed_under_a_step_is_loaded_again() {
+    let llm = ScriptLlm::new(vec![
+        clicks_the_link("More"),
+        Box::new(|seen: &str| {
+            assert!(seen.contains("Rain by noon"), "{seen}");
+            assert!(seen.contains("reloaded"), "{seen}");
+            answer_turn("Rain by noon.").to_string()
+        }),
+        // The press that met the crash failed, so the first "done" is checked once more.
+        says(answer_turn("Rain by noon.")),
+    ]);
+    let page = tab(NEWS, "Rain by noon", "More", 1, 0);
+    let h = on_page(&llm, &page);
+    h.s.fake.on_click("m:2", |s| {
+        s.elements
+            .retain(|e| !e.path.split('/').any(|p| p == "AXWebArea"));
+    });
+    h.s.fake.on_keys(page.info.win, "cmd+r", |s| {
+        s.elements = tab(NEWS, "Rain by noon", "More", 1, 0).elements;
+    });
+    assert_eq!(
+        run(&h, &page, "what's the weather on this page").await,
+        DriveEnd::Done {
+            answer: Some("Rain by noon.".into())
+        }
+    );
+}
+
+/// The agent opens a page on this Mac or its network only when the person's words name it:
+/// nothing on screen can send it to a router or a server of their own.
+#[tokio::test(start_paused = true)]
+async fn a_local_address_is_opened_only_when_the_person_named_it() {
+    const APP: &str = "http://localhost:3000/signup";
+    let open = || {
+        says(turn(
+            "Opening the app",
+            vec![act(json!({"do": "go", "url": APP}))],
+            false,
+        ))
+    };
+    let app = tab(APP, "Create your account", "Continue", 1, 0);
+
+    let llm = ScriptLlm::new(vec![open(), says(answer_turn("It is open."))]);
+    let h = go_harness(&llm, true, &app);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("open localhost:3000/signup and tell me what it shows"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(*h.host.went.lock().unwrap(), [APP], "{out:?}");
+
+    let llm = ScriptLlm::new(vec![open(), says(answer_turn("I could not."))]);
+    let h = go_harness(&llm, true, &app);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("check the sign-up page"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(h.host.went.lock().unwrap().is_empty());
+    assert!(llm.seen(1).contains("only when"), "{}", llm.seen(1));
+}

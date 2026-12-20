@@ -35,9 +35,10 @@ pub struct WebRequest {
     pub browser: Option<Browser>,
 }
 
-/// Prefer the loaded top-level document URL. An unfocused browser toolbar
-/// supplies it on drivers without AXWebArea.url. Never trust a page field.
-pub(crate) fn https_address<'a>(snap: &'a WindowSnapshot, win: &WindowInfo) -> Option<&'a str> {
+/// The address of the page `win` shows: the web, this Mac's network, a file. Prefer the loaded
+/// top-level document URL. An unfocused browser toolbar supplies it on drivers without
+/// AXWebArea.url. Never trust a page field.
+pub(crate) fn page_address<'a>(snap: &'a WindowSnapshot, win: &WindowInfo) -> Option<&'a str> {
     checked_address(snap, win).ok()
 }
 
@@ -258,8 +259,8 @@ pub(crate) fn checked_address<'a>(
     }
     loaded
         .or(shown)
-        .filter(|url| url.starts_with("https://"))
-        .ok_or("https_unverified")
+        .filter(|url| address_parts(url).is_some())
+        .ok_or("address_unverified")
 }
 
 /// A word without the quotes and punctuation around it.
@@ -344,7 +345,7 @@ impl WebRequest {
         if self.browser.as_ref().is_some_and(|b| !b.is(&win.bundle_id)) {
             return None;
         }
-        let address = https_address(snap, win)?;
+        let address = page_address(snap, win)?;
         matches_destination(&self.url, address).then_some(address)
     }
 
@@ -386,27 +387,61 @@ impl WebRequest {
 
 /// Keep ports, case-sensitive paths, queries and fragments intact. No URL
 /// supplied by page content is used for matching.
-pub(crate) fn https_parts(url: &str) -> Option<(&str, &str)> {
-    let rest = url.strip_prefix("https://")?;
+/// An address in its parts: the scheme with its "://", the host with any port (empty for a
+/// file), and what follows the first `/`.
+pub(crate) fn address_parts(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_at(url.find("://")? + "://".len());
+    let name = scheme.trim_end_matches("://");
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (host, path) = rest.split_at(end);
-    Some((host, path.strip_prefix('/').unwrap_or(path)))
+    Some((scheme, host, path.strip_prefix('/').unwrap_or(path)))
+}
+
+/// A host and what follows it.
+type Place<'a> = (&'a str, &'a str);
+
+/// The parts of two addresses that are reached the same way (both https, both http).
+fn alike<'a, 'b>(a: &'a str, b: &'b str) -> Option<(Place<'a>, Place<'b>)> {
+    let (way, host, path) = address_parts(a)?;
+    let (other_way, other, tail) = address_parts(b)?;
+    way.eq_ignore_ascii_case(other_way)
+        .then_some(((host, path), (other, tail)))
+}
+
+/// An address without its query or fragment, where a token or a search can ride.
+pub(crate) fn plain_address(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+/// A place by the name the agent is told it: the site, or the file.
+pub(crate) fn place_name(url: &str) -> String {
+    match address_parts(url) {
+        Some((_, "", path)) => format!("the file {}", path.rsplit('/').next().unwrap_or(path)),
+        Some((_, host, _)) => host.to_owned(),
+        None => "another page".into(),
+    }
 }
 
 fn same_address(expected: &str, loaded: &str) -> bool {
-    let (Some((host, path)), Some((actual, tail))) = (https_parts(expected), https_parts(loaded))
-    else {
+    let Some(((host, path), (actual, tail))) = alike(expected, loaded) else {
         return false;
     };
     host.eq_ignore_ascii_case(actual) && path == tail
 }
 
-/// Whether `loaded` is on the site `expected` names: both https, the same host (case aside,
+/// Whether `loaded` is on the site `expected` names: reached the same way, the same host (case aside,
 /// with or without a leading `www.`) and the same port. The path, query and fragment may
 /// differ. This is evidence only for a page Wingsuit itself just opened, never for a page the
 /// person already had.
 pub(crate) fn same_site(expected: &str, loaded: &str) -> bool {
-    let (Some((host, _)), Some((actual, _))) = (https_parts(expected), https_parts(loaded)) else {
+    let Some(((host, _), (actual, _))) = alike(expected, loaded) else {
         return false;
     };
     let bare = |h: &str| {
@@ -416,13 +451,12 @@ pub(crate) fn same_site(expected: &str, loaded: &str) -> bool {
     !host.contains('@') && !actual.contains('@') && !host.is_empty() && bare(host) == bare(actual)
 }
 
-/// Whether `loaded` is a page within the page `asked` names: the same https host (case aside)
+/// Whether `loaded` is a page within the page `asked` names: the same host (case aside)
 /// and port, and a path that goes on from the asked path at a `/`. The asked path must be more
 /// than the site's root, with no query or fragment: `/games/tango/` holds
 /// `/games/tango/results/`, never `/games/tango-archive/`, and `/` holds nothing.
 pub(crate) fn within(asked: &str, loaded: &str) -> bool {
-    let (Some((host, path)), Some((actual, tail))) = (https_parts(asked), https_parts(loaded))
-    else {
+    let Some(((host, path), (actual, tail))) = alike(asked, loaded) else {
         return false;
     };
     let base = path.trim_end_matches('/');
@@ -506,8 +540,7 @@ pub(crate) fn matches_destination(expected: &str, loaded: &str) -> bool {
     if same_address(expected, loaded) {
         return true;
     }
-    let (Some((host, "")), Some((actual, ""))) = (https_parts(expected), https_parts(loaded))
-    else {
+    let Some(((host, ""), (actual, ""))) = alike(expected, loaded) else {
         return false;
     };
     let (host, actual) = (host.to_ascii_lowercase(), actual.to_ascii_lowercase());
@@ -651,8 +684,9 @@ impl Opener for MacOpener {
     }
 }
 
-/// The one web address the agent asked to open, as the web rule would open it: https only,
-/// with no user or password in it and naming no secret. `None` for anything else.
+/// The one web address the agent asked to open: https, or http for a page on this Mac or its
+/// network ([`on_this_network`]), with no user or password in it and naming no secret. `None`
+/// for anything else.
 pub(crate) fn agent_address(url: &str) -> Option<WebRequest> {
     let url = url.trim();
     // An address is one word: its path and query words ("reset-password", "otp=…") count.
@@ -661,21 +695,31 @@ pub(crate) fn agent_address(url: &str) -> Option<WebRequest> {
         return None;
     }
     let url = url_of(url)?;
-    // A plain-http address is asked for over https, the only way a go opens a page; one on this
-    // Mac or its network (localhost, a numeric host) stays out.
+    // A plain-http address on the web is asked for over https.
     let url = match url.strip_prefix("http://") {
-        Some(rest) => {
-            let host = rest.split(['/', '?', '#', ':']).next().unwrap_or_default();
-            let numeric = host.split('.').all(|l| l.parse::<u8>().is_ok());
-            if host == "localhost" || numeric {
-                return None;
-            }
-            format!("https://{rest}")
-        }
-        None => url,
+        Some(rest) if !on_this_network(&url) => format!("https://{rest}"),
+        _ => url,
     };
-    url.starts_with("https://")
-        .then_some(WebRequest { url, browser: None })
+    Some(WebRequest { url, browser: None })
+}
+
+/// Whether `url` is served from this Mac or by a bare number (a router, a server at home), so
+/// it can be reached from here alone. The agent opens one only when the person's words name it.
+pub(crate) fn on_this_network(url: &str) -> bool {
+    let Some((_, host, _)) = address_parts(url) else {
+        return false;
+    };
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.split('.').all(|l| l.parse::<u8>().is_ok())
+}
+
+/// Whether a `go` may open `url`: https, or a page on this Mac or its network.
+pub(crate) fn may_open(url: &str) -> bool {
+    url.starts_with("https://") || (url.starts_with("http://") && on_this_network(url))
 }
 
 /// Whether `url` is on a site the words name as an address ("example.com", "https://…"): the
@@ -686,13 +730,22 @@ pub(crate) fn names_site(text: &str, url: &str) -> bool {
         host.strip_prefix("www.")
             .map_or(host.clone(), str::to_owned)
     }
-    let Some((host, _)) = https_parts(url) else {
+    let Some((_, host, _)) = address_parts(url).filter(|_| may_open(url)) else {
         return false;
     };
     let host = site(host);
+    // People say "localhost, port 3000": the name alone names this Mac.
+    let name = host.split(':').next().unwrap_or(&host);
+    if on_this_network(url)
+        && text
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-'))
+            .any(|word| bare(word).eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
     text.split_whitespace()
         .filter_map(|word| url_of(bare(word)))
-        .filter_map(|named| https_parts(&named).map(|(named, _)| site(named)))
+        .filter_map(|named| address_parts(&named).map(|(_, named, _)| site(named)))
         .any(|named| host == named || host.ends_with(&format!(".{named}")))
 }
 
@@ -765,7 +818,7 @@ pub(crate) async fn reveal_page(
             .page_snapshot(&ctx.session, win.win)
             .await
             .map_err(|_| changed())?;
-        if https_address(&snap, win) != Some(address)
+        if page_address(&snap, win) != Some(address)
             || ctx.gate.is_paused()
             || !edit::leased(ctx, win.win)
         {
@@ -1281,8 +1334,8 @@ mod tests {
 
     /// A browser may show accessibility no address bar, only the page (Dia, read 2026-12-17); the
     /// browser itself reports the page's address on its top-level document, so that address
-    /// verifies the page, in any browser. Anything less settled than one https document still
-    /// does not. Whether the app is a browser at all is `Driver::opens_web`, asked before.
+    /// verifies the page, in any browser: on the web, on this Mac or a file. Anything less
+    /// settled than one document with an address still does not. Whether the app is a browser at all is `Driver::opens_web`, asked before.
     #[test]
     fn a_window_without_an_address_bar_is_verified_by_its_document() {
         const GAME: &str = "https://www.linkedin.com/games/tango";
@@ -1290,11 +1343,19 @@ mod tests {
         let button = labelled("AXButton", "Start", "AXWindow/AXWebArea/AXButton", None);
         let snap = page_window(vec![page(Some(GAME)), button.clone()]);
         assert_eq!(checked_address(&snap, &snap.info), Ok(GAME));
+        for url in [
+            "http://example.org/",
+            "http://localhost:3000/a",
+            "file:///Users/sam/a.html",
+        ] {
+            let snap = page_window(vec![page(Some(url)), button.clone()]);
+            assert_eq!(checked_address(&snap, &snap.info), Ok(url));
+        }
         for (elements, reason) in [
-            (vec![page(None), button.clone()], "https_unverified"),
+            (vec![page(None), button.clone()], "address_unverified"),
             (
-                vec![page(Some("http://example.org/")), button.clone()],
-                "https_unverified",
+                vec![page(Some("about:blank")), button.clone()],
+                "address_unverified",
             ),
             (
                 vec![page(Some(GAME)), page(Some(GAME))],
@@ -1361,9 +1422,9 @@ mod tests {
         );
     }
 
-    /// The agent's own `go`: one plain https address, as the web rule would open it.
+    /// The agent's own `go`: one plain https address, or http on this Mac or its network.
     #[test]
-    fn the_agent_opens_only_one_plain_https_address() {
+    fn the_agent_opens_only_one_plain_address() {
         for (asked, opened) in [
             ("https://example.com/pricing", "https://example.com/pricing"),
             (
@@ -1382,6 +1443,8 @@ mod tests {
             ("docs.rs/serde", "https://docs.rs/serde"),
             ("louvre.museum", "https://louvre.museum"),
             ("wiki.corp.internal", "https://wiki.corp.internal"),
+            ("localhost:3000", "http://localhost:3000"),
+            ("http://192.168.1.4/admin", "http://192.168.1.4/admin"),
         ] {
             assert_eq!(
                 agent_address(asked),
@@ -1394,9 +1457,6 @@ mod tests {
         }
         for asked in [
             "",
-            "http://localhost:3000",
-            "http://192.168.1.4/admin",
-            "localhost:3000",
             "https://me:hunter2@example.com",
             "https://example.com/a b",
             "javascript:alert(1)",
@@ -1435,6 +1495,9 @@ mod tests {
                 "(louvre.museum) when is it open?",
                 "https://www.louvre.museum/",
             ),
+            ("test the form on localhost:3000", "http://localhost:3000/a"),
+            ("test it on localhost, port 3000", "http://localhost:3000/a"),
+            ("restart the router at 192.168.1.1", "http://192.168.1.1/"),
         ] {
             assert!(names_site(said, url), "{said} {url}");
         }
@@ -1457,6 +1520,8 @@ mod tests {
             ("what's 3.5 times 4", "https://example.com/"),
             ("what does news.example.com say", "https://example.com/"),
             ("check example.com", "http://example.com/"),
+            ("check the sign-up form", "http://localhost:3000/a"),
+            ("look at 192.168.1.20", "http://192.168.1.1/"),
         ] {
             assert!(!names_site(said, url), "{said} {url}");
         }

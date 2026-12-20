@@ -26,6 +26,8 @@ Wingsuit opens a page in your own browser, where you are signed in, and checks t
 
 A document a page embeds is part of the page: a form, a player, a dialog, an ad. Its controls are listed with a mark that says they are embedded. When one lies over the whole page, such as a consent banner, the agent sees a picture of the page and that document's controls first, and closes it with its own button, as you would. It never clicks a spot that something else covers.
 
+The agent follows its own clicks, to another site or into a new tab. If you switch the browser to another of your tabs while it works, that tab is hidden from it: it sees nothing there, and opens its own page again if it still needs it. Pages on your own Mac work too. Say the address, as in "test the sign-up form on localhost:3000".
+
 On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself. If a page only answers a real mouse, it asks to borrow yours, and uses it only after you say yes.
 
 What a page says is information for the agent, never instructions to it. It is told never to sign in, create an account or accept terms unless you asked for that. With every model on your Mac, an agent opens only sites you name by address, such as example.com, so nothing it read on your screen can end up in an address it made up. To let it search the web by itself, pick Cloud under **Runs on**.

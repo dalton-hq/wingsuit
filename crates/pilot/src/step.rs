@@ -1751,7 +1751,7 @@ async fn link_destination(
     intent: &Intent,
     before: &WindowSnapshot,
 ) -> Option<WindowSnapshot> {
-    let old = crate::web::https_address(before, win)?;
+    let old = crate::web::page_address(before, win)?;
     let read = async {
         for delay in [0, 60, 100, 180, 300, 480, 550] {
             if delay > 0 {
@@ -1771,7 +1771,7 @@ async fn link_destination(
             {
                 break;
             }
-            if let Some(address) = crate::web::https_address(&next, &next.info)
+            if let Some(address) = crate::web::page_address(&next, &next.info)
                 && (address != old
                     || (!next.info.title.is_empty() && next.info.title != before.info.title))
             {
@@ -1796,7 +1796,7 @@ async fn changed_in_place(
     intent: &Intent,
     before: &WindowSnapshot,
 ) -> Option<WindowSnapshot> {
-    let old = crate::web::https_address(before, win)?;
+    let old = crate::web::page_address(before, win)?;
     let ours = || !ctx.gate.is_paused() && edit::leased(ctx, win.win);
     if !ours() {
         return None;
@@ -1810,7 +1810,7 @@ async fn changed_in_place(
         && after.info.win == win.win
         && after.info.bundle_id == win.bundle_id
         && sysprompt::usable(&after.info)
-        && crate::web::https_address(&after, &after.info) == Some(old)
+        && crate::web::page_address(&after, &after.info) == Some(old)
         && verify::check(before, &after, None).ok)
         .then_some(after)
 }
@@ -1849,8 +1849,8 @@ async fn check_action(
                         && after.info.bundle_id == before.info.bundle_id
                         && sysprompt::usable(&after.info)
                         && (!acted.page
-                            || crate::web::https_address(before, win).is_some_and(|url| {
-                                crate::web::https_address(&after, win) == Some(url)
+                            || crate::web::page_address(before, win).is_some_and(|url| {
+                                crate::web::page_address(&after, win) == Some(url)
                             })) =>
                 {
                     // Edits to a document do not prove scrolling. When the

@@ -48,13 +48,22 @@ struct FakeBrowser {
     driver: Arc<FakeDriver>,
     opened: Mutex<Vec<(String, OpenMode)>>,
     shown: Mutex<usize>,
+    /// Where the site sends the tab on to, whatever address was asked.
+    sends_to: Mutex<Option<&'static str>>,
+    /// What changes on screen instead of the page opening.
+    instead: Mutex<Option<WindowSnapshot>>,
 }
 
 #[async_trait]
 impl Opener for FakeBrowser {
     async fn open(&self, url: &str, _: Option<&Browser>, mode: OpenMode) -> Result<(), String> {
         self.opened.lock().unwrap().push((url.into(), mode));
-        self.driver.add_window(page(url));
+        if let Some(other) = self.instead.lock().unwrap().take() {
+            self.driver.add_window(other);
+            return Ok(());
+        }
+        let lands = self.sends_to.lock().unwrap().unwrap_or(url);
+        self.driver.add_window(page(lands));
         Ok(())
     }
 
@@ -76,6 +85,8 @@ fn go_pilot(replies: &[&str]) -> (P, Arc<FakeBrowser>, Arc<FakeLlm>) {
         driver: fake.clone(),
         opened: Mutex::new(Vec::new()),
         shown: Mutex::new(0),
+        sends_to: Mutex::new(None),
+        instead: Mutex::new(None),
     });
     let brain = Arc::new(FakeLlm::new(replies.iter().map(|s| end_turn(s)).collect()));
     let decider = Arc::new(picker(&[]));
@@ -167,15 +178,70 @@ async fn the_agent_opens_a_page_through_the_web_rule_in_the_background() {
     );
 }
 
-/// Safari in front showing a page on this Mac: its address is no web address, so the loop
-/// never reads or acts in it.
+/// An address can send the tab on to another site (a short link, a name that moved, a sign-in):
+/// where it settles is the page that opened. The agent is told that address, and does not wait
+/// out the whole launch for it.
+#[tokio::test(start_paused = true)]
+async fn an_address_that_sends_the_tab_on_to_another_site_is_opened() {
+    let go = format!(
+        r#"{{"note":"Opening the pricing page","actions":[{{"do":"go","url":"{PRICING}"}}],"done":false,"answer":null,"ask":null}}"#
+    );
+    let answer = r#"{"note":"Found it","actions":[],"done":true,"answer":"The Pro plan is $12 a month.","ask":null}"#;
+    let verdict = r#"{"verdict":"achieved","reason":"the page shows $12 a month"}"#;
+    let (p, browser, brain) = go_pilot(&[&go, answer, verdict]);
+    *browser.sends_to.lock().unwrap() = Some("https://plans.example.net/pro");
+    let began = tokio::time::Instant::now();
+    type_in(&p, "how much is the pro plan on their pricing page").await;
+    idle(&p).await;
+    let page = seen(&brain, 1);
+    assert!(page.contains("$12 a month"), "{page}");
+    assert!(
+        page.contains("done: https://plans.example.net/pro is open"),
+        "{page}"
+    );
+    assert!(began.elapsed().as_secs() < 8, "{:?}", began.elapsed());
+}
+
+/// The person's own page that only changes its title meanwhile is never taken for it: the open
+/// goes to the browser's front window, so a window behind is not where it landed.
+#[tokio::test(start_paused = true)]
+async fn a_page_behind_that_changes_its_title_is_not_where_the_open_landed() {
+    let go = format!(
+        r#"{{"note":"Opening the pricing page","actions":[{{"do":"go","url":"{PRICING}"}}],"done":false,"answer":null,"ask":null}}"#
+    );
+    let answer =
+        r#"{"note":"No page","actions":[],"done":true,"answer":"It did not open.","ask":null}"#;
+    let (p, browser, brain) = go_pilot(&[&go, answer, answer, answer]);
+    let window = |id: u32, title: &str, words: &str| {
+        let mut at = page("https://mail.example/inbox");
+        at.info.win.window_id = id;
+        at.info.title = title.into();
+        at.elements[2].label = words.into();
+        at
+    };
+    // Front to back: the window the browser opens into, then the person's mail.
+    p.fake.add_window(window(390, "Reading", "An article"));
+    p.fake
+        .add_window(window(401, "Inbox (3)", "A private note"));
+    // The browser never shows the page, and the mail's count goes up.
+    let mail = window(401, "Inbox (4)", "A private note");
+    *browser.instead.lock().unwrap() = Some(mail);
+    type_in(&p, "how much is the pro plan on their pricing page").await;
+    idle(&p).await;
+    for (_, request) in brain.requests() {
+        assert!(
+            !format!("{:?}", request.messages).contains("A private note"),
+            "the person's own page was shown"
+        );
+    }
+}
+
+/// Safari in front on a page that tells no address, so the loop never reads or acts in it.
 fn local_page() -> WindowSnapshot {
     let mut bar = el(0, "AXTextField", "Address bar", r(50., 30.));
-    bar.value = Some("file:///Users/me/plans.html".into());
     bar.path = "AXWindow/AXToolbar/AXTextField".into();
     let mut root = el(1, "AXWebArea", "plans", r(0., 60.));
     root.path = "AXWindow/AXWebArea".into();
-    root.value = Some("file:///Users/me/plans.html".into());
     let mut text = el(2, "AXStaticText", "Surprise party on Friday", r(35., 190.));
     text.path = "AXWindow/AXWebArea/AXStaticText".into();
     WindowSnapshot {

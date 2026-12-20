@@ -36,8 +36,8 @@ pub(super) async fn refresh(
         || el.frame.area() <= 0.
         || !next.info.frame.contains(x, y)
         || (browser_window(ctx, win)
-            && !crate::web::https_address(before, win)
-                .is_some_and(|url| crate::web::https_address(&next, win) == Some(url)))
+            && !crate::web::page_address(before, win)
+                .is_some_and(|url| crate::web::page_address(&next, win) == Some(url)))
     {
         return None;
     }
