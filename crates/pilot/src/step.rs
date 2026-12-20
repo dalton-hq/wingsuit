@@ -66,6 +66,8 @@ pub struct Intent {
     pub keys: Option<String>,
     /// For a scroll: up, else down.
     pub up: bool,
+    /// For a scroll: how many lines, else [`SCROLL_LINES`].
+    pub lines: Option<i32>,
 }
 
 /// What a step did. As JSON it is externally tagged in snake case: `{"done": {…}}`,
@@ -128,7 +130,7 @@ impl StepOutcome {
 
 /// The fastest cursor setting: a brief flash instead of a glide.
 const FLASH_MS: u64 = 50;
-/// A scroll moves this many lines.
+/// A scroll moves this many lines, unless it says how many.
 const SCROLL_LINES: i32 = 5;
 // A wheel event is cheap, but the driver's generic RPC deadline is several seconds.
 const SCROLL_DELIVERY: Duration = Duration::from_millis(900);
@@ -1241,11 +1243,8 @@ async fn viewport_moved(
 
 /// The lines a scroll moves: positive up, negative down (`Driver::scroll`).
 fn scroll_lines(intent: &Intent) -> i32 {
-    if intent.up {
-        SCROLL_LINES
-    } else {
-        -SCROLL_LINES
-    }
+    let lines = intent.lines.unwrap_or(SCROLL_LINES);
+    if intent.up { lines } else { -lines }
 }
 
 async fn read_snapshot(

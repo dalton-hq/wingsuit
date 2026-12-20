@@ -4245,6 +4245,7 @@ async fn act_one(
         dictation: None,
         keys: None,
         up: false,
+        lines: None,
     };
     let by_n = |n: Option<u32>| -> Result<&Element, Did> {
         let Some(n) = n else {
@@ -4793,6 +4794,7 @@ async fn act_one(
                 .is_some_and(|d| d.eq_ignore_ascii_case("up"));
             let i = Intent {
                 up,
+                lines: Some(screenful(win.frame, el.frame)),
                 ..intent(String::new())
             };
             (
@@ -4843,7 +4845,10 @@ async fn act_one(
         _ => None,
     };
     let aim = match (page, aim) {
-        (Some(page), Aim::Element(selector)) => Aim::Link(on_page(page, selector, obs, scratch)),
+        (Some(page), Aim::Element(selector)) => Aim::Link(link::Request {
+            scrolls: act.verb == Verb::Scroll,
+            ..on_page(page, selector, obs, scratch)
+        }),
         (_, aim) => aim,
     };
     // A set writes the element's value, a click with `how` presses it that way, and a drag
@@ -4867,7 +4872,10 @@ async fn act_one(
             .await
         && let Some(el) = embedded::scrolls(&now, &obs.hidden)
     {
-        let aim = Aim::Link(on_page(page, Selector::within(&now, el), obs, scratch));
+        let aim = Aim::Link(link::Request {
+            scrolls: true,
+            ..on_page(page, Selector::within(&now, el), obs, scratch)
+        });
         acted =
             step::drive_planned_action(ctx, win, &intent, action, aim, risk, false, ticket).await;
     }
@@ -5611,6 +5619,16 @@ impl MouseCause {
 /// to reach it again rather than that it is gone.
 const NOT_PRESSED: &str = "that control changed or moved before the click, so nothing was pressed. Choose again from this turn's elements; if the same one fails this way again, click its spot in the picture";
 
+/// The lines one scroll moves, for about four fifths of what shows of `area` in `window`: what
+/// was at the bottom stays in view, and a long page takes few turns.
+fn screenful(window: Rect, area: Rect) -> i32 {
+    /// What a browser moves for one line of the wheel, in points.
+    const LINE: f64 = 80.;
+    let top = area.y.max(window.y);
+    let shows = (area.y + area.h).min(window.y + window.h) - top;
+    (shows * 0.8 / LINE).round().clamp(5., 12.) as i32
+}
+
 /// The role of a page's drop-down, and of a button of its own that opens a menu in the page.
 const DROP_DOWN: &str = "AXPopUpButton";
 
@@ -5633,6 +5651,7 @@ fn on_page(
     link::Request {
         page: page.clone(),
         selector,
+        scrolls: false,
         fronts: obs.fronts.clone(),
         hidden: obs.hidden.clone(),
         worked: scratch.worked.clone(),

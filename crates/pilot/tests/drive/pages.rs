@@ -649,6 +649,30 @@ async fn a_page_still_loading_scrolls_as_it_is_now() {
     assert!(!llm.seen(1).contains("failed"), "{}", llm.seen(1));
 }
 
+/// Live 2026-12-20: Safari gives a page its whole length, so the middle of a long article is far
+/// below the window, and the scroll was refused three times over as "that control changed or
+/// moved". What scrolls needs only to show.
+#[tokio::test(start_paused = true)]
+async fn a_page_much_longer_than_the_window_scrolls() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|_: &str| {
+            let down = act(json!({"do": "scroll_down"}));
+            turn("Looking further down", vec![down], false).to_string()
+        }),
+        says(answer_turn("Read it.")),
+        says(answer_turn("Read it.")),
+    ]);
+    let mut page = form();
+    let area = page.elements.iter_mut().find(|e| e.role == "AXWebArea");
+    area.unwrap().frame.h = 18_856.;
+    let h = on_page(&llm, &page);
+    run(&h, &page, "what does the article end with?").await;
+    let scrolled = h.s.fake.calls().into_iter();
+    let scrolled = scrolled.filter(|c| matches!(c, DriverCall::Scroll { .. }));
+    assert_eq!(scrolled.count(), 1, "{}", llm.seen(1));
+    assert!(!llm.seen(1).contains("failed"), "{}", llm.seen(1));
+}
+
 /// Live 2026-12-20: setting the last name of a form in Safari also replaced the first name, the
 /// field set before it: the page puts a value set from outside into the field that has the focus
 /// too. The field is pressed first, so that is the one meant.

@@ -6,21 +6,25 @@ use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowSnapshot};
 
 pub(crate) const UNVERIFIED: &str = "I couldn't verify the page and target, so I didn't click.";
 
-fn usable(el: &Element, win: &WindowInfo) -> bool {
+fn usable(el: &Element, win: &WindowInfo, scrolls: bool) -> bool {
     let (x, y) = el.frame.center();
+    let reached = win.frame.contains(x, y) || (scrolls && win.frame.intersects(&el.frame));
     embedded::on_page(el)
         && el.enabled
         && !el.secure
         && !el.token.is_empty()
         && el.frame.w > 0.
         && el.frame.h > 0.
-        && win.frame.contains(x, y)
+        && reached
 }
 
 /// One control of the page as a turn read it.
 pub(crate) struct Request {
     pub(super) page: WebRequest,
     pub(super) selector: Selector,
+    /// It is scrolled, not pressed: a page can have its whole length for a frame (Safari's do),
+    /// so its middle need not show, only some of it.
+    pub(super) scrolls: bool,
     /// The documents that lay over the page when it was read. One that came since was not what
     /// the plan was made on, so nothing is pressed.
     pub(super) fronts: Vec<Rect>,
@@ -45,7 +49,7 @@ impl Request {
             return None;
         }
         let el = self.selector.find_unique(snap)?;
-        usable(el, win).then_some(el)
+        usable(el, win, self.scrolls).then_some(el)
     }
 
     /// Whether another document lies over `el` in `snap`, so that a click at its place would
@@ -136,6 +140,7 @@ mod tests {
                 browser: None,
             },
             selector: Selector::of(&snap.elements[el]),
+            scrolls: false,
             fronts: embedded::fronts(snap),
             hidden: Vec::new(),
             worked: Vec::new(),
