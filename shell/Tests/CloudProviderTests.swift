@@ -110,7 +110,6 @@ func cloudProviderTests() {
         expectEqual(ConsentCopy.text,
                     "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.")
         expectEqual(ConsentCopy.useClaude, "Use cloud")
-        expectEqual(ConsentPrompt.signIn.text,
-                    "Sign in to Claude first (run ant auth login in Terminal), or connect a provider below.")
+        expectEqual(ConsentPrompt.signIn.text, "Add a provider key below, or sign in to Claude with ant auth login in Terminal.")
     }
 }

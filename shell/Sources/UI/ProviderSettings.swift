@@ -230,9 +230,11 @@ enum ConsentPrompt: Equatable {
     var text: String {
         switch self {
         case .ask: return ConsentCopy.text
-        case .signIn: return "Sign in to Claude first (run ant auth login in Terminal), or connect a provider below."
-        case .checking: return "Checking your Claude sign-in…"
-        case .failed: return "Your Claude sign-in didn't work. Run ant auth login in Terminal, then try again."
+        case .signIn: return "Add a provider key below, or sign in to Claude with ant auth login in Terminal."
+        case .checking: return "Checking…"
+        // The core turns the cloud on with a Claude sign-in or any provider key.
+        case .failed:
+            return "Wingsuit found no Claude sign-in or provider key. Add a key below, or run ant auth login in Terminal, then try again."
         case .away: return "\(ConnectionNotice.notConnected). Try again once it's back."
         }
     }

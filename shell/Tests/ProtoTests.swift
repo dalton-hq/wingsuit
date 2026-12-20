@@ -1088,7 +1088,7 @@ private func coreConnectionTests() {
     }
 
     test("a send the user made while disconnected says so on the bar") {
-        let notice = BarState(kind: .waiting, text: "Not connected to the core")
+        let notice = BarState(kind: .waiting, text: "Wingsuit isn't working right now, so that didn't go through")
         expectEqual(ConnectionNotice.bar(after: .uiAnswer(agent: "A", question: 1, choice: 2), delivered: false, userInitiated: true), notice)
         expectEqual(ConnectionNotice.bar(after: .uiConsent(cloud: false), delivered: false, userInitiated: true), notice)
         expectEqual(ConnectionNotice.bar(after: .userTask(text: "hi", tNs: 1), delivered: false, userInitiated: true), notice)
@@ -1110,7 +1110,9 @@ private func coreConnectionTests() {
         expectEqual(ConnectionNotice.bar(after: .hotkey(action: .toggle, tNs: 1), delivered: false, userInitiated: false),
                     nil)
         expectEqual(ConnectionNotice.bar(for: .mismatch(coreProtocol: 2)),
-                    BarState(kind: .waiting, text: "Wingsuit core is a different version. Reinstall."))
+                    BarState(kind: .waiting, text: "Wingsuit needs a reinstall: its parts don't match."))
+        expectEqual(ConnectionNotice.bar(for: .failed(.pathTooLong(200))),
+                    BarState(kind: .waiting, text: "Wingsuit can't start: your home folder's path is too long."))
         expectEqual(ConnectionNotice.bar(for: .connected), nil)
     }
 

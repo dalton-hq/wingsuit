@@ -421,9 +421,9 @@ final class CoreConnection {
 
 /// What the bar says about the connection. One line each.
 enum ConnectionNotice {
-    static let notConnected = "Not connected to the core"
-    static let mismatch = "Wingsuit core is a different version. Reinstall."
-    static let pathTooLong = "Wingsuit can't open its core socket: the path is too long."
+    static let notConnected = "Wingsuit isn't working right now, so that didn't go through"
+    static let mismatch = "Wingsuit needs a reinstall: its parts don't match."
+    static let pathTooLong = "Wingsuit can't start: your home folder's path is too long."
 
     /// After a send: the notice for a message the user made that was dropped. Background traffic
     /// (transcripts, activity, OCR, doctor and model requests, intents, mic.closed) and anything the app sent on its own

@@ -495,15 +495,16 @@ func providerTests() {
     test("provider: the prompt's words and buttons") {
         expectEqual(ConsentPrompt.ask.text, ConsentCopy.text)
         expectEqual(ConsentPrompt.ask.buttons, [.stayLocal, .useClaude])
-        expectEqual(ConsentPrompt.signIn.text, "Sign in to Claude first (run ant auth login in Terminal), or connect a provider below.")
+        expectEqual(ConsentPrompt.signIn.text, "Add a provider key below, or sign in to Claude with ant auth login in Terminal.")
         expectEqual(ConsentPrompt.signIn.buttons, [.stayLocal, .checkAgain])
-        expectEqual(ConsentPrompt.checking.text, "Checking your Claude sign-in…")
+        expectEqual(ConsentPrompt.checking.text, "Checking…")
         expectEqual(ConsentPrompt.checking.buttons, [])
+        // The core turns the cloud on with a Claude sign-in or any provider key, so a no names both.
         expectEqual(ConsentPrompt.failed.text,
-                    "Your Claude sign-in didn't work. Run ant auth login in Terminal, then try again.")
+                    "Wingsuit found no Claude sign-in or provider key. Add a key below, or run ant auth login in Terminal, then try again.")
         expectEqual(ConsentPrompt.failed.buttons, [.stayLocal, .tryAgain])
         // The core went away: say so, not that the sign-in failed.
-        expectEqual(ConsentPrompt.away.text, "Not connected to the core. Try again once it's back.")
+        expectEqual(ConsentPrompt.away.text, "Wingsuit isn't working right now, so that didn't go through. Try again once it's back.")
         expectEqual(ConsentPrompt.away.buttons, [.stayLocal, .tryAgain])
         expectEqual([PromptButton.stayLocal, .useClaude, .checkAgain, .tryAgain].map(\.title),
                     ["Stay local", "Use cloud", "Check again", "Try again"])
