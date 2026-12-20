@@ -340,15 +340,8 @@ func overlayGeometryTests() {
         expect(OverlayMotion.fadesIn(.note(anchor: Rect(x: 0, y: 0, w: 1, h: 1), text: "n")), "note fades")
     }
 
-    test("stuck buttons send ui.stuck") {
-        expectEqual(OverlayActions.stuck(agent: "A", reply: .showMe), .uiStuck(agent: "A", reply: .showMe))
-        expectEqual(OverlayActions.stuck(agent: "A", reply: .skip), .uiStuck(agent: "A", reply: .skip))
-    }
-
     test("overlay copy is the PDF's") {
         expectEqual(OverlayCopy.stop, "Stop")
-        expectEqual(OverlayCopy.showMe, "I'll point", "the PDF's Show me, said from the user's side")
-        expectEqual(OverlayCopy.skip, "Skip")
         expectEqual(OverlayCopy.confirmSubtitle, "Say stop to cancel")
     }
 
@@ -358,7 +351,7 @@ func overlayGeometryTests() {
         expect(long.width > short.width, "\(long) > \(short)")
     }
 
-    test("interactive panels: one per badge, confirm and stuck card, none for fading marks") {
+    test("interactive panels: one per badge and confirm card, none for fading marks") {
         func live(_ m: Mark) -> LiveMark { LiveMark(mark: m, expiresAtNs: nil) }
         let save = Rect(x: 100, y: 200, w: 80, h: 30)
         let saveAs = Rect(x: 200, y: 200, w: 90, h: 30)
@@ -367,19 +360,14 @@ func overlayGeometryTests() {
                             hint: "Say 1 or 2, or click it", anchor: Rect(x: 100, y: 200, w: 190, h: 30))),
             2: live(.confirm(agent: "A", rect: Rect(x: 300, y: 400, w: 60, h: 24), title: "Sending in 3 s",
                              subtitle: "Say stop to cancel", countdownMs: 3000)),
-            3: live(.stuck(agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
-                           subtitle: "Point at it, or tell me where it is.")),
             4: live(.circle(rect: save)),
             5: live(.ghostCursor(agent: "A", x: 1, y: 2, label: "replying", state: .working)),
         ]
         let plan = OverlayLayout.interactiveFrames(marks, screens: [main1440])
-        expectEqual(Set(plan.keys), ["1.badge.1", "1.badge.2", "2.confirm", "3.stuck"])
+        expectEqual(Set(plan.keys), ["1.badge.1", "1.badge.2", "2.confirm"])
         expectEqual(plan["1.badge.1"], OverlayLayout.badgeFrame(for: save.cgRect))
         expectEqual(plan["1.badge.2"], OverlayLayout.badgeFrame(for: saveAs.cgRect))
         expectEqual(plan["2.confirm"]?.minX, 360 + OverlayLayout.gap)
-        let stuck = plan["3.stuck"] ?? .zero
-        expectEqual(stuck.midX, 720)  // unanchored: bottom centre, above the bar
-        expect(stuck.maxY < 900 - Theme.barHeight, "above the bar: \(stuck)")
     }
 
     test("interactive cards land on the screen that holds their target") {
@@ -393,7 +381,7 @@ func overlayGeometryTests() {
     test("an interactive panel takes clicks on its card only; the shadow is drawn click-through") {
         let card = CGRect(x: 100, y: 100, width: 200, height: 52)
         expectEqual(OverlayLayout.panelFrame(card: card), card)
-        // The click-through layer draws the shadow of each confirm and stuck card, under its panel.
+        // The click-through layer draws the shadow of each confirm card, under its panel.
         let confirm = LiveMark(mark: .confirm(agent: "A", rect: Rect(x: 300, y: 400, w: 60, h: 24),
                                               title: "Sending in 3 s", subtitle: "Say stop to cancel",
                                               countdownMs: 3000), expiresAtNs: nil)

@@ -240,7 +240,7 @@ enum AttachSide: CaseIterable, Equatable {
     case above, below, left, right
 }
 
-/// Cards not tied to an on-screen target (the panel, toasts, the options card, the stuck card,
+/// Cards not tied to an on-screen target (the panel, toasts, the options card,
 /// questions) open from the pill on the first side with room, in the order above, below, left, right;
 /// beside a standing pill (taller than wide) first, right then left, then above and below.
 /// They are centred on the pill along that side, or lined up with its outer edge when the pill sits

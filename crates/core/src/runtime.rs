@@ -1594,8 +1594,6 @@ impl Core {
             ShellMsg::UiAllowForeground { agent, borrow_id } => {
                 PilotEvent::AllowForeground { agent, borrow_id }
             }
-            // Core never puts up a Stuck card, so a reply to one has nothing to answer.
-            ShellMsg::UiStuck { .. } => return,
             ShellMsg::UiConsent { cloud } => return self.consent(cloud).await,
             ShellMsg::SettingsSet { key, value } => return self.set(&key, value).await,
             // The server answers hello; OCR results have no reader yet.

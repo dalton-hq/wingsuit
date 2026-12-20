@@ -10,8 +10,6 @@ private func draw(_ id: UInt64, _ mark: Mark, ttl: UInt32? = nil) -> CoreMsg {
 private let badges = Mark.badges(agent: "A", badges: [Badge(n: 1, rect: rect)], question: "Which one?",
                                  hint: "Say 1 or 2, or click one", anchor: rect)
 private let confirm = Mark.confirm(agent: "A", rect: rect, title: "Sending in 3 s", subtitle: "Say stop to cancel", countdownMs: 3000)
-private let stuck = Mark.stuck(agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
-                               subtitle: "Point at it, or tell me where it is.")
 private let cursor = Mark.ghostCursor(agent: "A", x: 1, y: 2, label: "replying", state: .working)
 
 func reducerTests() {
@@ -346,10 +344,9 @@ func reducerTests() {
         var s = UIState()
         reduce(&s, draw(6, badges), nowNs: 0)
         reduce(&s, draw(7, confirm, ttl: 100), nowNs: 0)  // a ttl from the core is ignored for these
-        reduce(&s, draw(8, stuck), nowNs: 0)
-        for id: UInt64 in [6, 7, 8] { expectEqual(s.marks[id]?.expiresAtNs, nil) }
+        for id: UInt64 in [6, 7] { expectEqual(s.marks[id]?.expiresAtNs, nil) }
         expire(&s, nowNs: UInt64.max)
-        expectEqual(Set(s.marks.keys), [6, 7, 8])
+        expectEqual(Set(s.marks.keys), [6, 7])
         expectEqual(defaultTtlMs(for: badges), nil)
     }
 
@@ -420,10 +417,9 @@ func reducerTests() {
         expectEqual(s.consent, "Use Claude?")
     }
 
-    test("the ttl rule: badges, confirm and stuck persist whatever the core sends") {
+    test("the ttl rule: badges and confirm persist whatever the core sends") {
         expectEqual(markTtlMs(confirm, sent: 100, setting: nil), nil)
         expectEqual(markTtlMs(badges, sent: nil, setting: 6000), nil)
-        expectEqual(markTtlMs(stuck, sent: 5, setting: 5), nil)
         expectEqual(markTtlMs(.circle(rect: rect), sent: 2500, setting: 6000), 2500)
         expectEqual(markTtlMs(.circle(rect: rect), sent: nil, setting: 6000), 6000)
         expectEqual(markTtlMs(.circle(rect: rect), sent: nil, setting: nil), 4000)

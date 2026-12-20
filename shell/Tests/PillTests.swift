@@ -163,10 +163,16 @@ func pillTests() {
             let p = CGPoint(x: item.frame.midX, y: item.frame.maxY - 8)
             expect(!PillFollow.clears(p, pill: wide, visible: visible, cards: cards), "inside an attached card")
         }
-        let stuck = LiveMark(mark: .stuck(agent: "A", anchor: nil, title: "Where?", subtitle: "Show me."),
-                             expiresAtNs: nil)
-        let p = CGPoint(x: wide.midX, y: stack[1].frame.maxY + PillAttach.gap + StuckCard.height - 10)
-        expect(!PillFollow.clears(p, pill: wide, visible: visible, cards: cards, marks: [1: stuck], screens: screens),
+        let nowhere = Rect(x: 0, y: 0, w: 0, h: 0)
+        let choices = LiveMark(mark: .badges(agent: "A", badges: [Badge(n: 1, rect: nowhere)], question: "Where?",
+                                             hint: "", anchor: nowhere, options: ["Mail"]), expiresAtNs: nil)
+        // A point on the options card's line, where it opens beyond the attached cards (top-left space).
+        let occupied = stack.reduce(wide) { $0.union($1.frame) }
+        let fromTL = CGRect(x: occupied.minX, y: screen.height - occupied.maxY, width: occupied.width,
+                            height: occupied.height)
+        let line = OverlayLayout.interactiveFrames([1: choices], screens: screens, pill: fromTL)["1.option.1"] ?? .zero
+        let p = CGPoint(x: line.midX, y: screen.height - line.midY)
+        expect(!PillFollow.clears(p, pill: wide, visible: visible, cards: cards, marks: [1: choices], screens: screens),
                "inside a moving question")
         let rect = Rect(x: p.x, y: screen.height - p.y, w: 50, h: 20)
         let anchored = LiveMark(mark: .badges(agent: "B", badges: [Badge(n: 1, rect: rect)],
@@ -586,13 +592,11 @@ func pillTests() {
 
     // MARK: Overlay cards with no target
 
-    test("the stuck card and the options card open from the pill, and follow it") {
+    test("the options card opens from the pill, and follows it") {
         struct OneScreen: ScreenLike { var frame: CGRect }
         let screens: [any ScreenLike] = [OneScreen(frame: screen)]
         func live(_ m: Mark) -> LiveMark { LiveMark(mark: m, expiresAtNs: nil) }
         let marks: [UInt64: LiveMark] = [
-            3: live(.stuck(agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
-                           subtitle: "Point at it, or tell me where it is.")),
             4: live(.badges(agent: "A", badges: [Badge(n: 1, rect: Rect(x: 0, y: 0, w: 0, h: 0)),
                                                 Badge(n: 2, rect: Rect(x: 0, y: 0, w: 0, h: 0))],
                             question: "Which one?", hint: "Say 1 or 2", anchor: Rect(x: 0, y: 0, w: 0, h: 0),
@@ -601,16 +605,15 @@ func pillTests() {
         // The pill top right, in global top-left coordinates: the cards open below it.
         let top = CGRect(x: 1300, y: 41, width: idle.width, height: idle.height)
         let a = OverlayLayout.interactiveFrames(marks, screens: screens, pill: top)
-        let stuck = a["3.stuck"] ?? .zero
-        expectEqual(stuck.minY, top.maxY + PillAttach.gap)
-        expectEqual(stuck.maxX, 1440 - PillAttach.margin)
         let option = a["4.option.1"] ?? .zero
-        expect(option.minY > top.maxY, "the options card is below the pill too: \(option)")
-        // Drag the pill down the left side: they follow it.
+        expect(option.minY > top.maxY, "the options card is below the pill: \(option)")
+        expect(option.maxX <= 1440 - PillAttach.margin, "on the screen: \(option)")
+        // Drag the pill down the left side: it follows.
         let moved = CGRect(x: 16, y: 500, width: idle.width, height: idle.height)
         let b = OverlayLayout.interactiveFrames(marks, screens: screens, pill: moved)
-        expectEqual(b["3.stuck"]?.maxY, moved.minY - PillAttach.gap)
-        expectEqual(b["3.stuck"]?.minX, PillAttach.margin)
+        let followed = b["4.option.2"] ?? .zero
+        expect(followed.maxY < moved.minY, "above the moved pill: \(followed)")
+        expect(followed.minX >= PillAttach.margin, "on the screen: \(followed)")
         // Targets keep their marks: a badge on an element stays on it, wherever the pill is.
         let badge = Badge(n: 1, rect: Rect(x: 200, y: 300, w: 80, h: 30))
         let onTarget: [UInt64: LiveMark] = [5: live(.badges(agent: "A", badges: [badge], question: "Which one?",
@@ -639,13 +642,14 @@ func pillTests() {
                             width: attached.width, height: attached.height)
         let badge = Badge(n: 1, rect: Rect(x: 200, y: 300, w: 80, h: 30))
         let marks: [UInt64: LiveMark] = [
-            1: LiveMark(mark: .stuck(agent: "A", anchor: nil, title: "Which one?", subtitle: "Show me."),
-                        expiresAtNs: nil),
+            1: LiveMark(mark: .badges(agent: "A", badges: [Badge(n: 1, rect: Rect(x: 0, y: 0, w: 0, h: 0))],
+                                      question: "Which one?", hint: "", anchor: Rect(x: 0, y: 0, w: 0, h: 0),
+                                      options: ["Mail"]), expiresAtNs: nil),
             2: LiveMark(mark: .badges(agent: "B", badges: [badge], question: "Here?", hint: "", anchor: badge.rect),
                         expiresAtNs: nil),
         ]
         let cards = OverlayLayout.interactiveFrames(marks, screens: displays, pill: anchor)
-        expect((cards["1.stuck"] ?? .zero).maxX < 0, "the question moves with the pill")
+        expect((cards["1.option.1"] ?? .zero).maxX < 0, "the question moves with the pill")
         expectEqual(cards["2.badge.1"], OverlayLayout.badgeFrame(for: badge.rect.cgRect))
     }
 

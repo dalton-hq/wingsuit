@@ -28,10 +28,7 @@ pub enum AgentInput {
     /// A numbered choice: "two", or a click on badge 2.
     Answer(u32),
     Skip,
-    Resume,
     AllowForeground(u64),
-    /// "Just do it": teach mode stops showing and the agent acts on the steps left.
-    JustDoIt,
 }
 
 /// A soft confirm's countdown, as the controller sees it: whether one is running, and a way to

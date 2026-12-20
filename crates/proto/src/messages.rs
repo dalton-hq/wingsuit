@@ -75,8 +75,6 @@ pub enum ShellMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         paused_only: bool,
     },
-    #[serde(rename = "ui.stuck")]
-    UiStuck { agent: String, reply: StuckReply },
     #[serde(rename = "ui.consent")]
     UiConsent { cloud: bool },
     #[serde(rename = "settings.set")]
@@ -154,13 +152,6 @@ pub enum ActivityKind {
     MouseDown,
     KeyDown,
     Scroll,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StuckReply {
-    ShowMe,
-    Skip,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -438,12 +429,6 @@ pub enum Mark {
         title: String,
         subtitle: String,
         countdown_ms: u32,
-    },
-    Stuck {
-        agent: String,
-        anchor: Option<Rect>,
-        title: String,
-        subtitle: String,
     },
     Note {
         anchor: Rect,

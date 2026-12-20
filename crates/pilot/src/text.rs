@@ -1,4 +1,4 @@
-//! Text matching shared by the controller, teach mode and the agent manager, so a stop word,
+//! Text matching shared by the controller and the agent manager, so a stop word,
 //! a how-to question and an app named in the words are all read the same way.
 
 /// Lower case, no punctuation at either end of a word, single spaces. Quote marks at a word's

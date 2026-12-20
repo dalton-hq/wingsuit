@@ -178,9 +178,6 @@ enum OverlaySamples {
         OverlaySample(name: "mark-confirm", mark: .confirm(
             agent: "A", rect: deleteDrafts, title: "Deleting old drafts in 3 s", subtitle: OverlayCopy.confirmSubtitle,
             countdownMs: 3000)),
-        OverlaySample(name: "mark-stuck", mark: .stuck(
-            agent: "A", anchor: nil, title: "I tried twice and can't find Save.",
-            subtitle: "Point at it, or tell me where it is.")),
     ]
 
     /// The scenes in order, with their titles from the PDF.
@@ -188,7 +185,7 @@ enum OverlaySamples {
         ("mark-ghost-cursors", "Ghost cursors"), ("mark-circle", "Circle"),
         ("mark-arrow-note", "Arrow and note"), ("mark-highlight", "Highlight"),
         ("mark-steps", "Numbered steps"), ("mark-badges", "Ask with badges"),
-        ("mark-confirm", "Soft confirm"), ("mark-stuck", "Stuck"),
+        ("mark-confirm", "Soft confirm"),
     ]
 
     static func marks(in scene: String) -> [Mark] {
@@ -254,12 +251,11 @@ struct OverlaySceneView: View {
     var body: some View {
         let marks = OverlaySamples.marks(in: scene)
         let size = OverlaySamples.card
-        // Unanchored cards (steps with no targets, stuck) sit bottom centre above the bar. The card
+        // Unanchored cards (steps with no targets) sit bottom centre above the bar. The card
         // shows a 142 pt crop of a taller space so that spot lands mid-card, as on the PDF.
         let unanchoredHeight: CGFloat? = marks.lazy.compactMap { mark -> CGFloat? in
             switch mark {
             case let .steps(steps) where steps.allSatisfy({ $0.rect == nil }): return StepsStrip.size(steps).height
-            case .stuck(_, nil, _, _): return StuckCard.height
             default: return nil
             }
         }.first

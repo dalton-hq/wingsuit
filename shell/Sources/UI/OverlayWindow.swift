@@ -3,7 +3,7 @@ import SwiftUI
 
 // The overlay kit (PDF page 3): light marks on a click-through layer, one borderless transparent
 // window per screen, plus small non-activating panels for the only marks that take clicks
-// (badges, confirm, stuck). Marks arrive in global top-left coordinates (Accessibility, cua-driver).
+// (badges and confirm). Marks arrive in global top-left coordinates (Accessibility, cua-driver).
 
 // MARK: - Coordinates
 
@@ -123,7 +123,7 @@ enum OverlayLayout {
         card
     }
 
-    /// Every clickable piece of the live marks, keyed `<mark id>.badge.<n>`, `<id>.confirm` or `<id>.stuck`,
+    /// Every clickable piece of the live marks, keyed `<mark id>.badge.<n>`, `<id>.option.<n>` or `<id>.confirm`,
     /// with its card frame in global top-left coordinates. Cards with no target open from `pill` (the
     /// pill and the cards already attached to it, global top-left) on its screen.
     static func interactivePieces(_ marks: [UInt64: LiveMark], screens: [any ScreenLike],
@@ -152,11 +152,6 @@ enum OverlayLayout {
                                           screen: screen)
                 out["\(id).confirm"] = (frame, .confirm(agent: agent, title: title, subtitle: subtitle,
                                                         countdown: Countdown(totalMs: countdownMs, startNs: live.shownAtNs)))
-            case let .stuck(agent, anchor, title, subtitle):
-                let screen = screenFrameTL(containing: anchor?.cgRect ?? pill, screens: screens)
-                let frame = StuckCard.frame(anchor: anchor?.cgRect, title: title, subtitle: subtitle, screen: screen,
-                                            pill: pill)
-                out["\(id).stuck"] = (frame, .stuck(agent: agent, title: title, subtitle: subtitle))
             case .ghostCursor, .circle, .arrowNote, .highlight, .steps, .note:
                 break
             }
@@ -178,7 +173,6 @@ enum InteractivePiece: Equatable {
     case option(n: UInt32, label: String, agent: String, markId: UInt64)
     /// `countdown` starts at the mark's last show, so a redraw under the same id starts it over.
     case confirm(agent: String, title: String, subtitle: String, countdown: Countdown)
-    case stuck(agent: String, title: String, subtitle: String)
 }
 
 // MARK: - Ghost cursor motion
@@ -281,18 +275,13 @@ struct Glide: Equatable {
 enum OverlayActions {
     /// The click on a badge or a confirm toast's Stop, from the mark alone: a badge answers its mark's
     /// agent with its number (the question id is the mark id; the core goes by the agent), and Stop
-    /// stops the mark's agent. The stuck card has two buttons, see `stuck`.
+    /// stops the mark's agent.
     static func message(for piece: InteractivePiece, tNs: UInt64) -> ShellMsg? {
         switch piece {
         case let .badge(n, agent, markId), let .option(n, _, agent, markId):
             return .uiAnswer(agent: agent, question: markId, choice: n)
         case let .confirm(agent, _, _, _): return .uiStop(agent: agent, tNs: tNs)
-        case .stuck: return nil
         }
-    }
-
-    static func stuck(agent: String, reply: StuckReply) -> ShellMsg {
-        .uiStuck(agent: agent, reply: reply)
     }
 }
 
@@ -332,12 +321,9 @@ struct CardShadow: View {
     }
 }
 
-/// Fixed overlay copy (PDF page 3). The stuck card's "Show me" reads "I'll point": the user points,
-/// and the reply on the wire is still `show_me`.
+/// Fixed overlay copy (PDF page 3).
 enum OverlayCopy {
     static let stop = "Stop"
-    static let showMe = "I'll point"
-    static let skip = "Skip"
     static let confirmSubtitle = "Say stop to cancel"
 }
 
@@ -442,7 +428,7 @@ struct OverlayRootView: View {
 }
 
 /// Draws one mark in a screen's space. With `interactiveInPanels`, the clickable parts of badges,
-/// confirm and stuck are left to their panels (only the non-clickable parts are drawn here).
+/// options and confirm are left to their panels (only the non-clickable parts are drawn here).
 struct MarkView: View {
     var mark: Mark
     var glide: Glide?
@@ -489,18 +475,6 @@ struct MarkView: View {
                             onStop: actions.stop)
                     .placed(in: frame)
             }
-        case .stuck(_, nil, _, _) where !space.drawsUnanchored:
-            EmptyView()  // the stuck card opens from the pill, on its screen
-        case let .stuck(agent, anchor, title, subtitle):
-            let frame = StuckCard.frame(anchor: anchor.map(space.local), title: title, subtitle: subtitle,
-                                        screen: space.bounds, pill: space.pill)
-            if interactiveInPanels {
-                CardShadow(cornerRadius: StuckCard.cornerRadius).placed(in: frame)  // the panel draws the card
-            } else {
-                StuckCard(title: title, subtitle: subtitle,
-                          onShowMe: { actions.stuck(agent, .showMe) }, onSkip: { actions.stuck(agent, .skip) })
-                    .placed(in: frame)
-            }
         case let .note(anchor, text):
             NoteMark(anchor: space.local(anchor), text: text, screen: space.bounds, ringed: space.isRinged(anchor))
         }
@@ -511,7 +485,6 @@ struct MarkView: View {
 struct MarkActions {
     var badge: (UInt32) -> Void = { _ in }
     var stop: () -> Void = {}
-    var stuck: (String, StuckReply) -> Void = { _, _ in }
 }
 
 extension View {
@@ -580,7 +553,7 @@ final class MarkPanel: NSPanel {
 
 /// Owns the per-screen overlay windows and the interactive panels, and keeps them in step with UIState.
 final class OverlayController {
-    /// Sends a message to the core (ui.answer, ui.stop, ui.stuck).
+    /// Sends a message to the core (ui.answer, ui.stop).
     var send: (ShellMsg) -> Void
     private let model = OverlayModel()
     private var windows: [OverlayWindow] = []
@@ -637,7 +610,7 @@ final class OverlayController {
         update(lastState)
     }
 
-    /// One panel per clickable piece: each badge, each confirm toast, each stuck card.
+    /// One panel per clickable piece: each badge, each option line, each confirm toast.
     private func syncPanels(_ state: UIState) {
         let screens = NSScreen.screens
         let pieces = OverlayLayout.interactivePieces(state.marks, screens: screens, pill: model.pill)
@@ -672,12 +645,6 @@ final class OverlayController {
         case let .confirm(agent, title, subtitle, countdown):
             let view = ConfirmCard(agent: agent, title: title, subtitle: subtitle, countdownMs: countdown.totalMs,
                                    startNs: countdown.startNs, shadow: false, onStop: click)
-            return (OverlayLayout.panelFrame(card: card), AnyView(view))
-        case let .stuck(agent, title, subtitle):
-            let view = StuckCard(title: title, subtitle: subtitle,
-                                 onShowMe: { [weak self] in self?.send(OverlayActions.stuck(agent: agent, reply: .showMe)) },
-                                 onSkip: { [weak self] in self?.send(OverlayActions.stuck(agent: agent, reply: .skip)) },
-                                 shadow: false)
             return (OverlayLayout.panelFrame(card: card), AnyView(view))
         }
     }

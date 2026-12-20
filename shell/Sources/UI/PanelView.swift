@@ -903,30 +903,30 @@ enum PillSamples {
             ("attached-bottom-center", AnyView(AttachedScene(
                 pill: CGRect(origin: barOrigin(corner: .bottomCenter, size: DockLayout.size, visible: screen),
                              size: DockLayout.size),
-                state: BarState(kind: .idle, text: ""), panel: nil, toast: true, stuck: false))),
-            // ...below one dragged to the top right, with the stuck card beyond them...
+                state: BarState(kind: .idle, text: ""), panel: nil, toast: true))),
+            // ...below one dragged to the top right...
             ("attached-top-right", AnyView(AttachedScene(
                 pill: CGRect(origin: barOrigin(corner: .topRight, size: DockLayout.size, visible: screen),
                              size: DockLayout.size),
-                state: BarState(kind: .idle, text: ""), panel: nil, toast: true, stuck: true))),
+                state: BarState(kind: .idle, text: ""), panel: nil, toast: true))),
             // ...and to the left of one at the right edge, where neither above nor below has room.
             ("attached-left", AnyView(AttachedScene(
                 pill: CGRect(x: screen.maxX - PillSnap.side - DockLayout.size.width, y: 300,
                              width: DockLayout.size.width, height: DockLayout.size.height),
                 state: SnapshotSamples.bars.first { $0.state.kind == .acting }!.state,
-                panel: PanelSamples.panel, toast: false, stuck: false))),
+                panel: PanelSamples.panel, toast: false))),
             // A standing pill resting in the middle of the left edge opens the panel beside it...
             ("attached-vertical", AnyView(AttachedScene(
                 pill: CGRect(x: screen.minX + PillSnap.side, y: screen.midY - DockLayout.size(.vertical).height / 2,
                              width: DockLayout.size(.vertical).width, height: DockLayout.size(.vertical).height),
                 state: BarState(kind: .idle, text: ""), orientation: .vertical,
-                panel: PanelSamples.panel, toast: false, stuck: false))),
+                panel: PanelSamples.panel, toast: false))),
             // ...and shows its words sideways from where it stands.
             ("attached-vertical-acting", AnyView(AttachedScene(
                 pill: CGRect(x: screen.minX + PillSnap.side, y: screen.midY - DockLayout.size(.vertical).height / 2,
                              width: DockLayout.size(.vertical).width, height: DockLayout.size(.vertical).height),
                 state: SnapshotSamples.bars.first { $0.state.kind == .acting }!.state, orientation: .vertical,
-                panel: nil, toast: true, stuck: false))),
+                panel: nil, toast: true))),
         ]
     }
 }
@@ -939,7 +939,6 @@ struct AttachedScene: View {
     var orientation: PillOrientation = .horizontal
     var panel: PanelState?
     var toast: Bool
-    var stuck: Bool
 
     var body: some View {
         let screen = PillSamples.screen
@@ -951,16 +950,11 @@ struct AttachedScene: View {
         if toast { sizes.append(measure(ToastView(toast: PillSamples.toast))) }
         sizes.append(measure(PanelView(panel: panel)))
         let placed = PillAttach.stack(sizes, pill: shown, visible: screen)
-        let stuckTitle = "I tried twice and can't find Save.", stuckSubtitle = "Point at it, or tell me where it is."
-        let everything = placed.reduce(shown) { $0.union($1.frame) }
-        let stuckFrame = PillAttach.place(size: StuckCard.size(title: stuckTitle, subtitle: stuckSubtitle),
-                                          pill: everything, visible: screen).frame
         func tl(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: screen.maxY - r.maxY, width: r.width, height: r.height) }
         return ZStack(alignment: .topLeading) {
             SnapshotCanvas()
             if toast { ToastView(toast: PillSamples.toast).placed(in: tl(placed[0].frame)) }
             PanelView(panel: panel).placed(in: tl(placed[placed.count - 1].frame))
-            if stuck { StuckCard(title: stuckTitle, subtitle: stuckSubtitle).placed(in: tl(stuckFrame)) }
             PillView(state: state, orientation: orientation, width: shown.width, height: shown.height,
                      anchor: anchor, vAnchor: vAnchor).placed(in: tl(shown))
         }

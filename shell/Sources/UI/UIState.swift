@@ -98,7 +98,7 @@ struct UIState {
     var waitingOnUser: Bool {
         marks.values.contains {
             switch $0.mark {
-            case .stuck, .badges, .confirm: return true
+            case .badges, .confirm: return true
             default: return false
             }
         }
@@ -183,15 +183,15 @@ extension AgentState {
     var canStop: Bool { self != .done && self != .failed }
 }
 
-/// The fade-out default for marks that fade. Badges, confirm and stuck persist until answered.
+/// The fade-out default for marks that fade. Badges and confirm persist until answered.
 let defaultMarkTtlMs: UInt32 = 4000
 
-/// The one TTL rule. Badges, confirm and stuck persist until answered, whatever the core sends.
+/// The one TTL rule. Badges and confirm persist until answered, whatever the core sends.
 /// Other marks fade after the core's `sent` ttl, else the `bar.mark_ttl_ms` setting, else 4000 ms.
 /// nil: it never expires.
 func markTtlMs(_ mark: Mark, sent: UInt32?, setting: UInt32?) -> UInt32? {
     switch mark {
-    case .badges, .confirm, .stuck:
+    case .badges, .confirm:
         return nil
     case .ghostCursor, .circle, .arrowNote, .highlight, .steps, .note:
         return sent ?? setting ?? defaultMarkTtlMs

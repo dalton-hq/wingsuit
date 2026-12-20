@@ -155,11 +155,6 @@ enum UiIntentKind: String, Codable, CaseIterable {
     case panelTyping = "panel_typing"
 }
 
-enum StuckReply: String, Codable, CaseIterable {
-    case showMe = "show_me"
-    case skip
-}
-
 enum BarKind: String, Codable, CaseIterable {
     case idle, listening, thinking, acting, agents, waiting, confirm, paused
 }
@@ -472,11 +467,10 @@ enum Mark: Codable, Equatable {
     case badges(agent: String, badges: [Badge], question: String, hint: String, anchor: Rect, options: [String] = [])
     /// `agent` is the agent counting down: the toast's Stop stops it.
     case confirm(agent: String, rect: Rect, title: String, subtitle: String, countdownMs: UInt32)
-    case stuck(agent: String, anchor: Rect?, title: String, subtitle: String)
     case note(anchor: Rect, text: String)
 
     static let allKindNames = [
-        "ghost_cursor", "circle", "arrow_note", "highlight", "steps", "badges", "confirm", "stuck", "note",
+        "ghost_cursor", "circle", "arrow_note", "highlight", "steps", "badges", "confirm", "note",
     ]
 
     var kindName: String {
@@ -488,7 +482,6 @@ enum Mark: Codable, Equatable {
         case .steps: return "steps"
         case .badges: return "badges"
         case .confirm: return "confirm"
-        case .stuck: return "stuck"
         case .note: return "note"
         }
     }
@@ -526,11 +519,6 @@ enum Mark: Codable, Equatable {
                             title: try c.decode(String.self, forKey: "title"),
                             subtitle: try c.decode(String.self, forKey: "subtitle"),
                             countdownMs: try c.decode(UInt32.self, forKey: "countdown_ms"))
-        case "stuck":
-            self = .stuck(agent: try c.decode(String.self, forKey: "agent"),
-                          anchor: try c.decodeIfPresent(Rect.self, forKey: "anchor"),
-                          title: try c.decode(String.self, forKey: "title"),
-                          subtitle: try c.decode(String.self, forKey: "subtitle"))
         case "note":
             self = .note(anchor: try c.decode(Rect.self, forKey: "anchor"),
                          text: try c.decode(String.self, forKey: "text"))
@@ -572,11 +560,6 @@ enum Mark: Codable, Equatable {
             try c.encode(title, forKey: "title")
             try c.encode(subtitle, forKey: "subtitle")
             try c.encode(countdownMs, forKey: "countdown_ms")
-        case let .stuck(agent, anchor, title, subtitle):
-            try c.encode(agent, forKey: "agent")
-            try c.encodeNullable(anchor, forKey: "anchor")
-            try c.encode(title, forKey: "title")
-            try c.encode(subtitle, forKey: "subtitle")
         case let .note(anchor, text):
             try c.encode(anchor, forKey: "anchor")
             try c.encode(text, forKey: "text")
@@ -603,7 +586,6 @@ enum ShellMsg: Codable, Equatable {
     /// New Resume taps always set pausedOnly. Old messages still decode without it.
     case uiResume(agent: String, pausedOnly: Bool = false)
     case uiAllowForeground(agent: String, borrowId: UInt64)
-    case uiStuck(agent: String, reply: StuckReply)
     case uiConsent(cloud: Bool)
     case settingsSet(key: String, value: JSONValue)
     case ocrResult(request: UInt64, boxes: [TextBox])
@@ -623,7 +605,7 @@ enum ShellMsg: Codable, Equatable {
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
         "hotkey", "user.activity", "ui.answer",
-        "ui.stop", "ui.resume", "ui.allow_foreground", "ui.stuck", "ui.consent", "settings.set", "ocr.result", "doctor.request",
+        "ui.stop", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
         "ui.intent", "mic.closed", "models.request", "keys.set",
     ]
 
@@ -641,7 +623,6 @@ enum ShellMsg: Codable, Equatable {
         case .uiStop: return "ui.stop"
         case .uiResume: return "ui.resume"
         case .uiAllowForeground: return "ui.allow_foreground"
-        case .uiStuck: return "ui.stuck"
         case .uiConsent: return "ui.consent"
         case .settingsSet: return "settings.set"
         case .ocrResult: return "ocr.result"
@@ -698,9 +679,6 @@ enum ShellMsg: Codable, Equatable {
         case "ui.allow_foreground":
             self = .uiAllowForeground(agent: try c.decode(String.self, forKey: "agent"),
                                       borrowId: try c.decode(UInt64.self, forKey: "borrow_id"))
-        case "ui.stuck":
-            self = .uiStuck(agent: try c.decode(String.self, forKey: "agent"),
-                            reply: try c.decode(StuckReply.self, forKey: "reply"))
         case "ui.consent":
             self = .uiConsent(cloud: try c.decode(Bool.self, forKey: "cloud"))
         case "settings.set":
@@ -764,9 +742,6 @@ enum ShellMsg: Codable, Equatable {
         case let .uiAllowForeground(agent, borrowId):
             try c.encode(agent, forKey: "agent")
             try c.encode(borrowId, forKey: "borrow_id")
-        case let .uiStuck(agent, reply):
-            try c.encode(agent, forKey: "agent")
-            try c.encode(reply, forKey: "reply")
         case let .uiConsent(cloud):
             try c.encode(cloud, forKey: "cloud")
         case let .settingsSet(key, value):

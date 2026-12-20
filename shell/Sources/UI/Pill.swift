@@ -390,11 +390,10 @@ extension PillFollow {
             frame.insetBy(dx: -margin, dy: -margin).contains(pointer)
         }
         guard !covers(pill) else { return false }
-        // Only unanchored choices and stuck cards move with us.
+        // Only unanchored choices move with us.
         let following = marks.filter { _, live in
             switch live.mark {
             case let .badges(_, _, _, _, anchor, options): return !options.isEmpty && (anchor.w <= 0 || anchor.h <= 0)
-            case let .stuck(_, anchor, _, _): return anchor == nil
             default: return false
             }
         }

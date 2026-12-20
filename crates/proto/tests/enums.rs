@@ -64,16 +64,6 @@ fn all_activity() -> Vec<ActivityKind> {
     }
     all
 }
-fn all_stuck() -> Vec<StuckReply> {
-    use StuckReply::*;
-    let all = vec![ShowMe, Skip];
-    for v in &all {
-        match v {
-            ShowMe | Skip => {}
-        }
-    }
-    all
-}
 fn all_bar_kinds() -> Vec<BarKind> {
     use BarKind::*;
     let all = vec![
@@ -164,7 +154,6 @@ fn all_claude_states() -> Vec<ClaudeState> {
 fn every_unit_enum_value_roundtrips() {
     roundtrip_all("HotkeyAction", &all_hotkeys());
     roundtrip_all("ActivityKind", &all_activity());
-    roundtrip_all("StuckReply", &all_stuck());
     roundtrip_all("BarKind", &all_bar_kinds());
     roundtrip_all("BarButton", &all_bar_buttons());
     roundtrip_all("BarFeedback", &all_bar_feedback());
@@ -191,7 +180,6 @@ fn enums_json_has_no_extra_enums() {
             "HotkeyAction",
             "StepStatus",
             "SttEngine",
-            "StuckReply",
             "UiIntentKind"
         ]
     );

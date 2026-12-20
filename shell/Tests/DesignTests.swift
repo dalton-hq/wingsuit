@@ -272,7 +272,6 @@ func designTests() {
         expectEqual(QuestionCard.cornerRadius, 12)
         expectEqual(OptionsCard.cornerRadius, 12)
         expectEqual(ConfirmCard.cornerRadius, 12)
-        expectEqual(StuckCard.cornerRadius, 12)
     }
 
     // MARK: 11. The panel
@@ -320,12 +319,5 @@ func designTests() {
 
     test("the panel's label reads You said, in sentence case") {
         expectEqual(PanelText.youSaid, "You said")
-    }
-
-    // MARK: Copy
-
-    test("the stuck card's button says who points: I'll point, still sent as show_me") {
-        expectEqual(OverlayCopy.showMe, "I'll point")
-        expectEqual(OverlayActions.stuck(agent: "A", reply: .showMe), .uiStuck(agent: "A", reply: .showMe))
     }
 }

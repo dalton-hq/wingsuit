@@ -845,14 +845,6 @@ impl UiOut for OrderUi {
     }
 }
 
-pub fn stucks(ui: &OrderUi) -> Vec<Mark> {
-    ui.rec
-        .marks()
-        .into_iter()
-        .filter(|m| matches!(m, Mark::Stuck { .. }))
-        .collect()
-}
-
 pub fn confirms(ui: &OrderUi) -> usize {
     ui.rec
         .marks()

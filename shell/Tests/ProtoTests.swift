@@ -254,7 +254,6 @@ func protoTests() {
         let checks: [String: ([String]) throws -> (Int, [String])] = [
             "HotkeyAction": enumRoundtrip(HotkeyAction.self),
             "ActivityKind": enumRoundtrip(ActivityKind.self),
-            "StuckReply": enumRoundtrip(StuckReply.self),
             "BarKind": enumRoundtrip(BarKind.self),
             "BarButton": enumRoundtrip(BarButton.self),
             "BarFeedback": enumRoundtrip(BarFeedback.self),

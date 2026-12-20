@@ -1014,15 +1014,6 @@ impl AgentUi {
                 self.wait_for_user((anchor.area() > 0.0).then(|| anchor.center()));
                 true
             }
-            CoreMsg::OverlayDraw {
-                mark: Mark::Stuck { anchor, .. },
-                ..
-            } => {
-                self.shared.ui.send(msg.clone());
-                group.waiting(&self.name);
-                self.wait_for_user(anchor.map(|a| a.center()));
-                true
-            }
             _ => false,
         }
     }
@@ -1078,7 +1069,6 @@ impl UiOut for AgentUi {
                     Mark::Confirm { .. } => Some((StepStatus::Countdown, AgentState::Confirm)),
                     Mark::Badges { .. } => Some((StepStatus::Question, AgentState::Waiting)),
                     Mark::GhostCursor { .. } => Some((StepStatus::Active, AgentState::Working)),
-                    Mark::Stuck { .. } => Some((StepStatus::Question, AgentState::Waiting)),
                     _ => None,
                 };
                 // A paused agent stays paused on its card, whatever it still draws.

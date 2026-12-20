@@ -1,7 +1,6 @@
 {
   "HotkeyAction": ["ptt_down", "ptt_up", "toggle", "esc_esc"],
   "ActivityKind": ["mouse_down", "key_down", "scroll"],
-  "StuckReply": ["show_me", "skip"],
   "BarKind": ["idle", "listening", "thinking", "acting", "agents", "waiting", "confirm", "paused"],
   "BarButton": ["stop", "resume"],
   "BarFeedback": ["answer", "question", "problem"],

@@ -342,7 +342,7 @@ enum SettingsSection: String, CaseIterable {
                     row("Starting corner", "Where the pill starts. Drag it anywhere", .barCorner),
                     row("Pill layout", "Vertical fits along a side", .barOrientation),
                     row("Cursor speed", "How fast ghost cursors glide", .cursorSpeed),
-                    row("Marks fade after", "Badges, confirm and stuck stay until answered", .markTtl),
+                    row("Marks fade after", "Badges and confirm stay until answered", .markTtl),
                 ]),
             ]
         case .instructions:

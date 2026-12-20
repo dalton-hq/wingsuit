@@ -199,7 +199,7 @@ func polishTests() {
         var b = PillNote()
         b.barChanged(from: BarState(kind: .acting, text: "Clicking Save", button: .stop), to: idle, nowNs: 0,
                      quietMarks: false, failedAgents: [])
-        expectEqual(b.shown(idle, nowNs: 1), idle, "a stuck card or a question is up: not done")
+        expectEqual(b.shown(idle, nowNs: 1), idle, "a question is up: not done")
         var c = PillNote()
         c.barChanged(from: BarState(kind: .acting, text: "Clicking Save", button: .stop), to: idle, nowNs: 0,
                      quietMarks: true, failedAgents: [])
