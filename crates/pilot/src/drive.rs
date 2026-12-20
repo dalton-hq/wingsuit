@@ -3548,6 +3548,21 @@ fn element(obs: &Observed, n: u32) -> Option<&Element> {
     obs.snap.elements.iter().find(|e| e.idx == c.element_idx)
 }
 
+/// An unnumbered edit starts in the focused field or the only offered
+/// field. Use the same resolution before reviewing and dispatching it.
+fn implicit_field(obs: &Observed) -> Option<&Element> {
+    let mut fields = obs
+        .list
+        .items
+        .iter()
+        .filter_map(|c| element(obs, c.n))
+        .filter(|e| commit::is_text_role(&e.role));
+    fields.clone().find(|e| e.focused).or_else(|| {
+        let first = fields.next()?;
+        fields.next().is_none().then_some(first)
+    })
+}
+
 /// Marks the elements and `<text>` lines a turn's `show` names, where the user can see them.
 /// Numbers that are not in this turn's lists are dropped; with none left, nothing is drawn.
 /// The window is read again first: what the model read can change while it answers (a dialog
@@ -4866,13 +4881,6 @@ async fn act_one(
                 // The field this batch just clicked or typed into; else the one that had the
                 // focus when observed; else the only one.
                 None => {
-                    let fields: Vec<&Element> = obs
-                        .list
-                        .items
-                        .iter()
-                        .filter_map(|c| element(obs, c.n))
-                        .filter(|e| commit::is_text_role(&e.role))
-                        .collect();
                     let found = scratch
                         .field
                         .and_then(|n| element(obs, n))
@@ -4880,8 +4888,7 @@ async fn act_one(
                             let idx = scratch.spot?;
                             obs.snap.elements.iter().find(|e| e.idx == idx)
                         })
-                        .or_else(|| fields.iter().copied().find(|e| e.focused))
-                        .or_else(|| (fields.len() == 1).then(|| fields[0]));
+                        .or_else(|| implicit_field(obs));
                     match found {
                         Some(el) => el,
                         None => return Did::failed("no text field has focus: give its number"),
@@ -7781,16 +7788,8 @@ async fn run(
         if !ctx.cfg.dry_run
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
         {
-            let state = turn_text(
-                goal,
-                checklist.as_deref(),
-                recent,
-                &obs,
-                actions.made,
-                turn,
-                limits.max_turns,
-            );
-            let check = destination::review(ctx, llm, state, &plan, seen);
+            let check =
+                destination::review(ctx, llm, goal, &obs, &plan, &scratch, &submissions, seen);
             let span = ctx
                 .tracer
                 .start(names::DRIVE_REVIEW)

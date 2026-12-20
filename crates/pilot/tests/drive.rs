@@ -57,6 +57,7 @@ struct ScriptLlm {
     requests: Mutex<Vec<(String, LlmRequest)>>,
     reviews: Mutex<VecDeque<&'static str>>,
     reviewed: Mutex<Vec<String>>,
+    review_calls: Mutex<Vec<(String, LlmRequest)>>,
     /// Calls of other roles, answered with `{}`.
     others: Mutex<Vec<LlmRequest>>,
     /// The audit calls (a model asked whether "done" is true), answered in order, then `{}`.
@@ -78,6 +79,7 @@ impl ScriptLlm {
             turns: Mutex::new(turns.into()),
             reviews: Mutex::default(),
             reviewed: Mutex::default(),
+            review_calls: Mutex::default(),
             requests: Mutex::new(Vec::new()),
             others: Mutex::new(Vec::new()),
             verdicts: Mutex::new(VecDeque::new()),
@@ -138,6 +140,10 @@ impl LlmClient for ScriptLlm {
             .is_some_and(|s| !s["properties"]["decision"].is_null())
         {
             self.reviewed.lock().unwrap().push(text_of(req, 0));
+            self.review_calls
+                .lock()
+                .unwrap()
+                .push((model.to_owned(), req.clone()));
             let text = self.reviews.lock().unwrap().pop_front().unwrap_or("{}");
             return Ok(LlmResponse {
                 text: text.into(),

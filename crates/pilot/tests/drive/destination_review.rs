@@ -13,7 +13,8 @@ fn rooms() -> WindowSnapshot {
     s
 }
 
-const PROCEED: &str = r#"{"decision":"proceed","reason":"The open room matches."}"#;
+const PROCEED: &str = r#"{"requested":"Design review","evidence":"Design review","reason":"The open room matches.","decision":"proceed"}"#;
+const LAUNCH: &str = r#"{"requested":"Launch planning","evidence":"Launch planning","reason":"The editor belongs to Launch planning.","decision":"proceed"}"#;
 const REPLAN: &str = r#"{"decision":"replan","reason":"The editor belongs to Design review. Launch planning is only a navigation choice."}"#;
 
 fn write(text: &str) -> Turn {
@@ -48,10 +49,7 @@ async fn a_conflicting_editor_gets_a_new_plan_before_any_write() {
         submit(),
         says(turn("Checked", vec![], true)),
     ]);
-    llm.reviews
-        .lock()
-        .unwrap()
-        .extend([REPLAN, PROCEED, PROCEED]);
+    llm.reviews.lock().unwrap().extend([REPLAN, LAUNCH, LAUNCH]);
     let h = harness(PilotConfig::default(), llm.clone(), vec![]);
     h.s.fake.add_window(rooms());
     h.menus.on_action_late("m:2", |s| {
@@ -365,5 +363,108 @@ async fn a_late_submit_receipt_belongs_to_the_verified_draft() {
         if verified {
             assert!(llm.seen(2).contains("Any news?"));
         }
+    }
+}
+
+/// A reviewer can confuse the destination in the navigation list with
+/// the one the editor belongs to. Reproduce that mistaken approval even
+/// though the driver would happily accept the wrong write.
+#[tokio::test(start_paused = true)]
+async fn a_navigation_choice_cannot_ground_a_write_or_submit() {
+    for action in [
+        write("What is next?"),
+        set_turn("Message Design review", "What is next?"),
+        submit(),
+    ] {
+        let llm = ScriptLlm::new(vec![action, says(answer_turn("I need another view."))]);
+        llm.reviews.lock().unwrap().push_back(LAUNCH);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        let mut view = rooms();
+        view.elements
+            .push(el(5, "AXStaticText", "Unrelated content", r(200., 120.)));
+        h.s.fake.add_window(view);
+        drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("ask Launch planning what is next"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            typed(&h.s.fake).is_empty()
+                && sets(&h.s.fake).is_empty()
+                && pressed(&h.s.fake).is_empty()
+        );
+        assert!(llm.seen(1).contains("Nothing in the proposed batch ran"));
+        let checked = llm.reviewed.lock().unwrap();
+        assert!(checked[0].contains("Message Design review"));
+        assert!(!checked[0].contains("Unrelated content"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_uses_reasoning_and_the_actual_editor_before_any_refusal() {
+    let llm = ScriptLlm::new(vec![write("Any news?"), says(answer_turn("Written."))]);
+    llm.reviews.lock().unwrap().push_back(PROCEED);
+    let h = cloud_harness(llm.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, CHAT)
+        .unwrap();
+    let mut s = rooms();
+    s.elements[2].selected = true;
+    s.elements[1].focused = false;
+    h.s.fake.add_window(s);
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("write in Design review"),
+        h.host.as_ref(),
+    )
+    .await;
+    let calls = llm.review_calls.lock().unwrap();
+    let (model, req) = &calls[0];
+    assert_eq!(model, REASON_MODEL);
+    assert_eq!(req.effort, Some(wingsuit_llm::Effort::Medium));
+    assert!(!images(req).is_empty());
+    let text = text_of(req, 0);
+    assert!(
+        text.contains(r#""editor":"Message Design review""#),
+        "{text}"
+    );
+    assert!(text.contains("Launch planning") && text.contains("selected"));
+    assert_eq!(typed(&h.s.fake).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approval_must_connect_a_named_destination_to_the_observed_label() {
+    for (goal_text, reply, allowed) in [
+        (
+            "ask Launch planning for news",
+            r#"{"requested":"Launch planning","evidence":"Message Design review","reason":"Looks right.","decision":"proceed"}"#,
+            false,
+        ),
+        ("ask Launch planning for news", PROCEED, false),
+        ("ask Design reviewer for news", PROCEED, false),
+        (
+            "ask design review for news",
+            r#"{"requested":"design review","evidence":"Message Design review","reason":"The editor matches.","decision":"proceed"}"#,
+            true,
+        ),
+        (
+            "draft a question in the current editor",
+            r#"{"requested":"","evidence":"Message Design review","reason":"This is the current editor.","decision":"proceed"}"#,
+            true,
+        ),
+    ] {
+        let llm = ScriptLlm::new(vec![write("Any news?"), says(answer_turn("Checked."))]);
+        llm.reviews.lock().unwrap().push_back(reply);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        h.s.fake.add_window(rooms());
+        drive(&h.s.ctx, &rooms().info, &goal(goal_text), h.host.as_ref()).await;
+        assert_eq!(typed(&h.s.fake).len(), usize::from(allowed), "{reply}");
     }
 }

@@ -45,7 +45,7 @@ On a page or canvas drawn without labels, such as a game board, the agent works 
 
 If an app explicitly rejects background typing in an empty field, the agent can reconsider the edit before asking for your keyboard. Wingsuit uses your keyboard only after you agree. It checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
 
-When a window shows several places you could write, Wingsuit can ask the model to check the proposed action against the open conversation, selected item and editor. It keeps track of possible sends during the request, even after the draft clears. If the destination changes during the check, the agent takes another look. If the check is unavailable, it pauses before that step.
+When a window shows several places you could write, Wingsuit checks which item owns the editor before it writes or sends. It uses the active window title, headings, selection and editor label, along with a screenshot when permitted. A name in a list of places you could open is insufficient. If the name you gave can’t be verified or the view changes, the agent takes another look. It remembers possible sends during the request, even after a draft clears. If the check is unavailable, it pauses before that step.
 
 In a field where Return could send a message, Wingsuit holds back a trailing line break and checks the draft before deciding whether to submit it. For multiline text in these fields, it looks for a way to insert line breaks safely. Document bodies keep their line breaks.
 

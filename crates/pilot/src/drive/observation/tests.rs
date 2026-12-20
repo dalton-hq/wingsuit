@@ -476,7 +476,7 @@ async fn a_goal_in_the_window_the_person_works_in_waits_for_them() {
 
 #[tokio::test(start_paused = true)]
 async fn a_destination_change_during_review_discards_the_proposed_send() {
-    let proceed = r#"{"decision":"proceed","reason":"The intended conversation is open."}"#;
+    let proceed = r#"{"requested":"Sam","evidence":"Sam","reason":"The intended conversation is open.","decision":"proceed"}"#;
     let w = Window::new(&[CLICK, proceed, ASK, ASK]);
     w.update(|s| {
         s.elements[0].label = "Send".into();
