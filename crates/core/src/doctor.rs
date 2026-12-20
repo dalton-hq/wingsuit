@@ -52,7 +52,7 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// window reads them); the names are for people. A check that is not required never blocks
 /// setup: it is optional, or it only ever warns. `voxtral` runs only when `models.stt` is
 /// `voxtral`.
-pub const CHECKS: [(&str, &str, bool); 11] = [
+pub const CHECKS: [(&str, &str, bool); 12] = [
     ("cua_driver", "cua-driver", true),
     ("cua_permissions", "permissions", true),
     ("picker", "picker", true),
@@ -63,6 +63,7 @@ pub const CHECKS: [(&str, &str, bool); 11] = [
     ("ears_models", "speech models", true),
     ("voxtral", "voxtral", false),
     ("anthropic", "anthropic", false),
+    ("cloud_keys", "provider keys", false),
     ("app_location", "Wingsuit.app", true),
 ];
 
@@ -271,15 +272,16 @@ pub fn cli_command(exe: &Path, path: Option<&OsStr>, home: Option<&Path>) -> Opt
 /// them offline; the full lookup (`ANTHROPIC_API_KEY`, else `ant`) runs only once the cloud
 /// is allowed.
 pub async fn run(cfg: &Config) -> DoctorReport {
-    run_with(cfg, &CredentialChoice::Resolve).await
+    run_with(cfg, &CredentialChoice::Resolve, &paths::home()).await
 }
 
-/// [`run`] with the credentials from `creds`. The checks run in [`CHECKS`] order, each with
-/// its own time limit, so one that hangs is reported and the rest still run.
-pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
+/// [`run`] with the credentials from `creds`, and the provider keys in `home` (Wingsuit's
+/// folder, where `keys.toml` is). The checks run in [`CHECKS`] order, each with its own time
+/// limit, so one that hangs is reported and the rest still run.
+pub async fn run_with(cfg: &Config, creds: &CredentialChoice, home: &Path) -> DoctorReport {
     let (driver, perms) = own_cua_checks().await;
     let mut checks = vec![driver, perms];
-    checks.extend(other_checks(cfg, creds).await);
+    checks.extend(other_checks(cfg, creds, home).await);
     DoctorReport { checks }
 }
 
@@ -290,9 +292,10 @@ pub async fn run_with(cfg: &Config, creds: &CredentialChoice) -> DoctorReport {
 /// check is this process's own. Nothing here prompts, or opens the app.
 pub async fn run_cli(cfg: &Config, core_socket: &Path) -> DoctorReport {
     let creds = CredentialChoice::Resolve;
+    let home = paths::home();
     let (app, rest) = tokio::join!(
         ask_app(core_socket, APP_DOCTOR_TIMEOUT),
-        other_checks(cfg, &creds)
+        other_checks(cfg, &creds, &home)
     );
     let mut checks = Vec::new();
     if !matches!(app, AppDoctor::Answered(_)) {
@@ -395,7 +398,7 @@ fn from_the_app(mut c: Check) -> Check {
 }
 
 /// Every check but cua-driver's two, in [`CHECKS`] order.
-async fn other_checks(cfg: &Config, creds: &CredentialChoice) -> Vec<Check> {
+async fn other_checks(cfg: &Config, creds: &CredentialChoice, home: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
     let picker = bounded("picker", picker_check(cfg)).await;
     let picker_ok = picker.ok;
@@ -409,6 +412,7 @@ async fn other_checks(cfg: &Config, creds: &CredentialChoice) -> Vec<Check> {
         checks.push(voxtral_check_in(&model_dir()));
     }
     checks.push(bounded("anthropic", anthropic(cfg, creds)).await);
+    checks.push(cloud_keys_check(home, |k| creds.var(k)));
     checks.push(app_check());
     checks
 }
@@ -897,6 +901,27 @@ fn anthropic_check(
     check
 }
 
+/// Optional: which providers have a key, from `env` and `<home>/keys.toml`. Read offline, and
+/// only names: a key is never shown. With one, cloud models work without a Claude sign-in.
+fn cloud_keys_check(home: &Path, env: impl Fn(&str) -> Option<String>) -> Check {
+    let file = std::fs::read_to_string(crate::keys::keys_path(home)).ok();
+    let keys = crate::keys::provider_keys(env, file.as_deref());
+    let labels: Vec<&str> = wingsuit_llm::compat::PROVIDERS
+        .iter()
+        .filter(|p| keys.contains_key(p.name))
+        .map(|p| p.label)
+        .collect();
+    if labels.is_empty() {
+        Check::warn(
+            "cloud_keys",
+            "no provider keys",
+            "Optional: add one in Settings \u{203a} Models to use that provider's models.",
+        )
+    } else {
+        Check::pass("cloud_keys", format!("keys for {}", labels.join(", ")))
+    }
+}
+
 /// Where `install.sh` puts the app.
 pub fn app_locations() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from("/Applications/Wingsuit.app")];
@@ -964,6 +989,32 @@ mod tests {
         cfg.privacy.cloud_consent = true;
         cfg.privacy.local_only = false;
         cfg
+    }
+
+    /// Breaks if Setup can't tell that a provider key is enough for cloud models, or if a key's
+    /// value ever reaches the report: the check names providers, from the environment it is
+    /// given and `<home>/keys.toml`, offline.
+    #[test]
+    fn provider_keys_are_named_never_shown() {
+        let home = tempfile::tempdir().unwrap();
+        let none = cloud_keys_check(home.path(), |_| None);
+        assert!(none.is_warning(), "{none:?}");
+        assert!(
+            none.fix.as_deref().is_some_and(|f| f.contains("Settings")),
+            "{none:?}"
+        );
+
+        std::fs::write(
+            crate::keys::keys_path(home.path()),
+            "xai = \"xai-secret-1\"\n",
+        )
+        .unwrap();
+        let env = |k: &str| (k == "OPENROUTER_API_KEY").then(|| "sk-or-secret-2".to_string());
+        let some = cloud_keys_check(home.path(), env);
+        assert!(some.ok && some.fix.is_none(), "{some:?}");
+        assert_eq!(some.detail, "keys for OpenRouter, xAI Grok");
+        let shown = format!("{some:?}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 
     /// A profile folder is no use without the program that reads it.

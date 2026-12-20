@@ -37,6 +37,7 @@ async fn doctor_reports_missing_sidecars() {
     let report = doctor::run_with(
         &cfg,
         &CredentialChoice::Counting(HashMap::new(), lookups.clone()),
+        home.path(),
     )
     .await;
     // No cloud consent, so the doctor only looks for credentials offline (never `ant`).
@@ -55,6 +56,7 @@ async fn doctor_reports_missing_sidecars() {
             "onnx runtime",
             "speech models",
             "anthropic",
+            "provider keys",
             "Wingsuit.app",
         ],
         "checks run in the pinned order"
@@ -88,6 +90,9 @@ async fn doctor_reports_missing_sidecars() {
     // No credentials is fine too.
     let anthropic = check(&report, "anthropic");
     assert!(anthropic.ok, "{anthropic:?}");
+    // No provider key in the home either: optional, a warning.
+    let keys = check(&report, "provider keys");
+    assert!(keys.ok && keys.fix.is_some(), "{keys:?}");
 
     let ollama = check(&report, "ollama");
     assert!(!ollama.ok, "{ollama:?}");
@@ -119,6 +124,7 @@ async fn doctor_reports_missing_sidecars() {
             ("onnxruntime", true),
             ("ears_models", true),
             ("anthropic", false),
+            ("cloud_keys", false),
             ("app_location", true),
         ]
     );

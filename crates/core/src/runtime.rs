@@ -214,6 +214,22 @@ impl CredentialChoice {
         }
     }
 
+    /// An environment variable, as this choice sees the environment: the real one for
+    /// `Resolve`, else only the test's variables.
+    pub fn var(&self, key: &str) -> Option<String> {
+        match self {
+            CredentialChoice::Resolve => std::env::var(key).ok(),
+            CredentialChoice::Env(vars) | CredentialChoice::Counting(vars, _) => {
+                vars.get(key).cloned()
+            }
+            CredentialChoice::Shared(vars) | CredentialChoice::Gated(vars, _) => vars
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .cloned(),
+        }
+    }
+
     /// Whether the only credential in sight is an `ant` profile (offline).
     pub fn needs_ant(&self) -> bool {
         match self {
@@ -1683,11 +1699,12 @@ impl Core {
         let link = self.link.clone();
         let creds = self.credentials.clone();
         let mut cfg = self.cfg.clone();
+        let home = self.home().to_path_buf();
         let driver_down = self.driver_down.is_some();
         let task = tokio::spawn(async move {
             let _reset = DoctorReset(runs.clone());
             loop {
-                let mut report = doctor::run_with(&cfg, &creds).await;
+                let mut report = doctor::run_with(&cfg, &creds, &home).await;
                 if driver_down {
                     driver_down::since_fixed(&mut report.checks);
                 }

@@ -81,11 +81,11 @@ async fn the_doctor_checks_voxtral_only_when_it_is_the_engine() {
     cfg.models.ollama_url = "http://127.0.0.1:1".into();
     let creds = CredentialChoice::Env(HashMap::new());
 
-    let apple = doctor::run_with(&cfg, &creds).await;
+    let apple = doctor::run_with(&cfg, &creds, home.path()).await;
     assert!(find(&apple, "voxtral").is_none(), "Apple: no Voxtral line");
 
     cfg.models.stt = SttEngine::Voxtral;
-    let report = doctor::run_with(&cfg, &creds).await;
+    let report = doctor::run_with(&cfg, &creds, home.path()).await;
     let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
     let speech = ids.iter().position(|i| *i == "ears_models").unwrap();
     assert_eq!(
