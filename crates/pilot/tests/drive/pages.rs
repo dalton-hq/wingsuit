@@ -651,3 +651,159 @@ async fn text_a_page_shows_a_moment_later_is_seen() {
     assert!(second.contains("→ done"), "{second}");
     assert!(!second.contains("nothing visibly changed"), "{second}");
 }
+
+/// The sign-up form's shirt size: a box the page draws itself, whose text never says which one
+/// is picked.
+fn with_sizes() -> WindowSnapshot {
+    let mut page = form();
+    for (i, size) in ["Small", "Large"].iter().enumerate() {
+        let mut button = el(11 + i as u32, "AXButton", size, size_at(i));
+        button.path = "AXWindow/AXWebArea/AXButton".into();
+        page.elements.push(button);
+    }
+    page
+}
+
+fn size_at(i: usize) -> Rect {
+    r(100. + 100. * i as f64, 400.)
+}
+
+/// A picture of `page`'s window, white but for `dark` (both in screen points).
+fn shot(page: &WindowSnapshot, dark: Option<Rect>) -> Vec<u8> {
+    let frame = page.info.frame;
+    let (w, h) = (frame.w as usize, frame.h as usize);
+    let mut pixels = vec![255u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            if dark.is_some_and(|d| d.contains(frame.x + x as f64 + 0.5, frame.y + y as f64 + 0.5))
+            {
+                pixels[(y * w + x) * 3..][..3].fill(40);
+            }
+        }
+    }
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, w as u32, h as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    png
+}
+
+/// Picks the large size, then types the name, in one turn.
+fn picks_large() -> Turn {
+    Box::new(|seen: &str| {
+        turn(
+            "Picking the size",
+            vec![
+                act(json!({"do": "click", "n": n_of(seen, "Large")})),
+                act(json!({"do": "type", "n": n_of(seen, "Full name"), "text": "Ari Cohen"})),
+            ],
+            false,
+        )
+        .to_string()
+    })
+}
+
+/// The presses of the large size and the clicks at any point.
+fn presses(fake: &FakeDriver) -> (usize, usize) {
+    let calls = fake.calls();
+    let pressed =
+        |c: &&DriverCall| matches!(c, DriverCall::Click { target, .. } if target.token == "m:12");
+    let pointed = |c: &&DriverCall| matches!(c, DriverCall::ClickPoint { .. });
+    (
+        calls.iter().filter(pressed).count(),
+        calls.iter().filter(pointed).count(),
+    )
+}
+
+/// Live 2026-12-20: a form's "L" turned blue and nothing in the page's text said so. The check
+/// took it for a press that did nothing, pressed it again (which turns a switch off again), then
+/// waited a minute for the person's mouse. What a press changes in the window's pixels counts,
+/// at once or a moment later.
+#[tokio::test(start_paused = true)]
+async fn a_button_that_only_changes_how_it_looks_is_pressed_once() {
+    for late in [0, 300] {
+        let llm = ScriptLlm::new(vec![picks_large(), says(answer_turn("Picked."))]);
+        let page = with_sizes();
+        let h = on_page(&llm, &page);
+        h.s.fake.set_capture(SAFARI, shot(&page, None));
+        let (fake, filled) = (h.s.fake.clone(), shot(&page, Some(size_at(1))));
+        h.s.fake.on_click("m:12", move |_| {
+            let (fake, filled) = (fake.clone(), filled.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(late)).await;
+                fake.set_capture(SAFARI, filled);
+            });
+        });
+        let end = run(&h, &page, "pick the large shirt for Ari Cohen").await;
+        assert!(matches!(end, DriveEnd::Done { .. }), "{late}: {end:?}");
+        assert_eq!(presses(&h.s.fake), (1, 0), "{late}");
+        assert_eq!(h.host.mouse_asks.load(Ordering::SeqCst), 0, "{late}");
+        let second = llm.seen(1);
+        assert!(second.contains("looks different now"), "{late}: {second}");
+        // The batch went on: the name was typed in the same turn.
+        assert!(second.contains("Ari Cohen"), "{late}: {second}");
+    }
+}
+
+/// The same on a page that ignores presses and takes a click at the point: the click shows only
+/// in the pixels, and nobody is asked for the mouse.
+#[tokio::test(start_paused = true)]
+async fn a_click_at_the_point_that_only_changes_how_it_looks_is_seen() {
+    let llm = ScriptLlm::new(vec![picks_large(), says(answer_turn("Picked."))]);
+    let page = with_sizes();
+    let h = on_page(&llm, &page);
+    h.s.fake.pointer_only(SAFARI);
+    h.s.fake.points_land(SAFARI);
+    h.s.fake.set_capture(SAFARI, shot(&page, None));
+    let (fake, filled) = (h.s.fake.clone(), shot(&page, Some(size_at(1))));
+    h.s.fake
+        .on_click("m:12", move |_| fake.set_capture(SAFARI, filled.clone()));
+    let end = run(&h, &page, "pick the large shirt for Ari Cohen").await;
+    assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+    assert_eq!(presses(&h.s.fake), (1, 1));
+    assert_eq!(h.host.mouse_asks.load(Ordering::SeqCst), 0);
+    let second = llm.seen(1);
+    assert!(second.contains("looks different now"), "{second}");
+}
+
+/// Safari gives an empty field no value at all. Text that shows in one is typed, not "nothing
+/// visibly changed".
+#[tokio::test(start_paused = true)]
+async fn text_typed_into_a_field_with_no_value_is_seen() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let name = n_of(seen, "Full name");
+            turn(
+                "Typing the name",
+                vec![act(json!({"do": "type", "n": name, "text": "Dana Ruiz"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Typed.")),
+    ]);
+    let mut page = form();
+    let field = page.elements.iter_mut().find(|e| e.label == "Full name");
+    field.unwrap().value = None;
+    let h = on_page(&llm, &page);
+    h.s.fake.drops_text(SAFARI);
+    let fake = h.s.fake.clone();
+    let (end, ()) = tokio::join!(run(&h, &page, "sign up Dana Ruiz"), async move {
+        let sent = |c: &DriverCall| matches!(c, DriverCall::TypeText { .. });
+        while !fake.calls().iter().any(sent) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut now = fake.snapshot_of(SAFARI).unwrap();
+        let field = now.elements.iter_mut().find(|e| e.label == "Full name");
+        field.unwrap().value = Some("Dana Ruiz".into());
+        fake.add_window(now);
+    });
+    assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+    let second = llm.seen(1);
+    assert!(second.contains("→ done"), "{second}");
+    assert!(!second.contains("nothing visibly changed"), "{second}");
+}

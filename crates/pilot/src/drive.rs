@@ -56,6 +56,7 @@ use crate::step::{self, Aim, Intent, StepOutcome};
 use crate::sysprompt;
 use crate::ui::{bar_answer, bar_driving, bar_problem, bar_waiting};
 use crate::verify;
+use crate::vision::{PressMark, press_mark};
 use crate::web::{self, WebRequest};
 use observation::Standing;
 
@@ -3079,6 +3080,9 @@ struct Scratch {
     spots_land: Option<wingsuit_proto::screen::WindowRef>,
     /// More clicks at spots follow in this batch.
     more_spots: bool,
+    /// The window's pixels before this batch's first click at a control's point (window, batch):
+    /// what a click whose result the text does not show is held against.
+    shot: Option<(wingsuit_proto::screen::WindowRef, usize, Vec<u8>)>,
     /// The window as the last click at a point left it, read to see that the click landed.
     after: Option<Reread>,
     /// The same, from the action just before this one: where this click is placed.
@@ -4410,7 +4414,7 @@ async fn act_one(
                     .await
                 {
                     Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
-                    Ok(_) => {
+                    Ok(landed) => {
                         // A click that landed is a real result, like a press's receipt.
                         scratch.delivered = Some(StepOutcome::Done {
                             action: if act.verb == Verb::Click {
@@ -4422,7 +4426,7 @@ async fn act_one(
                             n: 0,
                             changed: true,
                         });
-                        Did::ok("done")
+                        Did::ok(landed.said())
                     }
                     Err(did) => did,
                 };
@@ -4789,22 +4793,32 @@ async fn act_one(
         // clicked.
         if acted.noop
             && let Some(request) = &again
-            && let Some(after) = &acted.page_after
+            && let Some(earlier) = Earlier::of(request, &acted)
         {
-            let baseline = Some(request.state(after));
             let commit = Pointing {
                 front: false,
                 wait: COMMIT_SETTLE,
             };
             match by_pointer(
-                ctx, win, request, baseline, host, ticket, commit, scratch, goal,
+                ctx,
+                win,
+                request,
+                Some(earlier),
+                host,
+                ticket,
+                commit,
+                scratch,
+                goal,
             )
             .await
             {
-                Ok(Pointed::Moved | Pointed::Late) => {
+                Ok(landed @ (Pointed::Moved | Pointed::Late | Pointed::Seen)) => {
                     return Did {
                         ok: true,
-                        said: "done: the page changed".into(),
+                        said: match landed {
+                            Pointed::Seen => LOOKS_DIFFERENT.into(),
+                            _ => "done: the page changed".into(),
+                        },
                         flow: Flow::Look,
                         guided: false,
                     };
@@ -4965,6 +4979,18 @@ async fn act_one(
             if !changed && into_field && acted.stepped.verified {
                 return Did::ok("done: what you type with no number goes into it now");
             }
+            // The text says nothing, but the control looks different: it took the press. A mark
+            // only around it may be the keyboard's focus, so the next turn sees the window.
+            if !changed
+                && matches!(act.verb, Verb::Click | Verb::Select)
+                && let Some(mark @ (PressMark::Inside | PressMark::Around)) = acted.mark
+                && !(acted.noop && mark == PressMark::Around)
+            {
+                if mark == PressMark::Around {
+                    scratch.pictures = true;
+                }
+                return Did::ok(LOOKS_DIFFERENT);
+            }
             // A press planned on text alone that the page did not take: the next turn looks.
             let mut look_first = false;
             if !changed
@@ -4973,16 +4999,16 @@ async fn act_one(
                 && acted.stepped.class != Some(commit::ActionClass::Risky)
                 && !acted.stepped.confirmed
             {
-                let baseline = acted.page_after.as_ref().map(|after| request.state(after));
+                let earlier = Earlier::of(request, &acted);
                 let looked = scratch.pointer_looked;
-                match pointer_ladder(ctx, win, request, baseline, host, ticket, scratch, goal).await
+                match pointer_ladder(ctx, win, request, earlier, host, ticket, scratch, goal).await
                 {
-                    Ok(true) => {
+                    Ok(Pointed::Still) => {}
+                    Ok(landed) => {
                         // It landed: an earlier press found to change nothing is old news.
                         scratch.unchanged_click.retain(|(w, ..)| *w != win.win);
-                        return Did::ok("done");
+                        return Did::ok(landed.said());
                     }
-                    Ok(false) => {}
                     Err(did) => return did,
                 }
                 look_first = scratch.pointer_looked != looked;
@@ -5377,37 +5403,38 @@ async fn spot_shows(
 /// A page press that changed nothing. Pages that listen for mouse events ignore an
 /// Accessibility press, so the same control is clicked at its centre in the background; if the
 /// page still does not change, the user is asked once whether the loop may use their mouse, and
-/// on a yes it is clicked in front (and every later click of this goal on this page). True when
-/// the page changed. Never in front without that yes; a no is a press that changed nothing.
+/// on a yes it is clicked in front (and every later click of this goal on this page). `Still`
+/// when the page never changed. Never in front without that yes; a no is a press that changed
+/// nothing.
 #[allow(clippy::too_many_arguments)]
 async fn pointer_ladder(
     ctx: &AgentCtx,
     win: &WindowInfo,
     request: &link::Request,
-    baseline: Option<u64>,
+    earlier: Option<Earlier<'_>>,
     host: &dyn DriveHost,
     ticket: &observation::Ticket,
     scratch: &mut Scratch,
     goal: &Goal,
-) -> Result<bool, Did> {
+) -> Result<Pointed, Did> {
     let background = Pointing {
         front: false,
         wait: POINTER_SETTLE,
     };
     match by_pointer(
-        ctx, win, request, baseline, host, ticket, background, scratch, goal,
+        ctx, win, request, earlier, host, ticket, background, scratch, goal,
     )
     .await?
     {
-        Pointed::Late => return Ok(true),
         Pointed::Moved => {
             scratch.point_lands = Some(win.win);
-            return Ok(true);
+            return Ok(Pointed::Moved);
         }
+        landed @ (Pointed::Late | Pointed::Seen) => return Ok(landed),
         Pointed::Still => {}
     }
     if scratch.pointer_asked == Some(win.win) {
-        return Ok(false);
+        return Ok(Pointed::Still);
     }
     // Planned on text alone, the press may be one the page never takes (a finished board, a
     // control that is off): the next turn sees the window before the user is asked for their
@@ -5415,22 +5442,19 @@ async fn pointer_ladder(
     if scratch.picture.is_none() && scratch.pointer_looked != Some(win.win) {
         scratch.pointer_looked = Some(win.win);
         scratch.pictures = true;
-        return Ok(false);
+        return Ok(Pointed::Still);
     }
     // A no (or nobody to ask) leaves the press as it was: changed nothing.
     if !borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Ladder).await? {
-        return Ok(false);
+        return Ok(Pointed::Still);
     }
     let mouse = Pointing {
         front: true,
         wait: POINTER_SETTLE,
     };
-    if by_pointer(ctx, win, request, None, host, ticket, mouse, scratch, goal).await?
-        == Pointed::Still
-    {
-        Err(Did::failed(POINTER_NO_CHANGE))
-    } else {
-        Ok(true)
+    match by_pointer(ctx, win, request, None, host, ticket, mouse, scratch, goal).await? {
+        Pointed::Still => Err(Did::failed(POINTER_NO_CHANGE)),
+        landed => Ok(landed),
     }
 }
 
@@ -5767,7 +5791,7 @@ async fn mouse_click(
         Err(did) => did,
         Ok(Pointed::Still) if target.toggle => Did::ok(TOGGLE_BY_MOUSE),
         Ok(Pointed::Still) => Did::failed(POINTER_NO_CHANGE),
-        Ok(Pointed::Moved | Pointed::Late) => {
+        Ok(landed) => {
             scratch.unchanged_click.retain(|(w, _, s, _)| {
                 !(*w == win.win
                     && s.role == target.selector.role
@@ -5780,7 +5804,7 @@ async fn mouse_click(
                 n: 0,
                 changed: true,
             });
-            Did::ok("done")
+            Did::ok(landed.said())
         }
     }
 }
@@ -5892,9 +5916,47 @@ enum Pointed {
     Late,
     /// Clicked, and the document changed.
     Moved,
+    /// The document reads the same, but the control looks different, from this click or from the
+    /// press before it (then nothing was clicked).
+    Seen,
     /// Clicked (or the click failed), and the document did not change.
     Still,
 }
+
+impl Pointed {
+    /// What the next turn is told of a click that landed.
+    fn said(self) -> &'static str {
+        match self {
+            Pointed::Seen => LOOKS_DIFFERENT,
+            _ => "done",
+        }
+    }
+}
+
+/// A press of the same control that went out before a click at its point, and showed nothing in
+/// the page's text.
+#[derive(Clone, Copy)]
+struct Earlier<'a> {
+    /// The page's state as that press left it.
+    state: u64,
+    /// The window's pixels before that press.
+    before: Option<&'a [u8]>,
+    /// The driver doubts it did anything: a ring around the control is no sign of it.
+    doubted: bool,
+}
+
+impl<'a> Earlier<'a> {
+    fn of(request: &link::Request, acted: &'a step::DriveActed) -> Option<Self> {
+        acted.page_after.as_ref().map(|after| Self {
+            state: request.state(after),
+            before: acted.before_png.as_deref(),
+            doubted: acted.noop,
+        })
+    }
+}
+
+/// A press or a click that changed only how its control looks.
+const LOOKS_DIFFERENT: &str = "done: it looks different now, though the page's text doesn't say how. Never press it again unless a picture shows it did not take";
 
 /// How a control is clicked at its centre.
 #[derive(Debug, Clone, Copy)]
@@ -5906,14 +5968,14 @@ struct Pointing {
 }
 
 /// One click at the centre of `request`'s control, read on the page as it is now, as `how`
-/// says. A page that already differs from `baseline` (an earlier press that landed late) is not
-/// clicked again.
+/// says. A page that differs by now from how an `earlier` press left it (it landed late) is not
+/// clicked again, and neither is a control that looks different since that press.
 #[allow(clippy::too_many_arguments)]
 async fn by_pointer(
     ctx: &AgentCtx,
     win: &WindowInfo,
     request: &link::Request,
-    baseline: Option<u64>,
+    earlier: Option<Earlier<'_>>,
     host: &dyn DriveHost,
     ticket: &observation::Ticket,
     how: Pointing,
@@ -5945,20 +6007,36 @@ async fn by_pointer(
             () = sleep(POINTER_SETTLE) => Ok(()),
         }
     };
-    if baseline.is_some() {
+    if earlier.is_some() {
         settle().await?;
     }
-    let before = match Reread::take(&mut scratch.before, win).filter(|_| baseline.is_none()) {
-        Some(snap) => snap,
-        None => read().await?,
+    // One picture a batch, taken beside the read: clicks whose result the text shows need none.
+    let shot = async {
+        let fresh = earlier.is_some()
+            || !matches!(&scratch.shot, Some((w, batch, _)) if (*w, *batch) == (win.win, scratch.batch));
+        match fresh {
+            true => verify::capture(ctx, win).await,
+            false => None,
+        }
     };
+    let reread = Reread::take(&mut scratch.before, win).filter(|_| earlier.is_none());
+    let (before, shot) = match reread {
+        Some(snap) => (snap, shot.await),
+        None => {
+            let (snap, shot) = tokio::join!(read(), shot);
+            (snap?, shot)
+        }
+    };
+    if let Some(png) = shot {
+        scratch.shot = Some((win.win, scratch.batch, png));
+    }
     let before_state = request.state(&before);
-    if baseline.is_some_and(|b| b != before_state) {
+    if earlier.is_some_and(|e| e.state != before_state) {
         return Ok(Pointed::Late);
     }
     let Some(el) = request.target(&before, win) else {
-        // A press already went out (`baseline`): it may yet show.
-        return Err(if baseline.is_some() {
+        // A press already went out (`earlier`): it may yet show.
+        return Err(if earlier.is_some() {
             Did {
                 ok: false,
                 said: PRESSED_THEN_MOVED.into(),
@@ -5969,10 +6047,27 @@ async fn by_pointer(
             Did::failed(NOT_PRESSED)
         });
     };
+    if let Some(Earlier {
+        before: Some(was),
+        doubted,
+        ..
+    }) = earlier
+        && let Some((_, _, now)) = &scratch.shot
+    {
+        match press_mark(was, now, win.frame, el.frame) {
+            Some(PressMark::Inside) => return Ok(Pointed::Seen),
+            Some(PressMark::Around) if !doubted => {
+                scratch.pictures = true;
+                return Ok(Pointed::Seen);
+            }
+            _ => {}
+        }
+    }
     if request.covered(&before, el) {
         return Err(Did::failed(UNDER));
     }
-    let (x, y) = el.frame.center();
+    let control = el.frame;
+    let (x, y) = control.center();
     match ticket.current(ctx) {
         Ok(true) => {}
         Ok(false) => return Err(changed()),
@@ -6024,16 +6119,26 @@ async fn by_pointer(
             break moved;
         }
     };
+    let mark = match &scratch.shot {
+        Some((w, _, was)) if !moved && *w == win.win => verify::capture(ctx, win)
+            .await
+            .and_then(|now| press_mark(was, &now, win.frame, control)),
+        _ => None,
+    };
     ctx.tracer.mark(
         names::DRIVE_POINTER,
         Some(goal.utterance),
         Some(&ctx.name),
-        json!({"front": front, "changed": moved}),
+        json!({"front": front, "changed": moved, "pixels": mark.map(PressMark::name)}),
     );
-    Ok(if moved {
-        Pointed::Moved
-    } else {
-        Pointed::Still
+    Ok(match mark {
+        _ if moved => Pointed::Moved,
+        Some(PressMark::Inside | PressMark::Around) => {
+            // The pointer over a control can change how it looks by itself: the next turn sees.
+            scratch.pictures = true;
+            Pointed::Seen
+        }
+        _ => Pointed::Still,
     })
 }
 

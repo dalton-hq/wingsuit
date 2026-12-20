@@ -195,7 +195,7 @@ pub(crate) fn click_shows(
         .zip(b.as_chunks::<4>().0)
         .enumerate()
     {
-        let differs = p[..3].iter().zip(&q[..3]).any(|(p, q)| p.abs_diff(*q) > 16);
+        let differs = differs(p, q);
         let (px, py) = ((i % w) as f64, (i / w) as f64);
         if (px - cx).abs() <= rx && (py - cy).abs() <= ry {
             near_all += 1;
@@ -205,6 +205,69 @@ pub(crate) fn click_shows(
     }
     // A thin ring or a tick is about a hundredth of what is near.
     Some(near * 200 > near_all || far * 50 > w * h)
+}
+
+/// What a press on a control left in the window's pixels, for a press its text says nothing of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressMark {
+    Nothing,
+    /// Something next to the control changed, or much of the window did: a ring around it (which
+    /// keyboard focus alone draws too), a tick, a panel.
+    Around,
+    /// The control itself looks different: a new fill, a new picture.
+    Inside,
+}
+
+impl PressMark {
+    /// What the trace calls it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            PressMark::Nothing => "nothing",
+            PressMark::Around => "around",
+            PressMark::Inside => "inside",
+        }
+    }
+}
+
+/// How far in from its edges a control's own look starts, in points: past a focus ring.
+const EDGE: f64 = 4.0;
+
+/// What a press on the control at `control` left in two captures of `window`, taken before and
+/// after it. `None` when the two can't be compared.
+pub(crate) fn press_mark(
+    before: &[u8],
+    after: &[u8],
+    window: Rect,
+    control: Rect,
+) -> Option<PressMark> {
+    let near = click_shows(before, after, window, control.center())?;
+    let edge = |side: f64| EDGE.min(side / 4.0);
+    let own = Rect {
+        x: control.x + edge(control.w),
+        y: control.y + edge(control.h),
+        w: control.w - 2.0 * edge(control.w),
+        h: control.h - 2.0 * edge(control.h),
+    };
+    let inside = crop(before, window, own)
+        .zip(crop(after, window, own))
+        .and_then(|(a, b)| Some((decode_rgba(&a)?, decode_rgba(&b)?)))
+        .is_some_and(|(a, b)| {
+            let pairs = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+            let moved = pairs.filter(|(p, q)| differs(p, q)).count();
+            moved * 10 > a.len() / 4
+        });
+    Some(if inside {
+        PressMark::Inside
+    } else if near {
+        PressMark::Around
+    } else {
+        PressMark::Nothing
+    })
+}
+
+/// Whether two pixels look different, past what compression and blending do.
+fn differs(p: &[u8; 4], q: &[u8; 4]) -> bool {
+    p[..3].iter().zip(&q[..3]).any(|(p, q)| p.abs_diff(*q) > 16)
 }
 
 /// The part of a screenshot of `window` that shows `area` (both in screen points), cut to the
@@ -290,5 +353,34 @@ mod tests {
         let other = encode_rgba(&[0; 4 * 4 * 4], 4, 4).unwrap();
         assert_eq!(shows(&other), None, "another size can't be compared");
         assert_eq!(shows(b"not a picture"), None);
+    }
+
+    /// Live 2026-12-20: a sign-up form's "L" button turned blue and its text said nothing, so it
+    /// was pressed a second time and the person was asked for their mouse. A control that looks
+    /// different took the press; a ring around it may be only the keyboard's focus.
+    #[test]
+    fn a_press_shows_inside_its_control_or_only_around_it() {
+        let plain = shot(&[]);
+        // 40×20 points on screen, (80, 90) to (160, 130) in the window's pixels.
+        let button = Rect {
+            x: 140.0,
+            y: 95.0,
+            w: 40.0,
+            h: 20.0,
+        };
+        let mark = |after: &[u8]| press_mark(&plain, after, WINDOW, button);
+        assert_eq!(mark(&plain), Some(PressMark::Nothing));
+        let filled = shot(&[(80, 90, 80, 40)]);
+        assert_eq!(mark(&filled), Some(PressMark::Inside), "a new fill");
+        let ring = shot(&[
+            (78, 88, 84, 4),
+            (78, 128, 84, 4),
+            (78, 88, 4, 44),
+            (158, 88, 4, 44),
+        ]);
+        assert_eq!(mark(&ring), Some(PressMark::Around), "a ring");
+        let clock = shot(&[(350, 10, 20, 12)]);
+        assert_eq!(mark(&clock), Some(PressMark::Nothing), "a clock");
+        assert_eq!(mark(b"not a picture"), None);
     }
 }

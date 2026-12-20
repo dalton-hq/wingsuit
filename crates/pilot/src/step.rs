@@ -47,6 +47,7 @@ use crate::skills::{Selector, fingerprint};
 use crate::sysprompt;
 use crate::ui::{bar_confirm, bar_idle, bar_problem};
 use crate::verify;
+use crate::vision::{PressMark, press_mark};
 
 pub(crate) mod scroll;
 mod viewport;
@@ -289,6 +290,10 @@ struct Landed {
     secret: bool,
     /// What the driver said of the action that landed.
     effect: Option<Effect>,
+    /// The window's pixels before a press whose result the window's text does not show.
+    before_png: Option<Vec<u8>>,
+    /// What such a press left in the pixels right after it.
+    mark: Option<PressMark>,
 }
 
 impl Landed {
@@ -809,7 +814,7 @@ async fn attempt(
                 },
                 (None, None) => Check::Nothing,
             };
-            let (changed, passed, after) = check_action(
+            let (changed, passed, after, mark) = check_action(
                 ctx,
                 win,
                 intent,
@@ -822,12 +827,14 @@ async fn attempt(
                     lost_scroll,
                     target: &current,
                     effect,
-                    before_png,
+                    before_png: before_png.as_deref(),
                     menu: current.menu.is_some().then(|| windows_before.take()),
                 },
             )
             .await;
             landed.passed = passed;
+            landed.mark = mark;
+            landed.before_png = before_png;
             if action == ActionKind::Scroll && passed.is_none() {
                 return uncertain_scroll(ctx, cursor);
             }
@@ -920,6 +927,10 @@ pub(crate) struct DriveActed {
     /// The driver says the click it sent probably did nothing (the control doesn't take a press,
     /// as Dia's page buttons often don't), and the window showed no change.
     pub noop: bool,
+    /// The window's pixels before the action, when they were taken.
+    pub before_png: Option<Vec<u8>>,
+    /// What a press the window's text does not show left in its pixels, right after it.
+    pub mark: Option<PressMark>,
 }
 
 /// One action the task loop chose, through the step's own pipeline from the blackout check
@@ -1009,6 +1020,8 @@ async fn drive_action_inner(
         looped,
         lost,
         noop,
+        before_png: landed.before_png,
+        mark: landed.mark,
     }
 }
 
@@ -1738,7 +1751,7 @@ struct Acted<'a> {
     target: &'a Target,
     effect: Effect,
     /// The window's pixels before the action, when this agent may take them.
-    before_png: Option<Vec<u8>>,
+    before_png: Option<&'a [u8]>,
     /// For a menu command: the app's window ids before the press, when they could be read.
     menu: Option<Option<Vec<u32>>>,
 }
@@ -1854,13 +1867,19 @@ async fn check_action(
     intent: &Intent,
     check: Check<'_>,
     acted: Acted<'_>,
-) -> (bool, Option<bool>, Option<WindowSnapshot>) {
+) -> (
+    bool,
+    Option<bool>,
+    Option<WindowSnapshot>,
+    Option<PressMark>,
+) {
     let span = ctx
         .tracer
         .start(names::VERIFY)
         .utterance(intent.utterance)
         .agent(&ctx.name);
     let mut seen_after = None;
+    let mut mark = None;
     let (changed, passed) = match check {
         Check::Window(before) if acted.action == ActionKind::Scroll => {
             let read = read_snapshot(ctx, win.win, intent, acted.page);
@@ -1958,10 +1977,12 @@ async fn check_action(
             loop {
                 seen_after = read_snapshot(ctx, win.win, intent, acted.page).await.ok();
                 let (was, now) = field_values(before, seen_after.as_ref(), acted.target);
+                // An empty field can come with no value at all (Safari's do).
+                let was = was.or_else(|| holds_nothing(before, acted.target).then_some(""));
                 changed |= was.zip(now).is_some_and(|(a, b)| a != b);
                 let typed = verify::typed(was, now, text, acted.target.secure);
-                if typed == Some(false) && !acted.target.secure && (first || Instant::now() < until)
-                {
+                let unseen = typed == Some(false) || (typed.is_none() && now.is_none());
+                if unseen && !acted.target.secure && (first || Instant::now() < until) {
                     first = false;
                     sleep(TEXT_POLL).await;
                     continue;
@@ -1975,11 +1996,21 @@ async fn check_action(
             Ok(after) => {
                 let mut v = verify::check(before, &after, None);
                 if !v.ok
-                    && acted.effect != Effect::Confirmed
-                    && let Some(b) = &acted.before_png
+                    && (acted.page || acted.effect != Effect::Confirmed)
+                    && let Some(b) = acted.before_png
                     && let Some(a) = verify::capture(ctx, win).await
                 {
                     v = verify::check(before, &after, Some((b, &a)));
+                    mark = acted
+                        .target
+                        .frame
+                        .and_then(|control| press_mark(b, &a, win.frame, control));
+                    // A press the driver doubts may have drawn only the keyboard's focus.
+                    v.ok |= match mark {
+                        Some(PressMark::Inside) => true,
+                        Some(PressMark::Around) => acted.effect != Effect::Unconfirmed,
+                        _ => false,
+                    };
                 }
                 let confirmed = acted.effect == Effect::Confirmed;
                 seen_after = Some(after);
@@ -2007,10 +2038,14 @@ async fn check_action(
     } else {
         span
     };
+    let span = match mark {
+        Some(mark) => span.attr("pixels", json!(mark.name())),
+        None => span,
+    };
     span.attr("changed", json!(changed))
         .attr("passed", json!(passed))
         .end();
-    (changed, passed, seen_after)
+    (changed, passed, seen_after, mark)
 }
 
 /// Whether a value read back is the one written: the same words in any case (a pop-up matches
@@ -2023,6 +2058,15 @@ fn same_value(read: &str, written: &str) -> bool {
             .ok()
             .zip(written.parse::<f64>().ok())
             .is_some_and(|(a, b)| a == b)
+}
+
+/// Whether `target`, a text field, came with no value in `snap`.
+fn holds_nothing(snap: &WindowSnapshot, target: &Target) -> bool {
+    let token = target.element.as_ref().map(|e| e.token.as_str());
+    snap.elements
+        .iter()
+        .find(|e| Some(e.token.as_str()) == token)
+        .is_some_and(|e| e.value.is_none() && commit::is_text_role(&e.role))
 }
 
 /// The value `target` held before the action and holds after it, each when it can be read.
