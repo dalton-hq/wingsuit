@@ -670,46 +670,62 @@ async fn a_solved_game_circles_the_winning_row() {
     );
 }
 
-/// The game under a frame the size of the page that nobody sees: a site can
-/// park a copy of itself there, or leave an ad slot empty.
-fn behind_a_hidden_frame() -> WindowSnapshot {
-    let mut page = game();
-    let view = wingsuit_proto::screen::Rect {
-        x: 0.,
-        y: 80.,
-        w: 800.,
-        h: 520.,
-    };
-    page.elements[0].frame = view;
-    let mut title = el(
-        70,
-        "AXStaticText",
-        "Wordle",
-        wingsuit_proto::screen::Rect {
-            x: 360.,
-            y: 100.,
-            w: 80.,
-            h: 24.,
-        },
-    );
-    title.path = "AXWindow/AXWebArea/AXStaticText".into();
-    let mut rules = el(
-        71,
-        "AXStaticText",
-        "Guess the word in six tries",
-        wingsuit_proto::screen::Rect {
-            x: 300.,
-            y: 330.,
-            w: 200.,
-            h: 20.,
-        },
-    );
-    rules.path = "AXWindow/AXWebArea/AXStaticText".into();
-    let mut frame = el(72, "AXWebArea", "Preload", view);
-    frame.path = "AXWindow/AXWebArea/AXWebArea".into();
-    frame.value = Some("https://www.nytimes.com/preload/".into());
-    page.elements.extend([title, rules, frame]);
+/// An element of a document embedded in the page.
+fn inner(
+    idx: u32,
+    role: &str,
+    label: &str,
+    frame: wingsuit_proto::screen::Rect,
+) -> wingsuit_proto::screen::Element {
+    let mut e = el(idx, role, label, frame);
+    e.path = format!("AXWindow/AXWebArea/AXWebArea/{role}");
+    e
+}
+
+/// `page` with a document embedded at `frame`, holding `inside`, as the tree lists them.
+fn embedding(
+    mut page: WindowSnapshot,
+    frame: wingsuit_proto::screen::Rect,
+    label: &str,
+    inside: Vec<wingsuit_proto::screen::Element>,
+) -> WindowSnapshot {
+    let mut root = el(72, "AXWebArea", label, frame);
+    root.path = "AXWindow/AXWebArea/AXWebArea".into();
+    root.value = Some("https://embedded.example/private?token=1".into());
+    page.elements.push(root);
+    page.elements.extend(inside);
     page
+}
+
+/// The whole area the game's page shows.
+const PAGE_AREA: wingsuit_proto::screen::Rect = wingsuit_proto::screen::Rect {
+    x: 0.,
+    y: 80.,
+    w: 800.,
+    h: 520.,
+};
+
+/// The game under a document the size of the page, with one button in it. The page has words
+/// of its own the pixels can show or not: a site can park a copy of itself there unseen.
+fn under_a_document(label: &str, button: &str) -> WindowSnapshot {
+    use wingsuit_proto::screen::Rect;
+    let mut page = game();
+    page.elements[0].frame = PAGE_AREA;
+    let said = |idx, text: &str, x, y, w| {
+        let mut e = el(idx, "AXStaticText", text, Rect { x, y, w, h: 20. });
+        e.path = "AXWindow/AXWebArea/AXStaticText".into();
+        e
+    };
+    page.elements.extend([
+        said(70, "Wordle", 360., 100., 80.),
+        said(71, "Guess the word in six tries", 300., 330., 200.),
+    ]);
+    embedding(
+        page,
+        PAGE_AREA,
+        label,
+        vec![inner(73, "AXButton", button, r(700., 90.))],
+    )
 }
 
 fn read(text: &str, x: f64, y: f64, w: f64) -> wingsuit_proto::messages::TextBox {
@@ -720,7 +736,9 @@ fn read(text: &str, x: f64, y: f64, w: f64) -> wingsuit_proto::messages::TextBox
     }
 }
 
+/// A pilot whose window shows `boxes` as its words and `page` as its tree.
 fn seeing_pilot(
+    page: WindowSnapshot,
     boxes: Vec<wingsuit_proto::messages::TextBox>,
     replies: &[&str],
 ) -> (P, Arc<FakeLlm>) {
@@ -735,21 +753,30 @@ fn seeing_pilot(
     let mut inactive = mail();
     inactive.info.focused = false;
     p.fake.add_window(inactive);
-    p.fake.add_window(behind_a_hidden_frame());
+    p.fake.set_capture(page.info.win, drawn_board().1);
+    p.fake.add_window(page);
     wire(&p);
     (p, llm)
 }
 
-fn press_enter(observation: &str) -> String {
+/// A turn that clicks the controls labelled `labels`, by the numbers `observation` gives them.
+fn presses(observation: &str, labels: &[&str]) -> String {
+    let actions: Vec<String> = labels
+        .iter()
+        .map(|l| format!(r#"{{"do":"click","n":{}}}"#, number(observation, l)))
+        .collect();
     format!(
-        r#"{{"note":"Submitting","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
-        number(observation, "enter")
+        r#"{{"note":"Pressing","actions":[{}],"answer":null,"ask":null,"done":false}}"#,
+        actions.join(",")
     )
 }
 
-/// The page's own words read where the tree puts them: nothing covers it.
+const FINISH_WORDLE: &str = "nyt wordle is open in safari, finish the game";
+
+/// The page's own words read where the tree puts them: nothing covers it, and what the hidden
+/// document holds is not offered.
 #[tokio::test(start_paused = true)]
-async fn a_frame_nobody_sees_leaves_the_page_pressable() {
+async fn a_document_nobody_sees_leaves_the_page_as_it_is() {
     let shows = || {
         vec![
             read("Wordle", 365., 104., 70.),
@@ -757,38 +784,153 @@ async fn a_frame_nobody_sees_leaves_the_page_pressable() {
             read("ENTER", 30., 344., 60.),
         ]
     };
-    let (probe, probe_llm) = seeing_pilot(shows(), &[SOLVED]);
-    panel(&probe, "nyt wordle is open in safari, finish the game").await;
+    let page = || under_a_document("Preload", "Parked");
+    let (probe, probe_llm) = seeing_pilot(page(), shows(), &[SOLVED]);
+    panel(&probe, FINISH_WORDLE).await;
     let first = observation(&probe_llm, 0);
     assert!(!first.contains("<cover>"), "{first}");
+    assert!(!first.contains("Parked"), "{first}");
 
-    let (p, llm) = seeing_pilot(shows(), &[&press_enter(&first), SOLVED]);
-    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    let (p, llm) = seeing_pilot(page(), shows(), &[&presses(&first, &["enter"]), SOLVED]);
+    panel(&p, FINISH_WORDLE).await;
     assert_eq!(clicks(&p.fake), ["m:60"], "{:?}", outcomes(&p));
     assert_eq!(turns(&llm).len(), 2, "{:?}", outcomes(&p));
 }
 
-/// A frame whose own content shows keeps the page covered, and a refused
-/// click says why instead of claiming the control is gone.
+/// A document over the page is told by its shape, whatever language it speaks: its own controls
+/// come first, the turn sees the window, and the model closes it by pressing its button like any
+/// other. No phrase is read.
 #[tokio::test(start_paused = true)]
-async fn a_frame_that_shows_keeps_the_page_covered_and_says_so() {
-    let ad = || {
-        vec![
-            read("Advertisement", 350., 90., 100.),
-            read("Continue to the game", 320., 400., 160.),
-        ]
-    };
-    let (probe, probe_llm) = seeing_pilot(ad(), &[SOLVED]);
-    panel(&probe, "nyt wordle is open in safari, finish the game").await;
+async fn what_covers_a_page_is_shown_first_and_closed_by_its_own_button() {
+    let ad = || vec![read("Anzeige", 350., 90., 100.)];
+    let page = || under_a_document("Anzeige", "Schließen");
+    let (probe, probe_llm) = seeing_pilot(page(), ad(), &[SOLVED]);
+    panel(&probe, FINISH_WORDLE).await;
     let first = observation(&probe_llm, 0);
     assert!(first.contains("<cover>"), "{first}");
+    assert!(
+        first.contains("1. button \"Schließen\" · in front"),
+        "{first}"
+    );
+    assert!(!first.contains("embedded.example"), "{first}");
 
-    let (p, llm) = seeing_pilot(ad(), &[&press_enter(&first), SOLVED]);
-    panel(&p, "nyt wordle is open in safari, finish the game").await;
-    assert!(clicks(&p.fake).is_empty(), "{:?}", outcomes(&p));
+    let (p, llm) = seeing_pilot(page(), ad(), &[&presses(&first, &["Schließen"]), SOLVED]);
+    p.fake.on_click("m:73", |s| {
+        s.elements
+            .retain(|e| !e.path.starts_with("AXWindow/AXWebArea/AXWebArea"));
+    });
+    panel(&p, FINISH_WORDLE).await;
+    assert_eq!(clicks(&p.fake), ["m:73"], "{:?}", outcomes(&p));
+    assert!(point_clicks(&p).is_empty(), "{:?}", point_clicks(&p));
+    let asked = llm.requests();
+    assert!(pictured(&asked[0].1), "the turn sees what covers the page");
+    let after = shown(&asked[1].1);
+    assert!(!after.contains("<cover>"), "{after}");
+    assert!(!after.contains("nothing visibly changed"), "{after}");
+}
+
+/// A control under a cover may be pressed by its element, which needs no point on the screen. A
+/// click at its point would land on whatever lies over it, so none is made.
+#[tokio::test(start_paused = true)]
+async fn a_press_under_a_cover_is_never_made_at_its_point() {
+    let ad = || vec![read("Anzeige", 350., 90., 100.)];
+    let page = || under_a_document("Anzeige", "Schließen");
+    let (probe, probe_llm) = seeing_pilot(page(), ad(), &[SOLVED]);
+    panel(&probe, FINISH_WORDLE).await;
+    let first = observation(&probe_llm, 0);
+
+    let (p, llm) = seeing_pilot(page(), ad(), &[&presses(&first, &["enter"]), SOLVED]);
+    p.fake.on_click("m:60", |_| {});
+    panel(&p, FINISH_WORDLE).await;
+    assert_eq!(clicks(&p.fake), ["m:60"], "{:?}", outcomes(&p));
+    assert!(point_clicks(&p).is_empty(), "{:?}", point_clicks(&p));
     let after = observation(&llm, 1);
-    assert!(after.contains("something covers the page"), "{after}");
-    assert!(!after.contains(copy::DRIVE_NOT_THERE), "{after}");
+    assert!(
+        after.contains("something lies over that control"),
+        "{after}"
+    );
+}
+
+/// A form a page embeds (an application, a booking, a payment) is part of the page: its controls
+/// are listed where they sit, filled and pressed like the page's own, and what they change counts.
+#[tokio::test(start_paused = true)]
+async fn an_embedded_form_is_worked_like_the_page() {
+    use wingsuit_proto::screen::Rect;
+    let form = || {
+        embedding(
+            game(),
+            Rect {
+                x: 100.,
+                y: 380.,
+                w: 400.,
+                h: 200.,
+            },
+            "Bewerbung",
+            vec![
+                inner(73, "AXTextField", "Vorname", r(120., 400.)),
+                inner(74, "AXCheckBox", "Einverstanden", r(120., 440.)),
+                inner(75, "AXButton", "Weiter", r(120., 480.)),
+            ],
+        )
+    };
+    let goal = "fill in the form on the wordle page that's open in safari";
+    let (probe, _, probe_llm) = page_pilot_on(form(), &[SOLVED]);
+    panel(&probe, goal).await;
+    let first = observation(&probe_llm, 0);
+    assert!(!first.contains("<cover>"), "{first}");
+    assert!(!first.contains("embedded.example"), "{first}");
+    assert!(first.contains("\"Weiter\" · embedded"), "{first}");
+    let fill = format!(
+        r#"{{"note":"Filling","actions":[{{"do":"type","n":{},"text":"Ada"}},{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
+        number(&first, "Vorname"),
+        number(&first, "Weiter"),
+    );
+    let (p, _, llm) = page_pilot_on(form(), &[&fill, SOLVED]);
+    p.fake.on_click("m:75", |s| {
+        if let Some(next) = s.elements.iter_mut().find(|e| e.idx == 75) {
+            next.label = "Fertig".into();
+        }
+    });
+    panel(&p, goal).await;
+    assert_eq!(clicks(&p.fake), ["m:75"], "{:?}", outcomes(&p));
+    assert!(point_clicks(&p).is_empty(), "{:?}", point_clicks(&p));
+    let after = observation(&llm, 1);
+    assert!(after.contains("= \"Ada\""), "{after}");
+    assert!(after.contains("\"Fertig\""), "{after}");
+    assert!(!after.contains("nothing visibly changed"), "{after}");
+}
+
+/// An advert beside the page that changes on its own is not the press the model made: a press
+/// that did nothing still reads as one.
+#[tokio::test(start_paused = true)]
+async fn an_embedded_document_changing_by_itself_is_not_the_press() {
+    use wingsuit_proto::screen::Rect;
+    let page = || {
+        embedding(
+            game(),
+            Rect {
+                x: 500.,
+                y: 380.,
+                w: 250.,
+                h: 200.,
+            },
+            "",
+            vec![inner(73, "AXLink", "Schuhe", r(520., 400.))],
+        )
+    };
+    let (probe, _, probe_llm) = page_pilot_on(page(), &[SOLVED]);
+    panel(&probe, FINISH_WORDLE).await;
+    let first = observation(&probe_llm, 0);
+    let (p, _, llm) = page_pilot_on(page(), &[&presses(&first, &["enter"]), SOLVED]);
+    p.fake.on_click("m:60", |s| {
+        if let Some(ad) = s.elements.iter_mut().find(|e| e.idx == 73) {
+            ad.label = "Hüte".into();
+        }
+    });
+    panel(&p, FINISH_WORDLE).await;
+    let after = observation(&llm, 1);
+    assert!(after.contains("\"Hüte\""), "{after}");
+    assert!(after.contains("the page did not change"), "{after}");
 }
 
 const BOARD: &str = "https://www.linkedin.com/games/tango/";
@@ -1747,73 +1889,4 @@ async fn the_mouse_lent_for_a_window_serves_the_next_request_until_a_stop() {
         fronts,
         "the mouse was used after the Stop"
     );
-}
-
-/// A page whose tree reads like a video ad's break (an "Advertisement" caption over a "Loading"
-/// one, centred) though nothing covers it on screen, and a plain button to press.
-fn ad_captioned_page() -> (WindowSnapshot, Vec<u8>) {
-    use wingsuit_proto::screen::Rect;
-    let (mut page, png) = drawn_board();
-    let caption = |idx: u32, label: &str, y: f64| {
-        let mut e = el(
-            idx,
-            "AXStaticText",
-            label,
-            Rect {
-                x: 360.,
-                y,
-                w: 80.,
-                h: 20.,
-            },
-        );
-        e.path = "AXWindow/AXWebArea/AXGroup/AXStaticText".into();
-        e
-    };
-    let mut vote = el(76, "AXButton", "Upvote", r(40., 450.));
-    vote.path = "AXWindow/AXWebArea/AXGroup/AXButton".into();
-    page.elements.extend([
-        caption(74, "Advertisement", 200.),
-        caption(75, "Loading", 330.),
-        vote,
-    ]);
-    (page, png)
-}
-
-/// The page's tree says something covers it, nothing the pixels can clear, and it has no close
-/// control: the close fails, the next turn sees the window, and the reasoning model, seeing
-/// nothing over the page, presses its controls. Live 2026-12-19: on a LinkedIn conversation every
-/// scroll and press was refused as "something covers the page" and the run never got going.
-#[tokio::test(start_paused = true)]
-async fn a_cover_the_picture_does_not_show_lets_the_page_be_pressed() {
-    let close = r#"{"note":"Closing the cover","actions":[{"do":"close"}],"answer":null,"ask":null,"done":false}"#;
-    let (page, _) = ad_captioned_page();
-    let (probe, _, probe_llm) = page_pilot_on(page, &[SOLVED]);
-    panel(&probe, "upvote the post").await;
-    let first = observation(&probe_llm, 0);
-    assert!(first.contains("<cover>"), "{first}");
-    let vote = numbers(&first, "Upvote");
-    assert_eq!(vote.len(), 1, "{first}");
-    let press = format!(
-        r#"{{"note":"Nothing covers it","actions":[{{"do":"click","n":{}}}],"answer":null,"ask":null,"done":false}}"#,
-        vote[0]
-    );
-    let (page, png) = ad_captioned_page();
-    let win = page.info.win;
-    let (p, _, llm) = page_pilot_on(page, &[close, &press, SOLVED, VERDICT]);
-    p.fake.set_capture(win, png);
-    p.fake.on_click("m:76", |s| {
-        if let Some(vote) = s.elements.iter_mut().find(|e| e.idx == 76) {
-            vote.label = "Upvoted".into();
-        }
-    });
-    panel(&p, "upvote the post").await;
-    let asked = llm.requests();
-    assert!(asked.len() >= 3, "{}", asked.len());
-    let pictured = asked[1].1.messages.iter().any(|m| {
-        m.parts
-            .iter()
-            .any(|part| matches!(part, wingsuit_llm::Part::ImagePng(_)))
-    });
-    assert!(pictured, "the turn after a failed close sees the window");
-    assert_eq!(clicks(&p.fake), ["m:76"], "{}", shown(&asked[2].1));
 }

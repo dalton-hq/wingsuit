@@ -1,6 +1,7 @@
 //! The numbered list of things on screen the agent can act on, nearest the words first.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use strsim::jaro_winkler;
 use wingsuit_proto::screen::{Element, Rect, WindowRef, WindowSnapshot};
@@ -34,6 +35,16 @@ impl CandidateList {
     pub fn by_n(&self, n: u32) -> Option<&Candidate> {
         self.items.iter().find(|c| c.n == n)
     }
+}
+
+/// Where an element of a web page sits, when it is not the page's own: in another document the
+/// page embeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// In a document that lies over the whole page.
+    Front,
+    /// In a document beside the page's own content.
+    Embedded,
 }
 
 /// Enabled, has area, and has a role worth offering.
@@ -114,6 +125,19 @@ pub fn build_hiding(
     max: usize,
     typed: &[String],
 ) -> CandidateList {
+    build_placed(snap, transcript, max, typed, &HashMap::new())
+}
+
+/// [`build_hiding`] for a web page: `places` says which elements (by [`Element::idx`]) are in a
+/// document the page embeds. What is in front of the page comes before everything else, and
+/// each such line ends in ` · in front` or ` · embedded`.
+pub fn build_placed(
+    snap: &WindowSnapshot,
+    transcript: &str,
+    max: usize,
+    typed: &[String],
+    places: &HashMap<u32, Place>,
+) -> CandidateList {
     let said = words(transcript);
     let (buttons, mut scored): (Vec<_>, Vec<_>) = snap
         .elements
@@ -123,13 +147,27 @@ pub fn build_hiding(
         .partition(|(e, _)| window_button(e));
     let any_text = scored.iter().any(|(_, t)| *t > 0.0);
     let score = |e: &Element, text: f32| text + if e.focused { 0.05 } else { 0.0 };
+    let front = |e: &Element| places.get(&e.idx) == Some(&Place::Front);
     scored.sort_by(|(a, at), (b, bt)| {
         let by_score = if any_text {
             score(b, *bt).total_cmp(&score(a, *at))
         } else {
             Ordering::Equal
         };
-        by_score.then_with(|| reading_order(&a.frame, &b.frame))
+        // Of two that answer the words as well, the page's own comes before an advert's.
+        let as_good = any_text && *at > 0.0 && *bt > 0.0;
+        let own = if as_good {
+            places
+                .contains_key(&a.idx)
+                .cmp(&places.contains_key(&b.idx))
+        } else {
+            Ordering::Equal
+        };
+        front(b)
+            .cmp(&front(a))
+            .then(by_score)
+            .then(own)
+            .then_with(|| reading_order(&a.frame, &b.frame))
     });
     scored.truncate(max);
     let items = scored
@@ -138,10 +176,16 @@ pub fn build_hiding(
         .enumerate()
         .map(|(i, (e, _))| {
             let n = i as u32 + 1;
+            let mut line = line_hiding(n, e, typed);
+            match places.get(&e.idx) {
+                Some(Place::Front) => line.push_str(" · in front"),
+                Some(Place::Embedded) => line.push_str(" · embedded"),
+                None => {}
+            }
             Candidate {
                 n,
                 element_idx: e.idx,
-                line: line_hiding(n, e, typed),
+                line,
             }
         })
         .collect();

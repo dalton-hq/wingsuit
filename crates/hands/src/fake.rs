@@ -1358,48 +1358,6 @@ impl Driver for FakeDriver {
 }
 
 #[tokio::test]
-async fn unsupported_web_press_never_falls_back_to_a_coordinate_click() {
-    let driver = FakeDriver::default();
-    let win = driver.open_app("a", "Safari").await.unwrap();
-    let before = driver.calls().len();
-    let result = driver
-        .press_web_button(
-            &win,
-            "https://example.org/",
-            "Close",
-            Rect {
-                x: 400.0,
-                y: 300.0,
-                w: 30.0,
-                h: 30.0,
-            },
-            std::sync::Arc::new(|| true),
-        )
-        .await;
-    assert!(result.is_err());
-    let result = driver
-        .press_web_layer_button(
-            &win,
-            "https://example.org/#overlay",
-            &crate::driver::WebButtonLayer {
-                address: "https://example.org/".into(),
-                frame: win.frame,
-            },
-            "Close ad",
-            Rect {
-                x: 400.,
-                y: 300.,
-                w: 30.,
-                h: 30.,
-            },
-            std::sync::Arc::new(|| true),
-        )
-        .await;
-    assert!(matches!(result, Err(DriverError::BackgroundUnsupported(_))));
-    assert_eq!(driver.calls().len(), before);
-}
-
-#[tokio::test]
 async fn a_text_selection_lands_only_on_text_the_field_holds() {
     let driver = FakeDriver::default();
     let win = driver.open_app("a", "TextEdit").await.unwrap();

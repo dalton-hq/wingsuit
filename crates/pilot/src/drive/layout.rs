@@ -21,7 +21,7 @@ fn rows(snap: &WindowSnapshot, image: Option<&Image>, secrets: &[String]) -> Str
     let mut roots = snap
         .elements
         .iter()
-        .filter(|e| e.role == "AXWebArea" && super::link::in_document(e));
+        .filter(|e| e.role == "AXWebArea" && super::embedded::own(e));
     let viewport = roots.next().map_or(win, |e| e.frame);
     // Paths without a root index cannot disambiguate sibling documents.
     if roots.next().is_some() {
@@ -100,7 +100,7 @@ fn label(e: &Element, secrets: &[String]) -> Option<String> {
         e.role.as_str(),
         "AXStaticText" | "AXHeading" | "AXButton" | "AXLink"
     ) || e.secure
-        || !super::link::in_document(e)
+        || !super::embedded::own(e)
         || e.path.split('/').any(|p| {
             matches!(
                 p,

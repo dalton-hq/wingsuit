@@ -223,8 +223,6 @@ struct Forced {
 pub(crate) enum Aim {
     /// A uniquely named link under a verified browser origin.
     Link(link::Request),
-    /// A dialog glyph bound to one verified page, caption and position.
-    Dismiss(Box<crate::drive::dismiss::Target>),
     /// An element of the window, found again by (role, label, path).
     Element(Selector),
     /// A point in global screen points, with the OCR text under it when there is any.
@@ -360,20 +358,14 @@ async fn attempt(
     }
 
     // 3. The window as it is now.
-    let dismiss = matches!(forced.aim, Aim::Dismiss(_));
-    let page_link = dismiss || matches!(forced.aim.target(), Aim::Link(_));
+    let page_link = matches!(forced.aim.target(), Aim::Link(_));
     // A value written whole (`set`), not typed in.
     let value = matches!(forced.aim, Aim::Value(_));
-    let changed = if dismiss {
-        "I couldn't verify the dialog again, so I didn't click."
-    } else if page_link {
+    let changed = if page_link {
         link::UNVERIFIED
     } else {
         edit::CHANGED
     };
-    if dismiss && !edit::leased(ctx, win.win) {
-        return StepOutcome::Failed(changed.into());
-    }
     let mut revision = viewport::revision(ctx, win);
     let mut seen = match forced.aim.target() {
         // The loop names the app to open: no window is read for it.
@@ -530,8 +522,8 @@ async fn attempt(
                     (None, None, None)
                 }
                 _ if target.menu.is_some() => (None, app_windows(ctx, win.win.pid).await, None),
-                ActionKind::Click | ActionKind::Select | ActionKind::Drag if !dismiss
-                    && seen.as_ref().is_some() =>
+                ActionKind::Click | ActionKind::Select | ActionKind::Drag
+                    if seen.is_some() =>
                     (None, None, verify::capture(ctx, win).await),
                 _ => (None, None, None),
             };
@@ -682,7 +674,7 @@ async fn attempt(
                 .ok()
                 .filter(|_| edit::leased(ctx, win.win))
                 .filter(|s| !reviewed || seen.as_ref().is_some_and(|old| same_review(old, s)));
-            let Some((fresh, mut updated)) = fresh
+            let Some((fresh, updated)) = fresh
                 .and_then(|s| forced_target(Some(&s), win, intent, f).map(|target| (s, target)))
             else {
                 // This refusal precedes dispatch. A caller can re-observe
@@ -694,28 +686,6 @@ async fn attempt(
                 clear(ctx, &[cursor]);
                 return StepOutcome::Failed(changed.into());
             };
-            if let Aim::Dismiss(dialog) = &f.aim {
-                before_png = tokio::select! {
-                    biased;
-                    () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
-                    image = async {
-                        let png = dialog.pixels(ctx, win, &fresh).await?;
-                        // A redirect during capture can leave an identical
-                        // glyph at the same position on a different page.
-                        let latest = read_snapshot(ctx, win.win, intent, true).await.ok()?;
-                        if dialog.requires_ax() {
-                            updated = Target::element(win.win, dialog.button(&latest, win)?);
-                        } else {
-                            dialog.target(&latest, win)?;
-                        }
-                        edit::leased(ctx, win.win).then_some(png)
-                    } => image,
-                };
-                if before_png.is_none() {
-                    clear(ctx, &[cursor]);
-                    return StepOutcome::Failed(changed.into());
-                }
-            }
             target = updated;
             if action == ActionKind::Scroll {
                 target.label = scroll_direction(intent).into();
@@ -771,7 +741,7 @@ async fn attempt(
             action,
             &current,
             was_running == Some(true),
-            Some((&forced.aim, revision)),
+            Some(&forced.aim),
         )
         .await
         {
@@ -825,8 +795,7 @@ async fn attempt(
             // Never repeat what may already have landed for good: a risky action, or one the
             // user confirmed (a second Send behind a second countdown).
             // Nor a password: typed twice, it is wrong.
-            landed.retry = !dismiss
-                && current.element.is_some()
+            landed.retry = current.element.is_some()
                 && !current.secure
                 && !risky
                 && (matches!(action, ActionKind::Click | ActionKind::Select)
@@ -953,29 +922,6 @@ pub(crate) struct DriveActed {
     /// The driver says the click it sent probably did nothing (the control doesn't take a press,
     /// as Dia's page buttons often don't), and the window showed no change.
     pub noop: bool,
-}
-
-/// [`drive_planned_action`] with no observation ticket: for unit tests of one aim.
-#[cfg(test)]
-pub(crate) async fn drive_action(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    intent: &Intent,
-    action: ActionKind,
-    aim: Aim,
-    risk: Option<RiskCategory>,
-) -> DriveActed {
-    drive_action_inner(
-        ctx,
-        win,
-        intent,
-        action,
-        aim,
-        risk,
-        false,
-        Landed::default(),
-    )
-    .await
 }
 
 /// One action the task loop chose, through the step's own pipeline from the blackout check
@@ -1646,7 +1592,7 @@ async fn act(
     action: ActionKind,
     target: &Target,
     running: bool,
-    binding: Option<(&Aim, u64)>,
+    aim: Option<&Aim>,
 ) -> Result<(Option<WindowInfo>, Effect), DriverError> {
     let mut span = ctx
         .tracer
@@ -1666,126 +1612,66 @@ async fn act(
     if let Some(path) = &target.menu {
         span = span.attr("menu", json!(path));
     }
-    let aim = binding.map(|(aim, _)| aim);
-    let res = if let Some((Aim::Dismiss(dialog), revision)) = binding
-        && dialog.requires_ax()
-    {
-        // The visual X can overlap a link in another document. Only the
-        // named button itself may receive AXPress, never a point or token.
-        span = span.attr("route", json!("ax_press"));
-        match target.frame {
-            Some(frame)
-                if action == ActionKind::Click
-                    && target.role == "AXButton"
-                    && target.element.is_some()
-                    && target.point.is_none()
-                    && target.menu.is_none()
-                    && !target.secure =>
-            {
-                let (cancel, gate, leases, shell) = (
-                    ctx.cancel.clone(),
-                    ctx.gate.clone(),
-                    ctx.leases.clone(),
-                    ctx.shell.clone(),
-                );
-                let (owner, id, held) = (ctx.name.clone(), win.win, gate.held_for());
-                let current = std::sync::Arc::new(move || {
-                    if cancel.is_cancelled()
-                        || gate.is_paused()
-                        || gate.held_for() != held
-                        || shell.as_ref().is_some_and(|rx| {
-                            let attached = rx.borrow();
-                            !*attached || attached.has_changed() || rx.has_changed().is_err()
-                        })
-                    {
-                        return false;
-                    }
-                    let book = leases.lock().unwrap_or_else(|e| e.into_inner());
-                    book.viewport(id) == revision && book.holder(id).as_ref() == Some(&owner)
-                });
-                if let Some(layer) = dialog.layer() {
-                    span = span.attr("layer", json!(true));
-                    d.press_web_layer_button(
-                        win,
-                        dialog.address(),
-                        &layer,
-                        &target.label,
-                        frame,
-                        current,
-                    )
-                    .await
-                } else {
-                    d.press_web_button(win, dialog.address(), &target.label, frame, current)
-                        .await
-                }
+    let res = match (action, &target.element) {
+        // A menu command is pressed, whatever the action said.
+        (ActionKind::Click | ActionKind::Select | ActionKind::Type, _) if target.menu.is_some() => {
+            let path = target.menu.as_deref().unwrap_or_default();
+            d.press_menu(s, win.win, path).await.map(Some)
+        }
+        (ActionKind::Open, _) if running => Ok(None),
+        (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|w| {
+            opened = Some(w);
+            None
+        }),
+        (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
+            Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
+            None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
+        },
+        // A double or right click: the driver's own press by the element, never a point.
+        (ActionKind::Click, Some(el)) if let Some(Aim::As(press, _)) = aim => {
+            d.press_as(s, el, *press).await.map(Some)
+        }
+        (ActionKind::Click, None) if matches!(aim, Some(Aim::As(..))) => {
+            Err(DriverError::NotFound("no element to press that way".into()))
+        }
+        // A drag: pressed at the element's centre (or the point the ghost cursor showed),
+        // let go at the drop. Never from a password field.
+        (ActionKind::Drag, el)
+            if let Some(Aim::Drag(_, to)) = aim
+                && !target.secure =>
+        {
+            let from = match (el, target.point) {
+                (Some(_), _) => target.frame.map(|f| f.center()),
+                (None, point) => point,
+            };
+            match from {
+                Some(from) => d.drag(s, win.win, from, *to).await.map(Some),
+                None => Err(DriverError::NotFound("nothing to drag".into())),
+            }
+        }
+        (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
+        // Only pixels located it: click the point the ghost cursor showed.
+        (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
+            let (x, y) = target.point.unwrap_or_default();
+            d.click_point(s, win.win, x, y).await.map(Some)
+        }
+        // With no words to type, typing means "put the caret there": the user dictates next.
+        (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
+            Some(text) if matches!(aim, Some(Aim::Value(_))) => {
+                d.set_value(s, el, text).await.map(Some)
+            }
+            Some(text) => d.type_text(s, el, text).await.map(Some),
+            None => d.click(s, el).await.map(Some),
+        },
+        (ActionKind::Scroll, Some(el)) => {
+            scroll_call(ctx, SCROLL_DELIVERY, d.scroll(s, el, scroll_lines(intent)))
+                .await
                 .map(Some)
-            }
-            _ => Err(DriverError::StaleElement("web button".into())),
         }
-    } else {
-        match (action, &target.element) {
-            // A menu command is pressed, whatever the action said.
-            (ActionKind::Click | ActionKind::Select | ActionKind::Type, _)
-                if target.menu.is_some() =>
-            {
-                let path = target.menu.as_deref().unwrap_or_default();
-                d.press_menu(s, win.win, path).await.map(Some)
-            }
-            (ActionKind::Open, _) if running => Ok(None),
-            (ActionKind::Open, _) => d.open_app(s, &target.label).await.map(|w| {
-                opened = Some(w);
-                None
-            }),
-            (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
-                Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
-                None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
-            },
-            // A double or right click: the driver's own press by the element, never a point.
-            (ActionKind::Click, Some(el)) if let Some(Aim::As(press, _)) = aim => {
-                d.press_as(s, el, *press).await.map(Some)
-            }
-            (ActionKind::Click, None) if matches!(aim, Some(Aim::As(..))) => {
-                Err(DriverError::NotFound("no element to press that way".into()))
-            }
-            // A drag: pressed at the element's centre (or the point the ghost cursor showed),
-            // let go at the drop. Never from a password field.
-            (ActionKind::Drag, el)
-                if let Some(Aim::Drag(_, to)) = aim
-                    && !target.secure =>
-            {
-                let from = match (el, target.point) {
-                    (Some(_), _) => target.frame.map(|f| f.center()),
-                    (None, point) => point,
-                };
-                match from {
-                    Some(from) => d.drag(s, win.win, from, *to).await.map(Some),
-                    None => Err(DriverError::NotFound("nothing to drag".into())),
-                }
-            }
-            (ActionKind::Click | ActionKind::Select, Some(el)) => d.click(s, el).await.map(Some),
-            // Only pixels located it: click the point the ghost cursor showed.
-            (ActionKind::Click | ActionKind::Select, None) if target.point.is_some() => {
-                let (x, y) = target.point.unwrap_or_default();
-                d.click_point(s, win.win, x, y).await.map(Some)
-            }
-            // With no words to type, typing means "put the caret there": the user dictates next.
-            (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
-                Some(text) if matches!(aim, Some(Aim::Value(_))) => {
-                    d.set_value(s, el, text).await.map(Some)
-                }
-                Some(text) => d.type_text(s, el, text).await.map(Some),
-                None => d.click(s, el).await.map(Some),
-            },
-            (ActionKind::Scroll, Some(el)) => {
-                scroll_call(ctx, SCROLL_DELIVERY, d.scroll(s, el, scroll_lines(intent)))
-                    .await
-                    .map(Some)
-            }
-            _ => Err(DriverError::NotFound(format!(
-                "no {} target",
-                action_verb(action)
-            ))),
-        }
+        _ => Err(DriverError::NotFound(format!(
+            "no {} target",
+            action_verb(action)
+        ))),
     };
     let res = match res {
         Ok(Some(o)) if !o.ok => Err(DriverError::Protocol(format!(
@@ -2196,20 +2082,6 @@ fn forced_target(
     f: &Forced,
 ) -> Option<Target> {
     match f.aim.target() {
-        Aim::Dismiss(dialog) => {
-            if f.action != ActionKind::Click {
-                return None;
-            }
-            if dialog.requires_ax() {
-                return Some(Target::element(win.win, dialog.button(seen?, win)?));
-            }
-            let icon = dialog.target(seen?, win)?;
-            Some(Target {
-                // A shape with no readable label keeps the pixel risk floor.
-                unread: true,
-                ..Target::pixels(dialog.label(), POINT_ROLE, icon)
-            })
-        }
         Aim::Link(request) => {
             let el = request.target(seen?, win)?;
             Some(Target::element(win.win, el))

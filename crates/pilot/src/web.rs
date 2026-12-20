@@ -404,15 +404,6 @@ fn same_address(expected: &str, loaded: &str) -> bool {
     host.eq_ignore_ascii_case(actual) && path == tail
 }
 
-/// The only extra component here is a new nonempty fragment. This is
-/// evidence for inspecting a possible cover, never permission to use a page.
-pub(crate) fn added_fragment(expected: &str, loaded: &str) -> bool {
-    !expected.contains('#')
-        && loaded
-            .split_once('#')
-            .is_some_and(|(base, fragment)| !fragment.is_empty() && same_address(expected, base))
-}
-
 /// Whether `loaded` is on the site `expected` names: both https, the same host (case aside,
 /// with or without a leading `www.`) and the same port. The path, query and fragment may
 /// differ. This is evidence only for a page Wingsuit itself just opened, never for a page the

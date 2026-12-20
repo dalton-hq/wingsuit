@@ -28,9 +28,7 @@ use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, 
 use wingsuit_proto::secret::names_secret;
 
 use crate::daemon::{self, ProcessTable, SystemProcesses};
-use crate::driver::{
-    ActionOutcome, Driver, Effect, ElementRef, Press, WebButtonLayer, web_contains,
-};
+use crate::driver::{ActionOutcome, Driver, Effect, ElementRef, Press};
 use crate::error::DriverError;
 use crate::mcp::McpClient;
 use crate::menu::{MenuCache, MenuRead};
@@ -1063,7 +1061,7 @@ fn toolbar_agrees(loaded: &str, shown: &str) -> bool {
 }
 
 /// WebKit can expose scripted controls as pressable text. Normalize the
-/// actionable role only for top-level page operations. Keep the original AX
+/// actionable role only for page operations. Keep the original AX
 /// path and token so an ordinary replacement label cannot receive a click.
 fn page_buttons(elements: &mut [Element], rows: &[Value]) {
     for (el, row) in elements.iter_mut().zip(rows) {
@@ -1078,7 +1076,7 @@ fn page_buttons(elements: &mut [Element], rows: &[Value]) {
                 .and_then(Value::as_array)
                 .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some("AXPress")))
             || !el.path.starts_with("AXWindow/")
-            || el.path.split('/').filter(|p| *p == "AXWebArea").count() != 1
+            || !el.path.split('/').any(|p| p == "AXWebArea")
             || el.path.split('/').any(|p| {
                 matches!(
                     p,
@@ -1098,76 +1096,6 @@ fn page_buttons(elements: &mut [Element], rows: &[Value]) {
         }
         el.role = "AXButton".into();
     }
-}
-
-/// Mark only simple public, same-site navigation links. A marker is local
-/// evidence for abandoning an obstructed page before any actual input. It
-/// cannot authorize a click and carries no part of the link address.
-fn plain_navigation(loaded: &str, target: &str) -> bool {
-    fn parts(address: &str) -> Option<(&str, &str)> {
-        let rest = address.strip_prefix("https://")?;
-        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let path = path.strip_suffix('/').unwrap_or(path);
-        if host.contains(['?', '#', ':']) || path.len() > 96 || path.split('/').count() > 4 {
-            return None;
-        }
-        if !path.is_empty()
-            && !path.split('/').all(|slug| {
-                !slug.is_empty()
-                    && slug.len() <= 32
-                    && slug.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && slug
-                        .bytes()
-                        .all(|c| c.is_ascii_alphabetic() || matches!(c, b'-' | b'_'))
-            })
-        {
-            return None;
-        }
-        Some((host, path))
-    }
-    let (Some((a, from)), Some((b, to))) = (parts(loaded), parts(target)) else {
-        return false;
-    };
-    a.eq_ignore_ascii_case(b)
-        && !from.eq_ignore_ascii_case(to)
-        && !to.split(['-', '_', '/']).any(|verb| {
-            matches!(
-                verb.to_ascii_lowercase().as_str(),
-                "logout"
-                    | "signout"
-                    | "login"
-                    | "delete"
-                    | "unsubscribe"
-                    | "buy"
-                    | "subscribe"
-                    | "send"
-                    | "submit"
-                    | "checkout"
-                    | "download"
-                    | "reset"
-                    | "remove"
-                    | "deleteaccount"
-                    | "confirm"
-                    | "cancel"
-                    | "accept"
-                    | "pay"
-                    | "post"
-                    | "approve"
-            )
-        })
-}
-
-/// Only refine links that passed plain_navigation. Here even a trailing
-/// slash or different authority casing prevents an exact reconstruction.
-fn direct_navigation(loaded: &str, target: &str, label: &str) -> bool {
-    (3..=32).contains(&label.len())
-        && label.bytes().all(|c| c.is_ascii_alphabetic())
-        && loaded
-            .strip_prefix("https://")
-            .and_then(|rest| rest.split('/').next())
-            .is_some_and(|authority| {
-                target == format!("https://{authority}/{}", label.to_ascii_lowercase())
-            })
 }
 
 /// Read provenance from the same AX observation as the controls. An old
@@ -1208,9 +1136,8 @@ fn page_addresses<'a>(elements: &mut [Element], rows: &'a [Value]) -> Option<Loa
             return None;
         }
         elements[root].value = Some(loaded.to_owned());
-        // A navigation item can look like an inactive alternative even
-        // after a successful mode switch. Export only local classifications, no
-        // link URLs, query strings, fragments or values from nested frames.
+        // The link to the page itself is marked: pressing it goes nowhere. No link's
+        // address is told.
         if crate::driver::browser_url(loaded) {
             for (el, row) in elements.iter_mut().zip(rows) {
                 if el.role == "AXLink"
@@ -1223,18 +1150,9 @@ fn page_addresses<'a>(elements: &mut [Element], rows: &'a [Value]) -> Option<Loa
                         .count()
                         == 1
                     && row.get("in_web_content").and_then(Value::as_bool) == Some(true)
-                    && let Some(target) = row.get("url").and_then(Value::as_str)
+                    && row.get("url").and_then(Value::as_str) == Some(loaded)
                 {
-                    if target == loaded {
-                        el.value = Some("current".into());
-                    } else if plain_navigation(loaded, target) {
-                        let marker = if direct_navigation(loaded, target, &el.label) {
-                            "direct-navigation"
-                        } else {
-                            "navigation"
-                        };
-                        el.value = Some(marker.into());
-                    }
+                    el.value = Some("current".into());
                 }
             }
             return Some(LoadedPage {
@@ -1251,71 +1169,6 @@ fn page_addresses<'a>(elements: &mut [Element], rows: &'a [Value]) -> Option<Loa
     None
 }
 
-/// Preserve one local binding only. The ordinary role path loses sibling
-/// identities, so prove the button and the inner document share one parent
-/// using the original element indices before releasing even the layer URL.
-fn page_layer(snap: &WindowSnapshot, rows: &[Value]) -> Option<(usize, String)> {
-    let elements = &snap.elements;
-    let index = |i: usize| rows.get(i)?.get("element_index")?.as_u64();
-    let parent = |i: usize| rows.get(i)?.get("parent_index")?.as_u64();
-    let root = elements
-        .iter()
-        .position(|e| e.role == "AXWebArea" && e.value.is_some())?;
-    let page = elements[root].value.as_deref()?;
-    let root_id = index(root)?;
-    let mut layers = elements.iter().enumerate().filter(|(i, el)| {
-        el.role == "AXWebArea"
-            && parent(*i) == Some(root_id)
-            && WebButtonLayer::substantial(el.frame, snap.info.frame)
-    });
-    let (i, el) = layers.next()?;
-    if layers.next().is_some() || el.secure || !el.enabled {
-        return None;
-    }
-    // Keep ordinary snapshots allocation-free here. Resolve potentially
-    // ambiguous parent references only when a cover is actually present.
-    let mut seen = HashSet::new();
-    for i in 0..rows.len() {
-        if let Some(id) = index(i)
-            && !seen.insert(id)
-        {
-            return None;
-        }
-    }
-    let layer_id = index(i)?;
-    let mut children = elements
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| parent(*j) == Some(layer_id));
-    let (button_row, button) = children.next()?;
-    let (material_row, material) = children.next()?;
-    if children.next().is_some()
-        || !(root < i && i < button_row && button_row < material_row)
-        || index(button_row).is_none()
-        || index(material_row).is_none()
-        || button.role != "AXButton"
-        || button.secure
-        || !button.enabled
-        || !rows[button_row]
-            .get("actions")?
-            .as_array()?
-            .iter()
-            .any(|a| a == "AXPress")
-        || material.role != "AXWebArea"
-        || !web_contains(el.frame, material.frame)
-        || button.frame.y + button.frame.h > material.frame.y
-    {
-        return None;
-    }
-    let layer = WebButtonLayer {
-        address: rows[i].get("url")?.as_str()?.to_owned(),
-        frame: el.frame,
-    };
-    (layer.covers_page(elements[root].frame, snap.info.frame)
-        && layer.permits(page, snap.info.frame, &button.label, button.frame))
-    .then_some((i, layer.address))
-}
-
 fn map_snapshot(
     structured: &Value,
     kind: SnapshotKind,
@@ -1327,9 +1180,6 @@ fn map_snapshot(
     {
         origin = page_addresses(&mut snap.elements, rows);
         if kind == SnapshotKind::Page {
-            if let Some((i, address)) = page_layer(&snap, rows) {
-                snap.elements[i].value = Some(address);
-            }
             page_buttons(&mut snap.elements, rows);
         }
     }
@@ -1954,55 +1804,6 @@ impl CuaMcpDriver {
         Ok(result)
     }
 
-    #[cfg(target_os = "macos")]
-    async fn press_web_native(
-        &self,
-        win: &WindowInfo,
-        address: &str,
-        layer: Option<&WebButtonLayer>,
-        label: &str,
-        frame: Rect,
-        current: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<ActionOutcome, DriverError> {
-        let stale = || DriverError::StaleElement("web button".into());
-        if !current()
-            || !crate::driver::web_window(win)
-            || !self.opens_web(&win.bundle_id)
-            || !crate::driver::browser_url(address)
-        {
-            return Err(stale());
-        }
-        if !self.cached_app(win.win.pid).1 {
-            self.refresh_apps().await.map_err(|_| stale())?;
-        }
-        if !matches!(self.cached_app(win.win.pid), (Some(app), true) if app.bundle_id == win.bundle_id)
-        {
-            return Err(stale());
-        }
-        self.forget_menus(win.win.pid);
-        let layer = layer.cloned();
-        let (win, address, label) = (win.clone(), address.to_owned(), label.to_owned());
-        // Dropping this future also vetoes a blocking worker that has not
-        // committed yet, even if the caller retains its lease for recovery.
-        let (pending, hold) = tokio::sync::oneshot::channel::<()>();
-        let deadline = Instant::now() + MENU_BUDGET;
-        let result = tokio::task::spawn_blocking(move || {
-            crate::ax::web_button::press(
-                &win,
-                &address,
-                layer.as_ref(),
-                &label,
-                frame,
-                deadline,
-                &|| !pending.is_closed() && current(),
-            )
-        })
-        .await
-        .map_err(|_| DriverError::Io("web button".into()))?;
-        drop(hold);
-        result
-    }
-
     async fn discover(&self, args: Value) -> Result<(Vec<WindowInfo>, Vec<Value>), DriverError> {
         let on_screen_only = args.get("on_screen_only").and_then(Value::as_bool) == Some(true);
         let structured = self.call(None, "list_windows", args).await?;
@@ -2150,36 +1951,6 @@ impl Driver for CuaMcpDriver {
         let deadline = Instant::now() + budget;
         let read = tokio::task::spawn_blocking(move || crate::ax::browser_address(&win, deadline));
         tokio::time::timeout(budget, read).await.ok()?.ok()?
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn press_web_button(
-        &self,
-        win: &WindowInfo,
-        address: &str,
-        label: &str,
-        frame: Rect,
-        current: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<ActionOutcome, DriverError> {
-        self.press_web_native(win, address, None, label, frame, current)
-            .await
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn press_web_layer_button(
-        &self,
-        win: &WindowInfo,
-        address: &str,
-        layer: &WebButtonLayer,
-        label: &str,
-        frame: Rect,
-        current: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<ActionOutcome, DriverError> {
-        if !layer.permits(address, win.frame, label, frame) {
-            return Err(DriverError::StaleElement("web button".into()));
-        }
-        self.press_web_native(win, address, Some(layer), label, frame, current)
-            .await
     }
 
     async fn page_snapshot(

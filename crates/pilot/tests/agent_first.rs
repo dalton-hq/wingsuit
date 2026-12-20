@@ -534,25 +534,22 @@ fn no_planner_is_offered_a_size_tool() {
     );
 }
 
-/// Both planners can close what covers a page and leave a page that cannot do the request:
-/// the deterministic dismissal and the site fallback are tools the model chooses.
+/// Both planners can leave a page that cannot do the request, and neither has a tool that closes
+/// pop-ups for it: what covers a page is listed like the rest of it, and the model presses its
+/// own controls.
 #[test]
-fn both_planners_are_offered_the_close_and_leave_tools() {
+fn both_planners_can_leave_a_page_and_close_a_cover_with_its_own_controls() {
     use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
     let cloud = drive_schema().to_string();
     let local = include_str!("../src/prompts/drive-local.json");
-    for verb in ["\"close\"", "\"leave\""] {
-        assert!(cloud.contains(verb), "{verb}: {cloud}");
-        assert!(local.contains(verb), "{verb}: {local}");
+    for offered in [&cloud, local] {
+        assert!(offered.contains("\"leave\""), "{offered}");
+        assert!(!offered.contains("\"close\""), "{offered}");
     }
-    assert!(
-        DRIVE_PROMPT.contains(r#"{"do": "close"}"#),
-        "{DRIVE_PROMPT}"
-    );
-    assert!(
-        LOCAL_DRIVE_PROMPT.contains(r#"{"do":"close"}"#),
-        "{LOCAL_DRIVE_PROMPT}"
-    );
+    for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
+        assert!(prompt.contains("in front"), "{prompt}");
+        assert!(!prompt.contains(r#""close""#), "{prompt}");
+    }
 }
 
 /// Pressing a control more than once is the planner's to plan, not a phrase Wingsuit listens

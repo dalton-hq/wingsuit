@@ -63,7 +63,6 @@ pub enum Progress {
     CheckPageControls,
     CheckPageKeys,
     CheckPageLocation,
-    CheckPageCover,
     CheckPageInput,
     Plan,
     RetryPlan,
@@ -90,7 +89,6 @@ impl Progress {
             Self::CheckPageControls => "Checking the page controls",
             Self::CheckPageKeys => "Checking the on-screen keys",
             Self::CheckPageLocation => "Rechecking the page",
-            Self::CheckPageCover => "Checking the pop-up",
             Self::CheckPageInput => "Checking the input on the page",
             Self::Plan => "Planning the next step",
             Self::RetryPlan => "Trying another approach",
@@ -115,7 +113,6 @@ impl Progress {
             Self::CheckPageControls => "Couldn’t verify the controls needed to continue",
             Self::CheckPageKeys => "Couldn’t verify all the required on-screen keys",
             Self::CheckPageLocation => "Couldn’t verify the page after navigation",
-            Self::CheckPageCover => "A pop-up blocked the page controls",
             Self::CheckPageInput => "Couldn’t verify the input, so I didn’t repeat it",
             Self::Plan | Self::RetryPlan => "Couldn’t plan the next step",
             Self::CheckResult => "Couldn’t verify the result",
@@ -258,9 +255,8 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
             "Click a page control" => return "Clicked a page control",
             "Type into the page" => return "Entered text on the page",
             "Press on-screen keys" => return "Pressed on-screen keys",
-            "Scroll the page" | "Reveal the covered controls" => return "Scrolled the page",
+            "Scroll the page" => return "Scrolled the page",
             "Wait for the page" => return "Waited for the page",
-            "Close the pop-up" => return "Closed the pop-up",
             _ => {}
         }
     }
@@ -279,7 +275,7 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
             "Couldn’t verify the on-screen keys"
         }
         StepStatus::Failed
-            if line == "Scroll the page" || line == "Reveal the covered controls" =>
+            if line == "Scroll the page" =>
         {
             "Couldn’t verify the scroll"
         }
@@ -318,7 +314,6 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
         _ if line == "Click a link" => "Clicking a link",
         _ if line == "Click a page control" => "Clicking a page control",
         _ if line == "Press on-screen keys" => "Pressing on-screen keys",
-        _ if line == "Reveal the covered controls" => "Revealing the controls",
         _ if line == "Checking the destination" => "Checking the destination",
         _ if line == "Checking the document" => "Checking the document",
         _ if line == "Checking the calculation" => "Checking the calculation",
@@ -329,7 +324,6 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
         _ if line == "Close the window" => "Closing the window",
         _ if line == "Close the document" => "Closing the document",
         _ if line == "Close the tab" => "Closing the tab",
-        _ if line == "Close the pop-up" => "Closing the pop-up",
         _ if line == "Would save" || line.starts_with("Would save ") => "Save preview",
         _ => match verb.to_ascii_lowercase().as_str() {
             "open" | "opening" => "Opening the destination",
@@ -401,7 +395,6 @@ mod tests {
             None,
             Some(Progress::CheckPageControls),
             Some(Progress::CheckPageLocation),
-            Some(Progress::CheckPageCover),
             Some(Progress::CheckPageKeys),
             Some(Progress::CheckPageInput),
             Some(Progress::ReadPage),
@@ -533,22 +526,6 @@ mod tests {
         assert_eq!(
             progress_label(line, StepStatus::Failed),
             "Couldn’t verify the drag"
-        );
-    }
-
-    #[test]
-    fn closing_a_pop_up_has_its_own_words() {
-        assert_eq!(
-            progress_label("Close the pop-up", StepStatus::Active),
-            "Closing the pop-up"
-        );
-        assert_eq!(
-            progress_label("Close the pop-up", StepStatus::Done),
-            "Closed the pop-up"
-        );
-        assert_eq!(
-            progress_label("Close the pop-up", StepStatus::Failed),
-            "Couldn’t verify the close"
         );
     }
 }

@@ -2866,13 +2866,8 @@ impl Turn {
                     }
                 }
                 // Bind subsequent reads to the actual verified destination after
-                // an allowed redirect. A transient cover fragment only grants
-                // inspection and must be proven again in the interaction loop.
-                let bound = if web::added_fragment(&page.url, &address) {
-                    page.url.clone()
-                } else {
-                    address
-                };
+                // an allowed redirect.
+                let bound = address;
                 if opened || ours.contains(&win.win) {
                     lock(&self.shared.worked).remember(&page.url, win.win, &bound);
                 }

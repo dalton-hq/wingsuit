@@ -2551,9 +2551,12 @@ async fn plain_web_labels_with_press_actions_act_as_exact_controls_only_on_verif
     assert_eq!(page.elements[8].role, "AXButton");
     assert_eq!(page.elements[8].token, "bound-8");
     assert_eq!(page.elements[8].path, "AXWindow/AXWebArea/AXStaticText");
-    assert_eq!(page.elements[13].role, "AXButton");
-    for element in &page.elements[9..13] {
-        assert_eq!(element.role, "AXStaticText");
+    // The same in a document the page embeds (a form, a dialog).
+    for button in [10, 13] {
+        assert_eq!(page.elements[button].role, "AXButton");
+    }
+    for text in [9, 11, 12] {
+        assert_eq!(page.elements[text].role, "AXStaticText");
     }
     for snap in [
         driver.snapshot("A", TEXTEDIT).await.unwrap(),
@@ -2596,187 +2599,34 @@ async fn a_current_page_hint_uses_exact_loaded_links_only_without_exporting_urls
     }
 }
 
+/// A page read names the page's own address only: never an embedded document's or a link's,
+/// which can hold private queries, whatever language the page is in.
 #[tokio::test]
-async fn navigation_marker_requires_a_plain_link_on_the_same_public_origin() {
+async fn a_page_read_tells_no_embedded_address() {
     let fake = FakeCua::new(&[]);
     let driver = fake.driver();
-    let path = "https://site.test/home";
-    browser_page(&fake, path, path);
+    let page = "https://site.test/report";
     {
-        let mut replies = fake.replies.lock().unwrap();
-        let rows = replies.get_mut("get_window_state").unwrap()["structuredContent"]["elements"]
-            .as_array_mut()
-            .unwrap();
-        for (parent, url) in [
-            (3, "https://site.test/practice"),
-            (3, "https://site.test/app/drafts?auth=abc"),
-            (4, "https://site.test/practice"),
-            (3, "https://other.test/practice"),
-            (3, "https://site.test:9443/play"),
-            (3, "https://site.test/confirm"),
-            (3, "https://site.test/session#previous"),
-            (3, "http://site.test/start"),
-            (3, "https://site.test/room/F4172"),
-        ] {
-            rows.push(json!({"role":"AXLink","parent_index":parent,
-                "element_index":rows.len(),"label":"Go","url":url,"value":"navigation",
-                "in_web_content":true}));
-        }
-    }
-    let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
-    assert_eq!(page.elements[7].value.as_deref(), Some("navigation"));
-    assert!(page.elements[8..].iter().all(|e| e.value.is_none()));
-}
-
-#[tokio::test]
-async fn direct_navigation_requires_an_exact_single_word_path_and_a_verified_origin() {
-    let fake = FakeCua::new(&[]);
-    let driver = fake.driver();
-    let direct = Some("direct-navigation");
-    let ordinary = Some("navigation");
-    let cases = [
-        ("Library", "https://site.test/library", direct),
-        ("MAP", "https://site.test/map", direct),
-        (
-            "abcdefghijklmnopqrstuvwxyzABCDEF",
-            "https://site.test/abcdefghijklmnopqrstuvwxyzabcdef",
-            direct,
-        ),
-        ("Go", "https://site.test/go", ordinary),
-        (
-            "abcdefghijklmnopqrstuvwxyzABCDEFG",
-            "https://site.test/abcdefghijklmnopqrstuvwxyzabcdef",
-            ordinary,
-        ),
-        ("Library ", "https://site.test/library", ordinary),
-        ("My Library", "https://site.test/library", ordinary),
-        ("My-Library", "https://site.test/my-library", ordinary),
-        ("My_Library", "https://site.test/my_library", ordinary),
-        ("Líbrary", "https://site.test/library", ordinary),
-        ("Library", "https://site.test/Library", ordinary),
-        ("Library", "https://SITE.TEST/library", ordinary),
-        ("Library", "https://site.test/library/", ordinary),
-        ("Library", "https://site.test/about/library", ordinary),
-        ("Library", "https://site.test/catalog", ordinary),
-        ("Home", "https://site.test/home", Some("current")),
-        ("Library", "https://site.test/library?private=1", None),
-        ("Library", "https://site.test/library#fragment", None),
-        ("Library", "https://other.test/library", None),
-        ("Library", "https://site.test:443/library", None),
-        ("Library", "http://site.test/library", None),
-        ("Library", "https://site.test/%6cibrary", None),
-        ("Library", "https://site.test/library//", None),
-        ("Library2", "https://site.test/library2", None),
-        ("Delete", "https://site.test/delete", None),
-    ];
-    for (loaded, toolbar, verified) in [
-        ("https://site.test/home", "https://site.test/home", true),
-        ("https://site.test/home", "https://site.test/other", false),
-    ] {
-        browser_page(&fake, loaded, toolbar);
-        {
-            let mut replies = fake.replies.lock().unwrap();
-            let rows =
-                replies.get_mut("get_window_state").unwrap()["structuredContent"]["elements"]
-                    .as_array_mut()
-                    .unwrap();
-            for (label, url, _) in cases {
-                rows.push(
-                    json!({"role":"AXLink","parent_index":3, "element_index":rows.len(),
-                    "label":label,"url":url,"value":"direct-navigation","in_web_content":true}),
-                );
-            }
-            for (parent, web, secure) in [(4, true, false), (3, false, false), (3, true, true)] {
-                rows.push(
-                    json!({"role":"AXLink","parent_index":parent,"element_index":rows.len(),
-                    "label":"Library","url":"https://site.test/library","value":"direct-navigation",
-                    "in_web_content":web,"is_password":secure}),
-                );
-            }
-        }
-        let page = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
-        for (i, (label, url, marker)) in cases.iter().enumerate() {
-            let expected = if verified { *marker } else { None };
-            assert_eq!(
-                page.elements[7 + i].value.as_deref(),
-                expected,
-                "{label} {url}"
-            );
-        }
-        assert!(
-            page.elements[7 + cases.len()..]
-                .iter()
-                .all(|e| e.value.is_none())
-        );
-    }
-}
-
-#[tokio::test]
-async fn page_snapshot_pins_a_unique_close_layer_without_exposing_embedded_urls() {
-    let fake = FakeCua::new(&[]);
-    let driver = fake.driver();
-    let layer = "https://site.test/report";
-    let page = "https://site.test/report#shown";
-    let rows = json!([
-        {"role":"AXWindow","element_index":0,"frame":{"x":-400,"y":30,"w":1200,"h":800}},
-        {"role":"AXWebArea","element_index":1,"parent_index":0,"url":page,"frame":{"x":-400,"y":100,"w":1200,"h":2060}},
-        {"role":"AXWebArea","element_index":30,"parent_index":1,"url":"https://site.test/sidebar","frame":{"x":-400,"y":100,"w":120,"h":350}},
-        {"role":"AXWebArea","element_index":55,"parent_index":1,"url":layer,"frame":{"x":-400,"y":100,"w":1200,"h":730}},
-        {"role":"AXButton","element_index":56,"parent_index":55,"description":"Close ad","actions":["AXPress","AXShowMenu"],"frame":{"x":540,"y":220,"w":50,"h":24}},
-        {"role":"AXWebArea","element_index":57,"parent_index":55,"url":"https://thirdparty.test/frame?id=private","value":"untrusted","frame":{"x":-190,"y":260,"w":780,"h":300}},
-        {"role":"AXLink","element_index":58,"parent_index":57,"url":"https://thirdparty.test/pay","value":"current"},
-        {"role":"AXToolbar","element_index":70,"parent_index":0},
-        {"role":"AXTextField","element_index":71,"parent_index":70,"label":"Smart Search Field","value":layer}
-    ]);
-    let install = |data: Value| {
         let mut replies = fake.replies.lock().unwrap();
         let structured = &mut replies.get_mut("get_window_state").unwrap()["structuredContent"];
         structured.as_object_mut().unwrap().remove("window_bounds");
-        structured["elements"] = data;
-    };
-    install(rows.clone());
+        structured["elements"] = json!([
+            {"role":"AXWindow","element_index":0,"frame":{"x":-400,"y":30,"w":1200,"h":800}},
+            {"role":"AXWebArea","element_index":1,"parent_index":0,"url":page,"frame":{"x":-400,"y":100,"w":1200,"h":2060}},
+            {"role":"AXWebArea","element_index":55,"parent_index":1,"url":"https://site.test/ad?user=7","value":"https://site.test/ad?user=7","frame":{"x":-400,"y":100,"w":1200,"h":730}},
+            {"role":"AXButton","element_index":56,"parent_index":55,"description":"Schließen","actions":["AXPress"],"frame":{"x":540,"y":220,"w":50,"h":24}},
+            {"role":"AXWebArea","element_index":57,"parent_index":55,"url":"https://thirdparty.test/frame?id=private","frame":{"x":-190,"y":260,"w":780,"h":300}},
+            {"role":"AXLink","element_index":58,"parent_index":57,"url":page,"value":"current","in_web_content":true},
+            {"role":"AXToolbar","element_index":70,"parent_index":0},
+            {"role":"AXTextField","element_index":71,"parent_index":70,"label":"Smart Search Field","value":page}
+        ]);
+    }
     let snap = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
     assert_eq!(snap.elements[1].value.as_deref(), Some(page));
-    assert_eq!(snap.elements[3].value.as_deref(), Some(layer));
-    for i in [2, 5, 6, 8] {
-        assert!(snap.elements[i].value.is_none());
+    for e in &snap.elements[2..] {
+        assert!(e.value.is_none(), "{e:?}");
     }
-    let article = driver.article_snapshot("A", TEXTEDIT).await.unwrap();
-    assert!(article.elements[3].value.is_none());
-    let ordinary = driver.snapshot("A", TEXTEDIT).await.unwrap();
-    assert!(ordinary.elements[3].value.is_none());
-
-    let changes: &[fn(&mut Value)] = &[
-        |r| r[3]["url"] = json!("https://site.test.evildomain.test/report"),
-        |r| r[3]["url"] = json!("https://site.test/report?secret=123"),
-        |r| r[3]["url"] = json!("https://site.test/report#other"),
-        |r| r[3]["url"] = json!("http://site.test/report"),
-        |r| r[3]["url"] = Value::Null,
-        |r| r[3]["frame"]["w"] = json!(400),
-        |r| r[3]["frame"]["h"] = json!(300),
-        |r| r[3]["frame"]["h"] = json!(729),
-        |r| r[3]["parent_index"] = json!(30),
-        |r| r[4]["description"] = json!("Close"),
-        |r| r[4]["role"] = json!("AXLink"),
-        |r| r[4]["actions"] = json!(["AXShowMenu"]),
-        |r| r[4]["enabled"] = json!(false),
-        |r| r[4]["frame"]["y"] = json!(290),
-        |r| r[4]["parent_index"] = json!(30),
-        |r| r[5]["parent_index"] = json!(30),
-        |r| r[5]["element_index"] = json!(56),
-        |r| r[6]["parent_index"] = json!(55),
-        |r| r[8]["value"] = json!("https://other.test/next"),
-        |r| r[8]["focused"] = json!(true),
-        |r| r[2]["frame"] = r[3]["frame"].clone(),
-    ];
-    for (n, change) in changes.iter().enumerate() {
-        let mut other = rows.clone();
-        change(&mut other);
-        install(other);
-        let snap = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
-        assert!(snap.elements[3].value.is_none(), "case {n}");
-        assert!(snap.elements[5].value.is_none(), "case {n}");
-    }
+    assert_eq!(snap.elements[3].label, "Schließen");
 }
 
 fn collision() -> Value {

@@ -1,7 +1,7 @@
 //! A browser does not always publish AXDocument or AXURL on the window. Follow
 //! only its structural containers to one document root. Never descend into the
 //! document, browser chrome or tab strip, or inspect their text.
-use super::{Cf, viewport, web_button};
+use super::*;
 
 fn document<T>(window: &T, children: impl Fn(&T) -> Option<Vec<(String, T)>>) -> Option<T> {
     let mut owner = None;
@@ -32,7 +32,27 @@ fn document<T>(window: &T, children: impl Fn(&T) -> Option<Vec<(String, T)>>) ->
 /// The address of the one web document a window's containers lead to, in any browser.
 pub(super) fn document_address(read: &viewport::Read, window: &Cf) -> Option<String> {
     let root = document(window, |element| read.children(element))?;
-    web_button::document_address(read, &root)
+    address(read, &root)
+}
+
+fn checked_string(value: CFTypeRef) -> Option<String> {
+    // C string conversion stops at an embedded zero. Never accept a
+    // matching prefix of a longer native label, title or URL.
+    let text = borrowed_string(value)?;
+    // SAFETY: borrowed_string checked this live reference is a CFString.
+    let units = usize::try_from(unsafe { CFStringGetLength(value) }).ok()?;
+    (text.encode_utf16().count() == units).then_some(text)
+}
+
+fn address(read: &viewport::Read, document: &Cf) -> Option<String> {
+    let url = read.get(document, "AXURL")?;
+    // SAFETY: retain the CFURL until its borrowed string has been copied.
+    unsafe {
+        if CFGetTypeID(url.0) != CFURLGetTypeID() {
+            return None;
+        }
+        checked_string(CFURLGetString(url.0))
+    }
 }
 
 #[cfg(test)]

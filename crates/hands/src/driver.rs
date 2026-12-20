@@ -26,64 +26,6 @@ impl ElementRef {
     }
 }
 
-/// The exact, same-origin web area containing a verified overlay close button.
-/// Retain locally for native hit testing only. Do not trace its address.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WebButtonLayer {
-    pub address: String,
-    pub frame: Rect,
-}
-
-pub(crate) fn web_contains(outer: Rect, inner: Rect) -> bool {
-    [outer, inner].iter().all(|r| {
-        r.w > 0.
-            && r.h > 0.
-            && [r.x, r.y, r.w, r.h, r.x + r.w, r.y + r.h]
-                .iter()
-                .all(|n| n.is_finite())
-    }) && outer.x <= inner.x
-        && outer.y <= inner.y
-        && inner.x + inner.w <= outer.x + outer.w
-        && inner.y + inner.h <= outer.y + outer.h
-}
-
-impl WebButtonLayer {
-    pub(crate) fn substantial(frame: Rect, window: Rect) -> bool {
-        frame.w >= window.w * 0.70 && frame.h >= window.h * 0.65
-    }
-
-    /// Require literal HTTPS authorities, including any explicit port. Never
-    /// equate a sibling host, a path prefix or an address from a toolbar.
-    pub(crate) fn permits(&self, page: &str, window: Rect, label: &str, button: Rect) -> bool {
-        fn authority(address: &str) -> Option<&str> {
-            address
-                .strip_prefix("https://")?
-                .split(['/', '?', '#'])
-                .next()
-        }
-        matches!(label, "Close ad" | "Close advertisement")
-            && browser_url(page)
-            && browser_url(&self.address)
-            && !self.address.contains(['?', '#'])
-            && page != self.address
-            && authority(page)
-                .zip(authority(&self.address))
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-            && web_contains(window, self.frame)
-            && Self::substantial(self.frame, window)
-            && web_contains(self.frame, button)
-    }
-
-    pub(crate) fn covers_page(&self, page: Rect, window: Rect) -> bool {
-        let f = self.frame;
-        web_contains(page, f)
-            && f.x == page.x.max(window.x)
-            && f.y == page.y.max(window.y)
-            && f.x + f.w == (page.x + page.w).min(window.x + window.w)
-            && f.y + f.h == (page.y + page.h).min(window.y + window.h)
-    }
-}
-
 /// Read-only evidence of a vertical viewport. Contains neither text nor element labels.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ScrollPosition {
@@ -294,40 +236,9 @@ pub trait Driver: Send + Sync {
         None
     }
 
-    /// Press exactly the verified web button, never the point under it.
-    /// The caller's lease and cancellation guard runs at the native commit.
-    /// Unsupported platforms refuse this operation without a click fallback.
-    async fn press_web_button(
-        &self,
-        _win: &WindowInfo,
-        _address: &str,
-        _label: &str,
-        _frame: Rect,
-        _current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<ActionOutcome, DriverError> {
-        Err(DriverError::BackgroundUnsupported("web button".into()))
-    }
-
-    /// Separate authority for a verified viewport overlay. A page-level button
-    /// press never accepts a nested document, even one on the same origin.
-    async fn press_web_layer_button(
-        &self,
-        _win: &WindowInfo,
-        _address: &str,
-        _layer: &WebButtonLayer,
-        _label: &str,
-        _frame: Rect,
-        _current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<ActionOutcome, DriverError> {
-        Err(DriverError::BackgroundUnsupported(
-            "web layer button".into(),
-        ))
-    }
-
     /// For a named website only. When available, put the loaded document URL
     /// in the outer AXWebArea value and omit any pending toolbar search draft.
-    /// A bound same-origin dismissal layer can carry a second local URL.
-    /// Neither document address belongs in a model prompt or trace.
+    /// The address never belongs in a model prompt or trace.
     async fn page_snapshot(
         &self,
         session: &str,

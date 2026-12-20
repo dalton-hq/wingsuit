@@ -5980,48 +5980,38 @@ async fn planner_speed_traces_include_the_retry_cost_without_content() {
     assert!(!t.attrs.to_string().contains("invalid output"));
 }
 
+/// An advert can hold a button that reads like the page's own, placed above it. The page's own
+/// comes first, and the advert's says it is embedded, so the model is never left to guess which
+/// is which.
 #[tokio::test(start_paused = true)]
-async fn planner_speed_a_nested_frame_cannot_replace_a_page_control() {
-    for root_control in [true, false] {
-        let llm = ScriptLlm::new(vec![
-            says(turn(
-                "Checking",
-                vec![act(json!({"do":"click","n":1}))],
-                false,
-            )),
-            says(turn("Finished", vec![], true)),
-            says(turn("Finished", vec![], true)),
-        ]);
-        let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
-        let mut page = browser_page("https://example.com/");
-        if !root_control {
-            page.elements.pop();
-        }
-        let mut frame = el(3, "AXWebArea", "Third-party ad", r(20., 100.));
-        frame.path = "AXWindow/AXWebArea/AXWebArea".into();
-        let mut mimic = el(4, "AXButton", "Reply", r(35., 116.));
-        mimic.path = "AXWindow/AXWebArea/AXWebArea/AXButton".into();
-        page.elements.extend([frame, mimic]);
-        p.fake.add_window(page);
-        p.fake.on_click("m:2", |s| s.info.title = "Reply".into());
-        type_in(&p, "open example.com in Safari and click Reply").await;
-        idle(&p).await;
-        let seen = llm.seen(0);
-        assert_eq!(
-            seen.matches("button \"Reply\"").count(),
-            usize::from(root_control),
-            "{seen}"
-        );
-        assert!(
-            !seen.contains("Third-party ad") && !seen.contains("Address bar"),
-            "{seen}"
-        );
-        if root_control {
-            assert_eq!(clicks(&p.fake), ["m:2"]);
-        } else {
-            assert!(clicks(&p.fake).is_empty());
-        }
-    }
+async fn an_embedded_look_alike_comes_after_the_pages_own_control() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Replying",
+            vec![act(json!({"do":"click","n":1}))],
+            false,
+        )),
+        says(turn("Finished", vec![], true)),
+        says(turn("Finished", vec![], true)),
+    ]);
+    let (p, _) = pilot_with(llm.clone(), vec![], picker(&[]));
+    let mut page = browser_page("https://example.com/");
+    let mut frame = el(3, "AXWebArea", "Third-party ad", r(20., 100.));
+    frame.path = "AXWindow/AXWebArea/AXWebArea".into();
+    let mut mimic = el(4, "AXButton", "Reply", r(35., 116.));
+    mimic.path = "AXWindow/AXWebArea/AXWebArea/AXButton".into();
+    page.elements.extend([frame, mimic]);
+    p.fake.add_window(page);
+    p.fake.on_click("m:2", |s| s.info.title = "Reply".into());
+    type_in(&p, "open example.com in Safari and click Reply").await;
+    idle(&p).await;
+    let seen = llm.seen(0);
+    assert!(
+        seen.contains("1. button \"Reply\"\n2. button \"Reply\" · embedded\n"),
+        "{seen}"
+    );
+    assert!(!seen.contains("Address bar"), "{seen}");
+    assert_eq!(clicks(&p.fake), ["m:2"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -8430,7 +8420,6 @@ fn each_kind_of_action_carries_only_its_fields() {
             "caret_after",
             "caret_before",
             "click",
-            "close",
             "double_click",
             "drag",
             "file",

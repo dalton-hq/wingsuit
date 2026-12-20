@@ -25,7 +25,7 @@
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -58,16 +58,14 @@ use crate::ui::{bar_answer, bar_driving, bar_problem, bar_waiting};
 use crate::verify;
 use crate::web::{self, WebRequest};
 
-pub(crate) mod dismiss;
 pub(crate) mod edit;
+mod embedded;
 mod file_tool;
 mod layout;
 pub(crate) mod link;
 pub(crate) mod observation;
-pub(crate) mod page_controls;
 pub mod risky;
 pub mod show;
-mod workspace;
 
 /// The loop's stable instructions (byte-stable, so the prompt cache applies).
 pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
@@ -145,20 +143,15 @@ const BEFORE_ASKING: &str = "You were about to ask the person this. Look again a
 const LOOK_BEFORE_HANDING_BACK: &str = "Before you hand parts to the person, find what they need yourself: it is most often on this Mac. Look in the other windows, the person's own browser (this_mac's default browser: they are signed in there, so their profiles, accounts and mail open), their mail, notes, contacts and files, and the web. Read it there, write what you found into the checklist, go back with open, and finish those parts. Hand back only what only the person can do or decide, and say where you looked.";
 /// Output budget of a `look` description.
 const LOOK_MAX_TOKENS: u32 = 1024;
-/// The longest the close tool waits out a pop-up's countdown, from its first look.
-const COVER_WAIT: Duration = Duration::from_secs(34);
-/// What a page observation says when something covers the page: every control under it is
-/// refused until the cover is closed.
-const COVER_NOTE: &str = "<cover>The page's structure says something covers this page (an ad, a dialog or a pop-up), so the controls under it can't be pressed. Close it first: {\"do\":\"close\"}. If the picture shows nothing over the page, go on with its controls.</cover>\n";
-/// Why the close tool pressed nothing on a cover it could not bind.
-const COVER_UNVERIFIED: &str = "something covers the page, but its close control can't be verified. Wait for it, or leave the page. If the picture shows nothing over the page, go on with its controls";
-/// A press refused because something covers the page.
-/// The first loop of a run, as the next turn reads it.
+/// What a page observation says when another document lies over the whole page.
+const COVER_NOTE: &str = "Another document lies over this page: a dialog, an ad, or the page's own app. What is in it comes first in the lists, its controls marked \"in front\". Work in it when the goal needs it, else close it with its own control. A press on what is under it may do nothing. When it counts down, wait.";
+/// The same, when that document lists no control of its own.
+const COVER_UNLISTED: &str = "Another document lies over this page, and it lists no controls. Look at the picture: click the spot that closes it, or wait when it counts down. If the picture shows nothing over the page, go on with the page's controls.";
 /// A batch planned again on a screen it already ran on.
 const CAME_BACK: &str = "Nothing ran: you planned these same actions on this same screen before, and the window came back to it, so they do not reach the goal. A key like cmd+b or cmd+i turns a style on and off, and a step that changed nothing will change nothing again. Look at the picture and styles, work out what each step really did, and reach the goal another way";
 
+/// The first loop of a run, as the next turn reads it.
 const LOOPED_ONCE: &str = "failed: the same action on an unchanged screen, a third time in a row. What it does may not show in the window's text (a selection, the caret): the picture shows the window. Do it another way, or check it worked before going on";
-const COVERED: &str = "something covers the page, so nothing under it can be pressed. Close it first ({\"do\":\"close\"}), wait for it, or leave the page. If the picture shows nothing over the page, press it again";
 /// The last words of every turn: small models follow what they read last.
 const TURN_TAIL: &str = "If what you see shows the goal reached, or answers the question, finish now: done true, no actions. Otherwise the next actions, using only numbers and menus listed above.";
 /// The Deep role's instructions for `look`: describe, never point.
@@ -482,9 +475,6 @@ pub enum Verb {
     Think,
     /// The page cannot do the goal at all; `text` says why. Ends the run before anything else.
     Leave,
-    /// Close what covers a web page (an ad, a dialog, a pop-up) by its own verified close
-    /// control, after waiting out a countdown. Pages only.
-    Close,
     /// Open a web address in the background and work on that page.
     Go,
     /// Press element `n` (or the spot `at`), move it onto element `to` (or the spot `to_at`) and
@@ -511,7 +501,6 @@ impl Verb {
             Verb::Look => "look",
             Verb::Think => "think",
             Verb::Leave => "leave",
-            Verb::Close => "close",
             Verb::Go => "go",
             Verb::Drag => "drag",
             Verb::File => "file",
@@ -695,7 +684,7 @@ pub fn drive_schema() -> Value {
                     kind(&["go"], json!({"url": string, "app": string, "front": boolean})),
                     // Kinds with the same fields share one: the grammar has room for few.
                     kind(&["type", "leave", "wait", "wait_gone"], json!({"text": string})),
-                    kind(&["scroll_up", "scroll_down", "wait", "look", "think", "close"], json!({})),
+                    kind(&["scroll_up", "scroll_down", "wait", "look", "think"], json!({})),
                     // Fields no other kind has: a flat object keeps the first type it meets.
                     kind(&["file"], json!({
                         "op": {"type": "string", "enum": ["list", "read", "write", "copy", "convert"]},
@@ -781,8 +770,10 @@ struct Observed {
     page: bool,
     /// The window's app opens web links (`Driver::opens_web`): a browser.
     web: bool,
-    /// Whether a cover the page's tree reports is on screen.
-    cover: dismiss::Cover,
+    /// Where the documents sit that the page's tree puts over the whole page.
+    fronts: Vec<Rect>,
+    /// Those of them the window's pixels showed nobody sees.
+    hidden: Vec<Rect>,
     /// The `<styles>` block, empty when no text area told its fonts.
     styles: String,
     /// Where `<fields>` showed the caret (or selection) in each field, by element number.
@@ -792,6 +783,18 @@ struct Observed {
     /// Other apps' windows on screen as this turn read them ([`elsewhere`]), for an app's own
     /// window; `None` for a page or a document question.
     elsewhere: Option<u64>,
+}
+
+impl Observed {
+    /// What an action could have changed of the window, as one number: for a page, with the
+    /// embedded documents the run `worked` in.
+    fn screen(&self, worked: &[Rect]) -> u64 {
+        if self.page {
+            steady(&embedded::state(&self.snap, worked))
+        } else {
+            self.state
+        }
+    }
 }
 
 /// Text areas whose fonts an observation reads.
@@ -1309,27 +1312,6 @@ fn steady(snap: &WindowSnapshot) -> u64 {
     steady.digest()
 }
 
-fn document_only(snap: &WindowSnapshot) -> WindowSnapshot {
-    WindowSnapshot {
-        info: snap.info.clone(),
-        elements: snap
-            .elements
-            .iter()
-            .filter(|e| link::in_document(e))
-            .cloned()
-            .map(|mut e| {
-                // The URL can hold private queries. Use it only for local
-                // identity checks on the unmodified snapshot.
-                if e.role == "AXWebArea" {
-                    e.value = None;
-                }
-                e
-            })
-            .collect(),
-        t_ns: snap.t_ns,
-    }
-}
-
 /// What of the window an observation shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -1404,12 +1386,28 @@ async fn observe(
         ),
         (false, _) => (MAX_ELEMENTS, MAX_MENUS, MAX_TEXT_LINES),
     };
-    // Page tasks may use only controls in the verified document. Keep the
-    // original snapshot for address and permission checks. Do not offer the
-    // toolbar, nested ad frames or app menus to the planner as possible targets.
+    // Documents over the whole page, as the tree tells it. It can report one nobody sees, so
+    // the window's pixels decide.
+    let fronts = if page {
+        embedded::fronts(&snap)
+    } else {
+        Vec::new()
+    };
+    let unseen = if fronts.is_empty() {
+        Vec::new()
+    } else {
+        let boxes = match (&ctx.ocr, verify::capture(ctx, win).await) {
+            (Some(ocr), Some(png)) => ocr.recognize(&png, snap.info.frame).await.ok(),
+            _ => None,
+        };
+        embedded::hidden(&snap, &fronts, boxes.as_deref())
+    };
+    // A page task uses the page's controls, those of the documents in it included, never the
+    // browser's own or its menus. Keep the original snapshot for address and permission checks.
     let document;
+    let mut places = HashMap::new();
     let visible = if page {
-        document = document_only(&snap);
+        (document, places) = embedded::page(&snap, &unseen);
         &document
     } else if hidden {
         document = WindowSnapshot {
@@ -1420,7 +1418,7 @@ async fn observe(
     } else {
         &snap
     };
-    let list = candidates::build_hiding(visible, &goal.text, max_elements, &typed);
+    let list = candidates::build_placed(visible, &goal.text, max_elements, &typed, &places);
     // A text area's fonts, run by run: bold and italic show nowhere else in the tree. Read in
     // one quick look, alongside the menus.
     let areas: Vec<(u32, &wingsuit_proto::screen::Element)> = if page || hidden {
@@ -1621,19 +1619,13 @@ async fn observe(
             text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
         }
     }
-    // A cover refuses every click under it: the model has to close it first.
-    // The tree can report one nobody sees, so the pixels decide.
-    let cover = if page && dismiss::obstructed(&snap) {
-        let boxes = match (&ctx.ocr, verify::capture(ctx, win).await) {
-            (Some(ocr), Some(png)) => ocr.recognize(&png, snap.info.frame).await.ok(),
-            _ => None,
-        };
-        dismiss::cover(&snap, boxes.as_deref())
-    } else {
-        dismiss::Cover::None
-    };
-    if cover == dismiss::Cover::Shown {
-        text.push_str(COVER_NOTE);
+    if fronts.len() > unseen.len() {
+        let listed = list
+            .items
+            .iter()
+            .any(|c| places.get(&c.element_idx) == Some(&candidates::Place::Front));
+        let note = if listed { COVER_NOTE } else { COVER_UNLISTED };
+        text.push_str(&format!("<cover>{note}</cover>\n"));
     }
     if let Some(look) = look {
         text.push_str(&format!("<look>\n{look}\n</look>\n"));
@@ -1647,7 +1639,8 @@ async fn observe(
         text_frames,
         page,
         web: ctx.driver.opens_web(&win.bundle_id),
-        cover,
+        fronts,
+        hidden: unseen,
         styles,
         carets,
         text,
@@ -1770,13 +1763,14 @@ async fn view_state(
     ctx: &AgentCtx,
     win: &WindowInfo,
     scope: Scope,
+    worked: &[Rect],
 ) -> Result<Option<u64>, wingsuit_hands::DriverError> {
     if windowless(win) {
         return Ok(None);
     }
     let snap = read_window(ctx, win, scope == Scope::Page).await?;
     Ok(Some(match scope {
-        Scope::Page => steady(&document_only(&snap)),
+        Scope::Page => steady(&embedded::state(&snap, worked)),
         Scope::Hidden => steady(&WindowSnapshot {
             elements: Vec::new(),
             ..snap
@@ -2939,6 +2933,11 @@ struct Scratch {
     pictures: bool,
     /// This turn's picture, for a click at a spot in it.
     picture: Option<Picture>,
+    /// The documents that lay over the page at the last turn: the turn one appears on sees it.
+    in_front: Vec<Rect>,
+    /// Where the documents embedded in the page sit that this run acted in: what changes there
+    /// counts as the page changing.
+    worked: Vec<Rect>,
     /// The last step was a setback: the next observation shows more of the window.
     widen: bool,
     /// A risky or confirmed action whose check could not tell.
@@ -3228,7 +3227,6 @@ fn progress_action(
             Verb::Type => return Some("Type into the page"),
             Verb::Scroll => return Some("Scroll the page"),
             Verb::Wait => return Some("Wait for the page"),
-            Verb::Close => return Some("Close the pop-up"),
             _ => {}
         }
     }
@@ -3295,7 +3293,7 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
             (Some(from), Some(to)) => format!("{from} onto {to}"),
             (from, _) => from.unwrap_or_default(),
         },
-        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close => String::new(),
+        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave => String::new(),
         Verb::File => [act.op.as_deref(), act.name.as_deref()]
             .into_iter()
             .flatten()
@@ -3869,7 +3867,7 @@ async fn page_filled(ctx: &AgentCtx, win: &WindowInfo) {
     let started = Instant::now();
     loop {
         if let Ok(snap) = ctx.driver.snapshot(&ctx.session, win.win).await
-            && sparse::actionable_count(&document_only(&snap)) > 0
+            && embedded::filled(&snap)
         {
             return;
         }
@@ -4175,7 +4173,6 @@ async fn entering(
         | Verb::Look
         | Verb::Think
         | Verb::Leave
-        | Verb::Close
         | Verb::Go
         | Verb::File => false,
     };
@@ -4227,6 +4224,18 @@ async fn act_one(
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
     };
+    // Acting in a document the page embeds: from here on, what changes there counts.
+    if obs.page {
+        for el in [act.n, act.to].into_iter().flatten() {
+            if let Some(at) = element(obs, el).and_then(|el| embedded::holder(&obs.snap, el))
+                && !scratch.worked.iter().any(|w| embedded::same_place(w, &at))
+            {
+                scratch.worked.push(at);
+            }
+        }
+    }
+    // The screen this act was planned on, as a later one is compared with it.
+    let screen = obs.screen(&scratch.worked);
     // What the model marked it as, and what the loop knows of it (a Return that may send, the
     // menu command a chord stands for): it counts down.
     let mut risk = marked;
@@ -4249,19 +4258,6 @@ async fn act_one(
         Verb::Leave => return Did::failed("leaving ends the run from the batch"),
         // Files under Home, never the window.
         Verb::File => return file_tool::run(ctx, llm, goal, act, host, scratch).await,
-        Verb::Close => {
-            let Some(page) = page else {
-                return Did::failed(
-                    "close is for a pop-up on a web page. Use the window's own controls",
-                );
-            };
-            let target = match cover(ctx, win, page, host, ticket).await {
-                Ok(target) => target,
-                Err(did) => return did,
-            };
-            let label = target.label().to_owned();
-            (ActionKind::Click, Aim::Dismiss(target), intent(label))
-        }
         Verb::Wait => {
             let words =
                 |w: Option<&String>| w.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
@@ -4401,7 +4397,7 @@ async fn act_one(
                     *batch != scratch.batch
                         && *window == win.win
                         && selector.matches(el)
-                        && *state == obs.state
+                        && *state == screen
                 })
                 && !seen_not_landing(scratch, win);
             if repeat && risky.is_some() && !asked {
@@ -4462,11 +4458,7 @@ async fn act_one(
                 && scratch.point_lands == Some(win.win)
                 && risky.is_none()
             {
-                let request = link::Request::OnPage {
-                    page: page.clone(),
-                    selector,
-                    unseen: passable(obs, scratch),
-                };
+                let request = on_page(page, selector, obs, scratch);
                 let how = Pointing {
                     front: false,
                     wait: POINTER_SETTLE,
@@ -4726,14 +4718,9 @@ async fn act_one(
                     Ok(el) => el,
                     Err(did) => return did,
                 },
-                // A browser's scrollable toolbar and embedded frames are not
-                // the page. Some pages expose only the document itself.
+                // A browser's own scrollable parts are not the page.
                 None if page.is_some() => {
-                    let mut document = obs.snap.elements.iter().filter(|e| link::in_document(e));
-                    let target = document
-                        .clone()
-                        .find(|e| e.role == "AXScrollArea")
-                        .or_else(|| document.find(|e| e.role == "AXWebArea"));
+                    let target = embedded::scrolls(&obs.snap, &obs.hidden);
                     let Some(el) = target else {
                         return Did::failed("nothing here scrolls");
                     };
@@ -4801,20 +4788,12 @@ async fn act_one(
         (Some(page), Aim::Element(selector))
             if matches!(act.verb, Verb::Click | Verb::Select) && press_of(act).is_none() =>
         {
-            Some(link::Request::OnPage {
-                page: page.clone(),
-                selector: selector.clone(),
-                unseen: passable(obs, scratch),
-            })
+            Some(on_page(page, selector.clone(), obs, scratch))
         }
         _ => None,
     };
     let aim = match (page, aim) {
-        (Some(page), Aim::Element(selector)) => Aim::Link(link::Request::OnPage {
-            page: page.clone(),
-            selector,
-            unseen: passable(obs, scratch),
-        }),
+        (Some(page), Aim::Element(selector)) => Aim::Link(on_page(page, selector, obs, scratch)),
         (_, aim) => aim,
     };
     // A set writes the element's value, a click with `how` presses it that way, and a drag
@@ -4855,11 +4834,7 @@ async fn act_one(
         };
     }
     if acted.lost {
-        return Did::failed(if obs.cover == dismiss::Cover::Shown {
-            COVERED
-        } else {
-            NOT_PRESSED
-        });
+        return Did::failed(NOT_PRESSED);
     }
     if let Some(t) = acted.stepped.cant_tell.clone() {
         // The driver says the press did nothing, and the page showed no change: it did not go
@@ -4871,7 +4846,7 @@ async fn act_one(
             && let Some(request) = &again
             && let Some(after) = &acted.page_after
         {
-            let baseline = Some(steady(&document_only(after)));
+            let baseline = Some(request.state(after));
             let commit = Pointing {
                 front: false,
                 wait: COMMIT_SETTLE,
@@ -4902,15 +4877,6 @@ async fn act_one(
             DriveEnd::Stopped("I couldn't verify the save. Please check the document.".into()),
         );
     }
-    if page.is_some()
-        && act.verb == Verb::Close
-        && matches!(acted.stepped.out, StepOutcome::Done { .. })
-        && !acted.stepped.verified
-    {
-        return Did::failed(
-            "pressed the close control once but couldn't verify the pop-up closed. Read the page again before repeating it",
-        );
-    }
     // A web page can show a press a moment after the check. That is a fact
     // for the next turn, which reads the page again, not the end of the goal.
     // The same press on an identical page is still refused (`unchanged_click`).
@@ -4921,7 +4887,7 @@ async fn act_one(
     // A click that may have left the page ends the batch: the rest of it
     // was planned on the old page.
     let left_page = page.is_some_and(|page| {
-        matches!(act.verb, Verb::Click | Verb::Select | Verb::Close)
+        matches!(act.verb, Verb::Click | Verb::Select)
             && acted
                 .page_after
                 .as_ref()
@@ -4930,12 +4896,12 @@ async fn act_one(
     // A different tab updating is not evidence about this document. A
     // verified navigation remains a change even when its controls look alike.
     if let (Some(page), Some(after)) = (page, acted.page_after.as_ref())
-        && matches!(act.verb, Verb::Click | Verb::Select | Verb::Close)
+        && matches!(act.verb, Verb::Click | Verb::Select)
         && let StepOutcome::Done { changed, .. } = &mut acted.stepped.out
         && *changed
         && page.matches_exactly(after, &after.info)
     {
-        *changed = steady(&document_only(after)) != obs.state;
+        *changed = steady(&embedded::state(after, &scratch.worked)) != screen;
     }
     scratch.delivered = Some(acted.stepped.out.clone());
     match acted.stepped.out {
@@ -5045,7 +5011,7 @@ async fn act_one(
             {
                 // Pressed again, it goes by the person's mouse: the picture showed this press
                 // did not land.
-                remember_unchanged(scratch, win, obs, el);
+                remember_unchanged(scratch, win, screen, el);
                 scratch.pictures = true;
                 return Did::ok(TOGGLE_PRESSED);
             }
@@ -5068,10 +5034,7 @@ async fn act_one(
                 && acted.stepped.class != Some(commit::ActionClass::Risky)
                 && !acted.stepped.confirmed
             {
-                let baseline = acted
-                    .page_after
-                    .as_ref()
-                    .map(|after| steady(&document_only(after)));
+                let baseline = acted.page_after.as_ref().map(|after| request.state(after));
                 let looked = scratch.pointer_looked;
                 match pointer_ladder(ctx, win, request, baseline, host, ticket, scratch, goal).await
                 {
@@ -5096,7 +5059,7 @@ async fn act_one(
                 && matches!(act.verb, Verb::Click | Verb::Select)
                 && let Some(el) = act.n.and_then(|n| element(obs, n))
             {
-                remember_unchanged(scratch, win, obs, el);
+                remember_unchanged(scratch, win, screen, el);
                 // A press that changed nothing: the next turn shows more, to find another way.
                 scratch.widen = true;
                 // The rest of the batch was planned on a page this press was meant to change.
@@ -5131,14 +5094,6 @@ async fn act_one(
                 Did {
                     ok: true,
                     said: "done: the page changed".into(),
-                    flow: Flow::Look,
-                    guided: false,
-                }
-            } else if act.verb == Verb::Close {
-                // The rest of the batch was planned on the covered page.
-                Did {
-                    ok: true,
-                    said: "done".into(),
                     flow: Flow::Look,
                     guided: false,
                 }
@@ -5477,14 +5432,22 @@ const NOT_PRESSED: &str = "that control changed or moved before the click, so no
 /// A press that went out, after which the page moved before the press could be checked.
 const PRESSED_THEN_MOVED: &str = "pressed once, then the page moved before it could be checked. Check the next picture before pressing it again";
 
-/// The cover a press on the page may pass: one the pixels showed is not there, or, on a turn whose
-/// model saw the window and chose to work the page anyway, the one the tree reports. The tree can
-/// read a cover no one sees (a caption like an ad break's, with no frame the pixels could clear),
-/// and only a picture can tell; the cover's own evidence still has to hold at the press.
-fn passable(obs: &Observed, scratch: &Scratch) -> Option<dismiss::Evidence> {
-    match obs.cover {
-        dismiss::Cover::Shown if scratch.picture.is_some() => dismiss::evidence(&obs.snap),
-        _ => obs.cover.unseen(),
+/// A press that another document in the page lies over: a click at its place would land on that.
+const UNDER: &str = "something lies over that control, so a click at its place would land on that instead. Use or close what is in front first. If the picture shows nothing over it, click its spot in the picture";
+
+/// A press on a control of `page` as this turn read it.
+fn on_page(
+    page: &WebRequest,
+    selector: Selector,
+    obs: &Observed,
+    scratch: &Scratch,
+) -> link::Request {
+    link::Request {
+        page: page.clone(),
+        selector,
+        fronts: obs.fronts.clone(),
+        hidden: obs.hidden.clone(),
+        worked: scratch.worked.clone(),
     }
 }
 
@@ -5630,14 +5593,14 @@ const TOGGLE_BY_MOUSE: &str = "clicked with the person's mouse. The page's text 
 
 /// A press that changed nothing: a later turn pressing it again on the same screen goes by the
 /// person's mouse.
-fn remember_unchanged(scratch: &mut Scratch, win: &WindowInfo, obs: &Observed, el: &Element) {
+fn remember_unchanged(scratch: &mut Scratch, win: &WindowInfo, screen: u64, el: &Element) {
     let selector = Selector::of(el);
     scratch
         .unchanged_click
         .retain(|(w, _, s, _)| !(*w == win.win && *s == selector));
     scratch
         .unchanged_click
-        .push((win.win, obs.state, selector, scratch.batch));
+        .push((win.win, screen, selector, scratch.batch));
     let over = scratch.unchanged_click.len().saturating_sub(MAX_UNCHANGED);
     scratch.unchanged_click.drain(..over);
 }
@@ -5749,11 +5712,7 @@ async fn mouse_click(
     };
     let pointed = match page {
         Some(page) => {
-            let request = link::Request::OnPage {
-                page: page.clone(),
-                selector: target.selector.clone(),
-                unseen: passable(obs, scratch),
-            };
+            let request = on_page(page, target.selector.clone(), obs, scratch);
             by_pointer(ctx, win, &request, None, host, ticket, how, goal).await
         }
         None => in_window_by_mouse(ctx, win, &target.selector, host, ticket, goal).await,
@@ -5942,7 +5901,7 @@ async fn by_pointer(
         settle().await?;
     }
     let before = read().await?;
-    let before_state = steady(&document_only(&before));
+    let before_state = request.state(&before);
     if baseline.is_some_and(|b| b != before_state) {
         return Ok(Pointed::Late);
     }
@@ -5959,7 +5918,10 @@ async fn by_pointer(
             Did::failed(NOT_PRESSED)
         });
     };
-    let (x, y) = (el.frame.x + el.frame.w / 2., el.frame.y + el.frame.h / 2.);
+    if request.covered(&before, el) {
+        return Err(Did::failed(UNDER));
+    }
+    let (x, y) = el.frame.center();
     match ticket.current(ctx) {
         Ok(true) => {}
         Ok(false) => return Err(changed()),
@@ -6002,7 +5964,7 @@ async fn by_pointer(
             () = sleep(POINTER_POLL) => {}
         }
         let after = read().await?;
-        if steady(&document_only(&after)) != before_state {
+        if request.state(&after) != before_state {
             break true;
         }
         if started.elapsed() >= how.wait {
@@ -6020,92 +5982,6 @@ async fn by_pointer(
     } else {
         Pointed::Still
     })
-}
-
-/// The verified close control of what covers `page` now, after waiting out its countdown, or
-/// the action's result when there is nothing to press. The pixels stay on this Mac: they only
-/// locate and bind the control.
-async fn cover(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    page: &WebRequest,
-    host: &dyn DriveHost,
-    ticket: &observation::Ticket,
-) -> Result<Box<dismiss::Target>, Did> {
-    let changed = || Did {
-        ok: false,
-        said: "failed: the page changed. Read it again".into(),
-        flow: Flow::Look,
-        guided: false,
-    };
-    let started = Instant::now();
-    let mut prior: Option<dismiss::Timer> = None;
-    loop {
-        let read = async {
-            let snap = ctx.driver.page_snapshot(&ctx.session, win.win).await.ok()?;
-            Some((snap, verify::capture(ctx, win).await))
-        };
-        let (snap, png) = match ticket.read_only(ctx, read).await {
-            Ok(Some(Some(seen))) => seen,
-            Ok(Some(None)) => return Err(Did::failed(copy::DRIVE_NOT_THERE)),
-            Ok(None) => return Err(changed()),
-            Err(end) => return Err(Did::end(false, "stopped", end)),
-        };
-        if snap.info.win != win.win || !page.matches_exactly(&snap, win) {
-            return Err(changed());
-        }
-        let Some(png) = png else {
-            return Err(Did::failed(
-                "I may not look at this page, so I can't find its close control",
-            ));
-        };
-        let waited = prior.take();
-        let after_wait = waited.is_some();
-        let Ok((snap, found)) = tokio::task::spawn_blocking(move || {
-            let found = dismiss::probe(&snap, &png, waited.as_ref());
-            (snap, found)
-        })
-        .await
-        else {
-            return Err(Did::failed(COVER_UNVERIFIED));
-        };
-        match found {
-            Ok(dismiss::Probe::Ready(target)) => return Ok(target),
-            Ok(dismiss::Probe::Clear(Some(icon))) => {
-                return Ok(Box::new(dismiss::Target::new(page.clone(), &snap, icon)));
-            }
-            Ok(dismiss::Probe::Clear(None)) => return Err(Did::failed("nothing covers the page")),
-            Ok(dismiss::Probe::Waiting(timer)) => {
-                let seconds = timer.seconds();
-                if started.elapsed() + Duration::from_secs(u64::from(seconds)) > COVER_WAIT {
-                    return Err(Did::failed(
-                        "the pop-up counts down longer than I can wait. Leave the page or ask",
-                    ));
-                }
-                let panel = host.progress(Progress::CheckPageCover);
-                for left in (1..=seconds).rev() {
-                    if !panel {
-                        ctx.ui.send(CoreMsg::Bar(bar_driving(
-                            &ctx.name,
-                            &format!("Waiting for the pop-up · {left} s"),
-                        )));
-                    }
-                    match ticket.read_only(ctx, sleep(Duration::from_secs(1))).await {
-                        Ok(Some(())) => {}
-                        Ok(None) => return Err(changed()),
-                        Err(end) => return Err(Did::end(false, "stopped", end)),
-                    }
-                }
-                prior = Some(timer);
-            }
-            Err(dismiss::Blocked) if after_wait => {
-                return Err(Did::failed(
-                    "the countdown ended without a close control I can verify. Read the page again",
-                ));
-            }
-            Err(dismiss::Blocked) => return Err(Did::failed(COVER_UNVERIFIED)),
-        }
-    }
 }
 
 // ---------------------------------------------------------------- the loop
@@ -6628,6 +6504,7 @@ async fn run(
             None if !obs.styles.is_empty() => styles_from.push((win.win, obs.styles.clone())),
             None => {}
         }
+        obs.state = obs.screen(&scratch.worked);
         let before = read_before.turn(win.win, &obs.text);
         obs.text.push_str(&before);
         // What the file tool listed or read last batch: this turn only.
@@ -6664,7 +6541,16 @@ async fn run(
         // Whether this turn was meant to see the window, so a turn that asked for a picture and
         // got none is never asked again for it.
         let claim = claimed.take();
-        let seeing = claim.is_none() && (deep || scratch.pictures);
+        // Something new over the page is seen, not only read.
+        let in_front: Vec<Rect> = obs
+            .fronts
+            .iter()
+            .copied()
+            .filter(|f| !obs.hidden.contains(f))
+            .collect();
+        let came_in_front = in_front.iter().any(|f| !scratch.in_front.contains(f));
+        scratch.in_front = in_front;
+        let seeing = claim.is_none() && (deep || scratch.pictures || came_in_front);
         let image = if seeing {
             turn_image(ctx, win, &obs, page.is_some()).await
         } else {
@@ -6823,7 +6709,10 @@ async fn run(
         // the window as it is now, a bounded number of times, never judged from the old view.
         if plan.done && plan.actions.is_empty() && plan.ask.is_none() && restaled < MAX_RESTALE {
             let scope = if hidden { Scope::Hidden } else { scope };
-            match ticket.read_only(ctx, view_state(ctx, win, scope)).await {
+            match ticket
+                .read_only(ctx, view_state(ctx, win, scope, &scratch.worked))
+                .await
+            {
                 Ok(Some(Ok(Some(now)))) if now != obs.state => {
                     restaled += 1;
                     retry_plan = true;

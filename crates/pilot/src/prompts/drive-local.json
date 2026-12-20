@@ -246,8 +246,7 @@
                   "scroll_up",
                   "scroll_down",
                   "wait",
-                  "look",
-                  "close"
+                  "look"
                 ],
                 "type": "string"
               }

@@ -1,5 +1,6 @@
 use wingsuit_eyes::candidates::{
-    CandidateList, HIDDEN, actionable, build, build_hiding, hide, line, line_hiding,
+    CandidateList, HIDDEN, Place, actionable, build, build_hiding, build_placed, hide, line,
+    line_hiding,
 };
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
@@ -299,4 +300,27 @@ fn the_windows_own_buttons_come_last_and_never_take_a_place() {
         labels(&s, "send", 1),
         ["Send", "close window", "minimize window"]
     );
+}
+
+/// What lies over a web page comes before everything under it, even a better match for the
+/// words, and never loses its place to the cap; the rest keeps its order.
+#[test]
+fn what_is_in_front_of_a_page_leads_the_list() {
+    let page = snap(vec![
+        el(1, "AXButton", "Pay now", None, r(40.0, 100.0)),
+        el(2, "AXButton", "Schuhe", None, r(40.0, 140.0)),
+        el(3, "AXButton", "Schließen", None, r(40.0, 400.0)),
+    ]);
+    let places = [(2, Place::Embedded), (3, Place::Front)].into();
+    let list = build_placed(&page, "pay now", 2, &[], &places);
+    let lines: Vec<&str> = list.items.iter().map(|c| c.line.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "1. button \"Schließen\" · in front",
+            "2. button \"Pay now\""
+        ]
+    );
+    let list = build_placed(&page, "", 10, &[], &places);
+    assert_eq!(list.items[2].line, "3. button \"Schuhe\" · embedded");
 }

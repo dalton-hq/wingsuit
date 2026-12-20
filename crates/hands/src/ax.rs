@@ -21,7 +21,6 @@ mod location;
 mod reveal;
 pub(crate) mod text_range;
 pub(crate) mod viewport;
-pub(crate) mod web_button;
 
 type CFTypeRef = *const c_void;
 type CFIndex = isize;
@@ -109,7 +108,6 @@ unsafe extern "C" {
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
-    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFURLGetTypeID() -> CFTypeID;
     fn CFURLGetString(url: CFTypeRef) -> CFTypeRef;
