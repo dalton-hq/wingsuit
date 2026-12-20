@@ -42,7 +42,10 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(len(bench.MODES["transfer"]), 12)
         self.assertEqual(len(bench.MODES["holdout"]), 36)
         self.assertEqual(len(bench.MODES["validation"]), 18)
-        tasks = [case[0] for mode in ("local", "transfer", "holdout", "validation") for case in bench.MODES[mode]]
+        self.assertEqual(len(bench.MODES["switches"]), 24)
+        self.assertEqual(sum(isinstance(c[-1], dict) and c[-1]["do"] == "open"
+                             for c in bench.MODES["switches"]), 12)
+        tasks = [case[0] for cases in bench.LOCAL_MODES.values() for case in cases]
         self.assertEqual(len(set(tasks)), len(tasks))
         with patch.object(bench, "measure", return_value={"correct": True, "ms": 1}), patch("builtins.print") as report:
             bench.main(["--live"])
@@ -59,6 +62,7 @@ class BenchTests(unittest.TestCase):
             if model == "qwen3.5:4b":
                 variants.append((["--prompt-only"], "compact", tuned, 12))
                 variants.append((["--no-app-reminder"], "compact", tuned, 1))
+                variants.append((["--previous-app-check"], "compact", tuned, 1))
             for args, label, prompt, limit in variants:
                 with patch.object(bench, "request", return_value=reply) as send, patch("builtins.print") as report:
                     bench.main(["--live", "--modes", "local", "transfer", "holdout", "validation", "--model", model, *args])
@@ -67,7 +71,8 @@ class BenchTests(unittest.TestCase):
                                  [("local", label, 5), ("transfer", label, 12), ("holdout", label, 36),
                                   ("validation", label, 18)])
                 self.assertTrue(all(r["max_actions"] == limit and r["complete"] for r in runs))
-                reminder = limit == 1 and not args
+                previous = "--previous-app-check" in args
+                reminder = limit == 1 and "--no-app-reminder" not in args
                 self.assertTrue(all(r["app_reminder"] == reminder for r in runs))
                 for call in send.call_args_list:
                     port, path, body, _ = call.args
@@ -77,10 +82,18 @@ class BenchTests(unittest.TestCase):
                     self.assertEqual(body["format"]["properties"]["actions"]["maxItems"], limit)
                     message = body["messages"][1]
                     first_goal = message["content"].split("\n", 1)[0]
-                    shown = reminder and "<fields>" not in message["content"]
+                    shown = reminder and (not previous or "<fields>" not in message["content"])
+                    schema = body["format"]
+                    if shown and not previous:
+                        self.assertEqual(next(iter(schema["properties"])), "action_app")
+                        self.assertEqual(schema["required"].pop(0), "action_app")
+                        self.assertEqual(schema["properties"].pop("action_app"), {"type": "string"})
+                    else:
+                        self.assertNotIn("action_app", schema["properties"])
                     self.assertEqual(message["content"].endswith(first_goal), shown)
                     if shown:
-                        hint = (bench.PROMPTS / "drive-app-check.md").read_text().strip()
+                        filename = "drive-app-check.md" if previous else "drive-action-app.md"
+                        hint = (bench.PROMPTS / filename).read_text().strip()
                         message["content"] = message["content"].removesuffix(f"\n{hint}\n{first_goal}")
                     body["messages"][0]["content"] = base
                     body["format"]["properties"]["actions"]["maxItems"] = 12
@@ -96,11 +109,49 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(body["messages"][0]["content"], base)
             self.assertEqual(body["format"]["properties"]["actions"]["maxItems"], 12)
 
+    def test_app_reminder_keeps_the_full_goal_but_repeats_only_the_last_update(self):
+        task = "Open Clock.\nThey added: Use Timer.\nThey added: Actually stay here."
+        case = (task, *bench.PLANS[0][1:])
+        for previous in (False, True):
+            body = bench.plan_body("local", bench.SMALL, case, previous_app_check=previous)
+            text = body["messages"][1]["content"]
+            self.assertTrue(text.startswith(f"<goal>{task}</goal>"))
+            echo = task if previous else "Actually stay here."
+            self.assertTrue(text.endswith(f"<goal>{echo}</goal>"))
+
     def test_reminder_budget_counts_utf8_bytes_like_the_runtime(self):
         for size, count in [(256, 2), (257, 1)]:
             case = ("é" * size, *bench.PLANS[0][1:])
             body = bench.plan_body("local", bench.SMALL, case)
             self.assertEqual(body["messages"][1]["content"].count(case[0]), count)
+            self.assertEqual("action_app" in body["format"]["properties"], count == 2)
+
+    def test_mismatched_app_is_a_miss_even_if_the_control_number_matches(self):
+        reply = {"message": {"content": json.dumps({
+            "action_app": "Other", "actions": [{"do": "click", "n": 2}], "done": False})}}
+        with patch.object(bench, "request", return_value=reply):
+            row = bench.measure("local", bench.PLANS[0], bench.SMALL, 1)
+        self.assertFalse(row["correct"])
+        self.assertEqual(row["failure"], "wrong_app")
+        self.assertNotIn("Other", json.dumps(row))
+
+    def test_switch_requires_consistent_app_and_target(self):
+        for declared, target, expected in [(None, "Notes", False), ("Mail", "Notes", False),
+                                            ("notes", "Notes", True)]:
+            plan = {"action_app": declared, "actions": [{"do": "open", "app": target}], "done": False}
+            self.assertEqual(bench.failure_reason(plan, {"do": "open", "app": "Notes"}, "Mail") is None, expected)
+        plan = {"actions": [{"do": "click", "n": 1}], "done": False}
+        self.assertEqual(bench.failure_reason(plan, {"do": "click", "n": 1}, "Mail"), "wrong_app")
+
+    def test_switch_report_distinguishes_unwanted_opens_from_other_misses(self):
+        rows = [{"correct": False, "ms": 1, "actions": [{"do": "open"}]},
+                {"correct": False, "ms": 1, "actions": []},
+                {"correct": True, "ms": 1}, {"correct": True, "ms": 1},
+                {"correct": True, "ms": 1, "actions": [{"do": "open"}]}]
+        with patch.object(bench, "measure", side_effect=rows), patch("builtins.print") as report:
+            bench.main(["--live", "--modes", "local", "--model", bench.SMALL])
+        self.assertEqual(json.loads(report.call_args.args[0])["app_switches"],
+                         {"requested": 1, "correct": 1, "unexpected": 1})
 
     def test_prompt_only_requires_4b_and_cannot_combine_with_original(self):
         with patch.object(bench, "request") as send, patch("sys.stderr"):
@@ -177,7 +228,7 @@ class BenchTests(unittest.TestCase):
                  ([dict(click, n=1), wait], None), ([click, {"do": "type", "text": "secret"}], None)]
         for actions, followup in cases:
             for flags in [{}, {"ask": "Which one?"}, {"done": True}]:
-                plan = {"done": False, "actions": actions, **flags}
+                plan = {"action_app": "Notes", "done": False, "actions": actions, **flags}
                 with patch.object(bench, "request", return_value={"message": {"content": json.dumps(plan)}}):
                     row = bench.measure("local", bench.PLANS[0], "qwen3.5:4b", 1)
                 self.assertFalse(row["correct"])
@@ -205,7 +256,7 @@ class BenchTests(unittest.TestCase):
         for action, failure in [({"do": "type", "n": 3, "text": "secret"}, "wrong_text"),
                                 ({"do": "type", "n": 2, "text": "blue sky"}, "wrong_target"),
                                 ({"do": "secret", "n": "secret", "dir": "secret"}, "wrong_action")]:
-            plan = {"done": False, "actions": [action], "note": "secret", "answer": "secret"}
+            plan = {"action_app": "Mail", "done": False, "actions": [action], "note": "secret", "answer": "secret"}
             with patch.object(bench, "request", return_value={"message": {"content": json.dumps(plan)}}):
                 row = bench.measure("local", bench.PLANS[2], "qwen3.5:4b", 1)
             self.assertEqual(row["failure"], failure)
@@ -259,7 +310,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(target, {"do": "open", "app": "Notes"})
 
     def test_every_planner_case_can_be_scored_from_a_synthetic_response(self):
-        for mode in ("baseline", "transfer", "holdout", "validation"):
+        for mode in ("baseline", "transfer", "holdout", "validation", "switches"):
             for case in bench.MODES[mode]:
                 want = case[-1]
                 if isinstance(want, str):

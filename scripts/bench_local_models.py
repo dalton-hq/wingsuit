@@ -4,13 +4,14 @@
 python3 scripts/bench_local_models.py --live --modes quick quick+action pick10 pick20
 python3 scripts/bench_local_models.py --live --modes baseline local --model qwen3.5:9b
 python3 scripts/bench_local_models.py --live --modes local vision --model qwen3.5:2b-q4_K_M
-python3 scripts/bench_local_models.py --live --modes local transfer holdout validation --model qwen3.5:4b
+python3 scripts/bench_local_models.py --live --modes local transfer holdout validation switches --model qwen3.5:4b
+python3 scripts/bench_local_models.py --live --modes switches --model qwen3.5:4b --previous-app-check
 python3 scripts/bench_local_models.py --live --modes holdout --model qwen3.5:4b --prompt-only
 python3 scripts/bench_local_models.py --live --modes holdout --model qwen3.5:4b --original-prompt
 python3 -m unittest scripts.test_bench_local_models
 
 One JSON object per variant. Each planner trial is a single decision on an independent
-screen, never a full task. Transfer, holdout and validation run only when requested. They evaluate
+screen, never a full task. Transfer, holdout, validation and switches are opt-in. They evaluate
 the local planner on separate screens. Strict scoring requires exactly one correct action
 or an answer without actions. A secondary score also allows one wait or look after a
 correct action. Vision reads two bundled UI examples and scores exact
@@ -38,10 +39,12 @@ if __package__:
     from .compact_model_checks import CHECKS
     from .planner_holdout import CHECKS as HOLDOUT
     from .planner_validation import CHECKS as VALIDATION
+    from .planner_switches import CHECKS as SWITCHES
 else:
     from compact_model_checks import CHECKS
     from planner_holdout import CHECKS as HOLDOUT
     from planner_validation import CHECKS as VALIDATION
+    from planner_switches import CHECKS as SWITCHES
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS = ROOT / "crates/pilot/src/prompts"
@@ -92,7 +95,8 @@ VISION = [
     ("Which app needs the screen?", "pill-allow-light.png", "Mail"),
     ("What is the label of the blue button?", "pill-allow-light.png", "Allow"),
 ]
-LOCAL_MODES = {"local": PLANS, "transfer": CHECKS, "holdout": HOLDOUT, "validation": VALIDATION}
+LOCAL_MODES = {"local": PLANS, "transfer": CHECKS, "holdout": HOLDOUT, "validation": VALIDATION,
+               "switches": SWITCHES}
 MODES = {"quick": QUICK, "quick+action": QUICK, "pick10": PICKS, "pick20": PICKS,
          "baseline": PLANS, **LOCAL_MODES, "vision": VISION}
 
@@ -174,7 +178,7 @@ def local_schema(model, original_prompt, prompt_only):
     return schema
 
 
-def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_app_reminder=False):
+def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_app_reminder=False, previous_app_check=False):
     task, history, screen, _ = case
     local = mode in LOCAL_MODES
     prompt = (PROMPTS / ("drive-local.md" if local else "drive.md")).read_text()
@@ -191,9 +195,14 @@ def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_ap
     text += (f"Turn {turn} of 15. If what you see shows the goal reached, or answers the question, finish now: "
              "done true, no actions. Otherwise the next actions, using only numbers and menus listed above.")
     if (local and model == SMALL and not (original_prompt or prompt_only or no_app_reminder)
-            and "<fields>" not in screen and len(task.encode()) <= 512):
-        reminder = (PROMPTS / "drive-app-check.md").read_text().strip()
-        text += f"\n{reminder}\n<goal>{task}</goal>"
+            and len(task.encode()) <= 512 and (not previous_app_check or "<fields>" not in screen)):
+        if not previous_app_check:
+            schema["properties"]["action_app"] = {"type": "string"}
+            schema["required"].insert(0, "action_app")
+        filename = "drive-app-check.md" if previous_app_check else "drive-action-app.md"
+        reminder = (PROMPTS / filename).read_text().strip()
+        latest = task if previous_app_check else task.rsplit("\nThey added: ", 1)[-1]
+        text += f"\n{reminder}\n<goal>{latest}</goal>"
     options = dict(num_ctx=8192, num_predict=2048)
     if local:
         options["temperature"] = 0
@@ -202,11 +211,25 @@ def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_ap
                 format=json.loads(json.dumps(schema, sort_keys=True)))
 
 
-def failure_reason(plan, want):
+def failure_reason(plan, want, current_app=None):
     """None for an exact hit. Report only the mismatch category on a miss."""
     if plan.get("ask"):
         return "asked"
     actions = plan["actions"]
+    # Mirror the runtime guard. A conflict needs a second decision, so it
+    # cannot count as a correct first decision even if the number matched.
+    if current_app:
+        app = (plan.get("action_app") or "").strip().lower()
+        for action in actions:
+            if action.get("do") in ("go", "file"):
+                continue
+            if action.get("do") == "open":
+                target = (action.get("app") or "").strip().lower()
+                if app and (target in (app, app + ".app") or target.startswith((app + " — ", app + " - "))):
+                    continue
+                return "wrong_app"
+            if not app or app != current_app.lower():
+                return "wrong_app"
     if isinstance(want, str):
         if actions != []:
             return "unexpected_actions"
@@ -253,20 +276,23 @@ def action_summary(action):
 
 
 def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAMA_PORT,
-            prompt_only=False, no_app_reminder=False):
+            prompt_only=False, no_app_reminder=False, previous_app_check=False):
     row = {"task": case[0], "correct": False}
     clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
     start = time.clock_gettime_ns(clock)
     try:
         if mode == "baseline" or mode in LOCAL_MODES:
-            body = plan_body(mode, model, case, original_prompt, prompt_only, no_app_reminder)
+            body = plan_body(mode, model, case, original_prompt, prompt_only, no_app_reminder, previous_app_check)
             reply = request(ollama_port, "/api/chat", body, timeout)
             for key in ("prompt_eval_count", "prompt_eval_cached_count", "eval_count", "load_duration"):
                 if key in reply:
                     row[key] = reply[key]
             plan = json.loads(reply["message"]["content"].strip().rstrip(";"))
             want = case[-1]
-            failure = failure_reason(plan, want)
+            current_app = None
+            if "action_app" in body["format"]["properties"]:
+                current_app = case[2].partition("<window>App: ")[2].partition(" — ")[0]
+            failure = failure_reason(plan, want, current_app)
             row["answered"] = bool(plan.get("answer"))
             actions = plan["actions"]
             row["actions"] = [action_summary(act) for act in actions]
@@ -323,7 +349,7 @@ def main(argv=None):
     parser.add_argument("--model", default="qwen3.5:9b",
                         choices=["qwen3.5:9b", SMALL, COMPACT])
     parser.add_argument("--modes", nargs="+", choices=MODES,
-                        default=[m for m in MODES if m not in ("transfer", "holdout", "validation")])
+                        default=[m for m in MODES if m not in ("transfer", "holdout", "validation", "switches")])
     parser.add_argument("--ollama-port", type=int, default=OLLAMA_PORT,
                         help="Ollama port on 127.0.0.1 (default 11434)")
     variants = parser.add_mutually_exclusive_group()
@@ -333,10 +359,12 @@ def main(argv=None):
                           help="Use revised 4B instructions with the original action limit")
     variants.add_argument("--no-app-reminder", action="store_true",
                           help="Use the single-action 4B planner without its app reminder")
+    variants.add_argument("--previous-app-check", action="store_true",
+                          help="Use the previous 4B reminder without asking for the target app first")
     args = parser.parse_args(argv)
     if not 1 <= args.ollama_port <= 65535:
         parser.error("--ollama-port must be between 1 and 65535")
-    if (args.prompt_only or args.no_app_reminder) and args.model != SMALL:
+    if (args.prompt_only or args.no_app_reminder or args.previous_app_check) and args.model != SMALL:
         parser.error("The 4B controls require --model " + SMALL)
     for mode in args.modes:
         ollama = mode in ("baseline", "vision") or mode in LOCAL_MODES
@@ -346,7 +374,7 @@ def main(argv=None):
             timeout = (45 if i == 0 else 20) if ollama else 9
             rows.append(measure(mode, case, model, timeout, original_prompt=args.original_prompt,
                                 ollama_port=args.ollama_port, prompt_only=args.prompt_only,
-                                no_app_reminder=args.no_app_reminder))
+                                no_app_reminder=args.no_app_reminder, previous_app_check=args.previous_app_check))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
         scheduled = len(MODES[mode])
@@ -358,6 +386,16 @@ def main(argv=None):
             schema = local_schema(model, args.original_prompt, args.prompt_only)
             report["max_actions"] = schema["properties"]["actions"]["maxItems"]
             report["app_reminder"] = report["max_actions"] == 1 and not args.no_app_reminder
+            report["app_first"] = report["app_reminder"] and not args.previous_app_check
+            # Count a false switch even when it follows another action. A wrong
+            # control in the right app is a miss, but not a false switch.
+            switches = [isinstance(case[-1], dict) and case[-1]["do"] == "open" for case in MODES[mode]]
+            report["app_switches"] = {
+                "requested": sum(switches),
+                "correct": sum(row["correct"] for row, switch in zip(rows, switches) if switch),
+                "unexpected": sum(any(a.get("do") == "open" for a in row.get("actions", []))
+                                  for row, switch in zip(rows, switches) if not switch),
+            }
         print(json.dumps(report), flush=True)
 
 
