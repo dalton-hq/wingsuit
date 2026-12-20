@@ -2881,6 +2881,9 @@ struct Scratch {
     cant_tell: Option<String>,
     /// The text field this batch last clicked or typed into: where a `type` with no number goes.
     field: Option<u32>,
+    /// The windows whose document body this run already added words to, after its countdown:
+    /// only the first write into a body that holds words counts down.
+    added_to: std::collections::HashSet<wingsuit_proto::screen::WindowRef>,
     /// The element (snapshot index) under the spot this batch last clicked, when that click came
     /// after any numbered field: the keyboard went there, so a `type` with no number goes there.
     spot: Option<u32>,
@@ -2915,28 +2918,6 @@ struct Scratch {
     /// with the focus, a password, a number not in the list) sent nothing. Consumed with
     /// `delivered`.
     tried: bool,
-}
-
-// Notes swaps the editor contents in place. The window id alone cannot tell us
-// whether the new note is ready or which element number is its blank body.
-fn starts_note(act: &Act, obs: &Observed) -> bool {
-    obs.snap.info.bundle_id == "com.apple.Notes"
-        && match act.verb {
-            Verb::Menu => act
-                .path
-                .as_ref()
-                .and_then(|p| p.last())
-                .is_some_and(|s| s == "New Note"),
-            Verb::Key => act
-                .keys
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("cmd+n")),
-            Verb::Click => act
-                .n
-                .and_then(|n| element(obs, n))
-                .is_some_and(|e| e.label == "New Note"),
-            _ => false,
-        }
 }
 
 /// Words that ask to close, quit or undo something: only then may the loop do it.
@@ -2982,21 +2963,9 @@ fn says_close(goal: &Goal) -> bool {
         || CLOSE_PHRASES.iter().any(|p| holds(&words, p))
 }
 
-/// Whether `e` is a multi-line text area.
-fn is_text_area(e: &Element) -> bool {
-    let role: String = e
-        .role
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect::<String>()
-        .to_lowercase();
-    role == "axtextarea" || role == "textarea"
-}
-
-/// Whether `e` is a document's body: a text area that fills much of `win` (TextEdit, a code
-/// editor, Mail's compose body), in any app. A small text area is a composer, as in a chat.
+/// Whether `e` is a document's body in `win` ([`commit::is_document_body`]).
 fn is_document_body(win: &WindowInfo, e: &Element) -> bool {
-    is_text_area(e) && win.frame.h > 0.0 && e.frame.h >= win.frame.h * 0.4
+    commit::is_document_body(win.frame, &e.role, e.frame)
 }
 
 /// Whether `keys` is a Return or Enter with no modifier.
@@ -4235,6 +4204,9 @@ async fn act_one(
     };
     // A Return the loop chose that may send: it counts down like a Send.
     let mut risk = None;
+    // The run's first write into this window's document body: the step counts it down when the
+    // body holds words as it reads it then.
+    let mut first_write = false;
     // Where a drag lets go, in screen points.
     let mut drop = None;
     let (action, aim, intent) = match act.verb {
@@ -4507,6 +4479,8 @@ async fn act_one(
                 scratch.field = act.n;
                 scratch.spot = None;
             }
+            // Replacing a body's words is a write into it, like typing.
+            first_write = is_document_body(win, el) && !scratch.added_to.contains(&win.win);
             let mut i = intent(el.label.clone());
             i.dictation = Some(text);
             (
@@ -4593,6 +4567,11 @@ async fn act_one(
             if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
                 risk = Some(RiskCategory::Send);
             }
+            // Words added to a document that already holds some, in any app: the run's first
+            // write into a window's body counts down, so the person sees which document it is.
+            // The step reads the body when it acts: a command earlier in this batch may have
+            // swapped it for a new, empty one.
+            first_write = is_document_body(win, el) && !scratch.added_to.contains(&win.win);
             let mut i = intent(if risk.is_some() {
                 "it".to_string()
             } else {
@@ -4793,7 +4772,11 @@ async fn act_one(
         (None, None) => aim,
     };
     scratch.tried = true;
-    let mut acted = step::drive_planned_action(ctx, win, &intent, action, aim, risk, ticket).await;
+    let mut acted =
+        step::drive_planned_action(ctx, win, &intent, action, aim, risk, first_write, ticket).await;
+    if first_write && matches!(acted.stepped.out, StepOutcome::Done { .. }) {
+        scratch.added_to.insert(win.win);
+    }
     // The same action met the same screen once too often. Keys that move a selection or the
     // caret change nothing the window's text shows, so the first time is a failed action: the
     // reasoning model takes the next turn, with a picture of the window. The second time ends
@@ -7203,15 +7186,14 @@ async fn run(
             };
             // Another window now: the rest of the batch was planned on the old one's
             // observation. The next turn looks at the new one first.
-            let did =
-                if (win.win != was || starts_note(act, &obs)) && matches!(did.flow, Flow::Next) {
-                    Did {
-                        flow: Flow::Look,
-                        ..did
-                    }
-                } else {
-                    did
-                };
+            let did = if win.win != was && matches!(did.flow, Flow::Next) {
+                Did {
+                    flow: Flow::Look,
+                    ..did
+                }
+            } else {
+                did
+            };
             // A click in text puts the caret wherever it landed: keys planned after it would
             // act blind, unless it landed where the model saw it. Else the batch stops, and the
             // history says where the caret is.

@@ -985,8 +985,12 @@ async fn the_request_s_words_never_decide_what_the_loop_checks() {
     }
 }
 
+/// A command that swaps the document in place (a new note in the same window) needs no rule of
+/// its own app: the planned words are aimed at the body again, found by its place, and land in
+/// the new empty one with no countdown. Had the old one still shown, its words would have
+/// counted down first ([`the_first_write_into_a_document_body_with_words_counts_down_in_any_app`]).
 #[tokio::test(start_paused = true)]
-async fn new_note_discards_the_previous_observations_field_number() {
+async fn a_new_document_in_the_same_window_takes_the_planned_words() {
     let llm = ScriptLlm::new(vec![
         Box::new(|seen: &str| {
             let n = n_of(seen, "Note");
@@ -994,17 +998,8 @@ async fn new_note_discards_the_previous_observations_field_number() {
                 "Starting a list",
                 vec![
                     act(json!({"do":"menu","path":["File","New Note"]})),
-                    act(json!({"do":"type","n":n,"text":"stale"})),
+                    act(json!({"do":"type","n":n,"text":"eggs"})),
                 ],
-                false,
-            )
-            .to_string()
-        }),
-        Box::new(|seen: &str| {
-            let n = n_of(seen, "Note");
-            turn(
-                "Writing",
-                vec![act(json!({"do":"type","n":n,"text":"eggs"}))],
                 false,
             )
             .to_string()
@@ -1025,6 +1020,7 @@ async fn new_note_discards_the_previous_observations_field_number() {
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(out.actions, 2);
+    assert_eq!(confirms(&h.s.ui), 0);
     assert_eq!(
         h.s.fake.snapshot_of(NOTES).unwrap().elements[1]
             .value
@@ -4813,10 +4809,13 @@ async fn a_loop_return_in_a_document_is_a_new_line_with_no_countdown() {
         says(turn("Done", vec![], true)),
     ]);
     let h = harness(PilotConfig::default(), llm, vec![]);
-    h.s.fake.add_window(doc());
+    // An empty body: a first write into words already there counts down on its own.
+    let mut letter = doc();
+    letter.elements[1].value = Some(String::new());
+    h.s.fake.add_window(letter.clone());
     let out = drive(
         &h.s.ctx,
-        &doc().info,
+        &letter.info,
         &goal("add a line thanking Sam for lunch"),
         h.host.as_ref(),
     )
@@ -4853,6 +4852,7 @@ async fn return_in_a_text_area_is_judged_by_its_shape_not_by_the_app() {
         win.info.bundle_id = "com.example.Writer".into();
         win.info.app_name = "Writer".into();
         win.elements[1].frame.h = h_area;
+        win.elements[1].value = Some(String::new());
         h.s.fake.add_window(win.clone());
         let ctx = h.s.ctx.clone();
         let host = h.host.clone();
@@ -4865,6 +4865,189 @@ async fn return_in_a_text_area_is_judged_by_its_shape_not_by_the_app() {
         h.s.ctx.cancel.cancel();
         run.await.unwrap();
     }
+}
+
+/// A document body that already holds words in any app (not only Notes, and with no word list):
+/// the run's first write into it counts down, so the person can stop the loop from adding to the
+/// wrong document. The words land once the countdown runs out.
+#[tokio::test(start_paused = true)]
+async fn the_first_write_into_a_document_body_with_words_counts_down_in_any_app() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Body");
+            turn(
+                "Adding",
+                vec![act(
+                    json!({"do": "type", "n": n, "text": " See you Friday."}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let mut win = doc();
+    win.info.bundle_id = "com.example.Writer".into();
+    win.info.app_name = "Writer".into();
+    h.s.fake.add_window(win.clone());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let info = win.info.clone();
+    let run = tokio::spawn(async move {
+        drive(&ctx, &info, &goal("tell Sam see you Friday"), host.as_ref()).await
+    });
+    until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
+    assert_eq!(confirms(&h.s.ui), 1);
+    assert!(
+        typed(&h.s.fake).is_empty(),
+        "nothing lands before the countdown"
+    );
+    let title = h.s.ui.rec.bars().pop().unwrap().text;
+    assert!(title.starts_with("Typing Body"), "{title}");
+    let out = run.await.unwrap();
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(typed(&h.s.fake).len(), 1);
+}
+
+/// A set replaces a body's words whole: as the run's first write into a body that holds words,
+/// it counts down too.
+#[tokio::test(start_paused = true)]
+async fn a_set_that_replaces_a_document_body_counts_down_first() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Body");
+        turn(
+            "Rewriting",
+            vec![act(json!({"do": "set", "n": n, "text": "Dear Ann,"}))],
+            false,
+        )
+        .to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(doc());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(
+            &ctx,
+            &doc().info,
+            &goal("make it say Dear Ann"),
+            host.as_ref(),
+        )
+        .await
+    });
+    until(|| confirms(&h.s.ui) == 1 || run.is_finished()).await;
+    assert_eq!(confirms(&h.s.ui), 1);
+    h.s.ctx.cancel.cancel();
+    assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
+    assert!(
+        !h.s.fake.calls().iter().any(|c| c.method() == "set_value"),
+        "{:?}",
+        h.s.fake.calls()
+    );
+}
+
+/// Stop during that countdown and nothing is added.
+#[tokio::test(start_paused = true)]
+async fn stop_during_the_first_write_countdown_adds_nothing() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        let n = n_of(seen, "Body");
+        turn(
+            "Adding",
+            vec![act(
+                json!({"do": "type", "n": n, "text": " See you Friday."}),
+            )],
+            false,
+        )
+        .to_string()
+    })]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(doc());
+    let ctx = h.s.ctx.clone();
+    let host = h.host.clone();
+    let run = tokio::spawn(async move {
+        drive(
+            &ctx,
+            &doc().info,
+            &goal("tell Sam see you Friday"),
+            host.as_ref(),
+        )
+        .await
+    });
+    until(|| confirms(&h.s.ui) == 1).await;
+    h.s.ctx.cancel.cancel();
+    assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
+    assert!(typed(&h.s.fake).is_empty());
+}
+
+/// An empty document body takes its first words with no countdown: there is nothing to add to.
+#[tokio::test(start_paused = true)]
+async fn an_empty_document_body_takes_words_with_no_countdown() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Body");
+            turn(
+                "Writing",
+                vec![act(json!({"do": "type", "n": n, "text": "Dear Sam,"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let mut win = doc();
+    win.elements[1].value = Some(String::new());
+    h.s.fake.add_window(win.clone());
+    let out = drive(
+        &h.s.ctx,
+        &win.info,
+        &goal("start a letter to Sam"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(confirms(&h.s.ui), 0);
+    assert_eq!(typed(&h.s.fake).len(), 1);
+}
+
+/// Only the first write into a window's body in a run counts down: the person already saw where
+/// the words go, and the next ones follow without another wait.
+#[tokio::test(start_paused = true)]
+async fn only_the_first_write_into_a_body_in_a_run_counts_down() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Body");
+            turn(
+                "Adding",
+                vec![act(json!({"do": "type", "n": n, "text": " See you"}))],
+                false,
+            )
+            .to_string()
+        }),
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Body");
+            turn(
+                "Adding more",
+                vec![act(json!({"do": "type", "n": n, "text": " Friday."}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(doc());
+    let out = drive(
+        &h.s.ctx,
+        &doc().info,
+        &goal("tell Sam see you Friday"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(confirms(&h.s.ui), 1);
+    assert_eq!(typed(&h.s.fake).len(), 2);
 }
 
 /// Live 2026-12-18: audits answer in 2 s at the median, but one in ten took over 5.6 s, and two
@@ -4905,8 +5088,9 @@ async fn a_slow_audit_is_asked_again_and_the_first_answer_counts() {
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(llm.audits().len(), 2, "asked again");
+    // The note holds words, so its first write counts down 3 s before the audit is asked.
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_secs(7),
         "{:?}",
         started.elapsed()
     );
@@ -12809,7 +12993,7 @@ async fn what_was_read_in_a_window_left_stays_with_the_agent_and_the_audit() {
 /// area's label can be its whole text. Live 2026-12-19: each type into an order form in TextEdit
 /// counted down 3 s as "Paying", because "order" is a pay word.
 #[tokio::test(start_paused = true)]
-async fn typing_into_a_document_that_mentions_an_order_counts_nothing_down() {
+async fn typing_into_a_document_that_mentions_an_order_is_never_a_payment() {
     let form = "Order form. Send to: Customer name: Quantity:";
     let n_of_form = |seen: &str| {
         seen.lines()
@@ -12847,7 +13031,10 @@ async fn typing_into_a_document_that_mentions_an_order_counts_nothing_down() {
     .await;
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
     assert_eq!(typed_into(&h.s.fake), [NOTES], "{:?}", h.s.fake.calls());
-    assert_eq!(confirms(&h.s.ui), 0);
+    // The form holds words, so the first write counts down: as typing, never as paying.
+    assert_eq!(confirms(&h.s.ui), 1);
+    let bar = h.s.ui.rec.bars().pop().unwrap().text;
+    assert!(bar.starts_with("Typing"), "{bar}");
 }
 
 /// Typed text goes in exactly as written. Live 2026-12-19: filling "Customer name:" and the

@@ -51,7 +51,7 @@ The agent has one file action for your folders under Home. It can list a folder,
 
 Use a folder that already exists directly under Home, such as `~/Work`; listing and reading also reach one folder inside it. Desktop, Documents and Downloads are skipped because macOS guards them, as are Library, hidden folders, packages and links. A listing shows up to 200 items, and a read takes plain UTF-8 text up to 64 KiB. A write makes a new `.txt`, `.md` or `.csv` file of up to 16 KiB. A copy takes up to 64 `.txt` files of at most 256 KiB each into a new folder beside the source, keeping their names. A conversion makes a new JPEG from an opaque PNG of up to 32 MB and 16 megapixels. Write, copy and convert count down first, and Stop cancels them. Nothing is ever replaced or deleted.
 
-Documents open in apps, such as a note in TextEdit, are the agent's to read and edit in the app itself, like any other window.
+Documents open in apps, such as a note in TextEdit, are the agent's to read and edit in the app itself, like any other window. In any app, the first time a run adds words to a document that already holds some, it counts down first, so you can stop it if that is the wrong document; later words in that window go in at once.
 
 **Other goals and questions** can use a local model from Ollama or Claude.
 

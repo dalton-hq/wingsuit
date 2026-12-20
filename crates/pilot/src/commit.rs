@@ -75,6 +75,17 @@ pub(crate) fn is_text_role(role: &str) -> bool {
     )
 }
 
+/// Whether an element of `role` at `frame` is a document's body in a window at `window`: a
+/// text area that fills much of the window (a text editor, a code editor, a mail's compose
+/// body), in any app. A small text area is a composer, as in a chat.
+pub(crate) fn is_document_body(
+    window: wingsuit_proto::screen::Rect,
+    role: &str,
+    frame: wingsuit_proto::screen::Rect,
+) -> bool {
+    norm_role(role) == "textarea" && window.h > 0.0 && frame.h >= window.h * 0.4
+}
+
 /// Roles where a click only moves the caret or selection: text field, text area,
 /// search field, tab and row. Accepts `AXTextField` and `text field` spellings.
 fn is_selection_role(role: &str) -> bool {

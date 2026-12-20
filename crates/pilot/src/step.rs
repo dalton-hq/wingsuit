@@ -263,6 +263,9 @@ struct Forced {
     /// The loop judged it risky on its own (a Return that may send): it counts down as this
     /// category whatever its label says.
     risk: Option<RiskCategory>,
+    /// The loop's first write into this window's document body in the run: it counts down when
+    /// the body, as read now, already holds words.
+    first_write: bool,
 }
 
 /// What a forced action is aimed at.
@@ -500,8 +503,16 @@ async fn attempt(
         &t,
     );
     // A point only pixels located, with no text under it: nothing says it is safe. Nor
-    // does a loop action the loop itself judged risky.
-    let class = if target.unread || forced.risk.is_some() {
+    // does a loop action the loop itself judged risky, nor the run's first words added to a
+    // document body that already holds some, in any app.
+    let adds_to_body = forced.first_write
+        && action == ActionKind::Type
+        && intent.dictation.is_some()
+        && target.filled
+        && target
+            .frame
+            .is_some_and(|f| commit::is_document_body(win.frame, &target.role, f));
+    let class = if target.unread || forced.risk.is_some() || adds_to_body {
         ActionClass::Risky
     } else {
         class
@@ -1040,7 +1051,17 @@ pub(crate) async fn drive_action(
     aim: Aim,
     risk: Option<RiskCategory>,
 ) -> DriveActed {
-    drive_action_inner(ctx, win, intent, action, aim, risk, Landed::default()).await
+    drive_action_inner(
+        ctx,
+        win,
+        intent,
+        action,
+        aim,
+        risk,
+        false,
+        Landed::default(),
+    )
+    .await
 }
 
 /// One action the task loop chose, through the step's own pipeline from the blackout check
@@ -1048,7 +1069,9 @@ pub(crate) async fn drive_action(
 /// delivery, the check after it and the undo log. The model chose it, so it is taken at full
 /// confidence; it is never retried or composed: the loop looks
 /// again and decides. `risk` makes it risky in that category whatever its label says (a Return
-/// that may send).
+/// that may send). `first_write` is the run's first write into this window's document body: it
+/// counts down when the body, as read at the action, already holds words.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_planned_action(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1056,6 +1079,7 @@ pub(crate) async fn drive_planned_action(
     action: ActionKind,
     aim: Aim,
     risk: Option<RiskCategory>,
+    first_write: bool,
     ticket: &crate::drive::observation::Ticket,
 ) -> DriveActed {
     drive_action_inner(
@@ -1065,6 +1089,7 @@ pub(crate) async fn drive_planned_action(
         action,
         aim,
         risk,
+        first_write,
         Landed {
             ticket: Some(ticket.clone()),
             ..Landed::default()
@@ -1073,6 +1098,7 @@ pub(crate) async fn drive_planned_action(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_action_inner(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1080,6 +1106,7 @@ async fn drive_action_inner(
     action: ActionKind,
     aim: Aim,
     risk: Option<RiskCategory>,
+    first_write: bool,
     mut landed: Landed,
 ) -> DriveActed {
     let forced = Forced {
@@ -1087,6 +1114,7 @@ async fn drive_action_inner(
         aim,
         conf: 1.0,
         risk,
+        first_write,
     };
     let out = attempt(ctx, win, intent, &forced, &mut landed).await;
     let looped = matches!(landed.halt, Some(Halt::Looped));
@@ -1171,6 +1199,8 @@ struct Target {
     /// A menu-bar command: its path, pressed with `press_menu`. Its label is the path as
     /// shown ("Playback › Play").
     menu: Option<Vec<String>>,
+    /// The element holds words: a text value that is not blank.
+    filled: bool,
 }
 
 impl Target {
@@ -1186,6 +1216,7 @@ impl Target {
             secure: verify::is_secure(el),
             unread: false,
             menu: None,
+            filled: el.value.as_deref().is_some_and(|v| !v.trim().is_empty()),
         }
     }
 
@@ -1202,6 +1233,7 @@ impl Target {
             secure: false,
             unread: false,
             menu: None,
+            filled: false,
         }
     }
 
@@ -1271,6 +1303,7 @@ impl Seen {
                     secure: false,
                     unread: false,
                     menu: Some(cmd.path.clone()),
+                    filled: false,
                 })
             }
             Seen::Window { snap, list, .. } => {
@@ -1289,6 +1322,7 @@ impl Seen {
                 secure: false,
                 unread: false,
                 menu: None,
+                filled: false,
             }),
         }
     }
@@ -2782,6 +2816,7 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
             secure: false,
             unread: false,
             menu: None,
+            filled: false,
         }),
         Aim::Menu(path) => Some(Target {
             n: 0,
@@ -2794,6 +2829,7 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
             secure: false,
             unread: false,
             menu: Some(path.clone()),
+            filled: false,
         }),
         Aim::App(_) => seen.target(1),
         // `target` never returns a wrapper.
