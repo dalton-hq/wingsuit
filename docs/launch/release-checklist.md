@@ -100,7 +100,7 @@ Runner: `macos-26` (arm64, GA since February 2026; `macos-26-xlarge` if builds a
 
 1. Set the same increasing `X.Y.Z` in `CFBundleShortVersionString` in [Info.plist](../../shell/Resources/Info.plist) and the workspace [Cargo.toml](../../Cargo.toml). Update the Cargo lockfile. Keep the README’s permanent `releases/latest/download/Wingsuit.dmg` link.
 2. Run `scripts/test-sign-update.sh` and `make test`. The signing test uses disposable keys. Use `scripts/package-mac.sh --unsigned` to test packaging without the publisher key.
-3. On a trusted release machine, run `scripts/package-mac.sh` from the reviewed release source. It checks the app, CLI and installer and signs both updater ZIPs with OpenSSL 3 (`brew install openssl@3`). It does not publish.
+3. On a trusted release machine, run `scripts/package-mac.sh --notarize` from the reviewed release source. Use the same Apple team as the previous Developer ID release. This checks the app, CLI and installer and signs both updater ZIPs with OpenSSL 3 (`brew install openssl@3`). It does not publish. While enrollment is pending, follow the [interim release instructions](../distribution.md#interim-releases-while-apple-enrollment-is-pending) for both packaging and publication.
 4. Push the release commit and matching `vX.Y.Z` tag. Follow [Publish a stable release](../distribution.md#publish-a-stable-release) to run `scripts/release_mac.py draft` and `scripts/release_mac.py publish`. Every release needs `Wingsuit.dmg`, `Wingsuit.dmg.sha256`, the full and compact updater ZIPs and each ZIP’s checksum and signature.
 5. On a test Mac with the previous updater-enabled version, check the menu, update and verify the version and CLI after relaunch. Check the four permissions in Setup. The original 0.1.0 download requires a manual upgrade.
 
@@ -114,7 +114,7 @@ Follow the [macOS distribution guide](../distribution.md) for the release certif
 
 - [ ] Run `scripts/package-mac.sh --notarize`. Confirm both the app and disk image passed notarization and stapling.
 - [ ] Open the disk image in Finder. Drag Wingsuit onto Applications and open the installed copy. Confirm Setup finds the bundled driver and speech runtime without Homebrew.
-- [ ] **Grants carry over:** a Developer ID build has a different designated requirement from the "Wingsuit Dev" build, so macOS asks for the four grants once more after switching. Put that in the release notes.
+- [ ] Check that grants carry over between two Developer ID builds. The first switch from ad-hoc signing or a manual switch from a local build may require one more round of approvals. Mention this in the release notes.
 - [ ] **Homebrew:** start with the user's own tap, `dalton-hq/homebrew-wingsuit`, with `Casks/wingsuit.rb` (`url` to the DMG on GitHub Releases, `sha256`, `depends_on macos: ">= :tahoe"`, `depends_on arch: :arm64`, `app "Wingsuit.app"`, a `zap` stanza for `~/Library/Application Support/Wingsuit` and `~/Library/Caches/Wingsuit`). Homebrew 5 audits casks for signing and notarization. The official `homebrew/cask` also needs notability, so submit there only later.
 - [ ] Install with `brew install --cask dalton-hq/wingsuit/wingsuit`, and test it in the Demo account.
 

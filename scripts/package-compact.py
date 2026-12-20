@@ -17,6 +17,7 @@ def main():
     parser.add_argument("compact", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--notarize", action="store_true")
+    mode.add_argument("--interim", action="store_true")
     mode.add_argument("--unsigned", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.compact.parent) as temp:
@@ -24,8 +25,8 @@ def main():
         subprocess.run(["ditto", "-x", "-k", args.full, root], check=True)
         files = {}
         for name in RUNTIME_FILES:
-            # Developer ID adds a new secure timestamp to our ONNX signature each build.
-            if args.notarize and name == "Frameworks/libonnxruntime.dylib":
+            # Signing the ONNX library with a certificate can change its signature on each build.
+            if (args.notarize or args.interim) and name == "Frameworks/libonnxruntime.dylib":
                 continue
             source = root / CONTENTS / name
             files[name] = digest(source)

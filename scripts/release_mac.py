@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -13,6 +14,15 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+INTERIM_PIN = ROOT / "shell/Resources/InterimSigner.sha1"
+INTERIM_NOTICE = (
+    "**Interim release.** Wingsuit uses a temporary self-signed certificate. Apple hasn’t notarized this build. "
+    "macOS may block it on first open. Read [Apple’s guidance](https://support.apple.com/en-us/102445) "
+    "before deciding whether to open it.\n\n"
+    "macOS may ask for permissions when you switch from an older download to this build and again when you "
+    "switch to the first Apple-notarized release. Use **Setup…** if needed."
+)
+APPLE_CLAIM = "Signed with Developer ID and notarized by Apple."
 REPO = "dalton-hq/wingsuit"
 URL = f"https://github.com/{REPO}"
 CONTENTS = "Wingsuit/Wingsuit.app/Contents/"
@@ -46,13 +56,16 @@ def installer_link(version):
     return f"## [Download Wingsuit for Mac ↓]({URL}/releases/download/v{version}/Wingsuit.dmg)"
 
 
-def notes(version, changes, notarized):
-    signing = ("Signed with Developer ID and notarized by Apple." if notarized else
-               "This app is ad-hoc signed and hasn’t been notarized by Apple. macOS may block it. "
-               "Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it.")
+def notes(version, changes, *, interim=False):
+    signing = INTERIM_NOTICE if interim else (
+        f"{APPLE_CLAIM} When switching from an older download, macOS may ask for permissions once more. "
+        "Use **Setup…** if needed."
+    )
     return f"""{installer_link(version)}
 
 **Apple silicon · macOS 26 or later**
+
+{signing}
 
 Open the disk image, drag **Wingsuit** onto **Applications**, then open it from there. Setup guides you through model downloads and [permissions]({URL}/blob/v{version}/docs/permissions.md).
 
@@ -64,16 +77,19 @@ Use **Wingsuit.dmg** for manual installation. Only the in-app updater can use th
 
 **Actions run immediately**, including sends, purchases and deletes. Press **Esc twice** to stop pending work. This can’t undo completed actions.
 
-{signing} [Installer checksum]({URL}/releases/download/v{version}/Wingsuit.dmg.sha256)
+[Installer checksum]({URL}/releases/download/v{version}/Wingsuit.dmg.sha256)
 """
 
 
-def check_draft(draft, version, commit, hashes):
+def check_draft(draft, version, commit, hashes, *, interim=False):
     if (not draft["isDraft"] or draft["isPrerelease"] or draft["tagName"] != f"v{version}"
             or draft["targetCommitish"] != commit):
         raise ValueError("Expected a stable release draft for the current commit.")
     if not draft["body"].startswith(installer_link(version)):
         raise ValueError("The release must open with the Mac installer link.")
+    body = draft["body"].replace("\r\n", "\n")
+    if (INTERIM_NOTICE in body) != interim or (interim and APPLE_CLAIM in body):
+        raise ValueError("The draft’s signing disclosure must match the release mode.")
     uploaded = {a["name"]: a.get("digest") for a in draft["assets"] if a["state"] == "uploaded"}
     for name in asset_names(version):
         if uploaded.get(name) != hashes[name]:
@@ -128,7 +144,47 @@ def check_compact(full, compact):
         raise ValueError("Compact update does not match the full ZIP.")
 
 
-def check_build(folder, version):
+def developer_id_requirement():
+    identity = os.environ.get("WINGSUIT_DEVELOPER_ID", "")
+    match = re.fullmatch(r"Developer ID Application: .+ \(([A-Z0-9]{10})\)", identity)
+    if not match:
+        raise ValueError("Set WINGSUIT_DEVELOPER_ID to the full Developer ID Application name used for --notarize.")
+    # Match the Apple Developer ID Application chain and team across certificate renewals.
+    return ('anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+            'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '
+            f'and certificate leaf[subject.OU] = "{match[1]}"')
+
+
+def interim_requirement(marker):
+    # Only the checkout selects the signer. The updater also needs this exact pin in the app.
+    pin = INTERIM_PIN.read_bytes()
+    if not re.fullmatch(rb"[0-9A-F]{40}\n", pin):
+        raise ValueError("Invalid InterimSigner.sha1 in the release source.")
+    if (marker.is_symlink() or not marker.is_file() or marker.stat().st_size != len(pin)
+            or marker.read_bytes() != pin):
+        raise ValueError("The app’s InterimSigner.sha1 must match the release source.")
+    fingerprint = pin[:-1].decode("ascii").lower()
+    return f'certificate leaf = H"{fingerprint}" and certificate leaf[subject.CN] = "Wingsuit Interim"'
+
+
+def check_signing(archive, dmg, *, interim=False):
+    """Require the requested publisher identity on both install paths before any upload."""
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", archive, tmp], check=True)
+        app = Path(tmp) / "Wingsuit/Wingsuit.app"
+        marker = app / "Contents/Resources/InterimSigner.sha1"
+        if not interim and (marker.is_symlink() or marker.exists()):
+            raise ValueError("A Developer ID release must omit InterimSigner.sha1.")
+        requirement = interim_requirement(marker) if interim else developer_id_requirement()
+        for path, identifier in [(app, "dev.wingsuit.app"), (dmg, "dev.wingsuit.app.dmg")]:
+            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep",
+                            f'-R={requirement} and identifier "{identifier}"', path], check=True)
+            if not interim:
+                subprocess.run(["xcrun", "stapler", "validate", path], check=True)
+        subprocess.run([ROOT / "scripts/package-dmg.sh", app, dmg, "--verify"], check=True)
+
+
+def check_build(folder, version, *, interim=False):
     names = asset_names(version)
     hashes = {name: "sha256:" + digest(folder / name) for name in names}
     full_name, compact_name = archive_names(version)
@@ -152,19 +208,19 @@ def check_build(folder, version):
         info = plistlib.loads(metadata(full, CONTENTS + "Info.plist"))
         if info["CFBundleShortVersionString"] != version:
             raise ValueError("The app version does not match the release.")
-        notarized = metadata(full, "Wingsuit/Start here.txt").rstrip().endswith(
-            b"This build is signed with Developer ID and notarized by Apple.")
-    return hashes, notarized
+    check_signing(folder / full_name, folder / "Wingsuit.dmg", interim=interim)
+    return hashes
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=["draft", "publish"])
     parser.add_argument("--changes", help="Short summary of what changed, for the draft")
+    parser.add_argument("--interim", action="store_true", help="Use the pinned self-signed interim release")
     args = parser.parse_args()
     version = plistlib.loads((ROOT / "shell/Resources/Info.plist").read_bytes())["CFBundleShortVersionString"]
     tag = f"v{version}"
-    folder = ROOT / "build/download" / tag
+    folder = ROOT / ("build/download/interim" if args.interim else "build/download") / tag
     gh = ["gh", "release"]
     repo = ["--repo", REPO]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -180,15 +236,15 @@ def main():
         return tuple(map(int, value[1:].split(".")))
     if parts(tag) <= parts(latest):
         parser.error(f"{tag} must be newer than {latest}.")
-    hashes, notarized = check_build(folder, version)
+    hashes = check_build(folder, version, interim=args.interim)
     if args.action == "draft":
         subprocess.run([*gh, "create", tag, *repo, "--draft", "--verify-tag", "--target", commit,
                         "--title", f"Wingsuit {tag}", "--notes-file", "-",
                         *(folder / name for name in hashes)],
-                       input=notes(version, args.changes or "", notarized), text=True, check=True)
+                       input=notes(version, args.changes or "", interim=args.interim), text=True, check=True)
     fields = "tagName,isDraft,isPrerelease,targetCommitish,body,assets"
     draft = json.loads(subprocess.check_output([*gh, "view", tag, *repo, "--json", fields]))
-    check_draft(draft, version, commit, hashes)
+    check_draft(draft, version, commit, hashes, interim=args.interim)
     print(f"Verified {tag} and all {len(hashes)} uploads.")
     if args.action == "publish":
         subprocess.run([*gh, "edit", tag, *repo, "--verify-tag", "--draft=false", "--latest"], check=True)

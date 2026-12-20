@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 func updateTests() {
     test("update authenticates the entire archive before unpacking anything") {
@@ -121,6 +122,51 @@ func updateTests() {
         }
         try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", package.path, zip.path])
         try body(app, package, signer, Data(contentsOf: zip))
+    }
+
+    test("update checks the publisher's designated requirement and never re-signs a mismatch") {
+        // These share a signing certificate but have distinct designated requirements.
+        let original = URL(fileURLWithPath: "/usr/bin/true")
+        let other = URL(fileURLWithPath: "/usr/bin/false")
+        func mustNotSign() { expect(false, "used a local identity for a publisher-signed app") }
+        try UpdateInstaller.preserveIdentity(of: original, in: original, signLocally: mustNotSign)
+        try withPackages { legacy, _, _, _ in
+            try UpdateInstaller.preserveIdentity(of: legacy, in: original, signLocally: mustNotSign)
+            for candidate in [other, legacy] {
+                do {
+                    try UpdateInstaller.preserveIdentity(of: original, in: candidate, signLocally: mustNotSign)
+                    expect(false, "accepted a different identity or ad-hoc downgrade")
+                } catch UpdateInstaller.Problem.signing {}
+            }
+        }
+    }
+
+    test("update only migrates the pinned interim identity to notarized Developer ID") {
+        let leaf = Data("abc".utf8)
+        let hash = "A9993E364706816ABA3E25717850C26C9CD0D89D"
+        let pin = Data((hash + "\n").utf8)
+        func allowed(_ marker: Data?, name: String = "Wingsuit Interim", verified: Bool = true) throws -> Bool {
+            try UpdateInstaller.acceptsInterimMigration(name: name, leaf: leaf, pin: marker) { requirement in
+                var text: CFString?
+                expectEqual(SecRequirementCopyString(requirement, [], &text), errSecSuccess)
+                for term in ["identifier \"dev.wingsuit.app\"", "anchor apple generic", "notarized",
+                             "certificate 1[field.1.2.840.113635.100.6.2.6]",
+                             "certificate leaf[field.1.2.840.113635.100.6.1.13]"] {
+                    expect((text as String?)?.contains(term) == true, "missing " + term)
+                }
+                return verified
+            }
+        }
+        expect(try allowed(pin), "verified publisher transition")
+        expect(try allowed(Data((hash.lowercased() + "\n").utf8)), "lowercase pin")
+        expect(try !allowed(pin, verified: false), "a self-signed or unnotarized candidate cannot migrate")
+        expect(try !allowed(pin, name: "Wingsuit Dev"), "local re-signing keeps its identity even with a marker")
+        expect(try !allowed(pin, name: "Developer ID Application"), "no reverse migration")
+        expect(try !allowed(nil), "missing pin")
+        for bad in [hash, hash + "\r\n", hash + "\n\n", String(repeating: "a", count: 40) + "\n",
+                    "g" + hash.dropFirst() + "\n"] {
+            expect(try !allowed(Data(bad.utf8)), "invalid pin: " + bad)
+        }
     }
 
     test("update stages a signed package in isolation and refuses to overwrite a different install") {

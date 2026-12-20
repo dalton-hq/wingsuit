@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import stat
@@ -25,7 +26,7 @@ class MacReleaseTests(unittest.TestCase):
         self.hashes = {name: "sha256:" + str(i) * 64 for i, name in enumerate(self.names)}
         self.draft = {
             "tagName": "v1.4.2", "targetCommitish": "abc", "isDraft": True, "isPrerelease": False,
-            "body": release.notes(self.version, "Bug fixes.", notarized=False),
+            "body": release.notes(self.version, "Bug fixes."),
             "assets": [{"name": name, "state": "uploaded", "digest": value}
                        for name, value in self.hashes.items()],
         }
@@ -40,9 +41,51 @@ class MacReleaseTests(unittest.TestCase):
         self.assertIn("Check for Updates…", self.draft["body"])
         self.assertIn("compact ZIP", self.draft["body"])
         self.assertIn("Bug fixes.", self.draft["body"])
-        self.assertIn("ad-hoc", self.draft["body"])
-        self.assertNotIn("ad-hoc", release.notes(self.version, "", notarized=True))
+        self.assertIn("Developer ID", self.draft["body"])
+        self.assertIn("permissions once more", self.draft["body"])
         self.verify()
+
+    def test_interim_notes_disclose_both_permission_changes_and_must_survive_review(self):
+        body = release.notes(self.version, "Bug fixes.", interim=True)
+        self.assertIn("self-signed", body)
+        self.assertIn("https://support.apple.com/en-us/102445", body)
+        self.assertIn("permissions", body)
+        self.assertIn("again when", body)
+        self.assertNotIn("Signed with Developer ID", body)
+        self.assertNotIn("notarized by Apple", body)
+        release.check_draft({**self.draft, "body": body}, self.version, "abc", self.hashes, interim=True)
+        for changed in [self.draft["body"], body.replace("self-signed", "signed"),
+                        body + "\nSigned with Developer ID and notarized by Apple."]:
+            with self.assertRaisesRegex(ValueError, "signing"):
+                release.check_draft({**self.draft, "body": changed}, self.version, "abc", self.hashes,
+                                    interim=True)
+        with self.assertRaisesRegex(ValueError, "signing"):
+            self.verify(body=body)
+
+    @patch.object(release.subprocess, "run")
+    @patch.object(release.subprocess, "check_output")
+    @patch.object(release, "check_build")
+    def test_interim_is_explicit_for_draft_and_publish(self, build, output, run):
+        build.return_value = self.hashes
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release, "ROOT", Path(tmp)):
+            info = Path(tmp) / "shell/Resources/Info.plist"
+            info.parent.mkdir(parents=True)
+            info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": self.version}))
+            draft = {**self.draft, "body": release.notes(self.version, "", interim=True)}
+            for action in ["draft", "publish"]:
+                output.side_effect = ["abc", "abc refs/tags/v1.4.2", "v1.4.1", json.dumps(draft)]
+                with patch("sys.argv", ["release_mac.py", action, "--interim"]), patch("builtins.print"):
+                    release.main()
+                build.assert_called_with(Path(tmp) / "build/download/interim/v1.4.2", self.version, interim=True)
+                if action == "draft":
+                    self.assertEqual(run.call_args.kwargs["input"], draft["body"])
+                else:
+                    self.assertIn("edit", run.call_args.args[0])
+            for flag in ["--unsigned", "--inter"]:
+                with patch("sys.argv", ["release_mac.py", "publish", flag]), patch("sys.stderr"):
+                    with self.assertRaises(SystemExit) as error:
+                        release.main()
+                    self.assertEqual(error.exception.code, 2)
 
     def test_missing_or_incomplete_assets_stop_publication(self):
         assets = self.draft["assets"]
@@ -58,6 +101,106 @@ class MacReleaseTests(unittest.TestCase):
                        {"isPrerelease": True}, {"body": "No installer link"}):
             with self.assertRaises(ValueError):
                 self.verify(**change)
+
+    def test_packaging_never_silently_chooses_ad_hoc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Stop before the build even on a regression that accepts the missing flag.
+            tool = Path(tmp) / "plutil"
+            tool.write_text("#!/bin/sh\nexit 55\n")
+            tool.chmod(0o755)
+            result = subprocess.run([release.ROOT / "scripts/package-mac.sh"],
+                                    env={"PATH": tmp + ":/usr/bin:/bin"}, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--notarize", result.stderr)
+            self.assertIn("--unsigned", result.stderr)
+
+    @patch.dict(os.environ, WINGSUIT_DEVELOPER_ID="Developer ID Application: Example (A123456789)")
+    @patch.object(release.subprocess, "run")
+    def test_release_checks_apple_signatures_even_when_start_here_claims_notarization(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.make_build(folder)
+            # Both genuine ZIP signatures and the text file are insufficient for distribution.
+            for tool, artifact in [("codesign", "Wingsuit.app"), ("codesign", "Wingsuit.dmg"),
+                                   ("stapler", "Wingsuit.app"), ("stapler", "Wingsuit.dmg")]:
+                def reject(args, check):
+                    self.assertTrue(check)
+                    if tool in [Path(a).name for a in args] and Path(args[-1]).name == artifact:
+                        if tool == "codesign":
+                            self.assertIn("A123456789", " ".join(map(str, args)))
+                            self.assertIn("anchor apple generic", " ".join(map(str, args)))
+                        raise subprocess.CalledProcessError(1, tool)
+                run.side_effect = reject
+                with self.subTest(tool=tool, artifact=artifact), self.assertRaises(subprocess.CalledProcessError):
+                    release.check_build(folder, self.version)
+
+    @patch.dict(os.environ, WINGSUIT_DEVELOPER_ID="Developer ID Application: Example (A123456789)")
+    @patch.object(release.subprocess, "run")
+    def test_release_compares_the_installer_and_updater_apps(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.make_build(folder)
+            def reject_mixed_builds(args, check):
+                if args[-1] == "--verify":
+                    self.assertEqual(Path(args[1]).name, "Wingsuit.app")
+                    self.assertEqual(args[2], folder / "Wingsuit.dmg")
+                    self.assertTrue(check)
+                    raise subprocess.CalledProcessError(1, "diff")
+            run.side_effect = reject_mixed_builds
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.check_build(folder, self.version)
+
+    @patch.object(release.subprocess, "run")
+    def test_interim_verifies_both_signatures_and_the_same_installer_contents(self, run):
+        fingerprint = "A12CB" * 8
+        marker = release.CONTENTS + "Resources/InterimSigner.sha1"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            pin = folder / "InterimSigner.sha1"
+            pin.write_bytes((fingerprint + "\n").encode())
+            changes = {marker: pin.read_bytes()}
+            self.make_build(folder, full_changes=changes, compact_changes=changes)
+            def unpack(args, check):
+                self.assertTrue(check)
+                if args[0] == "/usr/bin/ditto":
+                    with zipfile.ZipFile(args[-2]) as package:
+                        package.extractall(args[-1])
+            run.side_effect = unpack
+            with patch.object(release, "INTERIM_PIN", pin):
+                release.check_build(folder, self.version, interim=True)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([Path(args[0]).name for args in commands],
+                             ["openssl", "openssl", "ditto", "codesign", "codesign", "package-dmg.sh"])
+            for args, name, identifier in [(commands[3], "Wingsuit.app", "dev.wingsuit.app"),
+                                           (commands[4], "Wingsuit.dmg", "dev.wingsuit.app.dmg")]:
+                self.assertEqual(args[-1].name, name)
+                self.assertIn(f'certificate leaf = H"{fingerprint.lower()}"', args[-2])
+                self.assertIn('certificate leaf[subject.CN] = "Wingsuit Interim"', args[-2])
+                self.assertIn(f'identifier "{identifier}"', args[-2])
+            self.assertEqual(commands[-1][-1], "--verify")
+            with patch.dict(os.environ, WINGSUIT_DEVELOPER_ID="Developer ID Application: Example (A123456789)"):
+                with self.assertRaisesRegex(ValueError, "InterimSigner"):
+                    release.check_build(folder, self.version)
+
+    @patch.object(release.subprocess, "run")
+    def test_interim_requires_the_exact_pinned_certificate_in_the_signed_app(self, run):
+        valid = b"ABC01" * 8 + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            pin = folder / "InterimSigner.sha1"
+            for expected, included in [(valid, None), (valid, b"B" * 40 + b"\n"),
+                                       (valid.lower(), valid.lower()), (valid + b"\n", valid + b"\n"),
+                                       (valid[:-1], valid[:-1]), (b"Z" * 40 + b"\n", b"Z" * 40 + b"\n")]:
+                pin.write_bytes(expected)
+                def unpack(args, check):
+                    if args[0] == "/usr/bin/ditto" and included:
+                        marker = Path(args[-1]) / release.CONTENTS / "Resources/InterimSigner.sha1"
+                        marker.parent.mkdir(parents=True)
+                        marker.write_bytes(included)
+                run.side_effect = unpack
+                with self.subTest(expected=expected, included=included), patch.object(release, "INTERIM_PIN", pin):
+                    with self.assertRaisesRegex(ValueError, "InterimSigner"):
+                        release.check_signing(folder / self.archive, folder / "Wingsuit.dmg", interim=True)
 
     def make_build(self, folder, *, full_changes=None, compact_changes=None):
         contents = "Wingsuit/Wingsuit.app/Contents/"
@@ -86,7 +229,8 @@ class MacReleaseTests(unittest.TestCase):
             (folder / (name + ".sha256")).write_text(f"{digest}  {name}\n")
 
     @patch.object(release.subprocess, "run")
-    def test_checks_both_archives_and_their_own_signatures(self, run):
+    @patch.object(release, "check_signing")
+    def test_checks_both_archives_and_their_own_signatures(self, check_signing, run):
         verified = []
 
         def verify(args, check):
@@ -99,13 +243,14 @@ class MacReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             self.make_build(folder)
-            hashes, notarized = release.check_build(folder, self.version)
-            self.assertTrue(notarized)
+            hashes = release.check_build(folder, self.version)
+            check_signing.assert_called_once_with(folder / self.archive, folder / "Wingsuit.dmg", interim=False)
             self.assertEqual(tuple(hashes), self.names)
             self.assertCountEqual(verified, [self.archive, self.compact])
             run.side_effect = [None, subprocess.CalledProcessError(1, "openssl")]
             with self.assertRaises(subprocess.CalledProcessError):
                 release.check_build(folder, self.version)
+            self.assertEqual(check_signing.call_count, 1)
 
     @patch.object(release.subprocess, "run")
     def test_invalid_checksums_stop_publication(self, run):
