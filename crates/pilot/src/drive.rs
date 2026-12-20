@@ -3060,9 +3060,11 @@ impl ActionLog {
         let resolved = match self.unresolved {
             Some(Verb::Type) if self.partial => act.verb == Verb::Type,
             Some(Verb::Open) => act.verb == Verb::Open,
-            Some(Verb::Scroll) => act.verb == Verb::Scroll,
-            // A page that did not open: any real step after it is another route.
-            Some(Verb::Go) => !matches!(act.verb, Verb::Wait | Verb::Look | Verb::Scroll),
+            // A scroll or a page that did not open: any real step after it is another route.
+            Some(Verb::Scroll) if act.verb == Verb::Scroll => true,
+            Some(Verb::Scroll | Verb::Go) => {
+                !matches!(act.verb, Verb::Wait | Verb::Look | Verb::Scroll)
+            }
             // A press that failed, then the page it led to opened by its address: another route.
             Some(Verb::Click | Verb::Select) if act.verb == Verb::Go => true,
             _ => !matches!(
@@ -4855,6 +4857,20 @@ async fn act_one(
     scratch.tried = true;
     let mut acted =
         step::drive_planned_action(ctx, win, &intent, action, aim, risk, first_write, ticket).await;
+    // A page still loading moves what scrolls. With none named, it is the one there now.
+    if acted.lost
+        && act.verb == Verb::Scroll
+        && act.n.is_none()
+        && let Some(page) = page
+        && let Ok(Some(Ok(now))) = ticket
+            .read_only(ctx, ctx.driver.page_snapshot(&ctx.session, win.win))
+            .await
+        && let Some(el) = embedded::scrolls(&now, &obs.hidden)
+    {
+        let aim = Aim::Link(on_page(page, Selector::within(&now, el), obs, scratch));
+        acted =
+            step::drive_planned_action(ctx, win, &intent, action, aim, risk, false, ticket).await;
+    }
     if first_write && matches!(acted.stepped.out, StepOutcome::Done { .. }) {
         scratch.added_to.insert(win.win);
     }

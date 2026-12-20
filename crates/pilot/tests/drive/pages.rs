@@ -618,6 +618,37 @@ async fn a_page_s_drop_down_and_date_are_filled_in_the_background() {
     );
 }
 
+/// Live 2026-12-20: a long article was still loading when the model asked to scroll it, so what
+/// scrolls was no longer where it was read: "that control changed or moved before the click". The
+/// page is scrolled as it is now. And a scroll that did fail is no reason to doubt a goal that
+/// later steps reached: it cost a turn at the end.
+#[tokio::test(start_paused = true)]
+async fn a_page_still_loading_scrolls_as_it_is_now() {
+    let scroll = || act(json!({"do": "scroll_down"}));
+    let fake: Arc<Mutex<Option<Arc<FakeDriver>>>> = Arc::default();
+    let loading = fake.clone();
+    let llm = ScriptLlm::new(vec![
+        Box::new(move |_: &str| {
+            let fake = loading.lock().unwrap().clone().unwrap();
+            let mut page = fake.snapshot_of(SAFARI).unwrap();
+            let area = page.elements.iter_mut().find(|e| e.role == "AXWebArea");
+            area.unwrap().label = "Octopus, loaded".into();
+            fake.add_window(page);
+            turn("Looking further down", vec![scroll()], false).to_string()
+        }),
+        says(answer_turn("Read it.")),
+        says(answer_turn("Read it.")),
+    ]);
+    let page = form();
+    let h = on_page(&llm, &page);
+    *fake.lock().unwrap() = Some(h.s.fake.clone());
+    run(&h, &page, "what does the article end with?").await;
+    let scrolled = h.s.fake.calls().into_iter();
+    let scrolled = scrolled.filter(|c| matches!(c, DriverCall::Scroll { .. }));
+    assert_eq!(scrolled.count(), 1, "{}", llm.seen(1));
+    assert!(!llm.seen(1).contains("failed"), "{}", llm.seen(1));
+}
+
 /// Live 2026-12-20: setting the last name of a form in Safari also replaced the first name, the
 /// field set before it: the page puts a value set from outside into the field that has the focus
 /// too. The field is pressed first, so that is the one meant.
