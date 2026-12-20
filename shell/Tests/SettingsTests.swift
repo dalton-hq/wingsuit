@@ -157,7 +157,7 @@ func settingsTests() {
         expect(!SettingsSection.general.groups.contains { $0.heading == "Privacy" }, "no Privacy group on General")
         expect(!SettingsControl.allCases.contains { settingsKey(for: $0) == "privacy.cloud_consent" },
                "no control of its own for consent")
-        expectEqual(first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
+        expectEqual(first?.subtitle, "On this Mac keeps requests local. Cloud asks you first")
     }
 
     test("Advanced keeps the picker's knobs and the Ollama address, folded until opened") {
@@ -408,7 +408,7 @@ func settingsTests() {
         expectEqual(Array(rows.prefix(7)), [
             "Runs on", "Fast", "Think", "Sees the screen", "Backup", "Quick questions", "Quick questions model",
         ])
-        expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
+        expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac keeps requests local. Cloud asks you first")
         expectEqual(SettingsSection.modelsAndSafety, .models)
     }
 

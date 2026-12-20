@@ -12,6 +12,7 @@ final class PanelModel: ObservableObject {
     @Published var readout: PanelReadout?
     @Published var workStartedNs: UInt64?
     @Published var isPresented = false
+    var draftChanged: (Bool) -> Void = { _ in }
     @Published var jumpProblem: WindowRef?
     @Published var countdowns: [String: Countdown] = [:]
     /// Where the open/close motion is.
@@ -37,7 +38,7 @@ private struct PanelRoot: View {
         PanelView(panel: model.panel, countdowns: model.countdowns, send: send, sendTyped: sendTyped, jump: jump, openSettings: openSettings,
                   dismissQuestion: dismissQuestion, maxHeight: model.maxHeight, status: model.status, readout: model.readout,
                   workStartedNs: model.isPresented ? model.workStartedNs : nil,
-                  jumpProblem: model.jumpProblem, relayout: relayout)
+                  jumpProblem: model.jumpProblem, relayout: relayout, draftChanged: model.draftChanged)
             .pose(model.pose, side: model.side)
             .padding(PanelMetrics.windowMargin)  // room for the shadow inside the window
             .fixedSize()

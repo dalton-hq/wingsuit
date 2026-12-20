@@ -1,0 +1,212 @@
+import CryptoKit
+import Foundation
+import Security
+
+/// The ZIP is the normal Mac download. Only its app is installed. Never run a downloaded installer.
+enum UpdateInstaller {
+    enum Problem: LocalizedError {
+        case untrusted, invalid, location, signing, changed, swap, restore
+        var errorDescription: String? {
+            switch self {
+            case .untrusted: return "Wingsuit couldn’t verify this download. Check for a newer release."
+            case .invalid: return "This release doesn’t contain a compatible Wingsuit app."
+            case .location: return "Open Wingsuit from a writable Applications folder to update."
+            case .signing: return "Couldn’t preserve this Mac’s signing identity. Reinstall Wingsuit from source."
+            case .changed: return "Wingsuit changed on disk. Reopen it and check again."
+            case .swap: return "Couldn’t replace Wingsuit. Check the app folder’s permissions."
+            case .restore: return "Couldn’t restore Wingsuit. Reinstall it from the latest release."
+            }
+        }
+    }
+
+    static func authenticate(_ archive: Data, signature: Data, publicKey: Data) throws {
+        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey),
+              key.isValidSignature(signature, for: archive) else { throw Problem.untrusted }
+    }
+
+    static func accepts(_ info: [String: Any], version: String, key: Data, pinned: Data) -> Bool {
+        guard info["CFBundleIdentifier"] as? String == "dev.wingsuit.app",
+              info["CFBundleExecutable"] as? String == "Wingsuit",
+              info["CFBundleShortVersionString"] as? String == version, key == pinned,
+              let minimum = info["LSMinimumSystemVersion"] as? String else { return false }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let system = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        return minimum.compare(system, options: .numeric) != .orderedDescending
+    }
+
+    private static func key(in app: URL) throws -> Data {
+        let file = app.appendingPathComponent("Contents/Resources/UpdateKey.pub")
+        guard let text = try? String(contentsOf: file, encoding: .utf8),
+              let bytes = Data(base64Encoded: text.trimmingCharacters(in: .newlines)), bytes.count == 32
+        else { throw Problem.untrusted }
+        return bytes
+    }
+
+    private static func run(_ tool: String, _ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory()]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw Problem.invalid }
+    }
+
+    /// A source install has a per-Mac identity tied to its permissions. Reuse the installed
+    /// signing scripts for those copies only. Never silently downgrade one to an ad-hoc signature.
+    private static func signer(_ app: URL) throws -> Data? {
+        var code: SecStaticCode?
+        var data: CFDictionary?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &data) == errSecSuccess,
+              let info = data as? [String: Any] else { throw Problem.signing }
+        if let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], let leaf = certs.first {
+            return SecCertificateCopyData(leaf) as Data
+        }
+        guard let flags = info[kSecCodeInfoFlags as String] as? UInt32,
+              SecCodeSignatureFlags(rawValue: flags).contains(.adhoc) else { throw Problem.signing }
+        return nil
+    }
+
+    /// Keep network, verification and disk work off the main actor.
+    static func prepare(_ release: AppRelease) async throws -> StagedUpdate {
+        let stage = try StagedUpdate(app: Bundle.main.bundleURL,
+                                     runningBuild: Bundle.main.infoDictionary?["WingsuitBuildID"] as? String,
+                                     version: release.version)
+        let signature = try await ReleaseFeed.download(release, to: stage.archive)
+        try Task.checkCancellation()
+        try unpack(stage, signature: signature)
+        return stage
+    }
+
+    static func unpack(_ stage: StagedUpdate, signature: Data) throws {
+        let app = stage.app
+        let pin = try key(in: app)
+        let zip = stage.archive
+        try authenticate(Data(contentsOf: zip, options: .mappedIfSafe), signature: signature, publicKey: pin)
+        try run("/usr/bin/ditto", ["-x", "-k", zip.path, stage.folder.path])
+        try FileManager.default.removeItem(at: zip)
+        let next = stage.candidate
+        let plist = next.appendingPathComponent("Contents/Info.plist")
+        guard let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
+                as? [String: Any], accepts(info, version: stage.version, key: try key(in: next), pinned: pin)
+        else { throw Problem.invalid }
+        for name in ["Wingsuit", "wingsuit-core"] {
+            let binary = next.appendingPathComponent("Contents/MacOS/\(name)")
+            guard binary.resolvingSymlinksInPath().path == binary.path,
+                  FileManager.default.isExecutableFile(atPath: binary.path) else { throw Problem.invalid }
+        }
+        let verify = ["--verify", "--deep", "--strict", next.path]
+        try run("/usr/bin/codesign", verify)
+        if let original = try signer(app), try signer(next) != original {
+            let scripts = app.appendingPathComponent("Contents/Resources/UpdateSigning")
+            do {
+                try run("/bin/bash", [scripts.appendingPathComponent("sign.sh").path, next.path, "dev.wingsuit.app",
+                                      scripts.appendingPathComponent("Wingsuit.entitlements").path])
+                try run("/usr/bin/codesign", verify)
+                guard try signer(next) == original else { throw Problem.signing }
+            } catch { throw Problem.signing }
+        }
+    }
+
+    /// Both directories are on the same volume. There is no interval without a working CLI or app.
+    static func replace(_ app: URL, with candidate: URL, start: () throws -> Void) throws {
+        try swap(app, candidate)
+        do { try start() } catch {
+            do { try swap(app, candidate) } catch { throw Problem.restore }
+            throw error
+        }
+    }
+
+    fileprivate static func swap(_ installed: URL, _ staged: URL) throws {
+        // Anchor both paths in the same directory. System aliases such as /var can lead
+        // to this directory, but no link inside it may redirect either side of the swap.
+        let parent = installed.deletingLastPathComponent().path
+        guard staged.path.hasPrefix(parent + "/") else { throw Problem.swap }
+        let relative = String(staged.path.dropFirst(parent.count + 1))
+        let fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { throw Problem.swap }
+        defer { close(fd) }
+        guard renameatx_np(fd, installed.lastPathComponent, fd, relative,
+                           UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)) == 0
+        else { throw Problem.swap }
+    }
+
+    /// The old executable runs this mode from the private staging folder after the swap.
+    /// Infer both paths from that bundle. No path to replace or remove comes from argv.
+    static func relaunch(_ args: [String], oldBundle: URL = Bundle.main.bundleURL,
+                         launch: (URL) throws -> Void = { try run("/usr/bin/open", ["-g", "-n", $0.path]) }) -> Int32 {
+        let previous = oldBundle.resolvingSymlinksInPath()
+        let folder = previous.deletingLastPathComponent().deletingLastPathComponent()
+        let name = folder.lastPathComponent
+        guard args.count == 4, let parent = pid_t(args[2]), parent > 1, let core = pid_t(args[3]), core >= 0,
+              name.hasPrefix(StagedUpdate.prefix), UUID(uuidString: String(name.dropFirst(StagedUpdate.prefix.count))) != nil,
+              previous.path == folder.appendingPathComponent(StagedUpdate.path).path else { return 1 }
+        let app = folder.deletingLastPathComponent().appendingPathComponent("Wingsuit.app")
+        let start = nowNs()
+        while kill(parent, 0) == 0 || (core > 1 && kill(core, 0) == 0) {
+            if nowNs() - start > 20_000_000_000 { return 1 }
+            usleep(100_000)
+        }
+        do {
+            do { try launch(app) } catch {
+                try swap(app, previous)
+                try launch(app)
+            }
+            try FileManager.default.removeItem(at: folder)
+            return 0
+        } catch { return 1 }
+    }
+}
+
+/// Owns the uninstalled files until the relaunch process takes over. Cancellation or a busy
+/// app releases them without leaving a waiting restart behind.
+final class StagedUpdate {
+    static let prefix = ".wingsuit-update-"
+    static let path = "Wingsuit/Wingsuit.app"
+    let app, folder: URL
+    let version: String
+    var archive: URL { folder.appendingPathComponent("update.zip") }
+    var candidate: URL { folder.appendingPathComponent(Self.path) }
+    private let original: Data
+    private var handedOff = false
+
+    init(app: URL, runningBuild: String?, version: String) throws {
+        self.version = version
+        self.app = app.resolvingSymlinksInPath()
+        let parent = self.app.deletingLastPathComponent()
+        guard self.app.lastPathComponent == "Wingsuit.app", !self.app.pathComponents.contains("AppTranslocation"),
+              FileManager.default.isWritableFile(atPath: parent.path) else { throw UpdateInstaller.Problem.location }
+        original = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+        guard let runningBuild,
+              let info = try PropertyListSerialization.propertyList(from: original, format: nil) as? [String: Any],
+              info["WingsuitBuildID"] as? String == runningBuild,
+              let installed = info["CFBundleShortVersionString"] as? String,
+              try ReleaseFeed.newer(version, than: installed) else { throw UpdateInstaller.Problem.changed }
+        folder = parent.appendingPathComponent(Self.prefix + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+    }
+
+    deinit {
+        if !handedOff { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    func install(core: pid_t?) throws {
+        guard try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")) == original
+        else { throw UpdateInstaller.Problem.changed }
+        do {
+            try UpdateInstaller.replace(app, with: candidate) {
+                let helper = Process()
+                helper.executableURL = candidate.appendingPathComponent("Contents/MacOS/Wingsuit")
+                helper.arguments = ["--relaunch-update", String(getpid()), String(core ?? 0)]
+                try helper.run()
+            }
+            handedOff = true
+        } catch UpdateInstaller.Problem.restore {
+            // The original is still in the staging directory. Keep it for recovery.
+            handedOff = true
+            throw UpdateInstaller.Problem.restore
+        }
+    }
+}

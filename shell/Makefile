@@ -84,12 +84,15 @@ $(OVERLAY):
 	  > $@
 
 # Assemble from scratch every time, then sign (sign.sh goes inside out, no --deep).
-app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist $(ENTITLEMENTS)
+app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/UpdateKey.pub $(ENTITLEMENTS)
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	if [[ -n "$(EXTRA_RESOURCES)" ]]; then ditto "$(EXTRA_RESOURCES)" "$(APP)/Contents/Resources"; fi
+	cp Resources/UpdateKey.pub $(APP)/Contents/Resources/
+	mkdir -p $(APP)/Contents/Resources/UpdateSigning
+	cp scripts/sign.sh scripts/_signing-common.sh $(ENTITLEMENTS) $(APP)/Contents/Resources/UpdateSigning/
 	plutil -lint $(APP)/Contents/Info.plist
 	cp $(BUILD)/Wingsuit $(APP)/Contents/MacOS/Wingsuit
 	if [[ -f "$(CORE)" ]]; then \

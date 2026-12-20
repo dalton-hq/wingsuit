@@ -121,7 +121,7 @@ For the [prebuilt download](https://github.com/dalton-hq/wingsuit/releases/lates
 
 You need macOS 26 or later on Apple silicon, the Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
 
-The commands below build the default branch. To try [automatic approval](#automatic-approval-on-this-branch), run `git switch feature/instant-countdown-approval` after `cd wingsuit`.
+The commands below build `main`, which uses [automatic approval](#automatic-approval-on-this-branch). To build v0.1.1 with countdowns, run `git switch --detach v0.1.1` after `cd wingsuit`.
 
 ```sh
 git clone https://github.com/dalton-hq/wingsuit.git
@@ -189,6 +189,16 @@ It checks cua-driver and its permissions, the model endpoints, the ONNX files an
 If Wingsuit can't use cua-driver (it is missing, or another version), the bar says so. Run `wingsuit doctor`, fix what it lists, then quit Wingsuit and open it again.
 
 About once a month macOS asks whether Wingsuit may keep capturing windows (its alert says Wingsuit wants to bypass the private window picker). Choose **Allow**. Wingsuit only captures the window it is working in, and in local-only mode the pixels never leave your Mac. Until you answer, Wingsuit carries on without pixels.
+
+## Update Wingsuit
+
+Open the Wingsuit menu and choose **Check GitHub for Updates…**. If a newer stable version is available, click **Update and Restart**. When the menu already shows a version to install, you can update directly from there. Version 0.1.0 predates the updater. Install a newer build manually once to get these controls.
+
+Wingsuit checks the publisher’s signature before unpacking the download. It replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
+
+Finish any active tasks and send or clear your panel draft before updating. If work starts during the download, Wingsuit stays open. Click **Update and Restart** again when you’re ready.
+
+Under **Settings → General → Software updates**, **Check automatically** checks GitHub at launch and daily while Wingsuit is running. It’s off by default and pauses in **On this Mac** mode. Only an explicit click checks GitHub or downloads an update in that mode. These requests contain no voice, screen content, prompts or credentials. A background check never installs anything.
 
 ## Choose a microphone
 

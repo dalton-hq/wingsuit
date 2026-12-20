@@ -12,6 +12,9 @@ connection and space for local models. The downloads can exceed 20 GB.
 4. Hold Option-Space, say “Open example.com in Safari and tell me the
    page title”, then release. Press Escape twice to stop all agents.
 
+For the next release, choose Check GitHub for Updates… in the Wingsuit
+menu, then Update and Restart. Your settings and models stay in place.
+
 The prebuilt app is ad-hoc signed and has not been notarized by Apple.
 macOS may block the installer or the app. Check that your download came
 from https://github.com/dalton-hq/wingsuit/releases and review Apple's
