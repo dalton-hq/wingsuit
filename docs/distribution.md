@@ -17,7 +17,7 @@ See [Apple’s notarization workflow](https://developer.apple.com/documentation/
 
 ## Build a release
 
-Use an Apple silicon Mac with the source build tools, the pinned Rust toolchain with `rust-docs`, Python 3.9+, OpenSSL 3 for the updater, and Apple’s `notarytool` and `stapler`. Use the existing Wingsuit update key matching `shell/Resources/UpdateKey.pub`. It is separate from the Apple certificate. Never regenerate that key for a release.
+Use an Apple silicon Mac with the source build tools, the pinned Rust toolchain with `rust-docs`, Python 3.9+, OpenSSL 3 for the updater, the GitHub CLI (`gh`), and Apple’s `notarytool` and `stapler` for a notarized build. Use the existing Wingsuit update key matching `shell/Resources/UpdateKey.pub`. It is separate from the Apple certificate. Never regenerate that key for a release.
 
 1. Bump the workspace version, lockfile and `CFBundleShortVersionString` together. Increase `CFBundleVersion`. Commit the release source.
 2. Set the certificate name below to the identity printed by Keychain. Run from the repo root.
@@ -34,9 +34,23 @@ The script checks credentials first. It verifies the pinned driver and Ollama si
 xcrun notarytool log SUBMISSION_ID --keychain-profile Wingsuit
 ```
 
-3. Upload all three files from `build/download` to the GitHub release for the exact source tag. The updater needs the matching `.zip` and `.zip.sig`. The `.zip.sha256` is for manual verification. Keep the archive root at `Wingsuit/Wingsuit.app` and use a fresh version for any subsequent change.
-4. Update the signing notice in the README and release notes only after verifying that specific public artifact. On a clean Mac, open the download from Finder and check Setup. macOS still asks users for privacy permissions.
+## Publish a stable release
+
+Use `scripts/release_mac.py` for every stable release. It keeps the [Download for Mac](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg) link working and gives existing installations a signed update.
+
+1. Build from a clean release commit. For an ad-hoc build use `scripts/package-mac.sh` without flags. For Developer ID use the notarized build above. Test the result, then push the release commit to `main` and the matching `vX.Y.Z` tag.
+2. Run the draft command from that commit with a short summary of the changes. It checks the tag, the app version, both checksums and the ZIP signature. It uploads only the five release files from `build/download/vX.Y.Z/` and writes the install and update instructions.
+3. Review the draft. Keep the first line linking to this version’s `Wingsuit.dmg`. Run the publish command to compare all five uploaded digests with the local files again and mark the verified release as latest.
+
+```sh
+scripts/release_mac.py draft --changes "Describe what changed for Mac users."
+scripts/release_mac.py publish
+```
+
+The disk image contains Wingsuit and an Applications shortcut. Always use the same name, `Wingsuit.dmg`. The updater needs `Wingsuit-X.Y.Z-macOS-arm64.zip` containing `Wingsuit/Wingsuit.app` and its matching `.zip.sig`. Each download also has a `.sha256` file.
+
+After publication, open the public disk image, drag Wingsuit onto Applications and launch it there. Check Setup and **Check for Updates…**. Verify the previous version can update. Use a new version for subsequent changes.
 
 ## Local builds
 
-`scripts/package-mac.sh --unsigned` creates an ad-hoc test app and checksum under `build/download/local` without an updater signature. Running the script without flags creates an ad-hoc app and signs the ZIP with the updater key. Neither mode submits anything to Apple. Only the explicit `--notarize` path produces a stapled download. None of the build commands publish anything.
+`scripts/package-mac.sh --unsigned` creates an ad-hoc test DMG and ZIP with checksums under `build/download/local/vX.Y.Z/` without an updater signature. Running the script without flags creates an ad-hoc app and signs the ZIP with the updater key. Neither mode submits anything to Apple. The explicit `--notarize` path signs, submits and staples both the app and the disk image. None of the build commands publish anything.

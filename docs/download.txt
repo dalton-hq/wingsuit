@@ -16,7 +16,7 @@ Examples first. Work on copies of the TextEdit documents.
 No Homebrew, Terminal or separate Ollama install is needed for normal
 use. The optional Always listening mode needs a separate picker service.
 
-To update, choose Check GitHub for Updates… from the Wingsuit menu,
+To update, choose Check for Updates… from the Wingsuit menu,
 then Update and Restart. Your settings and models stay in place.
 
 Guide, permissions and source code

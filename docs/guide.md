@@ -115,7 +115,7 @@ Local-only is the default: **Runs on** in Settings › Models reads On this Mac.
 
 ## Quick start
 
-Unzip the [Mac download](https://github.com/dalton-hq/wingsuit/releases/latest), drag **Wingsuit.app** to Applications and open it. See [first launch](../README.md#quick-start) for signing and permissions. Homebrew and Terminal are only part of the source setup below.
+Open [Wingsuit.dmg](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg), drag **Wingsuit** onto **Applications**, then open it there. See [first launch](../README.md#quick-start) for signing and permissions.
 
 **Local models.** In Setup or **Settings → Models**, click **Download**. A clean install uses the same Qwen 3.5 vision model for **Fast** and **Sees the screen**. Macs with less than 32 GB of memory get the 4B model. Others get 9B. Downloads take several GB. You can cancel, retry or select a cloud provider instead. Existing choices are preserved. Model weights are separate from the app.
 
@@ -203,11 +203,13 @@ About once a month macOS asks whether Wingsuit may keep capturing windows (its a
 
 ## Update Wingsuit
 
-Open the Wingsuit menu and choose **Check GitHub for Updates…**. If a newer stable version is available, click **Update and Restart**. When the menu already shows a version to install, you can update directly from there. Version 0.1.0 predates the updater. Install a newer build manually once to get these controls.
+Choose **Check for Updates…** in the Wingsuit menu. If there’s an update, click **Update and Restart**. Wingsuit downloads and installs it for you. If the menu already shows a version to install, click it to update in one step.
+
+On 0.1.1 and 0.1.2, the menu item mentions GitHub. On 0.1.0, quit Wingsuit and [install the latest version](../README.md#quick-start) once to get the updater.
 
 Wingsuit checks the publisher’s signature before unpacking the download. It replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
 
-Finish any active tasks and model downloads, then send or clear your panel draft before updating. If work starts during the download, Wingsuit stays open. Click **Update and Restart** again when you’re ready.
+Finish any active tasks and model downloads, then send or clear your panel draft before updating. If you start work during the download, Wingsuit stays open and keeps the verified update ready for this session. Click **Update and Restart** when you’re ready.
 
 Under **Settings → General → Software updates**, **Check automatically** checks GitHub at launch and daily while Wingsuit is running. It’s off by default and pauses in **On this Mac** mode. Only an explicit click checks GitHub or downloads an update in that mode. These requests contain no voice, screen content, prompts or credentials. A background check never installs anything.
 

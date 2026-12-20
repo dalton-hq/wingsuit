@@ -64,7 +64,7 @@ build:
 test:
 	$(CARGO) test --workspace
 	$(MAKE) -C shell test
-	python3 -B -m unittest scripts.test_bench_local_models
+	python3 -B -m unittest scripts.test_bench_local_models scripts.test_release_mac
 	# The Ask-socket driver for the real-app agent eval: a stand-in core only.
 	python3 -B -m unittest scripts.test_qa_ask
 	# The teammate suite's runner: fake desktop and stub wingsuit only.

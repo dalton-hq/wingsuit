@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dalton-hq/wingsuit/releases/download/v0.1.2/Wingsuit-0.1.2-macOS-arm64.zip"><strong>Download for Mac ↓</strong></a> ·
+  <a href="https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg"><strong>Download for Mac ↓</strong></a> ·
   <a href="#quick-start">Install</a> ·
   <a href="docs/demo/">Try both demos</a> ·
   <a href="#controls">Controls</a> ·
@@ -40,23 +40,23 @@ Both clips are screen recordings of a development build using Gemini and Claude.
 
 Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
 
-**[Download Wingsuit v0.1.2 for Mac ↓](https://github.com/dalton-hq/wingsuit/releases/download/v0.1.2/Wingsuit-0.1.2-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.2)
+**[Download Wingsuit for Mac ↓](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/latest)
 
-**Apple silicon · macOS 26+ · No Homebrew or Terminal required.** The ZIP includes Wingsuit, its desktop driver, speech tools, Ollama and both examples.
+**Apple silicon · macOS 26+ · No Homebrew or Terminal required.**
 
-1. Unzip the download. Quit any running copy, drag **Wingsuit.app** to **Applications** and open it.
+1. Open **Wingsuit.dmg**. Drag **Wingsuit** onto **Applications**, then open it there.
 2. In **Setup**, click **Download** for the local model. A fresh install needs several GB. Already have the model? Wingsuit reuses it. You can also choose a provider in **Settings → Models**.
 3. Grant the [four permissions](docs/permissions.md) and relaunch when prompted. You can [pick a microphone](docs/guide.md#choose-a-microphone) just for Wingsuit.
 4. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. You should hear or see **Example Domain**.
 
-**Before your first task** · Unlike the recorded demos and [v0.1.1](https://github.com/dalton-hq/wingsuit/releases/tag/v0.1.1), this version [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the **Examples** folder first. Press **Esc twice** to stop pending work.
+**Before your first task** · Wingsuit [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the [example files](docs/demo/) first. Press **Esc twice** to stop pending work.
 
 **Apple signing** · The app is ad-hoc signed and hasn’t been notarized by Apple. macOS may block it. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open it. You can also build it yourself.
 
 <details>
 <summary><strong>Build from source</strong></summary>
 
-Source builds use [Homebrew](https://brew.sh) and Apple’s Command Line Tools (`xcode-select --install`). To build the release source, run `git switch --detach v0.1.2` after `cd wingsuit`.
+Source builds use [Homebrew](https://brew.sh) and Apple’s Command Line Tools (`xcode-select --install`). To build a specific release, check out its [tag](https://github.com/dalton-hq/wingsuit/releases) after `cd wingsuit`.
 
 ```sh
 git clone https://github.com/dalton-hq/wingsuit.git
@@ -70,7 +70,7 @@ The installer builds and signs Wingsuit on your Mac. Preview the steps with `./i
 
 If setup stalls, reopen **Setup…** in the menu bar. See [model setup](docs/guide.md#quick-start) and [permission troubleshooting](docs/onboarding.md#if-something-asks-again).
 
-**Updates.** If you’re on 0.1.0, install the download above manually once. On 0.1.1 or later, choose **Check GitHub for Updates…** in the Wingsuit menu, then **Update and Restart**. [How updates work](docs/guide.md#update-wingsuit)
+**Updates.** Choose **Check for Updates…** in the Wingsuit menu, then **Update and Restart**. If you’re on 0.1.0, quit Wingsuit and install the download above once. [How updates work](docs/guide.md#update-wingsuit)
 
 ## What to ask for
 

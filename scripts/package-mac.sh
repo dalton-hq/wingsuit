@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assemble an Apple silicon drag-and-drop download without touching an installed app.
+# Assemble the drag-to-install disk image and updater ZIP without touching an installed app.
 # --unsigned skips the separate updater signature for local packaging tests.
 # --notarize requires a Developer ID Application identity and a Keychain profile.
 set -euo pipefail
@@ -26,6 +26,9 @@ else
   echo "Ad-hoc Apple signature only. This build is not notarized." >&2
   if [[ ${1:-} == --unsigned ]]; then out="$out/local"; fi
 fi
+# Keep each release together. The DMG name stays stable across releases, while
+# installed copies of Wingsuit look for a versioned ZIP and detached signature.
+out="$out/v$version"
 mkdir -p "$out"
 stage="$(mktemp -d "$out/stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -85,6 +88,10 @@ fi
 
 # Preserve relative library links and, if present, the stapled ticket.
 ditto -c -k --sequesterRsrc --keepParent "$pkg" "$stage/$name.zip"
+if [[ $(stat -f %z "$stage/$name.zip") -gt $((512 * 1024 * 1024)) ]]; then
+  echo 'The ZIP exceeds the 512 MiB limit in installed updaters.' >&2
+  exit 1
+fi
 check="$stage/Extracted download"
 ditto -x -k "$stage/$name.zip" "$check"
 cd "$check/Wingsuit"
@@ -108,10 +115,11 @@ ln -s "$PWD/Wingsuit.app/Contents/MacOS/wingsuit-core" "$check/bin/wingsuit"
   "$check/bin/wingsuit" models install --dry-run | grep -i 'Settings'
 )
 cd "$stage"
+"$root/scripts/package-dmg.sh" "$app" "$stage/Wingsuit.dmg" "$@"
 shasum -a 256 "$name.zip" > "$name.zip.sha256"
 if [[ ${1:-} != --unsigned ]]; then
   "$root/scripts/sign-update.sh" "$name.zip"
   mv "$name.zip.sig" "$out/"
 fi
-mv "$name.zip" "$name.zip.sha256" "$out/"
-echo "Verified $out/$name.zip"
+mv Wingsuit.dmg Wingsuit.dmg.sha256 "$name.zip" "$name.zip.sha256" "$out/"
+echo "Verified $out/Wingsuit.dmg and $out/$name.zip"
