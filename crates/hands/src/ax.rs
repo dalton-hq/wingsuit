@@ -517,7 +517,7 @@ pub(crate) fn browser_address(win: &WindowInfo, deadline: Instant) -> Option<Str
 }
 
 /// The attributes read for every menu item, in one round trip.
-const ITEM_ATTRS: [&str; 8] = [
+const ITEM_ATTRS: [&str; 9] = [
     "AXTitle",
     "AXEnabled",
     "AXMenuItemCmdChar",
@@ -526,6 +526,7 @@ const ITEM_ATTRS: [&str; 8] = [
     "AXChildren",
     "AXPosition",
     "AXSize",
+    "AXIdentifier",
 ];
 
 /// The menu bar of one app, through the AX API.
@@ -662,6 +663,7 @@ impl MenuSource for AxMenus {
             cmd_modifiers: borrowed_i64(v(4)),
             has_submenu,
             frame,
+            id: borrowed_string(v(8)),
         })
     }
 

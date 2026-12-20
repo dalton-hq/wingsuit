@@ -12,6 +12,7 @@ use wingsuit_proto::screen::{MenuCommand, Rect};
 #[derive(Clone, Default)]
 struct Node {
     title: String,
+    id: Option<String>,
     enabled: bool,
     cmd_char: Option<String>,
     glyph: Option<i64>,
@@ -31,6 +32,12 @@ fn item(title: &str) -> Node {
 fn key(mut n: Node, c: &str, mods: i64) -> Node {
     n.cmd_char = Some(c.into());
     n.mods = Some(mods);
+    n
+}
+
+/// An item with its identifier: AppKit names an item after the action it runs.
+fn id(mut n: Node, action: &str) -> Node {
+    n.id = Some(action.into());
     n
 }
 
@@ -114,6 +121,7 @@ impl MenuSource for Tree {
             cmd_modifiers: n.mods,
             has_submenu: n.kids.is_some(),
             frame: n.frame,
+            id: n.id,
         })
     }
 
@@ -157,7 +165,13 @@ fn spotify() -> Vec<Node> {
             vec![
                 item("About Spotify"),
                 sep(),
-                sub(item("Services"), vec![item("Make Sticky")]),
+                sub(
+                    item("Services"),
+                    vec![
+                        item("Make Sticky"),
+                        id(item("Services Settings…"), "_configureServicesMenu:"),
+                    ],
+                ),
                 sep(),
                 key(item("Quit Spotify"), "Q", 0),
             ],
@@ -167,10 +181,13 @@ fn spotify() -> Vec<Node> {
             100.0,
             vec![
                 key(item("New Playlist"), "N", 0),
-                sub(item("Open Recent"), vec![item("Liked Songs")]),
-                sub(item("Share"), vec![item("Mail")]),
-                sub(item("Recent Folders"), vec![item("Code")]),
-                sub(item("Revert To"), vec![item("Last Opened")]),
+                sub(
+                    item("Open Recent"),
+                    vec![
+                        id(item("Liked Songs"), "_openRecentDocument:"),
+                        id(item("Clear Menu"), "clearRecentDocuments:"),
+                    ],
+                ),
             ],
         ),
         top(
@@ -207,7 +224,7 @@ fn spotify() -> Vec<Node> {
                 key(item("Spotify"), "1", 2),
                 sep(),
                 item("Bring All to Front"),
-                item("Arrange in Front"),
+                id(item("Arrange in Front"), "alternateArrangeInFront:"),
             ],
         ),
     ]
@@ -237,16 +254,8 @@ fn reads_commands_down_to_depth_three_skipping_what_it_must() {
         ]
     );
     assert!(got.complete);
-    // Never opened: the Apple menu, Services, Share, Open Recent, and anything at depth 4.
-    for never in [
-        "About This Mac",
-        "open:Services",
-        "open:Share",
-        "open:Open Recent",
-        "open:Recent Folders",
-        "open:Revert To",
-        "open:Theme",
-    ] {
+    // Never opened: the Apple menu and anything at depth 4.
+    for never in ["About This Mac", "open:Theme"] {
         assert!(
             !tree.reads.iter().any(|r| r == never),
             "{never} was read: {:?}",
@@ -284,6 +293,81 @@ fn the_window_menus_window_list_is_left_out() {
         "{:?}",
         got.commands
     );
+}
+
+/// What is left out is told by AppKit's own action names and the menu's shape, never by English
+/// titles: the same menus in German. Other submenus (Teilen, which an English list used to skip)
+/// are commands like any other.
+#[test]
+fn the_same_menus_are_left_out_in_any_language() {
+    let bar = vec![
+        top("Apple", 0.0, vec![item("Über diesen Mac")]),
+        top(
+            "TextEdit",
+            40.0,
+            vec![
+                sub(
+                    item("Dienste"),
+                    vec![
+                        item("Im Web suchen"),
+                        id(item("Dienste-Einstellungen …"), "_configureServicesMenu:"),
+                    ],
+                ),
+                key(item("TextEdit beenden"), "Q", 0),
+            ],
+        ),
+        top(
+            "Ablage",
+            100.0,
+            vec![
+                key(item("Neu"), "N", 0),
+                sub(
+                    item("Benutzte Dokumente"),
+                    vec![
+                        id(item("Steuer 2026.rtf"), "_openRecentDocument:"),
+                        id(item("Einträge löschen"), "clearRecentDocuments:"),
+                    ],
+                ),
+                sub(item("Teilen"), vec![item("Notizen")]),
+            ],
+        ),
+        top(
+            "Fenster",
+            160.0,
+            vec![
+                key(item("Im Dock ablegen"), "M", 0),
+                key(item("Spotify Premium – Liked Songs"), "1", 2),
+                item("Alle nach vorne bringen"),
+                id(item("Vorne anordnen"), "alternateArrangeInFront:"),
+            ],
+        ),
+    ];
+    let mut tree = Tree::new(bar);
+    let got = read_all(&mut tree);
+    assert_eq!(
+        got.commands,
+        vec![
+            cmd(&["TextEdit", "TextEdit beenden"], true, Some("cmd+q")),
+            cmd(&["Ablage", "Neu"], true, Some("cmd+n")),
+            cmd(&["Ablage", "Teilen", "Notizen"], true, None),
+            cmd(&["Fenster", "Im Dock ablegen"], true, Some("cmd+m")),
+        ]
+    );
+    for p in [
+        &["TextEdit", "Dienste", "Im Web suchen"][..],
+        &["Ablage", "Benutzte Dokumente", "Steuer 2026.rtf"],
+        &["Fenster", "Alle nach vorne bringen"],
+        &["Fenster", "Vorne anordnen"],
+    ] {
+        assert!(
+            matches!(
+                menu::resolve(&mut tree, &path(p)),
+                Err(DriverError::NotFound(_))
+            ),
+            "{p:?}"
+        );
+    }
+    assert!(menu::resolve(&mut tree, &path(&["Ablage", "Teilen", "Notizen"])).is_ok());
 }
 
 #[test]

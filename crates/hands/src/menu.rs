@@ -8,8 +8,9 @@
 //!
 //! The walk reads `AXMenuBar` → top-level `AXMenuBarItem`s → their menu's items, down to depth
 //! 3 (top › item › sub-item). It skips the Apple menu, separators (empty titles), the Window
-//! menu's window list, and never opens a submenu that runs slow app code or lists documents
-//! ([`SKIPPED_SUBMENUS`]).
+//! menu's window list and the items that raise windows, the Services menu and the list of recent
+//! documents. All of them are told by their place and by the action an item runs, which AppKit
+//! gives as its identifier: the same in every language and every app.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -20,24 +21,15 @@ use crate::error::DriverError;
 
 /// The deepest command read: top › item › sub-item.
 pub const MAX_DEPTH: usize = 3;
-/// Submenus never opened: they run slow app code (Services, Share) or list documents (and a
-/// document's versions: TextEdit's Revert To).
-pub const SKIPPED_SUBMENUS: [&str; 8] = [
-    "Services",
-    "Share",
-    "Open Recent",
-    "Open With",
-    "Always Open With",
-    "Recent Items",
-    "Recent Folders",
-    "Revert To",
-];
-/// The first menu-bar item: the system's, not the app's.
-const APPLE_MENU: &str = "Apple";
-/// The menu that lists the app's windows by title.
-/// Items that bring windows forward on purpose: pressed, they would steal the user's focus.
-pub const RAISING_ITEMS: [&str; 2] = ["Bring All to Front", "Arrange in Front"];
-const WINDOW_MENU: &str = "Window";
+/// Actions only the Services menu's own items run: what it lists hands the selection to other
+/// apps.
+const SERVICES_ACTIONS: [&str; 2] = ["_configureServicesMenu:", "_noServicesApplyAction:"];
+/// Actions only a list of recent documents holds: names, not commands.
+const RECENT_ACTIONS: [&str; 2] = ["_openRecentDocument:", "clearRecentDocuments:"];
+/// The actions that bring an app's windows forward: pressed, they would steal the user's focus.
+/// AppKit adds the second to the app's Window menu as the ⌥ alternate of the item before it.
+const ARRANGE_IN_FRONT: &str = "arrangeInFront:";
+const ALTERNATE_ARRANGE_IN_FRONT: &str = "alternateArrangeInFront:";
 
 /// `AXMenuItemCmdModifiers` bits. With none set the chord is ⌘ + key.
 const MOD_SHIFT: i64 = 1 << 0;
@@ -63,6 +55,65 @@ pub struct ItemInfo {
     /// Its frame in global screen points (a menu-bar title has one; items in closed menus
     /// usually do not).
     pub frame: Option<Rect>,
+    /// `AXIdentifier`: for a menu item, most often the name of the action it runs.
+    pub id: Option<String>,
+}
+
+impl ItemInfo {
+    fn runs(&self, actions: &[&str]) -> bool {
+        self.id.as_deref().is_some_and(|id| actions.contains(&id))
+    }
+}
+
+/// One menu's items, each with what it says about itself.
+type Level<I> = Vec<(I, ItemInfo)>;
+
+/// Reads what each of `items` says. False with what was read by then when time ran out.
+fn level<S: MenuSource>(
+    src: &mut S,
+    items: Vec<S::Item>,
+    out_of_time: &mut dyn FnMut() -> bool,
+) -> (Level<S::Item>, bool) {
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        if out_of_time() {
+            return (rows, false);
+        }
+        if let Ok(info) = src.info(&item) {
+            rows.push((item, info));
+        }
+    }
+    (rows, true)
+}
+
+/// The Services menu or a list of recent documents: never listed, never pressed.
+fn left_out<I>(rows: &Level<I>) -> bool {
+    rows.iter()
+        .any(|(_, i)| i.runs(&SERVICES_ACTIONS) || i.runs(&RECENT_ACTIONS))
+}
+
+/// The positions of the items that bring the app's windows forward. Any makes this its Window
+/// menu. An app may give the item before AppKit's alternate an identifier of its own.
+fn raising<I>(rows: &Level<I>) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (i, (_, info)) in rows.iter().enumerate() {
+        if info.runs(&[ARRANGE_IN_FRONT, ALTERNATE_ARRANGE_IN_FRONT]) {
+            found.push(i);
+        }
+        if info.runs(&[ALTERNATE_ARRANGE_IN_FRONT]) && i > 0 && !rows[i - 1].1.has_submenu {
+            let before = &rows[i - 1].1;
+            if chord(
+                before.cmd_char.as_deref(),
+                before.cmd_glyph,
+                before.cmd_modifiers,
+            )
+            .is_none()
+            {
+                found.push(i - 1);
+            }
+        }
+    }
+    found
 }
 
 /// Where menu items come from: the AX API for real, a scripted tree in tests.
@@ -108,8 +159,12 @@ pub fn read<S: MenuSource>(
             out.complete = false;
             return Ok(out);
         }
+        // The first menu-bar item is the system's, in every app.
+        if i == 0 {
+            continue;
+        }
         let Ok(info) = src.info(top) else { continue };
-        if info.title.is_empty() || (i == 0 && info.title == APPLE_MENU) {
+        if info.title.is_empty() {
             continue;
         }
         if let Some(frame) = info.frame {
@@ -118,21 +173,23 @@ pub fn read<S: MenuSource>(
         let Ok(items) = src.submenu(top) else {
             continue;
         };
+        let (mut rows, done) = level(src, items, out_of_time);
         // The Window menu lists the app's windows, and often an item titled as the app (the
         // app menu's title) that shows its main window: both raise a window.
-        let windows = if info.title == WINDOW_MENU {
-            let mut w = src.window_titles();
-            w.extend(app_menu.clone());
-            w.extend(RAISING_ITEMS.iter().map(|t| t.to_string()));
-            w
-        } else {
-            Vec::new()
-        };
+        let raise = raising(&rows);
+        if !raise.is_empty() {
+            let mut windows = src.window_titles();
+            windows.extend(app_menu.clone());
+            let mut at = 0;
+            rows.retain(|(_, item)| {
+                at += 1;
+                !raise.contains(&(at - 1)) && !windows.contains(&item.title)
+            });
+        }
         if app_menu.is_none() {
             app_menu = Some(info.title.clone());
         }
-        let at = vec![info.title];
-        if !walk(src, &items, &at, &windows, out_of_time, &mut out) {
+        if !walk(src, rows, &[info.title], out_of_time, &mut out) || !done {
             out.complete = false;
             return Ok(out);
         }
@@ -140,35 +197,37 @@ pub fn read<S: MenuSource>(
     Ok(out)
 }
 
-/// Reads `items`, the menu under `at`, leaving out items titled as one of `windows` (the
-/// Window menu's window list and raising items). False when time ran out.
+/// Lists the commands of `rows`, the menu under `at`, and of the menus they open. False when
+/// time ran out.
 fn walk<S: MenuSource>(
     src: &mut S,
-    items: &[S::Item],
+    rows: Level<S::Item>,
     at: &[String],
-    windows: &[String],
     out_of_time: &mut dyn FnMut() -> bool,
     out: &mut MenuRead,
 ) -> bool {
-    for item in items {
-        if out_of_time() {
-            return false;
-        }
-        let Ok(info) = src.info(item) else { continue };
+    for (item, info) in rows {
         // Separators have no title.
-        if info.title.is_empty() || windows.contains(&info.title) {
+        if info.title.is_empty() {
             continue;
         }
         let mut path = at.to_vec();
         path.push(info.title.clone());
         if info.has_submenu {
-            if path.len() >= MAX_DEPTH || SKIPPED_SUBMENUS.contains(&info.title.as_str()) {
+            if path.len() >= MAX_DEPTH {
                 continue;
             }
-            let Ok(kids) = src.submenu(item) else {
+            if out_of_time() {
+                return false;
+            }
+            let Ok(kids) = src.submenu(&item) else {
                 continue;
             };
-            if !walk(src, &kids, &path, &[], out_of_time, out) {
+            let (kids, done) = level(src, kids, out_of_time);
+            if !left_out(&kids) && !walk(src, kids, &path, out_of_time, out) {
+                return false;
+            }
+            if !done {
                 return false;
             }
             continue;
@@ -189,35 +248,33 @@ pub fn resolve<S: MenuSource>(src: &mut S, path: &[String]) -> Result<S::Item, D
     if path.len() < 2 || path.len() > MAX_DEPTH {
         return Err(missing());
     }
-    // Never listed, so never pressed: it would bring the app forward.
-    if path[0] == WINDOW_MENU && RAISING_ITEMS.contains(&path[path.len() - 1].as_str()) {
-        return Err(missing());
-    }
-    let mut level = src.bar()?;
+    let mut items = src.bar()?;
     for (depth, want) in path.iter().enumerate() {
         let last = depth + 1 == path.len();
-        let mut found = None;
-        for (i, item) in level.into_iter().enumerate() {
-            let Ok(info) = src.info(&item) else { continue };
-            if depth == 0 && i == 0 && info.title == APPLE_MENU {
-                continue;
-            }
-            if info.title == *want {
-                found = Some((item, info));
-                break;
-            }
+        let (rows, _) = level(src, items, &mut || false);
+        // Never listed, so never pressed: the system's menu, the Services menu, recent
+        // documents, and the items that bring the app forward.
+        if left_out(&rows) {
+            return Err(missing());
         }
-        let (item, info) = found.ok_or_else(missing)?;
+        let hidden = match depth {
+            0 => vec![0],
+            1 => raising(&rows),
+            _ => Vec::new(),
+        };
+        let (item, info) = rows
+            .into_iter()
+            .enumerate()
+            .find(|(i, (_, info))| !hidden.contains(i) && info.title == *want)
+            .map(|(_, row)| row)
+            .ok_or_else(missing)?;
         if last {
             if !info.enabled || info.has_submenu {
                 return Err(missing());
             }
             return Ok(item);
         }
-        if depth > 0 && SKIPPED_SUBMENUS.contains(&info.title.as_str()) {
-            return Err(missing());
-        }
-        level = src.submenu(&item)?;
+        items = src.submenu(&item)?;
     }
     Err(missing())
 }
