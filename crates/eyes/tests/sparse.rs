@@ -2,7 +2,7 @@
 
 use wingsuit_eyes::candidates::build;
 use wingsuit_eyes::ocr::is_ocr;
-use wingsuit_eyes::sparse::{SPARSE_BELOW, is_sparse, merge_ocr, poor_ax};
+use wingsuit_eyes::sparse::{SPARSE_BELOW, is_sparse, merge_ocr, tree_misses};
 use wingsuit_proto::messages::TextBox;
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
@@ -64,16 +64,58 @@ fn text(t: &str, x: f64, y: f64) -> TextBox {
     }
 }
 
+/// Measured on the window, never by the app's name: few controls, or controls with no names.
 #[test]
-fn few_elements_or_a_poor_app_is_sparse() {
+fn few_controls_or_unnamed_ones_are_sparse_in_any_app() {
     let n = u32::try_from(SPARSE_BELOW).unwrap();
-    assert!(is_sparse(&snap("com.apple.mail", n - 1)));
-    assert!(!is_sparse(&snap("com.apple.mail", n)));
-    assert!(
-        is_sparse(&snap("com.spotify.client", 200)),
-        "a Chromium app"
-    );
-    assert!(poor_ax("COM.Spotify.Client"), "any case");
+    assert!(is_sparse(&snap("com.example.any", n - 1)));
+    assert!(!is_sparse(&snap("com.example.any", n)));
+    let mut unnamed = snap("com.example.any", 200);
+    for e in unnamed.elements.iter_mut().take(120) {
+        e.label = " ".into();
+    }
+    assert!(is_sparse(&unnamed), "most controls have no name");
+    for e in unnamed.elements.iter_mut().take(60) {
+        e.label = "Named".into();
+    }
+    assert!(!is_sparse(&unnamed), "most controls have one");
+    // A field with words in it is readable without a label.
+    let mut filled = snap("com.example.any", 40);
+    for e in &mut filled.elements {
+        e.label = String::new();
+        e.value = Some("Lisbon".into());
+    }
+    assert!(!is_sparse(&filled));
+}
+
+/// How much of what the screen shows the tree leaves out: words the OCR read that no element
+/// says, in any app.
+#[test]
+fn the_words_a_tree_misses_are_measured_against_the_screen() {
+    let mut s = snap("com.example.any", 30);
+    s.elements[0].label = "Inbox Sent Drafts Archive".into();
+    s.elements[1].value = Some("Quarterly plan for the Lisbon office".into());
+    let said: Vec<TextBox> = [
+        "Inbox",
+        "Sent",
+        "Drafts",
+        "Archive",
+        "quarterly plan",
+        "Lisbon office",
+    ]
+    .iter()
+    .map(|t| text(t, 0.0, 0.0))
+    .collect();
+    assert_eq!(tree_misses(&s, &said), None, "too few words to judge by");
+    let many: Vec<TextBox> = (0..5).flat_map(|_| said.clone()).collect();
+    assert_eq!(tree_misses(&s, &many), Some(0.0), "the tree says them all");
+    let mut half = many.clone();
+    half.extend((0..40).map(|i| text(&format!("missing{i}"), 0.0, 0.0)));
+    let missed = tree_misses(&s, &half).unwrap();
+    assert!((missed - 0.5).abs() < 0.01, "{missed}");
+    // Marks and single letters (an icon the OCR misread) are no words.
+    let noise: Vec<TextBox> = (0..60).map(|_| text("x •", 0.0, 0.0)).collect();
+    assert_eq!(tree_misses(&s, &noise), None);
 }
 
 #[test]

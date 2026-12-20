@@ -3117,6 +3117,36 @@ async fn at_most_three_turns_of_a_goal_get_a_picture() {
     assert_eq!(pictured, [false, true, true, true, false, false]);
 }
 
+/// Whether an app's tree leaves words out is measured when a turn needs to see the window, in any
+/// app: from then on the words on screen join what the agent reads there. A tree that says them
+/// all never does.
+#[tokio::test(start_paused = true)]
+async fn an_app_whose_tree_misses_the_screens_words_is_read_from_the_screen_after() {
+    for (missing, read) in [(true, true), (false, false)] {
+        let llm = ScriptLlm::new(fail_then_settle("Item 1"));
+        let (mut h, _, win) = ledger_harness(llm.clone(), true);
+        let words = (0..40).map(|i| wingsuit_proto::messages::TextBox {
+            text: if missing {
+                format!("Unseen{i}")
+            } else {
+                "Item 1".into()
+            },
+            frame: r(10.0, 10.0),
+            confidence: 0.9,
+        });
+        let ocr = wingsuit_pilot::vision::FakeOcr::new(words.collect());
+        Arc::get_mut(&mut h.s.ctx).unwrap().ocr = Some(Arc::new(ocr));
+        drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
+        assert!(!llm.seen(0).contains("<screen_text>"), "{}", llm.seen(0));
+        assert_eq!(
+            llm.seen(2).contains("<screen_text>"),
+            read,
+            "{}",
+            llm.seen(2)
+        );
+    }
+}
+
 /// On this Mac the planner stays the same, and the escalated turn gets the
 /// screen's words instead of a picture.
 #[tokio::test(start_paused = true)]
@@ -3273,6 +3303,32 @@ async fn an_activity_in_the_existing_browser_can_only_target_its_document() {
         }
         assert!(matches!(result.end, DriveEnd::Done { .. }), "{result:?}");
     }
+}
+
+/// A submenu can list a hundred things (encodings, profiles, apps to open with). The commands
+/// one menu down are offered first, and a submenu's items only when the goal is about them or
+/// there is room.
+#[tokio::test(start_paused = true)]
+async fn a_long_submenu_never_crowds_out_the_menus_own_commands() {
+    let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
+        assert!(seen.contains("Format > Make Plain Text"), "{seen}");
+        assert!(seen.contains("File > Encoding > Kind077"), "{seen}");
+        assert!(!seen.contains("File > Encoding > Kind099"), "{seen}");
+        answer_turn("Kind077.").to_string()
+    })]);
+    let mut menus: Vec<_> = (0..100)
+        .map(|i| menu(&["File", "Encoding", &format!("Kind{i:03}")], None))
+        .collect();
+    menus.push(menu(&["Format", "Make Plain Text"], None));
+    let h = harness(PilotConfig::default(), llm.clone(), menus);
+    drive(
+        &h.s.ctx,
+        &mail().info,
+        &goal("set it to kind077"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(llm.requests().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

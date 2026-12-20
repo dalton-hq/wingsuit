@@ -1224,8 +1224,9 @@ fn other_text(
     out
 }
 
-/// Menu commands worth offering: enabled ones, those sharing a word with the goal first, in
-/// the app's order otherwise; at most `max`.
+/// Menu commands worth offering: enabled ones, those sharing a word with the goal first, then
+/// the menus' own commands, then what their submenus hold (which can be a hundred names), each
+/// in the app's order; at most `max`.
 fn offered_menus(all: Vec<MenuCommand>, goal: &str, max: usize) -> Vec<MenuCommand> {
     let said: Vec<String> = crate::text::words(goal)
         .split(' ')
@@ -1241,7 +1242,9 @@ fn offered_menus(all: Vec<MenuCommand>, goal: &str, max: usize) -> Vec<MenuComma
     };
     let enabled: Vec<MenuCommand> = all.into_iter().filter(|m| m.enabled).collect();
     let (mut first, rest): (Vec<_>, Vec<_>) = enabled.into_iter().partition(hits);
-    first.extend(rest);
+    let (own, nested): (Vec<_>, Vec<_>) = rest.into_iter().partition(|m| m.path.len() <= 2);
+    first.extend(own);
+    first.extend(nested);
     first.truncate(max);
     first
 }
@@ -1571,7 +1574,9 @@ async fn observe(
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
     // apart from the browser's.
-    let thin = sparse::actionable_count(visible) < 3 || sparse::is_sparse(visible);
+    let thin = sparse::actionable_count(visible) < 3
+        || sparse::is_sparse(visible)
+        || ctx.trees.poor(&tree_place(&snap, win, page));
     if (thin || read_screen) && look.is_none() && !hidden {
         let words = match page.then(|| web::document_area(&snap)) {
             None => ocr_text(ctx, win, None).await,
@@ -1869,6 +1874,36 @@ async fn pixels(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<(V
         None => Some((shot, win.frame)),
         Some(cut) => Some((crate::vision::crop(&shot, cut.window, cut.area)?, cut.area)),
     }
+}
+
+/// What a tree is measured for: the app, and on a page its site too, since a browser shows many.
+fn tree_place(snap: &WindowSnapshot, win: &WindowInfo, page: bool) -> String {
+    let site = page
+        .then(|| web::https_address(snap, win))
+        .flatten()
+        .and_then(|url| url.split('/').nth(2));
+    format!("{} {}", win.bundle_id, site.unwrap_or_default())
+}
+
+/// Measures once, beside the turn that took `png` (an image of `area`), how many of the words
+/// on screen the window's tree leaves out ([`AgentCtx::trees`]). Read on this Mac; only the
+/// share is kept, never the words.
+fn measure_tree(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, png: &[u8], area: Rect) {
+    let Some(engine) = ctx.ocr.clone() else {
+        return;
+    };
+    let place = tree_place(&obs.snap, win, obs.page);
+    if ctx.trees.measured(&place) {
+        return;
+    }
+    let (trees, snap, png) = (ctx.trees.clone(), obs.snap.clone(), png.to_vec());
+    tokio::spawn(async move {
+        if let Ok(boxes) = engine.recognize(&png, area).await
+            && let Some(missed) = sparse::tree_misses(&snap, &boxes)
+        {
+            trees.note(place, missed > sparse::MISSED_SHARE);
+        }
+    });
 }
 
 /// The OCR's words in `png`, an image of `origin` on screen, with typed secrets hidden.
@@ -6604,6 +6639,9 @@ async fn run(
             None
         };
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
+        if let Some((png, picture)) = &image {
+            measure_tree(ctx, win, &obs, png, picture.area);
+        }
         // What this turn saw, for the audit of a "done" judged from it.
         let seen = image.as_ref().map(|(png, _)| png.clone());
         let mut span = span.attr("image", json!(image.is_some()));

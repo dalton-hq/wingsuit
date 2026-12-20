@@ -228,6 +228,7 @@ impl Pilot {
             files,
             asks: Arc::default(),
             capture: Mutex::default(),
+            trees: Arc::default(),
             drive_ask: Mutex::new(None),
             worked: Mutex::default(),
             steering: Mutex::default(),
@@ -318,6 +319,8 @@ struct Shared {
     asks: Arc<Asks>,
     /// The latest request's capture state, with its utterance.
     capture: Mutex<(u64, Arc<CaptureGate>)>,
+    /// Which apps' trees were measured to leave words out.
+    trees: Arc<crate::agent::Trees>,
     /// The task loop's question, while it waits for the user's reply: the next request answers
     /// it and the loop goes on with the same goal.
     drive_ask: Mutex<Option<DriveAsk>>,
@@ -1137,6 +1140,7 @@ fn seat(
     ctx.ids = shared.ids.clone();
     ctx.ocr = shared.ocr.clone();
     ctx.facts = shared.facts.clone();
+    ctx.trees = shared.trees.clone();
     ctx.shell = Some(shared.shell.subscribe());
     ctx.asks = shared.asks.clone();
     (ctx, ui, reg.id)

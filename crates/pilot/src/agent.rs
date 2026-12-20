@@ -1,6 +1,7 @@
 //! One agent's context: what it drives, decides with and shows on, and how it is stopped,
 //! paused and answered.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -150,6 +151,31 @@ const INBOX: usize = 16;
 /// session's element tokens.
 static SESSIONS: AtomicU64 = AtomicU64::new(0);
 
+/// Which apps' accessibility trees leave out much of what their windows show, as measured on
+/// this Mac while Wingsuit runs: by app, and for a page by site. Nothing is known beforehand.
+#[derive(Debug, Default)]
+pub struct Trees(std::sync::Mutex<HashMap<String, bool>>);
+
+impl Trees {
+    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `place`'s tree was measured to leave words out.
+    pub fn poor(&self, place: &str) -> bool {
+        self.known().get(place).copied().unwrap_or(false)
+    }
+
+    /// Whether `place` was measured.
+    pub fn measured(&self, place: &str) -> bool {
+        self.known().contains_key(place)
+    }
+
+    pub fn note(&self, place: String, poor: bool) {
+        self.known().insert(place, poor);
+    }
+}
+
 pub struct AgentCtx {
     /// "A", "B", …
     pub name: String,
@@ -183,6 +209,9 @@ pub struct AgentCtx {
     /// What this run knows about screen capture. A controller shares it between a request's
     /// agents.
     pub capture: Arc<CaptureGate>,
+    /// Which apps' trees were measured to leave words out. A controller shares it between its
+    /// agents and keeps it from one request to the next.
+    pub trees: Arc<Trees>,
     /// Whether a shell is attached to show a question and take its answer (`None`: always,
     /// as far as this agent knows). A question open when it turns false ends at once.
     pub shell: Option<watch::Receiver<bool>>,
@@ -239,6 +268,7 @@ impl AgentCtx {
             facts: None,
             countdown: Arc::default(),
             capture: Arc::default(),
+            trees: Arc::default(),
             shell: None,
             asks: Arc::default(),
             hand_off: false,
