@@ -70,10 +70,10 @@ mod stt;
 
 pub use driver_down::{CUA_DID_NOT_START, CUA_MISSING, CUA_WRONG_VERSION};
 
-/// The bar when Silero or Smart Turn can't be loaded.
-pub const SPEECH_MODELS_MISSING: &str = "Speech models are missing. Run wingsuit models fetch.";
-/// The bar when the user consents to the cloud with no credentials.
-pub const SIGN_IN_FIRST: &str = "Sign in first: run ant auth login.";
+/// The bar when Silero or Smart Turn can't be loaded. `./install.sh` fetches them.
+pub const SPEECH_MODELS_MISSING: &str = "Wingsuit can't hear you: its speech models are missing. Reinstall Wingsuit, or type your request in the panel.";
+/// The bar when the user consents to the cloud with neither a provider key nor a Claude sign-in.
+pub const SIGN_IN_FIRST: &str = "To use cloud models, add a provider key in Settings › Models, or sign in to Claude with ant auth login in Terminal.";
 /// The bar when a key typed in Settings could not be written.
 pub const KEY_NOT_SAVED: &str =
     "I couldn't save that key. Check that Wingsuit's folder is writable.";

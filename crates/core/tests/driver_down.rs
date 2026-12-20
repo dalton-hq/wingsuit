@@ -23,9 +23,11 @@ use wingsuit_trace::MemorySink;
 
 const T: Duration = Duration::from_secs(20);
 
-const MISSING: &str = "cua-driver is missing. Run wingsuit doctor.";
-const DID_NOT_START: &str = "cua-driver didn't start. Run wingsuit doctor.";
-const WRONG_VERSION: &str = "Wingsuit needs cua-driver 0.76.3. Run wingsuit doctor.";
+// What the person loses and where the fix is: the Setup window's Background control row. No
+// Terminal command, no driver name.
+const MISSING: &str = "Wingsuit can't use your apps: its background control is missing. Open Setup from the menu bar icon to fix it.";
+const DID_NOT_START: &str = "Wingsuit can't use your apps: its background control didn't start. Open Setup from the menu bar icon to fix it.";
+const WRONG_VERSION: &str = "Wingsuit can't use your apps: its background control is the wrong version. Open Setup from the menu bar icon to fix it.";
 
 /// Serializes the tests: they set process-wide environment variables.
 static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

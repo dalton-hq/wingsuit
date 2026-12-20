@@ -11,12 +11,14 @@ use wingsuit_proto::screen::{WindowInfo, WindowRef, WindowSnapshot};
 
 use crate::doctor::{self, Check};
 
+// cua-driver is "background control" to people, as in the Setup window, whose row says how to
+// fix it.
 /// No cua-driver binary.
-pub const CUA_MISSING: &str = "cua-driver is missing. Run wingsuit doctor.";
+pub const CUA_MISSING: &str = "Wingsuit can't use your apps: its background control is missing. Open Setup from the menu bar icon to fix it.";
 /// A binary whose daemon would not start.
-pub const CUA_DID_NOT_START: &str = "cua-driver didn't start. Run wingsuit doctor.";
+pub const CUA_DID_NOT_START: &str = "Wingsuit can't use your apps: its background control didn't start. Open Setup from the menu bar icon to fix it.";
 /// A daemon of another version than the pinned one.
-pub const CUA_WRONG_VERSION: &str = "Wingsuit needs cua-driver 0.76.3. Run wingsuit doctor.";
+pub const CUA_WRONG_VERSION: &str = "Wingsuit can't use your apps: its background control is the wrong version. Open Setup from the menu bar icon to fix it.";
 
 /// The embedded driver on `socket`, started and of the pinned version; otherwise what to tell
 /// the user. The binary is the one the doctor checks ([`doctor::cua_binary`]).

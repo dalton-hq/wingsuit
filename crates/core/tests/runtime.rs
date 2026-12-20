@@ -1069,7 +1069,11 @@ async fn no_consent_request_without_credentials() {
         )
         .await;
     match bar {
-        Some(CoreMsg::Bar(b)) => assert_eq!(b.text, "Sign in first: run ant auth login."),
+        // A provider key is enough, so the bar names both ways in.
+        Some(CoreMsg::Bar(b)) => assert_eq!(
+            b.text,
+            "To use cloud models, add a provider key in Settings › Models, or sign in to Claude with ant auth login in Terminal."
+        ),
         other => panic!("no waiting bar: {other:?}"),
     }
     assert!(!env.config_path().exists());
@@ -1423,7 +1427,7 @@ async fn missing_ears_models_falls_back_to_final() {
     match bar {
         Some(CoreMsg::Bar(b)) => assert_eq!(
             b.text,
-            "Speech models are missing. Run wingsuit models fetch."
+            "Wingsuit can't hear you: its speech models are missing. Reinstall Wingsuit, or type your request in the panel."
         ),
         other => panic!("no waiting bar: {other:?}"),
     }
