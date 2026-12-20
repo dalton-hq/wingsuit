@@ -61,7 +61,7 @@ fn punctuation_separates_words() {
 #[test]
 fn pinned_lists_are_complete() {
     assert_eq!(RISKY_WORDS.len(), 43);
-    assert_eq!(RISKY_KEYS.len(), 6);
+    assert_eq!(RISKY_KEYS.len(), 9);
     for w in ["reply all", "log out", "replace all", "place order"] {
         assert!(RISKY_WORDS.contains(&w), "{w}");
         assert!(rule_floor(w, None), "{w}");

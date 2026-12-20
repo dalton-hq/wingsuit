@@ -406,8 +406,9 @@ async fn text_after_a_spot_goes_where_the_spot_is() {
 
 /// A board drawn without controls has nothing to number. The turn that sees the page's picture
 /// clicks a spot in it, in the picture's own pixels, and Wingsuit clicks that point on screen
-/// in the background. The turn is told the picture's size. A spot outside the picture, one over
-/// a risky control, or one given on a turn without a picture is never clicked.
+/// in the background. The turn is told the picture's size. A spot outside the picture, or one
+/// given on a turn without a picture, is never clicked; one over a risky control counts down
+/// first.
 #[tokio::test(start_paused = true)]
 async fn a_spot_in_the_picture_is_clicked_where_it_shows() {
     let look = r#"{"note":"Reading the board","actions":[{"do":"look"}],"answer":null,"ask":null,"done":false}"#;
@@ -420,7 +421,7 @@ async fn a_spot_in_the_picture_is_clicked_where_it_shows() {
     for (looked, at, lands) in [
         (true, "[325,245]", Some((325., 325.))),
         (true, "[900,245]", None),
-        (true, "[45,125]", None),
+        (true, "[45,125]", Some((45., 205.))),
         (false, "[325,245]", None),
     ] {
         let (page, png) = drawn_board();
@@ -448,6 +449,8 @@ async fn a_spot_in_the_picture_is_clicked_where_it_shows() {
             lands.into_iter().collect::<Vec<_>>(),
             "{at} {looked}"
         );
+        let counted = marks_named(&p.sink, wingsuit_trace::names::CONFIRM_START).len();
+        assert_eq!(counted, usize::from(at == "[45,125]"), "{at}");
         if looked {
             let seen = llm
                 .requests()

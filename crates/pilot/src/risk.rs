@@ -1,5 +1,7 @@
 //! The risky-action rule floor: label and key patterns that always need a soft confirm,
-//! whatever any model scored them.
+//! whatever any model says of them. The model marks what it adds (`crate::drive::risky`).
+
+use wingsuit_proto::screen::MenuCommand;
 
 /// Words and phrases that make an action risky. Matched as whole words, case-insensitive.
 pub const RISKY_WORDS: &[&str] = &[
@@ -51,7 +53,8 @@ pub const RISKY_WORDS: &[&str] = &[
 ];
 
 /// Shortcuts that are risky on their own. Matched as chords: modifier order, case and
-/// spelling aliases (`command`, `⌘`, `backspace`…) do not matter.
+/// spelling aliases (`command`, `⌘`, `backspace`…) do not matter. macOS gives ⌘W, ⌘Q and ⌘Z
+/// the same meaning in every app and language: close, quit, undo.
 pub const RISKY_KEYS: &[&str] = &[
     "cmd+delete",
     "cmd+backspace",
@@ -59,6 +62,9 @@ pub const RISKY_KEYS: &[&str] = &[
     "cmd+return",
     "cmd+enter",
     "shift+cmd+delete",
+    "cmd+w",
+    "cmd+q",
+    "cmd+z",
 ];
 
 /// Lowercased alphanumeric words of `s`; every other character separates words.
@@ -71,7 +77,7 @@ fn words(s: &str) -> Vec<String> {
 
 /// Canonical form of a chord: lowercased parts with aliases mapped, sorted so order is moot.
 /// Symbol modifiers (`⌘⇧`) count as parts even without a `+` between them.
-fn chord(keys: &str) -> Vec<String> {
+pub(crate) fn chord(keys: &str) -> Vec<String> {
     let spaced = keys
         .replace('⌘', "cmd+")
         .replace('⌥', "alt+")
@@ -83,7 +89,7 @@ fn chord(keys: &str) -> Vec<String> {
             "command" => "cmd".to_string(),
             "option" | "opt" => "alt".to_string(),
             "control" => "ctrl".to_string(),
-            "backspace" => "delete".to_string(),
+            "backspace" | "del" | "forwarddelete" | "⌫" | "⌦" => "delete".to_string(),
             other => other.to_string(),
         })
         .filter(|p| !p.is_empty())
@@ -92,27 +98,30 @@ fn chord(keys: &str) -> Vec<String> {
     parts
 }
 
-/// Modifiers a chord may add to ⌘Delete and still be a delete.
+/// Modifiers a chord may add to ⌘Delete, ⌘W, ⌘Q or ⌘Z and still delete, close, quit or undo.
 const MODIFIERS: &[&str] = &["alt", "cmd", "ctrl", "fn", "shift"];
+const DELETE_KEY: &[&str] = &["delete"];
+/// Close, quit and undo, whatever is added (⌥⌘W closes every window, ⇧⌘Q logs out).
+const END_KEYS: &[&str] = &["w", "q", "z"];
 
-/// True when `keys` is one of `list`, or, if `deletes`, ⌘Delete with any more modifiers
+/// True when `keys` is one of `list`, or ⌘ with one key of `with_any` and any more modifiers
 /// (⌥⇧⌘Delete empties Finder's Trash with no dialog).
-fn chord_in(keys: Option<&str>, list: &[&str], deletes: bool) -> bool {
+fn chord_in(keys: Option<&str>, list: &[&str], with_any: &[&str]) -> bool {
     let Some(k) = keys.map(chord).filter(|k| !k.is_empty()) else {
         return false;
     };
-    let any_delete = || {
+    let held = |p: &String| MODIFIERS.contains(&p.as_str());
+    let any = || {
+        let pressed: Vec<&String> = k.iter().filter(|p| !held(p)).collect();
         k.iter().any(|p| p == "cmd")
-            && k.iter().any(|p| p == "delete")
-            && k.iter()
-                .all(|p| p == "delete" || MODIFIERS.contains(&p.as_str()))
+            && matches!(pressed.as_slice(), [one] if with_any.contains(&one.as_str()))
     };
-    list.iter().any(|r| chord(r) == k) || (deletes && any_delete())
+    list.iter().any(|r| chord(r) == k) || any()
 }
 
 /// True when `label` contains a risky word or phrase as whole words, or `keys` is a risky shortcut.
 pub fn rule_floor(label: &str, keys: Option<&str>) -> bool {
-    if chord_in(keys, RISKY_KEYS, true) {
+    if chord_in(keys, RISKY_KEYS, &[DELETE_KEY, END_KEYS].concat()) {
         return true;
     }
     let label_words = words(label);
@@ -150,6 +159,28 @@ impl RiskCategory {
         RiskCategory::Post,
         RiskCategory::Other,
     ];
+
+    /// Whether `word` is this category's name, in any case.
+    pub(crate) fn is(self, word: &str) -> bool {
+        let name = match self {
+            RiskCategory::Send => "send",
+            RiskCategory::Delete => "delete",
+            RiskCategory::Pay => "pay",
+            RiskCategory::Post => "post",
+            RiskCategory::Other => "other",
+        };
+        word.trim().eq_ignore_ascii_case(name)
+    }
+
+    /// The category of an action judged twice: the one both say, else `Other`, so it is always
+    /// confirmed whichever categories the user turned off.
+    pub(crate) fn with(self, other: RiskCategory) -> RiskCategory {
+        if self == other {
+            self
+        } else {
+            RiskCategory::Other
+        }
+    }
 }
 
 const SEND_WORDS: &[&str] = &[
@@ -201,11 +232,11 @@ pub fn category(label: &str, keys: Option<&str>) -> Option<RiskCategory> {
     let found: Vec<RiskCategory> = [
         (
             RiskCategory::Send,
-            words_in(SEND_WORDS) || chord_in(keys, SEND_KEYS, false),
+            words_in(SEND_WORDS) || chord_in(keys, SEND_KEYS, &[]),
         ),
         (
             RiskCategory::Delete,
-            words_in(DELETE_WORDS) || chord_in(keys, DELETE_KEYS, true),
+            words_in(DELETE_WORDS) || chord_in(keys, DELETE_KEYS, DELETE_KEY),
         ),
         (RiskCategory::Pay, words_in(PAY_WORDS)),
         (RiskCategory::Post, words_in(POST_WORDS)),
@@ -216,5 +247,22 @@ pub fn category(label: &str, keys: Option<&str>) -> Option<RiskCategory> {
     match found.as_slice() {
         [one] => Some(*one),
         _ => Some(RiskCategory::Other),
+    }
+}
+
+/// The floor's category for a menu command, by its title and its own shortcut, which says what
+/// it does in every language. A menu's Close ends what is open; a dialog's Close button only
+/// puts the dialog away, so the word alone is no risk elsewhere.
+pub(crate) fn command(m: &MenuCommand) -> Option<RiskCategory> {
+    let title = m.path.last().map_or("", String::as_str);
+    category(title, m.shortcut.as_deref())
+        .or_else(|| has_phrase(&words(title), "close").then_some(RiskCategory::Other))
+}
+
+/// What two judgements of one action come to: a missing one adds nothing.
+pub(crate) fn both(a: Option<RiskCategory>, b: Option<RiskCategory>) -> Option<RiskCategory> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.with(b)),
+        (a, b) => a.or(b),
     }
 }

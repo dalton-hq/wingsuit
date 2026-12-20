@@ -6,6 +6,8 @@
 mod common;
 #[path = "drive/files.rs"]
 mod file_tool;
+#[path = "drive/risky.rs"]
+mod risky;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -4013,99 +4015,6 @@ async fn type_with_no_number_goes_into_the_field_just_clicked() {
     assert_eq!(note.as_deref(), Some("Old note eggs"));
 }
 
-/// The loop never closes or quits on its own: ⌘W, ⌘Q and Close or Quit menu commands need
-/// the user's words to say so.
-#[tokio::test(start_paused = true)]
-async fn closing_or_quitting_needs_the_users_words() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Tidying up",
-            vec![act(json!({"do": "key", "keys": "cmd+w"}))],
-            false,
-        )),
-        says(turn(
-            "Tidying up",
-            vec![act(json!({"do": "menu", "path": ["File", "Close"]}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-        // Said by the user: it closes.
-        says(turn(
-            "Closing",
-            vec![act(json!({"do": "key", "keys": "cmd+w"}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(
-        PilotConfig::default(),
-        llm.clone(),
-        vec![menu(&["File", "Close"], Some("cmd+w"))],
-    );
-    let out = drive(&h.s.ctx, &notes_win(), &goal("jot eggs"), h.host.as_ref()).await;
-    assert!(
-        matches!(out.end, DriveEnd::Stopped(_)),
-        "a rejected action cannot be reported as complete"
-    );
-    assert!(pressed(&h.s.fake).is_empty());
-    assert!(h.menus.pressed.lock().unwrap().is_empty());
-    assert!(llm.seen(1).contains("failed"), "{}", llm.seen(1));
-    let out = drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("close this window"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(pressed(&h.s.fake), vec!["cmd+w".to_string()]);
-}
-
-/// Undo is the user's call too: an unasked ⌘Z (or Edit > Undo) never runs.
-#[tokio::test(start_paused = true)]
-async fn undo_needs_the_users_words() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Fixing",
-            vec![act(json!({"do": "key", "keys": "cmd+z"}))],
-            false,
-        )),
-        says(turn(
-            "Fixing",
-            vec![act(json!({"do": "menu", "path": ["Edit", "Undo"]}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-        says(turn(
-            "Undoing",
-            vec![act(json!({"do": "key", "keys": "cmd+z"}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(
-        PilotConfig::default(),
-        llm,
-        vec![menu(&["Edit", "Undo"], Some("cmd+z"))],
-    );
-    let out = drive(&h.s.ctx, &notes_win(), &goal("jot eggs"), h.host.as_ref()).await;
-    assert!(
-        matches!(out.end, DriveEnd::Stopped(_)),
-        "a rejected action cannot be reported as complete"
-    );
-    assert!(pressed(&h.s.fake).is_empty());
-    assert!(h.menus.pressed.lock().unwrap().is_empty());
-    let out = drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("revert my last change"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert_eq!(out.end, DriveEnd::Done { answer: None });
-    assert_eq!(pressed(&h.s.fake), vec!["cmd+z".to_string()]);
-}
-
 #[tokio::test(start_paused = true)]
 async fn stop_drops_a_loop_question() {
     let llm = ScriptLlm::new(vec![
@@ -4508,76 +4417,6 @@ async fn other_windows_mention_a_prompt_but_never_its_app() {
     assert!(!seen.contains("UserNotificationCenter"), "{seen}");
     assert!(seen.contains("a macOS prompt"), "{seen}");
     assert_eq!(snapshots_of(&h.s.fake, ALERT), 0);
-}
-
-/// ⌘K (Connect to Server), ⌘⌫ and their menu items only when the words ask.
-#[tokio::test(start_paused = true)]
-async fn connect_and_delete_keys_and_menus_need_asking() {
-    for (keys, said) in [
-        ("cmd+k", "connect"),
-        ("cmd+backspace", "delete"),
-        ("⌘⌫", "delete"),
-    ] {
-        let llm = ScriptLlm::new(vec![
-            says(turn(
-                "Pressing",
-                vec![act(json!({"do": "key", "keys": keys}))],
-                false,
-            )),
-            says(turn("Done", vec![], true)),
-        ]);
-        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-        drive(
-            &h.s.ctx,
-            &mail_win(),
-            &goal("which macos am i on"),
-            h.host.as_ref(),
-        )
-        .await;
-        assert!(
-            acted(&h.s.fake).is_empty(),
-            "{keys}: {:?}",
-            h.s.fake.calls()
-        );
-        assert!(llm.seen(1).contains(copy::DRIVE_NOT_ASKED), "{keys}");
-        // Asked for, it runs.
-        let llm = ScriptLlm::new(vec![
-            says(turn(
-                "Pressing",
-                vec![act(json!({"do": "key", "keys": keys}))],
-                false,
-            )),
-            says(turn("Done", vec![], true)),
-        ]);
-        let h = harness(PilotConfig::default(), llm, vec![]);
-        let g = format!("{said} it");
-        drive(&h.s.ctx, &mail_win(), &goal(&g), h.host.as_ref()).await;
-        assert_eq!(acted(&h.s.fake), vec!["press_keys"], "{keys}");
-    }
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Connecting",
-            vec![act(
-                json!({"do": "menu", "path": ["Go", "Connect to Server…"]}),
-            )],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(
-        PilotConfig::default(),
-        llm,
-        vec![menu(&["Go", "Connect to Server…"], Some("cmd+k"))],
-    );
-    drive(
-        &h.s.ctx,
-        &mail_win(),
-        &goal("which macos am i on"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert!(h.menus.pressed.lock().unwrap().is_empty());
-    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
 }
 
 /// No action in System Settings, Keychain Access, Passwords, Terminal or Activity Monitor
@@ -5768,50 +5607,6 @@ async fn a_blackout_app_is_never_launched_by_the_loop() {
         );
         assert!(opened(&h.s.fake).is_empty(), "{app} was launched");
         assert_eq!(out.win.win, MAIL);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn back_or_exit_in_passing_never_unlocks_close_quit_or_undo() {
-    for (said, keys) in [
-        ("get back to Dana about lunch", "cmd+w"),
-        ("find the exit survey", "cmd+q"),
-        ("write back to Sam", "cmd+z"),
-    ] {
-        let llm = ScriptLlm::new(vec![
-            says(turn(
-                "Working",
-                vec![act(json!({"do": "key", "keys": keys}))],
-                false,
-            )),
-            says(turn("Done", vec![], true)),
-        ]);
-        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-        let out = drive(&h.s.ctx, &notes_win(), &goal(said), h.host.as_ref()).await;
-        assert!(
-            matches!(out.end, DriveEnd::Stopped(_)),
-            "a rejected action cannot be reported as complete"
-        );
-        assert!(pressed(&h.s.fake).is_empty(), "{said}: {keys} was pressed");
-        assert!(llm.seen(1).contains(copy::DRIVE_NO_CLOSE), "{said}");
-    }
-    // Said as a phrase, it may.
-    for (said, keys) in [
-        ("go back to the last page", "cmd+z"),
-        ("exit out of Preview", "cmd+q"),
-    ] {
-        let llm = ScriptLlm::new(vec![
-            says(turn(
-                "Working",
-                vec![act(json!({"do": "key", "keys": keys}))],
-                false,
-            )),
-            says(turn("Done", vec![], true)),
-        ]);
-        let h = harness(PilotConfig::default(), llm, vec![]);
-        let out = drive(&h.s.ctx, &notes_win(), &goal(said), h.host.as_ref()).await;
-        assert_eq!(out.end, DriveEnd::Done { answer: None });
-        assert_eq!(pressed(&h.s.fake), vec![keys.to_string()], "{said}");
     }
 }
 

@@ -451,6 +451,32 @@
     "note": {
       "type": "string"
     },
+    "risky": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "send",
+              "delete",
+              "pay",
+              "post",
+              "other"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
     "show": {
       "anyOf": [
         {
@@ -498,6 +524,7 @@
     "ask",
     "done",
     "note",
+    "risky",
     "show"
   ],
   "type": "object"

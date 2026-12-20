@@ -65,6 +65,7 @@ mod layout;
 pub(crate) mod link;
 pub(crate) mod observation;
 pub(crate) mod page_controls;
+pub mod risky;
 pub mod show;
 mod workspace;
 
@@ -535,6 +536,10 @@ pub struct TurnAnswer {
     /// part and how far it got. None for a goal with one part, or a turn that left it as it was.
     #[serde(default)]
     pub checklist: Option<String>,
+    /// The actions of this turn that send, delete, pay, post or can't be undone: each counts
+    /// down before it lands.
+    #[serde(default, deserialize_with = "risky::lenient")]
+    pub risky: Vec<risky::Marked>,
     /// Elements to mark on screen, by this turn's numbers, with a short caption.
     #[serde(default, deserialize_with = "show::lenient")]
     pub show: Option<show::Show>,
@@ -690,6 +695,15 @@ pub fn drive_schema() -> Value {
             "answer": str_or_null,
             "ask": str_or_null,
             "checklist": str_or_null,
+            "risky": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "action": n,
+                    "kind": {"type": "string", "enum": ["send", "delete", "pay", "post", "other"]}
+                },
+                "required": ["action", "kind"],
+                "additionalProperties": false
+            }},
             "agents": {"anyOf": [
                 {"type": "null"},
                 {"type": "array", "items": {
@@ -713,7 +727,7 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "actions", "done", "answer", "ask", "checklist", "agents", "show"],
+        "required": ["note", "actions", "risky", "done", "answer", "ask", "checklist", "agents", "show"],
         "additionalProperties": false
     })
 }
@@ -2956,49 +2970,6 @@ struct Scratch {
     tried: bool,
 }
 
-/// Words that ask to close, quit or undo something: only then may the loop do it.
-const CLOSE_WORDS: [&str; 7] = ["close", "quit", "shut", "dismiss", "undo", "redo", "revert"];
-/// Phrases that ask the same with words that alone mean something else ("get back to Dana",
-/// "the exit survey").
-const CLOSE_PHRASES: [&str; 5] = [
-    "go back",
-    "exit out",
-    "exit the app",
-    "exit this",
-    "take it back",
-];
-
-/// Whether `keys` closes a window, quits an app or undoes (⌘W, ⌘Q, ⌘Z, and their variants).
-fn closes_keys(keys: &str) -> bool {
-    let parts: Vec<String> = keys
-        .to_lowercase()
-        .replace('⌘', "cmd+")
-        .split('+')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let cmd = parts
-        .iter()
-        .any(|p| matches!(p.as_str(), "cmd" | "command"));
-    cmd && parts.iter().any(|p| p == "w" || p == "q" || p == "z")
-}
-
-/// Whether a menu command closes, quits or undoes.
-fn closes_menu(path: &[String]) -> bool {
-    path.last().is_some_and(|item| {
-        said_words(item)
-            .iter()
-            .any(|w| matches!(w.as_str(), "close" | "quit" | "undo" | "redo"))
-    })
-}
-
-/// Whether the user's words ask to close, quit or undo something.
-fn says_close(goal: &Goal) -> bool {
-    let words = said_words(&goal.text);
-    words.iter().any(|w| CLOSE_WORDS.contains(&w.as_str()))
-        || CLOSE_PHRASES.iter().any(|p| holds(&words, p))
-}
-
 /// Whether `e` is a document's body in `win` ([`commit::is_document_body`]).
 fn is_document_body(win: &WindowInfo, e: &Element) -> bool {
     commit::is_document_body(win.frame, &e.role, e.frame)
@@ -3028,73 +2999,39 @@ const SENSITIVE_APPS: [&str; 6] = [
     "Terminal",
     "Activity Monitor",
 ];
-/// Words that ask to connect to a server (⌘K, Go › Connect to Server) (pinned).
-const CONNECT_WORDS: [&str; 4] = ["connect", "server", "link", "smb"];
-/// Words that ask to delete (⌘⌫, File › Move to Trash) (pinned).
-const DELETE_WORDS: [&str; 6] = ["delete", "remove", "trash", "erase", "clear", "bin"];
-
-/// A key or menu command the loop needs asking for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unasked {
-    Connect,
-    Delete,
+/// The menu command `keys` stand for in this app, when its menus name one.
+fn command_of<'a>(obs: &'a Observed, keys: &str) -> Option<&'a MenuCommand> {
+    let pressed = crate::risk::chord(keys);
+    obs.menus.iter().chain(&obs.unlisted).find(|m| {
+        m.shortcut
+            .as_deref()
+            .is_some_and(|k| crate::risk::chord(k) == pressed)
+    })
 }
 
-impl Unasked {
-    fn asked(self, goal: &Goal) -> bool {
-        let words = match self {
-            Unasked::Connect => &CONNECT_WORDS[..],
-            Unasked::Delete => &DELETE_WORDS[..],
-        };
-        said_words(&goal.text)
-            .iter()
-            .any(|w| words.contains(&w.as_str()))
-    }
-}
-
-/// ⌘K is Connect; ⌘⌫ (⌘Delete, ⌘Backspace) is Delete.
-fn keys_kind(keys: &str) -> Option<Unasked> {
-    let parts: Vec<String> = keys
-        .to_lowercase()
-        .replace('⌘', "cmd+")
-        .replace('⌫', "+backspace")
-        .replace('⌦', "+delete")
-        .split('+')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let cmd = parts
-        .iter()
-        .any(|p| matches!(p.as_str(), "cmd" | "command"));
-    if !cmd {
-        return None;
-    }
-    if parts.iter().any(|p| p == "k") {
-        Some(Unasked::Connect)
-    } else if parts
-        .iter()
-        .any(|p| matches!(p.as_str(), "backspace" | "delete" | "del" | "forwarddelete"))
-    {
-        Some(Unasked::Delete)
-    } else {
-        None
-    }
-}
-
-/// A menu command that connects to a server or moves to the trash, by its title or its
-/// shortcut.
-fn menu_kind(m: &MenuCommand) -> Option<Unasked> {
-    let item = m.path.last().map(|i| said_words(i)).unwrap_or_default();
-    if item.iter().any(|w| w == "connect") {
-        return Some(Unasked::Connect);
-    }
-    if item
-        .iter()
-        .any(|w| matches!(w.as_str(), "trash" | "delete"))
-    {
-        return Some(Unasked::Delete);
-    }
-    m.shortcut.as_deref().and_then(keys_kind)
+/// The countdown before a risky action that lands outside the step (a click at a spot or with
+/// the person's mouse, a page to open, a command of an app with no window). `Err` says it must
+/// not land; with no risk there is nothing to wait for.
+async fn count_down(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    goal: &Goal,
+    risk: Option<RiskCategory>,
+    (action, label, at): (ActionKind, &str, Option<Rect>),
+) -> Result<(), Did> {
+    let Some(kind) = risk else {
+        return Ok(());
+    };
+    step::count_down(ctx, win, goal.utterance, kind, action, label, at)
+        .await
+        .map_err(|out| match out {
+            StepOutcome::Cancelled => Did::end(false, "stopped", DriveEnd::Cancelled),
+            out => Did::end(
+                false,
+                "stopped: nobody could confirm it",
+                DriveEnd::Ended(out),
+            ),
+        })
 }
 
 /// Whether the goal's words name `app` (its name, short name or alias), anywhere.
@@ -4211,6 +4148,7 @@ async fn act_one(
     obs: &Observed,
     act: &Act,
     note: &str,
+    marked: Option<RiskCategory>,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
     page: Option<&WebRequest>,
@@ -4244,8 +4182,9 @@ async fn act_one(
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
     };
-    // A Return the loop chose that may send: it counts down like a Send.
-    let mut risk = None;
+    // What the model marked it as, and what the loop knows of it (a Return that may send, the
+    // menu command a chord stands for): it counts down.
+    let mut risk = marked;
     // The run's first write into this window's document body: the step counts it down when the
     // body holds words as it reads it then.
     let mut first_write = false;
@@ -4324,7 +4263,15 @@ async fn act_one(
                 guided: false,
             };
         }
-        Verb::Go => return go(ctx, llm, win, goal, act, host, scratch).await,
+        Verb::Go => {
+            // Its address says what it would do: a link can unsubscribe or pay.
+            let url = act.url.as_deref().unwrap_or_default().trim();
+            let what = (ActionKind::Open, url, None);
+            if let Err(did) = count_down(ctx, win, goal, marked, what).await {
+                return did;
+            }
+            return go(ctx, llm, win, goal, act, host, scratch).await;
+        }
         // A drag goes through the step like a click: the blackout check, the commit rules, the
         // ghost cursor, the check and the undo log. A drop on a risky control is that control's
         // risk: a drop on the Trash is a delete, and counts down.
@@ -4347,7 +4294,7 @@ async fn act_one(
                     Err(did) => return did,
                 }
             }
-            return click_at(ctx, win, obs, at, host, scratch, ticket, goal).await;
+            return click_at(ctx, win, obs, at, marked, host, scratch, ticket, goal).await;
         }
         // A double-click opens the element and a right-click shows its menu: the driver's own
         // press by the element (below, an `As` aim), never two clicks and never the pointer.
@@ -4387,10 +4334,21 @@ async fn act_one(
                 Ok(el) => el,
                 Err(did) => return did,
             };
-            let risky = crate::risk::rule_floor(&el.label, None);
+            // A text field's label is its name or the words it holds: a click in it does none of
+            // what they say.
+            let floor = |label: &str| {
+                (!commit::is_text_role(&el.role))
+                    .then(|| crate::risk::category(label, None))
+                    .flatten()
+            };
+            let risky = crate::risk::both(marked, floor(&el.label));
+            let lent = mouse_lent(scratch, host, win);
+            let asked =
+                act.verb == Verb::Click && wants_mouse(act) && (lent || scratch.picture.is_some());
             // Pressed on an earlier turn without a change, and pressed again on the same screen:
-            // the background can't reach it. It goes by the person's mouse, on their yes; a
-            // risky control never does, and a kept mouse leaves it as it was.
+            // the background can't reach it. It goes by the person's mouse, on their yes. A
+            // risky control does only when the model asks for the mouse after seeing that
+            // nothing happened: a press that landed unseen must not be sent twice.
             let repeat = scratch
                 .unchanged_click
                 .iter()
@@ -4401,7 +4359,7 @@ async fn act_one(
                         && *state == obs.state
                 })
                 && !seen_not_landing(scratch, win);
-            if repeat && risky {
+            if repeat && risky.is_some() && !asked {
                 return Did::failed(NO_CHANGE_AGAIN);
             }
             // A batch that already changed this page finds the control again where it was: a
@@ -4429,14 +4387,10 @@ async fn act_one(
             // a click the model asked to make with it after seeing the window, and for every
             // click in a window they lent it for (a text field in an app's own window still
             // takes the press, which puts the caret where typing goes). No press first, which
-            // could land late and toggle twice. A risky control still goes through the commit
-            // rules.
-            let lent = mouse_lent(scratch, host, win);
-            let risky = risky || crate::risk::rule_floor(&label, None);
-            let asked =
-                act.verb == Verb::Click && wants_mouse(act) && (lent || scratch.picture.is_some());
+            // could land late and toggle twice. A risky control counts down first.
+            let risky = crate::risk::both(risky, floor(&label));
             let in_lent = lent && (page.is_some() || !commit::is_text_role(&el.role));
-            if !risky && (repeat || asked || in_lent) {
+            if repeat || asked || in_lent {
                 let cause = if repeat {
                     MouseCause::Repeat
                 } else if asked {
@@ -4449,7 +4403,8 @@ async fn act_one(
                     label,
                     toggle: stateless_toggle(el),
                     select: act.verb == Verb::Select,
-                    at: el.frame.center(),
+                    at: el.frame,
+                    risk: risky,
                 };
                 return mouse_click(
                     ctx, win, obs, target, page, host, scratch, ticket, goal, cause,
@@ -4460,7 +4415,7 @@ async fn act_one(
             // landed. No press first, which could land late and toggle twice.
             if let Some(page) = page
                 && scratch.point_lands == Some(win.win)
-                && !risky
+                && risky.is_none()
             {
                 let request = link::Request::OnPage {
                     page: page.clone(),
@@ -4542,6 +4497,14 @@ async fn act_one(
                 && let Some(target) = clicked_target(obs, at, act.n)
                 && target.is_none_or(|e| !commit::is_text_role(&e.role))
             {
+                let what = (
+                    ActionKind::Type,
+                    target.map_or(copy::THIS_SPOT, |e| e.label.as_str()),
+                    None,
+                );
+                if let Err(did) = count_down(ctx, win, goal, marked, what).await {
+                    return did;
+                }
                 return keys_in_front(ctx, win, host, scratch, goal, at, target, keys).await;
             }
             let el = match act.n {
@@ -4607,18 +4570,14 @@ async fn act_one(
             scratch.wrote = true;
             // A new line is a Return: in a chat it sends.
             if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
-                risk = Some(RiskCategory::Send);
+                risk = crate::risk::both(risk, Some(RiskCategory::Send));
             }
             // Words added to a document that already holds some, in any app: the run's first
             // write into a window's body counts down, so the person sees which document it is.
             // The step reads the body when it acts: a command earlier in this batch may have
             // swapped it for a new, empty one.
             first_write = is_document_body(win, el) && !scratch.added_to.contains(&win.win);
-            let mut i = intent(if risk.is_some() {
-                "it".to_string()
-            } else {
-                el.label.clone()
-            });
+            let mut i = intent(el.label.clone());
             i.dictation = Some(text);
             (
                 ActionKind::Type,
@@ -4637,14 +4596,20 @@ async fn act_one(
                 && let Some(key) = front_key(&keys)
             {
                 let target = clicked_target(obs, at, None).flatten();
+                let what = (
+                    ActionKind::Type,
+                    target.map_or(copy::THIS_SPOT, |e| e.label.as_str()),
+                    None,
+                );
+                if let Err(did) = count_down(ctx, win, goal, marked, what).await {
+                    return did;
+                }
                 return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key]).await;
             }
-            if closes_keys(&keys) && !says_close(goal) {
-                return Did::failed(copy::DRIVE_NO_CLOSE);
-            }
-            if keys_kind(&keys).is_some_and(|k| !k.asked(goal)) {
-                return Did::failed(copy::DRIVE_NOT_ASKED);
-            }
+            // In this app they stand for a menu command: it says what they do, in the app's own
+            // words, and they count down as it would.
+            let command = command_of(obs, &keys);
+            risk = crate::risk::both(risk, command.and_then(crate::risk::command));
             // Where the Return lands: the field this batch moved to, else the one that had
             // the focus when the window was observed.
             let field = scratch
@@ -4652,12 +4617,15 @@ async fn act_one(
                 .and_then(|n| element(obs, n))
                 .or_else(|| obs.snap.elements.iter().find(|e| e.focused));
             if is_bare_return(&keys) && return_may_send(win, field) {
-                risk = Some(RiskCategory::Send);
+                risk = crate::risk::both(risk, Some(RiskCategory::Send));
             }
-            let mut i = intent(if risk.is_some() {
-                "it".to_string()
-            } else {
-                copy::keys_label(&keys)
+            let mut i = intent(match command {
+                Some(m) => format!(
+                    "{} ({})",
+                    copy::menu_label(&m.path),
+                    copy::keys_label(&keys)
+                ),
+                None => copy::keys_label(&keys),
             });
             i.keys = Some(keys);
             (ActionKind::Shortcut, Aim::Keys, i)
@@ -4692,13 +4660,13 @@ async fn act_one(
                     None => Did::failed("that menu command is not in the list"),
                 };
             };
-            if closes_menu(&m.path) && !says_close(goal) {
-                return Did::failed(copy::DRIVE_NO_CLOSE);
-            }
-            if menu_kind(m).is_some_and(|k| !k.asked(goal)) {
-                return Did::failed(copy::DRIVE_NOT_ASKED);
-            }
+            risk = crate::risk::both(risk, crate::risk::command(m));
             if windowless(win) {
+                let label = copy::menu_label(&m.path);
+                let what = (ActionKind::Click, label.as_str(), None);
+                if let Err(did) = count_down(ctx, win, goal, risk, what).await {
+                    return did;
+                }
                 return windowless_menu(ctx, win, &m.path, host).await;
             }
             (
@@ -4785,9 +4753,7 @@ async fn act_one(
     // A press on a page that may need the real pointer: the same control again, by its centre.
     let again = match (page, &aim) {
         (Some(page), Aim::Element(selector))
-            if matches!(act.verb, Verb::Click | Verb::Select)
-                && press_of(act).is_none()
-                && risk.is_none() =>
+            if matches!(act.verb, Verb::Click | Verb::Select) && press_of(act).is_none() =>
         {
             Some(link::Request::OnPage {
                 page: page.clone(),
@@ -5260,14 +5226,15 @@ const POINTER_POLL: Duration = Duration::from_millis(100);
 
 /// A click at a spot in this turn's picture, for what has no number: the point on screen the
 /// spot shows, clicked in the background, or with the user's mouse once they lent it for this
-/// window. A spot over a risky control is refused: that control goes by its number, through the
-/// commit rules. The next turn's picture shows what the click did.
+/// window. A spot the model marked, or one over a risky control, counts down first. The next
+/// turn's picture shows what the click did.
 #[allow(clippy::too_many_arguments)]
 async fn click_at(
     ctx: &AgentCtx,
     win: &WindowInfo,
     obs: &Observed,
     at: [f64; 2],
+    marked: Option<RiskCategory>,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
     ticket: &observation::Ticket,
@@ -5294,13 +5261,21 @@ async fn click_at(
     let label = under
         .map(|e| e.label.trim())
         .filter(|label| !label.is_empty());
-    if let Some(label) = label
-        && crate::risk::rule_floor(label, None)
-    {
-        return Did::failed(format!(
-            "that spot is the “{}” control: click it by its number",
-            clip(label, 40)
-        ));
+    let floor = label.and_then(|label| crate::risk::category(label, None));
+    let spot = Rect {
+        x,
+        y,
+        w: 0.0,
+        h: 0.0,
+    };
+    let what = (
+        ActionKind::Click,
+        label.unwrap_or(copy::THIS_SPOT),
+        Some(spot),
+    );
+    let risk = crate::risk::both(marked, floor);
+    if let Err(did) = count_down(ctx, win, goal, risk, what).await {
+        return did;
     }
     match ticket.current(ctx) {
         Ok(true) => {}
@@ -5681,8 +5656,10 @@ struct MouseTarget {
     toggle: bool,
     /// A `select` (a row, a tab) rather than a click.
     select: bool,
-    /// Its centre when read, in screen points: keys after the click go to what is there.
-    at: (f64, f64),
+    /// Where it was when read, in screen points: keys after the click go to what is there.
+    at: Rect,
+    /// What it would do, when that can't be undone: it counts down before the click.
+    risk: Option<RiskCategory>,
 }
 
 /// One click at the centre of `target`'s control with the person's mouse, asked for once when it
@@ -5707,9 +5684,22 @@ async fn mouse_click(
         Ok(false) => return Did::failed(MOUSE_KEPT),
         Err(did) => return did,
     }
+    let action = if target.select {
+        ActionKind::Select
+    } else {
+        ActionKind::Click
+    };
+    let what = (action, target.label.as_str(), Some(target.at));
+    if let Err(did) = count_down(ctx, win, goal, target.risk, what).await {
+        return did;
+    }
     let how = Pointing {
         front: true,
-        wait: POINTER_SETTLE,
+        wait: if target.risk.is_some() {
+            COMMIT_SETTLE
+        } else {
+            POINTER_SETTLE
+        },
     };
     let pointed = match page {
         Some(page) => {
@@ -5725,7 +5715,7 @@ async fn mouse_click(
     // Whatever it did, the next turn sees the window.
     scratch.pictures = true;
     if pointed.is_ok() {
-        scratch.front_keys = Some((win.win, target.at));
+        scratch.front_keys = Some((win.win, target.at.center()));
     }
     match pointed {
         Err(did) => did,
@@ -5739,11 +5729,7 @@ async fn mouse_click(
                     && s.path == target.selector.path)
             });
             scratch.delivered = Some(StepOutcome::Done {
-                action: if target.select {
-                    ActionKind::Select
-                } else {
-                    ActionKind::Click
-                },
+                action,
                 label: target.label,
                 n: 0,
                 changed: true,
@@ -7195,6 +7181,7 @@ async fn run(
                 &obs,
                 act,
                 &plan.note,
+                risky::of_turn(&plan.risky, i, plan.actions.len()),
                 host,
                 &mut scratch,
                 page.as_ref(),
@@ -7371,26 +7358,6 @@ async fn run(
             });
         }
     }
-}
-
-// ---------------------------------------------------------------- words
-
-/// Lower-case words, apostrophes made straight.
-fn said_words(text: &str) -> Vec<String> {
-    crate::text::words(&text.replace(['’', '‘'], "'"))
-        .split(' ')
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn starts_with(words: &[String], phrase: &str) -> bool {
-    let p: Vec<&str> = phrase.split(' ').collect();
-    words.len() >= p.len() && words.iter().zip(&p).all(|(w, p)| w == p)
-}
-
-fn holds(words: &[String], phrase: &str) -> bool {
-    (0..words.len()).any(|i| starts_with(&words[i..], phrase))
 }
 
 #[cfg(test)]

@@ -48,7 +48,6 @@ use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
 use crate::drive::{edit, link};
 use crate::loopdet::LoopVerdict;
-use crate::menu::menu_risky;
 use crate::risk::{self, RiskCategory};
 use crate::skills::{Selector, fingerprint};
 use crate::sysprompt;
@@ -623,8 +622,7 @@ async fn attempt(
     // user's attention was elsewhere.
     let confirm = (verdict == Verdict::FireAfterConfirm)
         .then(|| {
-            risk::category(risk_words(&target), keys)
-                .or(forced.risk)
+            risk::both(risk::category(risk_words(&target), keys), forced.risk)
                 .unwrap_or(RiskCategory::Other)
         })
         .filter(|cat| ctx.cfg.needs_confirm(*cat));
@@ -727,7 +725,17 @@ async fn attempt(
                     .collect::<Vec<_>>();
                 return review_lost(ctx, &ids);
             }
-            match soft_confirm(ctx, win, intent, &target, action, cat, &mut confirm_id).await {
+            match soft_confirm(
+                ctx,
+                win,
+                intent.utterance,
+                &target,
+                action,
+                cat,
+                &mut confirm_id,
+            )
+            .await
+            {
                 Confirmed::Proceed => {}
                 Confirmed::Lost => return review_lost(ctx, &[cursor]),
                 Confirmed::Cancelled => return cancelled(ctx, &[cursor]),
@@ -2023,35 +2031,32 @@ fn action_verb(action: ActionKind) -> &'static str {
     }
 }
 
-/// The verb and object of the confirm line. The four named categories read from the user's
-/// words ("send it" → "Sending it in 3 s"); `Other` names the action and its target
-/// ("Clicking Sign out in 3 s").
-fn confirm_words(
-    cat: RiskCategory,
-    action: ActionKind,
-    label: &str,
-    text: &str,
-) -> (String, Option<String>) {
-    let verb = match cat {
-        RiskCategory::Send => "send",
-        RiskCategory::Delete => "delete",
-        RiskCategory::Pay => "pay",
-        RiskCategory::Post => "post",
-        RiskCategory::Other => {
-            let label = label.trim();
-            return (
-                action_verb(action).to_string(),
-                (!label.is_empty()).then(|| label.to_string()),
-            );
-        }
-    };
-    let object = copy::object_phrase(text);
-    let mut words: Vec<&str> = object.split_whitespace().collect();
-    if words.first().is_some_and(|w| w.eq_ignore_ascii_case(verb)) {
-        words.remove(0);
+/// The verb and object of the confirm line. A Return that may send says "Sending it", a drop on
+/// the Trash "Deleting" what was dragged; a control
+/// named for what it does says that ("Send invite" → "Sending invite"); anything else names the
+/// action and its target as the app writes it ("Clicking Absenden", "Pressing Close Tab (⌘W)").
+fn confirm_words(cat: RiskCategory, action: ActionKind, label: &str) -> (String, Option<String>) {
+    let label = label.trim();
+    if cat == RiskCategory::Send && matches!(action, ActionKind::Shortcut | ActionKind::Type) {
+        return ("send".into(), Some("it".into()));
     }
-    let object = words.join(" ");
-    (verb.to_string(), (!object.is_empty()).then_some(object))
+    if cat == RiskCategory::Delete && action == ActionKind::Drag {
+        return ("delete".into(), Some(label.into()));
+    }
+    if let Some((first, rest)) = label.split_once(' ').or(Some((label, "")))
+        && cat != RiskCategory::Other
+        && cat.is(first)
+    {
+        let rest = rest.trim();
+        return (
+            first.to_lowercase(),
+            (!rest.is_empty()).then(|| rest.to_string()),
+        );
+    }
+    (
+        action_verb(action).to_string(),
+        (!label.is_empty()).then(|| label.to_string()),
+    )
 }
 
 /// How a soft confirm ended.
@@ -2106,13 +2111,13 @@ fn same_review(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
 async fn soft_confirm(
     ctx: &AgentCtx,
     win: &WindowInfo,
-    intent: &Intent,
+    utterance: u64,
     target: &Target,
     action: ActionKind,
     cat: RiskCategory,
     mark: &mut Option<u64>,
 ) -> Confirmed {
-    let (verb, object) = confirm_words(cat, action, &target.label, &intent.text);
+    let (verb, object) = confirm_words(cat, action, &target.label);
     let ms = ctx.cfg.countdown_ms;
     let title = copy::confirm_title(&verb, object.as_deref(), ms);
     let rect = target.frame.unwrap_or_else(|| {
@@ -2141,7 +2146,7 @@ async fn soft_confirm(
         .send(CoreMsg::Bar(bar_confirm(&ctx.name, &title, ms)));
     ctx.tracer.mark(
         names::CONFIRM_START,
-        Some(intent.utterance),
+        Some(utterance),
         Some(&ctx.name),
         json!({"category": cat, "label": target.label, "countdown_ms": ms}),
     );
@@ -2181,6 +2186,56 @@ async fn soft_confirm(
     match out {
         ConfirmOutcome::Proceed => Confirmed::Proceed,
         ConfirmOutcome::Cancelled => Confirmed::Cancelled,
+    }
+}
+
+/// The countdown of a risky action that lands outside [`attempt`] (a click at a spot or with
+/// the person's mouse, a page to open, a command of an app with no window): the same mark, bar
+/// and ways to stop as a step's. `Ok` says it may land now; `at` is where it will.
+pub(crate) async fn count_down(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    utterance: u64,
+    cat: RiskCategory,
+    action: ActionKind,
+    label: &str,
+    at: Option<Rect>,
+) -> Result<(), StepOutcome> {
+    if !ctx.cfg.needs_confirm(cat) {
+        return Ok(());
+    }
+    if nobody_there(ctx) {
+        show_problem(ctx, copy::HEADLESS_RISKY);
+        return Err(StepOutcome::Blocked(copy::HEADLESS_RISKY.into()));
+    }
+    let Some(epoch) = ctx.ui.review_epoch() else {
+        return Err(review_lost(ctx, &[]));
+    };
+    let target = Target {
+        frame: at,
+        ..Target::pixels(0, label, POINT_ROLE, at.unwrap_or_default())
+    };
+    let mut mark = None;
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => {
+                return Err(cancelled(ctx, mark.as_slice()));
+            }
+            () = ctx.gate.wait() => {}
+        }
+        match soft_confirm(ctx, win, utterance, &target, action, cat, &mut mark).await {
+            Confirmed::Proceed if ctx.cancel.is_cancelled() => return Err(cancelled(ctx, &[])),
+            Confirmed::Proceed if !ctx.gate.is_paused() => break,
+            Confirmed::Proceed | Confirmed::Paused => {}
+            Confirmed::Cancelled => return Err(cancelled(ctx, &[])),
+            Confirmed::Lost => return Err(review_lost(ctx, &[])),
+        }
+    }
+    if review_intact(ctx, epoch) {
+        Ok(())
+    } else {
+        Err(review_lost(ctx, &[]))
     }
 }
 
@@ -2709,9 +2764,9 @@ fn field_values<'a>(
 
 // ---------------------------------------------------------------- LLM paths
 
-/// The commit rules' class for an action on `target`. A menu command is judged by its title,
-/// and one that ends, closes or loses something (Quit, Close, Restart, Log Out, Don't Save…)
-/// is Risky, as is the window's own close button: closing is never guessed.
+/// The commit rules' class for an action on `target`. A menu command is judged by its title
+/// (the loop has judged its shortcut), and the window's own close button is Risky: closing is
+/// never guessed.
 fn classify(
     action: ActionKind,
     target: &Target,
@@ -2725,8 +2780,7 @@ fn classify(
         .as_ref()
         .and_then(|p| p.last())
         .map_or(risk_words(target), String::as_str);
-    let ends = (target.menu.is_some() || target.label == CLOSE_WINDOW) && menu_risky(title);
-    if ends {
+    if target.label == CLOSE_WINDOW {
         return ActionClass::Risky;
     }
     // A text field's label is its name or the words it holds (a text area's can be the whole
@@ -2803,7 +2857,13 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
         )),
         Aim::Keys => Some(Target {
             n: 0,
-            label: intent.keys.as_deref().map(copy::keys_label)?,
+            label: intent
+                .keys
+                .as_deref()
+                .map(|keys| match intent.text.trim() {
+                    "" => copy::keys_label(keys),
+                    named => named.to_string(),
+                })?,
             role: KEYS_ROLE.into(),
             frame: None,
             element: None,

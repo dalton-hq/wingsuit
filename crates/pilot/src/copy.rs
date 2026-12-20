@@ -296,10 +296,8 @@ pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
 
 /// The app's menus cannot be pressed in the background.
 pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
-/// The loop's model tried to close a window, quit an app or undo when the user did not ask.
-pub const DRIVE_NO_CLOSE: &str = "I only close, quit or undo things when you ask.";
-/// The loop chose ⌘K (Connect to Server), ⌘⌫ or their menu items when the words did not ask.
-pub const DRIVE_NOT_ASKED: &str = "I only connect to servers or delete things when you ask.";
+/// What a countdown calls a click on something with no name of its own.
+pub const THIS_SPOT: &str = "this spot";
 /// The loop opened an app the words do not name without saying why.
 pub const DRIVE_SAY_WHY: &str = "Say in your note why the goal needs that app, or don't open it.";
 /// On this Mac alone, the agent opens only sites the request named.
