@@ -303,3 +303,52 @@ async fn a_rejected_edit_cannot_be_followed_by_a_stale_send_button() {
     .await;
     assert!(clicks(&h.s.fake).is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_late_submit_receipt_belongs_to_the_verified_draft() {
+    for (same_editor, same_heading) in [(true, true), (false, true), (true, false)] {
+        let llm = ScriptLlm::new(vec![
+            set_turn("Message Design review", "Any news?"),
+            Box::new(|seen| {
+                turn(
+                    "Sending",
+                    vec![act(json!({"do":"click","n":n_of(seen,"Send")}))],
+                    false,
+                )
+                .to_string()
+            }),
+            says(answer_turn("I see the submission.")),
+        ]);
+        llm.reviews.lock().unwrap().extend([PROCEED; 2]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        let mut s = rooms();
+        s.elements[1].focused = false;
+        h.s.fake.add_window(s);
+        h.menus
+            .unverified
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.menus.on_action_late("m:0", move |s| {
+            s.elements[1].value = None;
+            if !same_editor {
+                s.elements[1].label = "Message Launch planning".into();
+            }
+            if !same_heading {
+                s.elements[4].label = "Launch planning".into();
+            }
+        });
+        let out = drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("ask Design review for news"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(clicks(&h.s.fake), ["m:0"]);
+        let verified = same_editor && same_heading;
+        assert_eq!(out.cant_tell.is_none(), verified, "{out:?}");
+        assert_eq!(llm.requests().len(), if verified { 3 } else { 2 });
+        if verified {
+            assert!(llm.seen(2).contains("Any news?"));
+        }
+    }
+}

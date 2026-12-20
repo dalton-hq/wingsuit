@@ -37,12 +37,16 @@ impl Entry {
     /// Recheck the field on this turn. The user may have edited or sent
     /// the draft since the initial readback.
     pub(super) fn present(&self, snap: &WindowSnapshot) -> Option<u32> {
+        self.field(snap).map(|field| field.idx)
+    }
+
+    pub(super) fn field<'a>(&self, snap: &'a WindowSnapshot) -> Option<&'a Element> {
         if self.window != snap.info.win {
             return None;
         }
         let field = self.field.find_unique(snap)?;
         (field.enabled && !verify::is_secure(field) && field.value.as_deref() == Some(&self.text))
-            .then_some(field.idx)
+            .then_some(field)
     }
 
     pub(super) fn draft(&self, snap: &WindowSnapshot, field: &Element) -> Option<&str> {

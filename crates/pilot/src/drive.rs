@@ -5195,9 +5195,31 @@ async fn act_one(
         (Some(press), None) => Aim::As(press, Box::new(aim)),
         (None, None) => aim,
     };
+    // A submit button may work without keyboard focus. Only the draft we
+    // verified in this view can provide a delayed receipt for that click.
+    let draft = if act.verb == Verb::Click
+        && destination::submission(obs, act, marked, None, scratch.picture)
+    {
+        scratch
+            .last_entry
+            .as_ref()
+            .and_then(|entry| entry.field(&obs.snap))
+    } else {
+        None
+    };
     scratch.tried = true;
-    let mut acted =
-        step::drive_planned_action(ctx, win, &intent, action, aim, risk, first_write, ticket).await;
+    let mut acted = step::drive_planned_action(
+        ctx,
+        win,
+        &intent,
+        action,
+        aim,
+        risk,
+        first_write,
+        ticket,
+        draft,
+    )
+    .await;
     // A page still loading moves what scrolls. With none named, it is the one there now.
     if acted.lost
         && act.verb == Verb::Scroll
@@ -5213,7 +5235,8 @@ async fn act_one(
             ..on_page(page, Selector::within(&now, el), obs, scratch)
         });
         acted =
-            step::drive_planned_action(ctx, win, &intent, action, aim, risk, false, ticket).await;
+            step::drive_planned_action(ctx, win, &intent, action, aim, risk, false, ticket, None)
+                .await;
     }
     if first_write && matches!(acted.stepped.out, StepOutcome::Done { .. }) {
         scratch.added_to.insert(win.win);

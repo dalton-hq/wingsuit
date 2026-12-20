@@ -109,10 +109,16 @@ pub(super) fn receipt(
     if !matches!(scratch.delivered, Some(StepOutcome::Done { .. })) {
         return None;
     }
-    let field = scratch
-        .field
-        .and_then(|n| element(obs, n))
-        .or_else(|| focused(obs));
+    let field = if act.verb == Verb::Click {
+        scratch
+            .last_entry
+            .as_ref()
+            .and_then(|entry| entry.field(&obs.snap))
+    } else {
+        None
+    }
+    .or_else(|| scratch.field.and_then(|n| element(obs, n)))
+    .or_else(|| focused(obs));
     if !submission(obs, act, mark, field, scratch.picture) {
         return None;
     }

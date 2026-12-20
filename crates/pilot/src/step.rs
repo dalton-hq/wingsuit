@@ -262,7 +262,9 @@ impl Aim {
 
 /// What an attempt did, filled in as it goes.
 #[derive(Default)]
-struct Landed {
+struct Landed<'a> {
+    /// The verified editor behind a proposed submission by click.
+    click_draft: Option<&'a Element>,
     /// Generic planner actions must retain the same observation through
     /// the glide and the last pre-dispatch check.
     ticket: Option<crate::drive::observation::Ticket>,
@@ -297,7 +299,7 @@ struct Landed {
     mark: Option<PressMark>,
 }
 
-impl Landed {
+impl Landed<'_> {
     /// The window is not as the plan saw it any more, for an action that needs it to be.
     /// Opening an app uses nothing of the window in front: only a hold stops it.
     fn outdated(&self, ctx: &AgentCtx, action: ActionKind) -> bool {
@@ -352,7 +354,7 @@ async fn attempt(
     win: &WindowInfo,
     intent: &Intent,
     forced: &Forced,
-    landed: &mut Landed,
+    landed: &mut Landed<'_>,
 ) -> StepOutcome {
     // 1. The pause gate. Stop also ends a paused wait.
     tokio::select! {
@@ -785,10 +787,20 @@ async fn attempt(
                 check,
                 Acted {
                     action,
-                    return_ticket: landed
-                        .ticket
-                        .as_ref()
-                        .filter(|_| risky && keys.is_some_and(crate::drive::is_bare_return)),
+                    submission: landed.ticket.as_ref().filter(|_| risky).and_then(|ticket| {
+                        let before = seen.as_ref()?;
+                        let field = if keys.is_some_and(crate::drive::is_bare_return) {
+                            before.elements.iter().find(|e| e.focused)?
+                        } else {
+                            let draft = landed.click_draft?;
+                            let current = Selector::of(draft).find_unique(before)?;
+                            if current.label != draft.label || current.value != draft.value {
+                                return None;
+                            }
+                            current
+                        };
+                        Some((ticket, field))
+                    }),
                     value,
                     page: page_link,
                     viewport,
@@ -925,6 +937,7 @@ pub(crate) async fn drive_planned_action(
     risk: Option<RiskCategory>,
     first_write: bool,
     ticket: &crate::drive::observation::Ticket,
+    click_draft: Option<&Element>,
 ) -> DriveActed {
     drive_action_inner(
         ctx,
@@ -935,6 +948,7 @@ pub(crate) async fn drive_planned_action(
         risk,
         first_write,
         Landed {
+            click_draft,
             ticket: Some(ticket.clone()),
             ..Landed::default()
         },
@@ -951,7 +965,7 @@ async fn drive_action_inner(
     aim: Aim,
     risk: Option<RiskCategory>,
     first_write: bool,
-    mut landed: Landed,
+    mut landed: Landed<'_>,
 ) -> DriveActed {
     let forced = Forced {
         action,
@@ -1585,7 +1599,7 @@ enum Check<'a> {
 struct Acted<'a> {
     action: ActionKind,
     /// Binds any delayed check of a possible send to this observation.
-    return_ticket: Option<&'a crate::drive::observation::Ticket>,
+    submission: Option<(&'a crate::drive::observation::Ticket, &'a Element)>,
     /// A whole value written with `set_value` (`set`): the check reads the value back.
     value: bool,
     page: bool,
@@ -1697,13 +1711,14 @@ async fn changed_in_place(
         .then_some(after)
 }
 
-/// Editors can clear a draft a few frames after Return. Recheck the field
+/// Editors can clear a draft a few frames after a submission. Recheck the field
 /// that held it, never treating unrelated updates as a late acknowledgement.
 async fn draft_cleared(
     ctx: &AgentCtx,
     before: &WindowSnapshot,
     intent: &Intent,
     ticket: &crate::drive::observation::Ticket,
+    field: &Element,
     page: bool,
 ) -> Option<WindowSnapshot> {
     let address = if page {
@@ -1711,12 +1726,20 @@ async fn draft_cleared(
     } else {
         None
     };
-    let field = before.elements.iter().find(|e| e.focused)?;
-    if !commit::is_text_role(&field.role)
+    if !field.enabled
+        || !commit::is_text_role(&field.role)
         || verify::is_secure(field)
         || field.value.as_deref().is_none_or(|v| v.trim().is_empty())
     {
         return None;
+    }
+    // A persistent window can reuse a generically named editor when the
+    // user changes the active item. An empty replacement proves nothing.
+    fn context(snap: &WindowSnapshot) -> impl Iterator<Item = (&str, &str, bool)> {
+        snap.elements
+            .iter()
+            .filter(|e| e.role == "AXHeading" || e.selected)
+            .map(|e| (e.role.as_str(), e.label.as_str(), e.selected))
     }
     let selector = Selector::within(before, field);
     let poll = async {
@@ -1733,6 +1756,7 @@ async fn draft_cleared(
                 || after.info.win != before.info.win
                 || after.info.bundle_id != before.info.bundle_id
                 || after.info.title != before.info.title
+                || !context(before).eq(context(&after))
                 || address
                     .is_some_and(|url| crate::web::page_address(&after, &after.info) != Some(url))
                 || !sysprompt::usable(&after.info)
@@ -1745,6 +1769,9 @@ async fn draft_cleared(
             }
             if now.value.as_deref().is_none_or(str::is_empty) {
                 return Some(after);
+            }
+            if now.value != field.value {
+                return None;
             }
         }
     };
@@ -1916,8 +1943,9 @@ async fn check_action(
                 seen_after = Some(after);
                 if !v.ok
                     && !confirmed
-                    && let Some(ticket) = acted.return_ticket
-                    && let Some(late) = draft_cleared(ctx, before, intent, ticket, acted.page).await
+                    && let Some((ticket, field)) = acted.submission
+                    && let Some(late) =
+                        draft_cleared(ctx, before, intent, ticket, field, acted.page).await
                 {
                     seen_after = Some(late);
                     v.ok = true;
