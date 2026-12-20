@@ -42,16 +42,22 @@ final class SettingsWindow: NSWindow {
 
 /// "+ Add app": an open panel on /Applications that returns the chosen app's bundle id.
 enum AppPicker {
-    static func pick() -> String? {
+    static func pick(title: String) -> String? {
+        let panel = panel(title: title)
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return Bundle(url: url)?.bundleIdentifier
+    }
+
+    /// The panel, titled for the list the app goes on.
+    static func panel(title: String) -> NSOpenPanel {
         let panel = NSOpenPanel()
-        panel.title = "Never look at"
+        panel.title = title
         panel.prompt = "Add"
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.allowedContentTypes = [.application]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return Bundle(url: url)?.bundleIdentifier
+        return panel
     }
 }
 
@@ -76,10 +82,6 @@ enum SettingsSamples {
         "models.llm_reason": .string("claude-opus-5-5"),
         "models.local_plan": .string("qwen3.5:9b"),
         "models.local_deep": .string("hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"),
-        "safety.safe_threshold": .double(0.8),
-        "safety.state_threshold": .double(0.7),
-        "safety.ask_threshold": .double(0.45),
-        "safety.risky_score": .int(4),
         "safety.countdown_ms": .int(3000),
         "safety.confirm_send": .bool(true),
         "safety.confirm_delete": .bool(true),
@@ -87,6 +89,8 @@ enum SettingsSamples {
         "safety.confirm_post": .bool(true),
         "safety.capture_only_leased": .bool(true),
         "safety.blackout": .array(["com.1password.1password", "com.agilebits.onepassword7", "com.bitwarden.desktop", "com.apple.keychainaccess", "com.apple.Passwords"]
+            .map(JSONValue.string)),
+        "safety.sensitive_apps": .array(["com.apple.systempreferences", "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.Terminal", "com.apple.ActivityMonitor"]
             .map(JSONValue.string)),
         "privacy.local_only": .bool(true),
         "privacy.cloud_consent": .bool(false),

@@ -274,11 +274,10 @@ func modelChoiceTests() {
         expectEqual(models[1].rows, [])
         expectEqual(models[2].rows.map(\.title), ["Quick questions", "Quick questions model", "Picker server", "Picker model", "Picker timeout", "Ollama address"])
         let safety = SettingsSection.safety.groups
-        expectEqual(safety.map(\.heading), ["Confirm and privacy", "Confidence"])
+        expectEqual(safety.map(\.heading), ["Confirm and privacy"])
         expectEqual(safety[0].rows.map(\.title),
-                    ["Confirm before", "Countdown", "Ask when unsure", "Only look at the window an agent is using",
-                     "Never look at"])
-        expectEqual(safety[1].rows.map(\.title), ["Act without asking", "Act on changes", "Risky from score"])
+                    ["Confirm before", "Confirm before using", "Countdown",
+                     "Only look at the window an agent is using", "Never look at"])
     }
 
     test("providers: every provider and Claude has a mark that draws") {

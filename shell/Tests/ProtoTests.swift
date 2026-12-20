@@ -244,8 +244,8 @@ func protoTests() {
         let data = try ProtoCoding.encode(ShellMsg.settingsSet(key: "safety.countdown_ms", value: .int(3000)))
         let text = String(decoding: data, as: UTF8.self)
         expect(text.contains("\"value\":3000") && !text.contains("3000.0"), text)
-        let threshold = try ProtoCoding.encode(ShellMsg.settingsSet(key: "safety.ask_threshold", value: .double(0.45)))
-        expect(String(decoding: threshold, as: UTF8.self).contains("0.45"), "0.45 kept")
+        let fraction = try ProtoCoding.encode(ShellMsg.settingsSet(key: "bar.some_fraction", value: .double(0.45)))
+        expect(String(decoding: fraction, as: UTF8.self).contains("0.45"), "0.45 kept")
     }
 
     test("every unit enum value roundtrips") {

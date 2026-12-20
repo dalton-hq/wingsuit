@@ -13,8 +13,7 @@ enum SettingsControl: String, CaseIterable {
     case listenMode, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
     case llmPlan, llmDeep, llmReason, localPlan, localDeep
-    case safeThreshold, stateThreshold, askThreshold, riskyScore, countdown
-    case confirmSend, confirmDelete, confirmPay, confirmPost, captureOnlyLeased, blackout
+    case countdown, confirmSend, confirmDelete, confirmPay, confirmPost, sensitiveApps, captureOnlyLeased, blackout
     case localOnly
     case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
     case customInstructions
@@ -23,14 +22,11 @@ enum SettingsControl: String, CaseIterable {
 extension SettingsControl {
     /// Core config keys with no control. Consent, and the record that it was answered, are set
     /// through the core by the consent card, Setup and the Runs on switch (`ui.consent`): one control.
-    /// The two model deadlines are tuning knobs, and the mail evals' address a developer's, set in
-    /// config.toml.
+    /// The mail evals' address is a developer's, set in config.toml.
     static let coreOnlyKeys: Set<String> = [
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
         "evals.mail_test_address",
-        "models.llm_pick_timeout_ms",
-        "models.vision_timeout_ms",
         // Set with Think's model, from whether it sees.
         "models.llm_reason_sees",
         // Set by the Backup row.
@@ -57,10 +53,6 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmReason: return "models.llm_reason"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
-    case .safeThreshold: return "safety.safe_threshold"
-    case .stateThreshold: return "safety.state_threshold"
-    case .askThreshold: return "safety.ask_threshold"
-    case .riskyScore: return "safety.risky_score"
     case .countdown: return "safety.countdown_ms"
     case .confirmSend: return "safety.confirm_send"
     case .confirmDelete: return "safety.confirm_delete"
@@ -68,6 +60,7 @@ func settingsKey(for control: SettingsControl) -> String {
     case .confirmPost: return "safety.confirm_post"
     case .captureOnlyLeased: return "safety.capture_only_leased"
     case .blackout: return "safety.blackout"
+    case .sensitiveApps: return "safety.sensitive_apps"
     case .localOnly: return "privacy.local_only"
     case .barCorner: return "bar.corner"
     case .barOrientation: return "bar.orientation"
@@ -99,8 +92,6 @@ enum ControlKind: Equatable {
     case segments([SettingsOption])
     case text(placeholder: String, monospaced: Bool)
     case stepper(min: Int, max: Int, step: Int, unit: String)
-    /// A 0–1 confidence slider in 0.05 steps.
-    case threshold
     /// Bundle-id chips with "+ Add app".
     case apps
     case longText
@@ -152,8 +143,6 @@ extension SettingsControl {
             return .segments(options([("Horizontal", "horizontal"), ("Vertical", "vertical")]))
         case .countdown:
             return .segments(intOptions([("2 s", 2000), ("3 s", 3000), ("5 s", 5000)]))
-        case .riskyScore:
-            return .segments(intOptions((1...5).map { ("\($0)", Int64($0)) }))
         case .cursorSpeed:
             return .segments(intOptions([("Instant", 0), ("Fast", 120), ("Normal", 180), ("Slow", 300)]))
         case .markTtl:
@@ -170,9 +159,7 @@ extension SettingsControl {
             return .stepper(min: 1, max: 8, step: 1, unit: "")
         case .loopLimit:
             return .stepper(min: 1, max: 10, step: 1, unit: "")
-        case .safeThreshold, .stateThreshold, .askThreshold:
-            return .threshold
-        case .blackout:
+        case .blackout, .sensitiveApps:
             return .apps
         case .customInstructions:
             return .longText
@@ -316,15 +303,10 @@ enum SettingsSection: String, CaseIterable {
             return [
                 SettingsGroup(heading: "Confirm and privacy", rows: [
                     row("Confirm before", "Shows a countdown first", .confirmSend, .confirmDelete, .confirmPay, .confirmPost),
+                    row("Confirm before using", "An agent's first action in these apps counts down too", .sensitiveApps),
                     row("Countdown", "Time to say stop", .countdown),
-                    row("Ask when unsure", "Numbered badges below this confidence", .askThreshold),
                     row("Only look at the window an agent is using", "Never the whole desktop", .captureOnlyLeased),
                     row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),
-                ]),
-                SettingsGroup(heading: "Confidence", rows: [
-                    row("Act without asking", "Confidence for safe actions", .safeThreshold),
-                    row("Act on changes", "Confidence for actions that change things", .stateThreshold),
-                    row("Risky from score", "Risk scores at or above this always confirm", .riskyScore),
                 ]),
             ]
         case .bar:
@@ -365,12 +347,6 @@ enum SettingsOptions {
         return "Kev · the picker's server · \(host)"
     }
 
-    /// Confidence sliders move in 0.05 steps between 0 and 1.
-    static func snapThreshold(_ v: Double) -> Double {
-        let snapped = (min(max(v, 0), 1) * 20).rounded() / 20
-        return (snapped * 100).rounded() / 100
-    }
-
     /// "jaredpalmer/kev-4b" → "Kev 4B": the detected-model chip beside the picker endpoint.
     static func modelChip(_ model: String) -> String? {
         let name = model.split(separator: "/").last.map(String.init) ?? model
@@ -397,7 +373,7 @@ enum SettingsOptions {
     }
 }
 
-/// The never-look-at list (`safety.blackout`): bundle ids.
+/// The app lists (`safety.blackout`, `safety.sensitive_apps`): bundle ids.
 enum Blackout {
     static let knownNames = [
         "com.1password.1password": "1Password",
@@ -806,7 +782,8 @@ enum SettingsActions {
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     /// Shows the app chooser and returns the picked app's bundle id (the window supplies it).
-    var pickApp: () -> String? = { nil }
+    /// Asks for an app, under the row's title.
+    var pickApp: (String) -> String? = { _ in nil }
     @Environment(\.snapshot) private var snapshot
 
     private var section: SettingsSection { model.section }
@@ -908,7 +885,7 @@ struct SettingsView: View {
 struct SettingsRowView: View {
     var row: SettingsRow
     @ObservedObject var model: SettingsModel
-    var pickApp: () -> String?
+    var pickApp: (String) -> String?
 
     var body: some View {
         let shown = row.visible(model.values)
@@ -949,7 +926,7 @@ struct SettingsRowView: View {
 struct SettingsControlView: View {
     var control: SettingsControl
     @ObservedObject var model: SettingsModel
-    var pickApp: () -> String?
+    var pickApp: (String) -> String?
     /// The row's title: what a switch is called to VoiceOver.
     var title = ""
 
@@ -976,13 +953,11 @@ struct SettingsControlView: View {
             NumberStepper(value: value?.intValue ?? min, range: min...max, step: step, unit: unit) {
                 model.set(control, .int(Int64($0)))
             }
-        case .threshold:
-            ThresholdSlider(value: value?.doubleValue ?? 0.45) { model.set(control, .double($0)) }
         case .apps:
             let ids = value?.arrayValue?.compactMap(\.stringValue) ?? []
             AppChips(ids: ids,
                      onAdd: {
-                         if let id = pickApp() {
+                         if let id = pickApp(title) {
                              model.set(control, .array(Blackout.adding(id, to: ids).map(JSONValue.string)))
                          }
                      },
@@ -1137,7 +1112,7 @@ struct LabeledRow<Content: View>: View {
 struct ModelGroupView: View {
     var group: SettingsGroup
     @ObservedObject var model: SettingsModel
-    var pickApp: () -> String?
+    var pickApp: (String) -> String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -1867,53 +1842,7 @@ struct NumberStepper: View {
     }
 }
 
-/// The slider: the accent up to the value, a quiet track after it, a light knob, the value beside it.
-struct ThresholdSlider: View {
-    var value: Double
-    var onChange: (Double) -> Void
-    @State private var dragging: Double?
-
-    static let width: CGFloat = 230
-
-    /// The value as people read a confidence: "45%".
-    static func label(_ value: Double) -> String {
-        "\(Int((value * 100).rounded()))%"
-    }
-
-    var body: some View {
-        let shown = dragging ?? value
-        HStack(spacing: 14) {
-            ZStack(alignment: .leading) {
-                Capsule().fill(Theme.secondary.opacity(0.28)).frame(height: 4)
-                Capsule().fill(Theme.accentInk).frame(width: ThresholdSlider.width * shown, height: 4)
-                Circle().fill(Color.white)
-                    .overlay(Circle().strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
-                    .frame(width: 18, height: 18)
-                    .offset(x: ThresholdSlider.width * shown - 9)
-            }
-            .frame(width: ThresholdSlider.width, height: 22)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { g in dragging = SettingsOptions.snapThreshold(g.location.x / ThresholdSlider.width) }
-                .onEnded { g in
-                    let v = SettingsOptions.snapThreshold(g.location.x / ThresholdSlider.width)
-                    dragging = nil
-                    onChange(v)
-                })
-            Text(ThresholdSlider.label(shown))
-                .font(.system(size: 13)).foregroundStyle(Theme.secondary).monospacedDigit()
-                .frame(minWidth: 36, alignment: .leading)
-        }
-        .accessibilityElement()
-        .accessibilityValue(ThresholdSlider.label(shown))
-        .accessibilityAdjustableAction { dir in
-            onChange(SettingsOptions.snapThreshold(value + (dir == .increment ? 0.05 : -0.05)))
-        }
-    }
-}
-
-/// Never-look-at chips, each removable, and Add app.
+/// An app list's chips, each removable, and Add app.
 struct AppChips: View {
     var ids: [String]
     var onAdd: () -> Void

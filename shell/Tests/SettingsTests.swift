@@ -14,8 +14,6 @@ private let coreConfigKeys = [
     "models.quick_endpoint",
     "models.quick_model",
     "models.decide_timeout_ms",
-    "models.llm_pick_timeout_ms",
-    "models.vision_timeout_ms",
     "models.ollama_url",
     "models.llm_plan",
     "models.llm_deep",
@@ -24,10 +22,6 @@ private let coreConfigKeys = [
     "models.llm_backup",
     "models.local_plan",
     "models.local_deep",
-    "safety.safe_threshold",
-    "safety.state_threshold",
-    "safety.ask_threshold",
-    "safety.risky_score",
     "safety.countdown_ms",
     "safety.confirm_send",
     "safety.confirm_delete",
@@ -35,6 +29,7 @@ private let coreConfigKeys = [
     "safety.confirm_post",
     "safety.capture_only_leased",
     "safety.blackout",
+    "safety.sensitive_apps",
     "privacy.local_only",
     "privacy.cloud_consent",
     "privacy.cloud_consent_asked",
@@ -81,13 +76,12 @@ func settingsTests() {
     test("every control maps to a config key") {
         let keys = SettingsControl.allCases.map { settingsKey(for: $0) }
         // Consent and the record that it was answered have no control: the consent card, Setup and
-        // the Runs on switch answer it through the core. The model deadlines and the mail evals'
-        // address are config.toml knobs. Whether Think's model sees is saved with Think's pick.
+        // the Runs on switch answer it through the core. The mail evals' address is a config.toml
+        // knob. Whether Think's model sees is saved with Think's pick.
         expectEqual(
             SettingsControl.coreOnlyKeys,
-            ["privacy.cloud_consent", "privacy.cloud_consent_asked", "models.llm_pick_timeout_ms",
-             "models.vision_timeout_ms", "models.llm_reason_sees", "models.llm_backup",
-             "evals.mail_test_address"])
+            ["privacy.cloud_consent", "privacy.cloud_consent_asked", "models.llm_reason_sees",
+             "models.llm_backup", "evals.mail_test_address"])
         expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
         expectEqual(keys.count + SettingsControl.coreOnlyKeys.count, coreConfigKeys.count)  // none twice
         // Every control is on some page, once.
@@ -265,11 +259,11 @@ func settingsTests() {
         MainActor.assumeIsolated {
             let model = SettingsModel(values: SettingsSamples.values)
             guard let row = SettingsSection.models.rows.first else { return expect(false, "a provider row") }
-            let status = renderedSize(SettingsRowView(row: row, model: model, pickApp: { nil }))
+            let status = renderedSize(SettingsRowView(row: row, model: model, pickApp: { _ in nil }))
             model.prompt = .ask
-            let ask = renderedSize(SettingsRowView(row: row, model: model, pickApp: { nil }))
+            let ask = renderedSize(SettingsRowView(row: row, model: model, pickApp: { _ in nil }))
             model.prompt = .checking
-            let checking = renderedSize(SettingsRowView(row: row, model: model, pickApp: { nil }))
+            let checking = renderedSize(SettingsRowView(row: row, model: model, pickApp: { _ in nil }))
             expect(ask.height > status.height + 30, "the question, details and buttons: \(ask) vs \(status)")
             expect(checking.height < ask.height, "no buttons while checking: \(checking) vs \(ask)")
         }
@@ -360,6 +354,13 @@ func settingsTests() {
         expectEqual(lookups, 2)
     }
 
+    test("both app lists are chips, and adding to one says which") {
+        for control in [SettingsControl.blackout, .sensitiveApps] { expectEqual(control.kind, .apps) }
+        let row = SettingsSection.safety.rows.first { $0.controls == [.sensitiveApps] }!
+        expectEqual(row.title, "Confirm before using")
+        expectEqual(AppPicker.panel(title: row.title).title, "Confirm before using")
+    }
+
     test("jump to window does nothing when the window is gone") {
         let target = WindowMatch.Info(title: "Q4 totals", frame: CGRect(x: 100, y: 100, width: 800, height: 600))
         let one = [WindowMatch.Info(title: "Inbox", frame: CGRect(x: 0, y: 0, width: 300, height: 300))]
@@ -393,25 +394,18 @@ func settingsTests() {
         var sent: [ShellMsg] = []
         let model = SettingsModel(values: ["safety.countdown_ms": .int(3000)]) { sent.append($0) }
         model.set(.countdown, .int(2000))
-        model.set(.askThreshold, .double(0.45))
+        model.set(.sensitiveApps, .array([.string("com.example.bank")]))
         model.set(.confirmSend, .bool(false))
         model.set(.pickerEndpoint, .string("http://localhost:8080/v1/systemone"))
         expectEqual(sent, [
             .settingsSet(key: "safety.countdown_ms", value: .int(2000)),
-            .settingsSet(key: "safety.ask_threshold", value: .double(0.45)),
+            .settingsSet(key: "safety.sensitive_apps", value: .array([.string("com.example.bank")])),
             .settingsSet(key: "safety.confirm_send", value: .bool(false)),
             .settingsSet(key: "models.picker_endpoint", value: .string("http://localhost:8080/v1/systemone")),
         ])
         expectEqual(model.values["safety.countdown_ms"], .int(2000))  // shown right away
         model.set(.countdown, .int(2000))
         expectEqual(sent.count, 4)  // no change, nothing sent
-    }
-
-    test("the ask slider snaps to 0.05 and stays between 0 and 1") {
-        expectEqual(SettingsOptions.snapThreshold(0.4549), 0.45)
-        expectEqual(SettingsOptions.snapThreshold(0.476), 0.5)
-        expectEqual(SettingsOptions.snapThreshold(-0.2), 0)
-        expectEqual(SettingsOptions.snapThreshold(1.3), 1)
     }
 
     test("the detected model chip names the picker model") {

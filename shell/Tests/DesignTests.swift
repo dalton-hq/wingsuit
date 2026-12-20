@@ -205,12 +205,6 @@ func designTests() {
         expectEqual(Palette.of(.dark).thumbFill, RGBA(255, 255, 255, 0.14))
     }
 
-    test("the threshold shows as a percent") {
-        expectEqual(ThresholdSlider.label(0.45), "45%")
-        expectEqual(ThresholdSlider.label(1), "100%")
-        expectEqual(ThresholdSlider.label(0.05), "5%")
-    }
-
     // MARK: 8. Setup reads as a checklist, not a debug list
 
     test("each setup row shows its state as a symbol") {
