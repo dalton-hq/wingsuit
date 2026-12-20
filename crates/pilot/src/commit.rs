@@ -1,4 +1,4 @@
-//! Commit rules: how safe an action is, and whether it counts down first.
+//! Commit rules for classifying an action before dispatch.
 
 use serde::{Deserialize, Serialize};
 use wingsuit_proto::screen::ActionKind;
@@ -13,7 +13,7 @@ pub enum ActionClass {
     /// Typing words.
     Dictation,
     StateChange,
-    /// The loop marked it or the rule floor matched: it counts down first.
+    /// A model mark or a rule matched. Dispatch requires a live shell.
     Risky,
 }
 

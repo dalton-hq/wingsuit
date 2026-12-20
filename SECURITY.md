@@ -13,7 +13,7 @@ Include what you did, what happened and what you expected, plus the macOS versio
 - Local-only mode sending anything beyond loopback.
 - An app on the "Never look at" list being captured, read or sent anywhere.
 - Wingsuit stealing focus, raising an app or moving the user's cursor without the user's yes.
-- A risky action (send, delete, pay, post) that skips its countdown, or that Stop doesn't cancel.
+- A risky action that runs without an attached shell, bypasses an explicit permission request or starts after cancellation. This branch automatically approves timed actions without a countdown.
 - Credentials or API keys leaking into traces, logs or model requests.
 - The Unix socket between the app and the core, and the embedded cua-driver MCP surface, accepting requests from another user or process that shouldn't be able to drive it.
 - Prompt injection from page or window content that makes an agent act outside the goal the user gave it.

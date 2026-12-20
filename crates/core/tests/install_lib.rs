@@ -206,9 +206,13 @@ fn local_bin_is_found_on_path_with_or_without_a_slash() {
         let (code, text) = bash(home.path(), &format!("local_bin_on_path \"{path}\""), "");
         assert_eq!(code == 0, on, "{path}: {text}");
     }
-    let (_, text) = bash(home.path(), "path_note", "");
-    assert!(
-        text.contains("echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc"),
-        "the line to add, ready to paste: {text}"
-    );
+    for (shell, profile) in [("/bin/zsh", ".zshrc"), ("/bin/bash", ".bash_profile")] {
+        let (code, text) = bash(home.path(), &format!("SHELL={shell} path_note"), "");
+        assert_eq!(code, 0, "{shell}: {text}");
+        let line = format!("echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/{profile}");
+        assert!(
+            text.contains(&line),
+            "{shell} should suggest {line}: {text}"
+        );
+    }
 }

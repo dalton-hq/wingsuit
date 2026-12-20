@@ -2,6 +2,19 @@
 
 The [README](../README.md) is the short version. This page has the details: what you can ask for, how the installer works, the permissions, privacy, models, architecture and how to measure it.
 
+## Automatic approval on this branch
+
+Steps that normally have a countdown run as soon as the other checks pass. There is no countdown on screen or spoken warning. This includes requests from the pill, voice, CLI and MCP. Check the recipient, amount or file name before asking. **Stop** and **Esc Esc** cancel pending work and cannot undo an action already sent to an app.
+
+Questions, cloud consent and requests to borrow your mouse still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
+
+<details>
+<summary>See the Safety settings</summary>
+
+![Safety settings explain automatic approval, mouse permission and which apps are hidden from agents](media/settings-safety-dark.png)
+
+</details>
+
 ## Things you can say
 
 Say it or type it. Every request goes to the agent, which reads it together with the window and decides what to do. The examples show what it does with them.
@@ -17,7 +30,7 @@ Say it or type it. Every request goes to the agent, which reads it together with
 | "play" | presses Playback › Play in Spotify's menu bar |
 | "skip this song" | presses Playback › Next |
 | "zoom in" | presses View › Zoom In |
-| "send it" | counts down first, so you can say "stop" |
+| "send it" | sends without a countdown |
 | "how do I export a PDF?" | answers, and points at the controls on screen |
 
 **Web pages**
@@ -48,14 +61,14 @@ The agent has one file action for your folders under Home. It can list a folder,
 |---|---|
 | "What's in my Work folder?" | lists the folder and answers |
 | "Add up the totals in the invoices in my Invoices folder" | reads each file, adds the totals and answers |
-| "Write “Lunch at four” in a new file called lunch.txt in Work" | counts down so you can stop, then saves the new file |
+| "Write “Lunch at four” in a new file called lunch.txt in Work" | saves the new file |
 | "Pull the action items from notes.txt in Work and save them as todo.txt there" | reads the notes and writes only the action items to a new file |
-| "Copy the notes named in plan.txt from Archive/Drafts into a new folder Final" | reads the list, counts down, then copies those files into Archive/Final |
-| "Make a JPEG of chart.png in Work" | counts down, then saves chart.jpg next to it |
+| "Copy the notes named in plan.txt from Archive/Drafts into a new folder Final" | reads the list and copies those files into Archive/Final |
+| "Make a JPEG of chart.png in Work" | saves chart.jpg next to it |
 
-Use a folder that already exists directly under Home, such as `~/Work`; listing and reading also reach one folder inside it. Desktop, Documents and Downloads are skipped because macOS guards them, as are Library, hidden folders, packages and links. A listing shows up to 200 items, and a read takes plain UTF-8 text up to 64 KiB. A write makes a new `.txt`, `.md` or `.csv` file of up to 16 KiB. A copy takes up to 64 `.txt` files of at most 256 KiB each into a new folder beside the source, keeping their names. A conversion makes a new JPEG from an opaque PNG of up to 32 MB and 16 megapixels. Write, copy and convert count down first, and Stop cancels them. Nothing is ever replaced or deleted.
+Use a folder that already exists directly under Home, such as `~/Work`; listing and reading also reach one folder inside it. Desktop, Documents and Downloads are skipped because macOS guards them, as are Library, hidden folders, packages and links. A listing shows up to 200 items, and a read takes plain UTF-8 text up to 64 KiB. A write makes a new `.txt`, `.md` or `.csv` file of up to 16 KiB. A copy takes up to 64 `.txt` files of at most 256 KiB each into a new folder beside the source, keeping their names. A conversion makes a new JPEG from an opaque PNG of up to 32 MB and 16 megapixels. With Wingsuit open, write, copy and convert run without a countdown. Nothing is ever replaced or deleted.
 
-Documents open in apps, such as a note in TextEdit, are the agent's to read and edit in the app itself, like any other window. In any app, the first time a run adds words to a document that already holds some, it counts down first, so you can stop it if that is the wrong document; later words in that window go in at once.
+Documents open in apps, such as a note in TextEdit, are the agent's to read and edit in the app itself, like any other window. The first edit to a document that already contains text needs the app running and can happen immediately.
 
 **Other goals and questions** can use a local model from Ollama or Claude.
 
@@ -67,12 +80,16 @@ Documents open in apps, such as a note in TextEdit, are the agent's to read and 
 
 **Two apps at once**
 
-| You say | Wingsuit |
-|---|---|
-| "reply to Dana in Mail, then update totals in Numbers" | sends one agent to each app, side by side |
-| "Scroll down in TextEdit and open Calculator" | one agent verifies that the document moved while another opens Calculator |
+Give each agent enough information to start on its own. Try the [two recorded examples](demo/) with the sample files open in Chromium and TextEdit.
 
-Each agent keeps its letter and color on the pointer, label, pill and progress panel. A is sky blue, B is purple, C is mint and D is pink. Settings supports up to eight agents. Click an agent's window button to see its work, or Stop on its row to cancel that agent. The amber countdown includes the agent's letter.
+| Situation | In Chromium | In TextEdit |
+|---|---|---|
+| The event moved | Save the new venue, address and time | Draft a note to the 64 guests |
+| Bugs on launch morning | Flag the tickets that block customers | Turn engineering notes into a status update |
+
+If one step depends on another, ask for them in order. For example, “Find the three overdue invoices in this table, then list their numbers and amounts in a new TextEdit document.”
+
+Each agent keeps its letter and color on the pointer, label, pill and progress panel. A is sky blue, B is purple, C is mint and D is pink. Settings supports up to eight agents. Click an agent's window button to see its work, or Stop on its row to cancel that agent.
 
 `./install.sh --pull-models` downloads the local models (about 13 GB, with [Ollama](https://ollama.com/download) installed and running).
 
@@ -81,7 +98,7 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 1. **Every request goes to the agent.** Typed in the pill, said aloud or sent with `wingsuit do`, no word list or rule decides what it means first. The agent reads the request with the window and plans its first actions in the same model call, so a one-step command ("open Safari", "zoom in") acts after one model request.
 2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or Claude if you allow it.
 3. **It can share the work.** For parts that belong in different apps, the agent may hand each part to its own agent.
-4. **Files go through one file action** (above): the agent chooses the folder and file, and anything that writes counts down first.
+4. **Files go through one file action** (above): the agent chooses the folder and file. The file tool checks the destination again before saving.
 5. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
 
 A few things are settled without asking a model, because they must be instant or must never leave your Mac:
@@ -90,30 +107,48 @@ A few things are settled without asking a model, because they must be instant or
 - **Your answer** to a question an agent asked goes to that agent.
 - **Passwords.** Words that hold a password, key or code never reach a model.
 - **Apps you keep private.** Apps on the "Never look at" list are never read, and neither is a private browser window (recognized by its English title).
-- **Risky actions.** The agent's model marks every action that would send, delete, pay, post or do something else hard to undo, in whatever language the app is in, and each one counts down before it lands. A short list of words ("Send", "Delete") and keys counts down too, even when the model marks nothing.
+- **Risky actions.** The agent marks actions such as sending, deleting, paying and posting. Wingsuit also checks button labels and shortcuts, even if the model misses them. It blocks risky steps when the app is disconnected.
 
 Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
 
-Local-only is the default: **Runs on** in Settings › Models reads On this Mac. On a 16 GB Mac, install `qwen3.5:4b` with `ollama pull qwen3.5:4b`, then pick it for **Fast** on the same page. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
+Local-only is the default: **Runs on** in Settings › Models reads On this Mac. In the downloaded app, click **Download** under **Local models** if your model is missing. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
 
 ## Quick start
 
-You need macOS 26 or later on Apple silicon, the Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
+Open [Wingsuit.dmg](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg), drag **Wingsuit** onto **Applications**, then open it there. See [first launch](../README.md#quick-start) for signing and permissions.
+
+**Local models.** In Setup or **Settings → Models**, click **Download**. A clean install uses the same Qwen 3.5 vision model for **Fast** and **Sees the screen**. Macs with less than 32 GB of memory get the 4B model. Others get 9B. Downloads take several GB. You can cancel, retry or select a cloud provider instead. Existing choices are preserved. Model weights are separate from the app.
+
+Wingsuit reuses Ollama at `http://127.0.0.1:11434` or starts its bundled copy for local use. It stops only its own copy on quit. A custom Ollama address points at a server you manage yourself. **Always** listening needs the optional picker described below. Holding or tapping **⌥ Space** uses the included speech tools.
+
+**Optional command line.** Dragging the app to Applications leaves your shell alone. For the commands in this guide, run the bundled CLI directly or add this function to your shell profile.
 
 ```sh
-git clone <this repository>
-cd wingsuit
-./install.sh
+wingsuit() { /Applications/Wingsuit.app/Contents/MacOS/wingsuit-core "$@"; }
 ```
 
-**The picker.** Wingsuit uses a small local model, called the picker, for its quick questions, such as whether words heard in Always mode were meant for it. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. Requests themselves go to the agent's model (see Models). `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker.
+### Build from source
+
+Maintainers can [build and notarize the Mac download](distribution.md).
+
+You need macOS 26 or later on Apple silicon, the Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
+
+The commands below build `main`, which uses [automatic approval](#automatic-approval-on-this-branch). To build v0.1.1 with countdowns, run `git switch --detach v0.1.1` after `cd wingsuit`.
+
+```sh
+git clone https://github.com/dalton-hq/wingsuit.git
+cd wingsuit
+./install.sh --local
+```
+
+**The picker.** With `--local`, the installer sets up Kev automatically on Macs with at least 16 GB of memory. Wingsuit uses a small local model, called the picker, for its quick questions, such as whether words heard in Always mode were meant for it. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. Requests themselves go to the agent's model (see Models). `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker.
 
 **Everything local, in one command.** To set up all the models a local-only Wingsuit uses, run `./install.sh --local` the first time, or `wingsuit models install` on a Mac that already has Wingsuit. It installs Ollama with Homebrew if it is missing, starts it in the background, pulls the language models, sets up Kev and downloads the speech models. It uses the models named in your config, picks smaller ones on a Mac with less than 32 GB of memory, skips a model too big for this Mac's memory and never replaces a model you chose. It needs no Docker, no `sudo` and no window; Laya, the only part that uses Docker, is opt-in with `--with-laya`. It downloads about 8 GB on a Mac with less than 32 GB of memory and about 19 GB on one with more: the 9B vision model comes only from 24 GB, and under 16 GB Kev is skipped. Every step is skipped when it is already done. To see the plan first: `scripts/install-local.sh --dry-run`. Speech-to-text is Apple's own on every Mac; `scripts/install-local.sh --voxtral` adds Voxtral, the 9 GB speech model, which Wingsuit uses once you choose it in Settings. `--with-kev` sets up Kev under 16 GB anyway, and `--any-size` pulls a model even when it is too big. Check the result any time with `wingsuit models status`.
 
 `./install.sh` builds from source, so the app is signed on your Mac and keeps its permission grants. Keep the folder you cloned: `wingsuit models up` runs its scripts. The script prints each of its nine steps before it runs it, and it skips what is already done, so you can rerun it. To see the plan without changing anything:
 
 ```sh
-./install.sh --dry-run
+./install.sh --local --dry-run
 ```
 
 The steps:
@@ -123,7 +158,7 @@ The steps:
 4. `make`: build the core and `Wingsuit.app`, signed as "Wingsuit Dev" (the identity is created first, in its own keychain, with no prompts).
 5. Copy `Wingsuit.app` to `/Applications`, or to `~/Applications` if `/Applications` is not writable, and link the `wingsuit` command into `~/.local/bin`. It replaces only a link Wingsuit made, never another file.
 6. Install cua-driver 0.76.3 with its official installer.
-7. Set up Kev, the picker, with `uv` and start it on `127.0.0.1:8080`. Laya and the Ollama models are optional (below).
+7. With `--local`, set up Ollama and the models that fit. Start Kev on `127.0.0.1:8080` when installed. Laya is optional.
 8. Download the speech models (about 10 MB).
 9. Run `wingsuit doctor`.
 
@@ -133,13 +168,14 @@ Options:
 
 | Option | What it does |
 |---|---|
+| `--local` | Set up Ollama, local models, speech models and Kev where memory allows |
 | `--no-kev` | Skip the picker. Add it later with `./install.sh --with-kev` |
 | `--with-kev` | Set up the picker without asking |
 | `--with-laya` | Also start Laya, the quick-question model, through `docker compose` on `127.0.0.1:8081` |
 | `--pull-models` | Also `ollama pull` the configured local models (about 13 GB) |
 | `--dry-run` | Print every step; change nothing |
 
-After it finishes, open Wingsuit from the Applications folder. Its Setup window asks for four permissions, once. Then hold **⌥ Space** to talk, tap it for a hands-free session, or type into the panel. **Esc Esc** stops everything.
+After it finishes, open Wingsuit from the Applications folder. Its Setup window asks for four permissions, once. Then hold **⌥ Space** to talk, tap it for a hands-free session, or type into the panel. **Esc Esc** cancels pending work.
 
 If `~/.local/bin` is not on your `PATH`, the script says so. This adds it, for new terminals:
 
@@ -165,6 +201,31 @@ If Wingsuit can't use cua-driver (it is missing, or another version), the bar sa
 
 About once a month macOS asks whether Wingsuit may keep capturing windows (its alert says Wingsuit wants to bypass the private window picker). Choose **Allow**. Wingsuit only captures the window it is working in, and in local-only mode the pixels never leave your Mac. Until you answer, Wingsuit carries on without pixels.
 
+## Update Wingsuit
+
+Choose **Check for Updates…** in the Wingsuit menu. If there’s an update, click **Update and Restart**. Wingsuit downloads and installs it for you. If the menu already shows a version to install, click it to update in one step.
+
+On 0.1.1 and 0.1.2, the menu item mentions GitHub. On 0.1.0, quit Wingsuit and [install the latest version](../README.md#quick-start) once to get the updater.
+
+Wingsuit checks the publisher’s signature before unpacking the download. When possible, it downloads a smaller update and reuses verified copies of the speech and local AI tools already on your Mac. If those files have changed, Wingsuit automatically downloads the full update. For a manual install, use **Wingsuit.dmg**.
+
+Wingsuit replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
+
+Finish any active tasks and model downloads, then send or clear your panel draft before updating. If you start work during the download, Wingsuit stays open and keeps the verified update ready for this session. Click **Update and Restart** when you’re ready.
+
+Under **Settings → General → Software updates**, **Check automatically** checks GitHub at launch and daily while Wingsuit is running. It’s off by default and pauses in **On this Mac** mode. Only an explicit click checks GitHub or downloads an update in that mode. These requests contain no voice, screen content, prompts or credentials. A background check never installs anything.
+
+## Choose a microphone
+
+Open **Settings › Voice › Microphone**. **System Default** follows your Mac’s current input. Choose a specific microphone to use it in Wingsuit without changing the input for other apps. You can switch while listening.
+
+If that microphone disconnects, Wingsuit remembers it and uses the system default until it reconnects. The Voice page shows which microphone is in use. If no input is available, connect a microphone or type in the panel.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/settings-voice-external-dark.png">
+  <img src="media/settings-voice-light.png" alt="Voice settings with the Microphone menu and Read answers aloud" width="720">
+</picture>
+
 ## Permissions
 
 Wingsuit.app asks for four macOS permissions, once, in its Setup window:
@@ -184,7 +245,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 - **Cloud is opt-in, twice.** You connect a provider (sign in to Claude with `ant auth login`, or paste a key under Settings › Models › Providers), then pick Cloud under **Runs on** and agree to Wingsuit's question: *Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.* Only after both does Wingsuit send anything. Runs on is the only cloud control: switching back to On this Mac withdraws your yes, so Cloud asks again next time.
 - **What is sent when you agree:** the text of the window an agent works in, your request, and, for the Sees the screen slot only, a picture of that one window. The picker and the quick questions stay local unless you choose a hosted picker yourself.
 - **Blackout list.** Apps on the "Never look at" list are never captured, read or sent anywhere. The defaults are 1Password (both versions), Bitwarden, Keychain Access and Passwords. You can add more in Settings.
-- **Confirm before using.** Opening one of these apps, or an agent's first action in its window, counts down so you can stop it. The defaults are System Settings, Keychain Access, Passwords, Terminal and Activity Monitor. Change the list in Settings › Safety.
+- **Sensitive apps.** Wingsuit must be open for an agent to launch one of these apps or start working in its window. The “Never look at” list always takes priority. The defaults are System Settings, Keychain Access, Passwords, Terminal and Activity Monitor. Change the list in Settings › Safety.
 - **Sites you name.** With every model on your Mac, an agent opens only sites your own words named by address.
 - **Leased windows only.** By default Wingsuit captures only the window an agent has been given, never the whole desktop.
 - **Traces stay on your Mac.** They hold timings and short text, no audio and no screenshots. The training log is off unless you turn it on.
@@ -264,14 +325,13 @@ make dashboard                  # write the static HTML dashboard
 make eval
 ```
 
-**End to end.** `make e2e` drives TextEdit, Notes and other real apps through the whole pipeline and checks that the frontmost app never changes. It needs the permissions granted, a test mail address in your local config, and you at the keyboard:
+**End to end.** `make e2e` drives TextEdit, Notes and other real apps through the whole pipeline and checks that the frontmost app never changes. The Mail and Numbers demo is disabled on this branch because it depended on stopping Send during the countdown. The remaining checks need the permissions granted and you at the keyboard.
 
 ```sh
-wingsuit config set evals.mail_test_address you@example.com
 make e2e
 ```
 
-Live tests write only to `~/WingsuitTests/` and send mail only to that address.
+Other live mail evaluations still require a test address you own.
 
 ## Latency dashboard
 

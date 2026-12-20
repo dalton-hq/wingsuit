@@ -11,6 +11,9 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
     static func main() {
         // Command-line modes run and exit before any app setup: no status item, no window, no activation.
         let args = CommandLine.arguments
+        if args.dropFirst().first == "--relaunch-update" {
+            exit(UpdateInstaller.relaunch(args))
+        }
         if let i = args.firstIndex(of: "--snapshot") {
             let out = i + 1 < args.count ? args[i + 1] : "build/snapshots"
             NSApplication.shared.setActivationPolicy(.prohibited)

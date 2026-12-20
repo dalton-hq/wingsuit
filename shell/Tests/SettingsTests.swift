@@ -5,6 +5,7 @@ import Foundation
 /// Task 28's `wingsuit_core::config::KEYS`, copied by hand: the settings window must offer exactly these.
 private let coreConfigKeys = [
     "general.listen_mode",
+    "general.microphone_uid",
     "general.speak_confirms",
     "general.training_log",
     "models.stt",
@@ -81,7 +82,8 @@ func settingsTests() {
         expectEqual(
             SettingsControl.coreOnlyKeys,
             ["privacy.cloud_consent", "privacy.cloud_consent_asked", "models.llm_reason_sees",
-             "models.llm_backup", "evals.mail_test_address"])
+             "models.llm_backup", "evals.mail_test_address", "safety.countdown_ms", "safety.confirm_send",
+             "safety.confirm_delete", "safety.confirm_pay", "safety.confirm_post"])
         expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
         expectEqual(keys.count + SettingsControl.coreOnlyKeys.count, coreConfigKeys.count)  // none twice
         // Every control is on some page, once.
@@ -155,7 +157,7 @@ func settingsTests() {
         expect(!SettingsSection.general.groups.contains { $0.heading == "Privacy" }, "no Privacy group on General")
         expect(!SettingsControl.allCases.contains { settingsKey(for: $0) == "privacy.cloud_consent" },
                "no control of its own for consent")
-        expectEqual(first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
+        expectEqual(first?.subtitle, "On this Mac keeps requests local. Cloud asks you first")
     }
 
     test("Advanced keeps the picker's knobs and the Ollama address, folded until opened") {
@@ -278,8 +280,8 @@ func settingsTests() {
     test("Settings sends the pill to a picked corner, and everything else to the core") {
         let corner = ShellMsg.settingsSet(key: PillPositions.cornerKey, value: .string(BarCorner.bottomCenter.rawValue))
         expectEqual(SettingsActions.effects(of: corner), [.movePill(.bottomCenter), .send(corner)])
-        let countdown = ShellMsg.settingsSet(key: "safety.countdown_ms", value: .int(5000))
-        expectEqual(SettingsActions.effects(of: countdown), [.send(countdown)])
+        let speed = ShellMsg.settingsSet(key: "bar.cursor_speed_ms", value: .int(120))
+        expectEqual(SettingsActions.effects(of: speed), [.send(speed)])
         expectEqual(SettingsActions.effects(of: .modelsRequest(id: 1)), [.send(.modelsRequest(id: 1))])
     }
 
@@ -307,8 +309,29 @@ func settingsTests() {
 
     test("Voice holds how you talk and how Wingsuit hears you") {
         expectEqual(SettingsSection.voice.rows.map(\.title),
-                    ["Talk with ⌥ Space", "Say confirms out loud", "Speech to text", "End of turn"])
-        expectEqual(SettingsSection.voice.rows.flatMap(\.controls), [.listenMode, .speakConfirms, .stt, .endOfTurn])
+                    ["Microphone", "Talk with ⌥ Space", "Read answers aloud", "Speech to text", "End of turn"])
+        expectEqual(SettingsSection.voice.rows.flatMap(\.controls), [.microphone, .listenMode, .speakConfirms, .stt, .endOfTurn])
+    }
+
+    test("microphone menu distinguishes matching names and saves only the stable UID") {
+        var sent: [ShellMsg] = []
+        let model = SettingsModel(values: SettingsSamples.values) { sent.append($0) }
+        model.inputs = MicInputs(devices: [
+            MicDevice(id: 4, uid: "usb-A", name: "Desk Mic"),
+            MicDevice(id: 9, uid: "usb-B", name: "Desk Mic"),
+        ], defaultID: 4)
+        let menu = model.microphone
+        expectEqual(menu.options.map(\.value), [.string(""), .string("usb-A"), .string("usb-B")])
+        expect(menu.label.contains("System Default") && menu.label.contains("Desk Mic"), menu.label)
+        expect(menu.options[1].label != menu.options[2].label, "two identical mics must be distinguishable")
+        model.set(.microphone, menu.options[2].value)
+        expectEqual(model.microphone.label, menu.options[2].label)
+        model.inputs = MicInputs()
+        expect(model.microphone.hint != nil, "explain when no input is available")
+        expect(!model.microphone.label.contains("usb-B"), "never show raw UIDs")
+        model.set(.microphone, menu.options[0].value)
+        expectEqual(sent, [.settingsSet(key: "general.microphone_uid", value: .string("usb-B")),
+                           .settingsSet(key: "general.microphone_uid", value: .string(""))])
     }
 
     test("what Settings shows unfolded names no internal servers or protocols") {
@@ -357,8 +380,8 @@ func settingsTests() {
     test("both app lists are chips, and adding to one says which") {
         for control in [SettingsControl.blackout, .sensitiveApps] { expectEqual(control.kind, .apps) }
         let row = SettingsSection.safety.rows.first { $0.controls == [.sensitiveApps] }!
-        expectEqual(row.title, "Confirm before using")
-        expectEqual(AppPicker.panel(title: row.title).title, "Confirm before using")
+        expectEqual(row.title, "Sensitive apps")
+        expectEqual(AppPicker.panel(title: row.title).title, "Sensitive apps")
     }
 
     test("jump to window does nothing when the window is gone") {
@@ -370,12 +393,11 @@ func settingsTests() {
         expectEqual(WindowJump.unavailable, "I couldn’t bring this window forward.")
     }
 
-    test("countdown segments are 2000 3000 5000") {
-        guard case let .segments(options) = SettingsControl.countdown.kind else {
-            return expect(false, "countdown is a segmented control")
-        }
-        expectEqual(options.map(\.value), [.int(2000), .int(3000), .int(5000)])
-        expectEqual(options.map(\.label), ["2 s", "3 s", "5 s"])
+    test("Safety explains automatic approval without offering a timer") {
+        let notice = SettingsSection.safety.rows.first { $0.title == "Automatic approval" }
+        expectEqual(notice?.controls, [])
+        expect(notice?.subtitle.contains("without a countdown") == true, "no timed prompt")
+        expect(notice?.subtitle.contains("permission") == true, "mouse loans still require permission")
     }
 
     test("settings pages: Models splits from Safety") {
@@ -386,25 +408,25 @@ func settingsTests() {
         expectEqual(Array(rows.prefix(7)), [
             "Runs on", "Fast", "Think", "Sees the screen", "Backup", "Quick questions", "Quick questions model",
         ])
-        expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac, nothing leaves it. Cloud asks you first")
+        expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac keeps requests local. Cloud asks you first")
         expectEqual(SettingsSection.modelsAndSafety, .models)
     }
 
     test("a change sends settings.set with the dotted key and a typed value") {
         var sent: [ShellMsg] = []
-        let model = SettingsModel(values: ["safety.countdown_ms": .int(3000)]) { sent.append($0) }
-        model.set(.countdown, .int(2000))
+        let model = SettingsModel(values: ["bar.mark_ttl_ms": .int(4000)]) { sent.append($0) }
+        model.set(.markTtl, .int(2000))
         model.set(.sensitiveApps, .array([.string("com.example.bank")]))
-        model.set(.confirmSend, .bool(false))
+        model.set(.speakConfirms, .bool(true))
         model.set(.pickerEndpoint, .string("http://localhost:8080/v1/systemone"))
         expectEqual(sent, [
-            .settingsSet(key: "safety.countdown_ms", value: .int(2000)),
+            .settingsSet(key: "bar.mark_ttl_ms", value: .int(2000)),
             .settingsSet(key: "safety.sensitive_apps", value: .array([.string("com.example.bank")])),
-            .settingsSet(key: "safety.confirm_send", value: .bool(false)),
+            .settingsSet(key: "general.speak_confirms", value: .bool(true)),
             .settingsSet(key: "models.picker_endpoint", value: .string("http://localhost:8080/v1/systemone")),
         ])
-        expectEqual(model.values["safety.countdown_ms"], .int(2000))  // shown right away
-        model.set(.countdown, .int(2000))
+        expectEqual(model.values["bar.mark_ttl_ms"], .int(2000))  // shown right away
+        model.set(.markTtl, .int(2000))
         expectEqual(sent.count, 4)  // no change, nothing sent
     }
 

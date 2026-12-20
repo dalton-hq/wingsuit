@@ -23,6 +23,9 @@ APP       := $(BUILD)/Wingsuit.app
 CORE      ?= $(REPO_ROOT)/target/release/wingsuit
 CORE_NAME := wingsuit-core
 ORT_DYLIB ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
+# The download carries its model helpers inside the signature.
+EXTRA_RESOURCES ?=
+EXTRA_CONTENTS ?=
 
 # Signing goes through scripts/sign.sh only. It signs with the "Wingsuit Dev" identity in a
 # dedicated keychain that never prompts (make setup), or ad-hoc when that identity is missing.
@@ -82,11 +85,18 @@ $(OVERLAY):
 	  > $@
 
 # Assemble from scratch every time, then sign (sign.sh goes inside out, no --deep).
-app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist $(ENTITLEMENTS)
+app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/UpdateKey.pub $(ENTITLEMENTS)
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
+	if [[ -n "$(EXTRA_CONTENTS)" ]]; then ditto "$(EXTRA_CONTENTS)" "$(APP)/Contents"; fi
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
+	if [[ -n "$(EXTRA_RESOURCES)" ]]; then ditto "$(EXTRA_RESOURCES)" "$(APP)/Contents/Resources"; fi
+	cp Resources/UpdateKey.pub $(APP)/Contents/Resources/
+	mkdir -p $(APP)/Contents/Resources/UpdateSigning
+	# Local installs reuse these on every update. Their core still needs the local
+	# library entitlement even when the downloaded app was signed with Developer ID.
+	cp scripts/sign.sh scripts/_signing-common.sh Resources/Wingsuit.entitlements $(APP)/Contents/Resources/UpdateSigning/
 	plutil -lint $(APP)/Contents/Info.plist
 	cp $(BUILD)/Wingsuit $(APP)/Contents/MacOS/Wingsuit
 	if [[ -f "$(CORE)" ]]; then \
@@ -102,7 +112,7 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist $(ENTITLEMENTS
 	if [[ -f "$(ORT_DYLIB)" ]]; then \
 	  cp -L "$(ORT_DYLIB)" $(APP)/Contents/Frameworks/libonnxruntime.dylib; \
 	  chmod u+w $(APP)/Contents/Frameworks/libonnxruntime.dylib; \
-	else \
+	elif [[ ! -f "$(APP)/Contents/Frameworks/libonnxruntime.dylib" ]]; then \
 	  echo "note: $(ORT_DYLIB) missing; app has no bundled ONNX Runtime"; \
 	fi
 	"$(SIGN)" $(APP) $(APP_ID) $(ENTITLEMENTS)

@@ -188,15 +188,16 @@ fn install_rejects_an_unknown_option() {
 
 /// With the pinned toolchain missing, a dry run must not run `cargo`: through the rustup shim,
 /// even `cargo --version` downloads and installs the pinned toolchain. Fake `rustup` and
-/// `cargo` go first on `PATH`; the fake `cargo` leaves a marker if anything runs it.
+/// `cargo` go in the installer’s first search directory, ahead of Homebrew on CI.
 #[test]
 fn dry_run_never_runs_the_cargo_shim_when_the_toolchain_is_missing() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().expect("tempdir");
-    let bin = tempfile::tempdir().expect("bin tempdir");
-    let marker = bin.path().join("cargo-ran");
+    let bin = home.path().join(".cargo/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = bin.join("cargo-ran");
     let write_exe = |name: &str, body: &str| {
-        let p = bin.path().join(name);
+        let p = bin.join(name);
         std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
@@ -209,17 +210,11 @@ fn dry_run_never_runs_the_cargo_shim_when_the_toolchain_is_missing() {
         "rustup",
         "case \"$1 $2\" in\n  'toolchain list') echo 'stable-aarch64-apple-darwin (default)' ;;\n  *) echo rustup 1.28.0 ;;\nesac",
     );
-    let path = format!(
-        "{}:{}",
-        bin.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let (rustup_home, cargo_home) = toolchain_homes();
     let out = Command::new("bash")
         .arg(install_sh())
         .arg("--dry-run")
         .env("HOME", home.path())
-        .env("PATH", path)
         .env("RUSTUP_HOME", rustup_home)
         .env("CARGO_HOME", cargo_home)
         .env_remove("WINGSUIT_HOME")
@@ -283,4 +278,134 @@ fn local_bin_already_on_path_gets_no_note() {
     let all = text(&out);
     assert!(out.status.success(), "{all}");
     assert!(!all.contains("export PATH="), "{all}");
+}
+
+/// The extracted ZIP has no checkout, toolchain file or build directory. Sign two
+/// inert executables ad hoc so the dry run exercises the real macOS verifier.
+#[test]
+fn prebuilt_verifies_the_release_before_dependencies_and_never_builds() {
+    use std::fs;
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Wingsuit Release");
+    let repo = install_sh().parent().unwrap().to_owned();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    for file in [
+        "install.sh",
+        "scripts/install-lib.sh",
+        "scripts/install-local.sh",
+    ] {
+        fs::copy(repo.join(file), root.join(file)).unwrap();
+    }
+    let run = || {
+        Command::new("/bin/bash")
+            .arg(root.join("install.sh"))
+            .args(["--prebuilt", "--local", "--dry-run"])
+            .env("HOME", home.path())
+            .env("WINGSUIT_MEM_GIB", "16")
+            .env("ORT_DYLIB_PATH", root.join("missing.dylib"))
+            .env_remove("WINGSUIT_CLI")
+            .env_remove("WINGSUIT_MODELS_DIR")
+            .output()
+            .unwrap()
+    };
+    let missing = run();
+    assert!(!missing.status.success());
+    assert!(
+        text(&missing).contains("Wingsuit.app"),
+        "{}",
+        text(&missing)
+    );
+
+    let app = root.join("Wingsuit.app");
+    let bin = app.join("Contents/MacOS");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(
+        repo.join("shell/Resources/Info.plist"),
+        app.join("Contents/Info.plist"),
+    )
+    .unwrap();
+    for exe in ["Wingsuit", "wingsuit-core"] {
+        fs::copy("/usr/bin/true", bin.join(exe)).unwrap();
+    }
+    for target in [bin.join("wingsuit-core"), app.clone()] {
+        let sign = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(sign.status.success(), "{}", text(&sign));
+    }
+
+    let out = run();
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    for expected in [
+        "Wingsuit Release/Wingsuit.app",
+        "brew install onnxruntime",
+        ".local/bin/wingsuit",
+        "cua-driver 0.76.3",
+        "scripts/install-local.sh",
+        "ollama pull",
+        "models/kev.sh",
+        "scripts/fetch-models.sh",
+        "wingsuit doctor",
+        "dry run: nothing was changed",
+    ] {
+        assert!(all.contains(expected), "missing {expected}: {all}");
+    }
+    for forbidden in [
+        "rustup",
+        "cargo",
+        "swiftc",
+        "make-dev-identity",
+        "run: make",
+        "shell/build",
+    ] {
+        assert!(!all.contains(forbidden), "found {forbidden}: {all}");
+    }
+
+    // A changed resource must stop the install before even planning a Homebrew install.
+    fs::write(app.join("Contents/unsealed.txt"), "changed").unwrap();
+    let damaged = run();
+    assert!(!damaged.status.success(), "{}", text(&damaged));
+    assert!(text(&damaged).contains("integrity"), "{}", text(&damaged));
+    assert!(!text(&damaged).contains("brew install"));
+    assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn double_click_asks_first_and_passes_through_the_installers_failure() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Wingsuit Release");
+    std::fs::create_dir(&root).unwrap();
+    let name = "Install Wingsuit.command";
+    std::fs::copy(
+        install_sh().parent().unwrap().join("scripts").join(name),
+        root.join(name),
+    )
+    .unwrap();
+    std::fs::write(root.join("install.sh"), "echo \"called: $*\"; exit 17\n").unwrap();
+    let launch = |answer: &[u8]| {
+        let mut child = Command::new(root.join(name))
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let cancelled = launch(b"\n");
+    assert!(cancelled.status.success(), "{}", text(&cancelled));
+    assert!(text(&cancelled).contains("GB"));
+    assert!(!text(&cancelled).contains("called:"));
+    let failed = launch(b"y\n");
+    assert_eq!(failed.status.code(), Some(17), "{}", text(&failed));
+    assert!(text(&failed).contains("called: --prebuilt --local"));
 }

@@ -129,8 +129,12 @@ pub enum ModelsCmd {
     Status,
     /// Download the speech models (Silero VAD, Smart Turn).
     Fetch,
-    /// Set up everything a local Wingsuit needs: Ollama and its models, Kev, the speech models.
-    Install,
+    /// Set up local models. In the downloaded app, open Wingsuit Settings > Models.
+    Install {
+        /// Show which models and tools would be installed without making changes.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -409,6 +413,15 @@ async fn doctor_cmd(a: DoctorArgs) -> Result<ExitCode> {
 }
 
 async fn models(cmd: ModelsCmd) -> Result<ExitCode> {
+    if let ModelsCmd::Install { dry_run } = cmd
+        && option_env!("WINGSUIT_PACKAGED") == Some("1")
+    {
+        if dry_run {
+            println!("dry run: nothing was changed.");
+        }
+        println!("Open Wingsuit Settings > Models to download and set up local models.");
+        return Ok(ExitCode::SUCCESS);
+    }
     let cfg = load_config()?;
     match cmd {
         ModelsCmd::Up => {
@@ -430,7 +443,9 @@ async fn models(cmd: ModelsCmd) -> Result<ExitCode> {
             return Ok(exit(report.ok()));
         }
         ModelsCmd::Fetch => sidecars::fetch().await?,
-        ModelsCmd::Install => sidecars::install_local(&[]).await?,
+        ModelsCmd::Install { dry_run } => {
+            sidecars::install_local(if dry_run { &["--dry-run"] } else { &[] }).await?
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

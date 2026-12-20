@@ -64,26 +64,37 @@ async fn doctor_reports_missing_sidecars() {
 
     let cua = check(&report, "cua-driver");
     assert!(!cua.ok, "{cua:?}");
+    let packaged = option_env!("WINGSUIT_PACKAGED") == Some("1");
+    let driver_hint = if packaged {
+        "Wingsuit.app"
+    } else {
+        "install.sh"
+    };
     assert!(
-        cua.fix.as_deref().is_some_and(|f| f.contains("install.sh")),
+        cua.fix.as_deref().is_some_and(|f| f.contains(driver_hint)),
         "{cua:?}"
     );
     let perms = check(&report, "permissions");
     assert!(!perms.ok, "no driver, no permission check: {perms:?}");
 
     let picker = check(&report, "picker");
-    assert!(!picker.ok, "{picker:?}");
+    assert_eq!(picker.ok, packaged, "{picker:?}");
+    let picker_hint = if packaged {
+        "Kev is optional"
+    } else {
+        "wingsuit models up"
+    };
     assert!(
         picker
             .fix
             .as_deref()
-            .is_some_and(|f| f.contains("wingsuit models up")),
+            .is_some_and(|f| f.contains(picker_hint)),
         "{picker:?}"
     );
 
-    // Not Kev's default endpoint: a warning, not a failure.
+    // Only source installs expect Kev on its default port.
     let model = check(&report, "picker model");
-    assert!(model.ok && model.fix.is_some(), "{model:?}");
+    assert!(model.ok && model.fix.is_some() != packaged, "{model:?}");
     // The quick endpoint is optional: it warns only.
     let quick = check(&report, "quick");
     assert!(quick.ok && quick.fix.is_some(), "{quick:?}");
@@ -100,7 +111,7 @@ async fn doctor_reports_missing_sidecars() {
     assert!(!report.ok());
     let text = report.render();
     assert!(text.contains("cua-driver"), "{text}");
-    assert!(text.contains("wingsuit models up"), "{text}");
+    assert_eq!(text.contains("wingsuit models up"), !packaged, "{text}");
     let json = report.to_json();
     assert_eq!(json["ok"], false);
     assert_eq!(json["checks"][0]["name"], "cua-driver");
@@ -117,7 +128,7 @@ async fn doctor_reports_missing_sidecars() {
         [
             ("cua_driver", true),
             ("cua_permissions", true),
-            ("picker", true),
+            ("picker", !packaged),
             ("picker_model", false),
             ("quick", false),
             ("ollama", true),

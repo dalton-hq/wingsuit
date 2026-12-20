@@ -36,6 +36,8 @@ pub const DRIVER_ACTION: &str = "driver.action";
 pub const VERIFY: &str = "verify.done";
 pub const LLM_FIRST_TOKEN: &str = "llm.first_token";
 pub const LLM_DONE: &str = "llm.done";
+/// A timed approval was granted automatically. Only the risk category is recorded.
+pub const CONFIRM_AUTO: &str = "confirm.auto";
 pub const CONFIRM_START: &str = "confirm.start";
 /// A user event took a leased window back. Only the input kind, never keys or coordinates.
 pub const TAKEOVER: &str = "agent.takeover";

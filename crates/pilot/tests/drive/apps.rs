@@ -1,14 +1,8 @@
-//! The apps the person keeps off limits or wants a countdown for: both are lists of bundle ids
-//! in Settings. A name the model writes is matched to the apps on this Mac, never to a table.
+//! Sensitive apps and apps that are off limits are two separate lists of bundle ids.
 
 use wingsuit_hands::fake::OnOpen;
-use wingsuit_trace::names;
 
 use super::*;
-
-fn countdowns(h: &Harness) -> usize {
-    marks_named(&h.s.sink, names::CONFIRM_START).len()
-}
 
 fn opens(app: &'static str) -> Turn {
     says(turn(
@@ -36,23 +30,23 @@ fn watching(ids: &[&str]) -> PilotConfig {
     }
 }
 
-/// The first action in a window of an app on the list counts down, whatever the person said;
+/// The first action in a window of an app on the list is auto-approved, whatever the person said;
 /// the rest of the run works on.
 #[tokio::test(start_paused = true)]
-async fn the_first_action_in_a_listed_app_counts_down_once() {
+async fn the_first_action_in_a_listed_app_is_auto_approved_once() {
     for said in ["new tab in terminal", "ouvre un onglet", "is it dark mode"] {
         let llm = ScriptLlm::new(vec![press_new_tab(), press_new_tab(), done()]);
         let h = harness(watching(&["com.apple.terminal"]), llm, vec![]);
         h.s.fake.add_window(terminal());
         drive(&h.s.ctx, &terminal().info, &goal(said), h.host.as_ref()).await;
         assert_eq!(acted(&h.s.fake).first(), Some(&"click"), "{said}");
-        assert_eq!(countdowns(&h), 1, "{said}");
+        assert_eq!(approvals(&h).len(), 1, "{said}");
     }
 }
 
-/// Reading one never counts down.
+/// Reading one never is auto-approved.
 #[tokio::test(start_paused = true)]
-async fn reading_a_listed_app_never_counts_down() {
+async fn reading_a_listed_app_never_is_auto_approved() {
     let llm = ScriptLlm::new(vec![
         says(turn("Looking", vec![act(json!({"do": "wait"}))], false)),
         says(answer_turn("One tab.")),
@@ -67,7 +61,7 @@ async fn reading_a_listed_app_never_counts_down() {
     )
     .await;
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
-    assert_eq!(countdowns(&h), 0);
+    assert_eq!(approvals(&h).len(), 0);
 }
 
 /// The list is the person's: an app they took off it works like any other.
@@ -84,13 +78,13 @@ async fn the_list_is_the_settings_and_nothing_else() {
     )
     .await;
     assert_eq!(acted(&h.s.fake), ["click"]);
-    assert_eq!(countdowns(&h), 0);
+    assert_eq!(approvals(&h).len(), 0);
 }
 
-/// Opening one counts down, found by its installed name in any case, and what the run does in
-/// it next does not count down again.
+/// Opening one is auto-approved, found by its installed name in any case, and what the run does in
+/// it next does not need another approval.
 #[tokio::test(start_paused = true)]
-async fn opening_a_listed_app_counts_down_once() {
+async fn opening_a_listed_app_is_auto_approved_once() {
     let llm = ScriptLlm::new(vec![opens("terminal"), press_new_tab(), done()]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake
@@ -110,13 +104,13 @@ async fn opening_a_listed_app_counts_down_once() {
     )
     .await;
     assert_eq!(acted(&h.s.fake), ["open_app", "click"]);
-    assert_eq!(countdowns(&h), 1);
+    assert_eq!(approvals(&h).len(), 1);
 }
 
 /// Going to the window of one that is open already changes nothing there: the first action in
-/// it counts down instead, and a mark on the open itself never ends the run as uncertain.
+/// it is auto-approved instead, and a mark on the open itself never ends the run as uncertain.
 #[tokio::test(start_paused = true)]
-async fn going_to_a_listed_apps_open_window_counts_down_at_the_first_action() {
+async fn going_to_a_listed_apps_open_window_is_auto_approved_at_the_first_action() {
     for risky in [json!([]), json!([{"action": 1, "kind": "other"}])] {
         let marked = risky != json!([]);
         let mut open = turn(
@@ -138,11 +132,11 @@ async fn going_to_a_listed_apps_open_window_counts_down_at_the_first_action() {
         )
         .await;
         assert_eq!(acted(&h.s.fake), ["click"], "{marked}");
-        assert_eq!(countdowns(&h), 1 + usize::from(marked), "{marked}");
+        assert_eq!(approvals(&h).len(), 1 + usize::from(marked), "{marked}");
     }
 }
 
-/// A stop in that countdown never launches it.
+/// A stop during the preview never launches it.
 #[tokio::test(start_paused = true)]
 async fn a_stop_keeps_a_listed_app_closed() {
     let llm = ScriptLlm::new(vec![opens("Terminal")]);
@@ -155,7 +149,7 @@ async fn a_stop_keeps_a_listed_app_closed() {
             .await
             .end
     });
-    until(|| confirms(&h.s.ui) == 1).await;
+    until(|| !cursors(&h.s.ui).is_empty()).await;
     h.s.ctx.cancel.cancel();
     assert_eq!(run.await.unwrap(), DriveEnd::Cancelled);
     assert!(acted(&h.s.fake).is_empty());
@@ -183,7 +177,7 @@ async fn any_other_app_opens_at_once() {
     assert!(
         acted(&h.s.fake).contains(&"open_app") || h.host.entered.lock().unwrap().contains(&NOTES)
     );
-    assert_eq!(countdowns(&h), 0);
+    assert_eq!(approvals(&h).len(), 0);
 }
 
 async fn opening(installed: &[(&str, &str)], blackout: &[&str], app: &'static str) -> (bool, bool) {

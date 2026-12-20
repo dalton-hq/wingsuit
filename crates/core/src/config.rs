@@ -17,6 +17,10 @@ use thiserror::Error;
 
 use crate::sysinfo::total_ram_bytes;
 
+/// The downloadable app bundles its own model server and manages downloads in Settings.
+pub(crate) const PACKAGED: bool =
+    matches!(option_env!("WINGSUIT_PACKAGED"), Some(flag) if matches!(flag.as_bytes(), b"1"));
+
 /// Macs with at least this much RAM get Kev-4B and the 9B writer by default. Speech-to-text is
 /// Apple's on every Mac: Voxtral is never a default, only the user's choice.
 pub const BIG_MAC_RAM: u64 = 32 << 30;
@@ -30,12 +34,13 @@ pub const LOCAL_WRITER_LARGE: &str = "qwen3.5:9b";
 /// Kev's `/v1/systemone` server. Quick questions go here too unless the user opts into
 /// Laya on 8081 (`docs/reference/systemone.md` §8).
 pub const KEV_ENDPOINT: &str = "http://127.0.0.1:8080/v1/systemone";
-/// The countdowns the settings UI offers.
+/// Accepted legacy durations so existing settings files round-trip unchanged.
 pub const COUNTDOWNS_MS: [u32; 3] = [2000, 3000, 5000];
 
 /// Every settable key, in the order of the settings table.
 pub const KEYS: &[&str] = &[
     "general.listen_mode",
+    "general.microphone_uid",
     "general.speak_confirms",
     "general.training_log",
     "models.stt",
@@ -153,6 +158,8 @@ pub enum Orientation {
 #[serde(default)]
 pub struct General {
     pub listen_mode: ListenMode,
+    /// Core Audio device UID. Empty follows the Mac's default input.
+    pub microphone_uid: String,
     pub speak_confirms: bool,
     pub training_log: bool,
 }
@@ -161,6 +168,7 @@ impl Default for General {
     fn default() -> Self {
         Self {
             listen_mode: ListenMode::Hold,
+            microphone_uid: String::new(),
             speak_confirms: false,
             training_log: false,
         }
@@ -219,6 +227,7 @@ impl Default for Models {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Safety {
+    /// Retained for compatibility. Timed approvals never wait in this build.
     pub countdown_ms: u32,
     pub confirm_send: bool,
     pub confirm_delete: bool,
@@ -227,7 +236,7 @@ pub struct Safety {
     pub capture_only_leased: bool,
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
-    /// Bundle ids of the apps Wingsuit counts down before it works in, or opens.
+    /// Opening or first acting in one of these apps requires an attached shell.
     pub sensitive_apps: Vec<String>,
 }
 
@@ -358,6 +367,11 @@ impl Config {
             c.models.picker_model = KEV_LARGE.into();
             c.models.quick_model = KEV_LARGE.into();
             c.models.local_plan = LOCAL_WRITER_LARGE.into();
+        }
+        // The app downloads one multimodal Qwen model. A saved choice for
+        // either role still wins when load_or merges the user's settings.
+        if PACKAGED {
+            c.models.local_deep.clone_from(&c.models.local_plan);
         }
         c
     }

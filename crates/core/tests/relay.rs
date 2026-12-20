@@ -263,8 +263,11 @@ async fn shell(app: &App) -> FakeShell {
     shell
 }
 
-fn is_confirm(m: &CoreMsg) -> bool {
-    is_mark(m, |k| matches!(k, Mark::Confirm { .. }))
+fn send_preview(m: &CoreMsg) -> bool {
+    is_mark(
+        m,
+        |k| matches!(k, Mark::GhostCursor { label, .. } if label.contains("Send")),
+    )
 }
 
 fn is_mark(m: &CoreMsg, pred: impl Fn(&Mark) -> bool) -> bool {
@@ -284,26 +287,7 @@ async fn an_agents_task_shows_on_the_shell_and_the_shells_stop_stops_it() {
         .submit("click send", TaskOverrides::default())
         .await
         .unwrap();
-    let ghost = shell
-        .recv_until(
-            |m| {
-                is_mark(
-                    m,
-                    |k| matches!(k, Mark::GhostCursor { label, .. } if label.contains("Send")),
-                )
-            },
-            T,
-        )
-        .await;
-    assert!(ghost.is_some(), "the ghost cursor is on the user's overlay");
-    // Sending is risky: the countdown is on the user's screen too.
-    assert!(
-        shell
-            .recv_until(|m| is_mark(m, |k| matches!(k, Mark::Confirm { .. })), T)
-            .await
-            .is_some()
-    );
-
+    assert!(shell.recv_until(send_preview, T).await.is_some());
     shell
         .send(ShellMsg::UiStop {
             agent: None,
@@ -361,12 +345,7 @@ async fn an_agent_that_hangs_up_has_its_task_cancelled() {
         .submit("click send", TaskOverrides::default())
         .await
         .unwrap();
-    assert!(
-        shell
-            .recv_until(|m| is_mark(m, |k| matches!(k, Mark::Confirm { .. })), T)
-            .await
-            .is_some()
-    );
+    assert!(shell.recv_until(send_preview, T).await.is_some());
     drop(relay);
     // Idle means its turn returned: nothing of it can land any more.
     assert!(app.rt.pilot().idle(T).await);
@@ -459,7 +438,7 @@ async fn cancelling_one_agents_running_task_leaves_everyone_elses_work() {
         .submit("click send", TaskOverrides::default())
         .await
         .unwrap();
-    assert!(shell.recv_until(is_confirm, T).await.is_some());
+    assert!(shell.recv_until(send_preview, T).await.is_some());
     let reply = b
         .submit("click reply", TaskOverrides::default())
         .await
@@ -524,7 +503,7 @@ async fn a_hang_up_cancels_only_that_clients_tasks() {
     a.submit("click send", TaskOverrides::default())
         .await
         .unwrap();
-    assert!(shell.recv_until(is_confirm, T).await.is_some());
+    assert!(shell.recv_until(send_preview, T).await.is_some());
     let reply = b
         .submit("click reply", TaskOverrides::default())
         .await
@@ -545,8 +524,7 @@ async fn a_hang_up_cancels_only_that_clients_tasks() {
 }
 
 /// Re-review Important 3: a core with no shell attached (the app crashed, or a core started
-/// from a terminal) refuses a relayed risky step. Once a shell connects, the same task counts
-/// down on it.
+/// from a terminal) refuses a relayed risky step. Once a shell connects, it runs without a countdown.
 #[tokio::test]
 async fn with_no_shell_a_relayed_send_is_refused_until_a_shell_connects() {
     let app = app().await;
@@ -570,13 +548,16 @@ async fn with_no_shell_a_relayed_send_is_refused_until_a_shell_connects() {
         .submit("click send", TaskOverrides::default())
         .await
         .unwrap();
-    assert!(
-        shell.recv_until(is_confirm, T).await.is_some(),
-        "it counts down on the user's screen"
-    );
-    relay.cancel_task(&ticket.id).await;
+    assert!(shell.recv_until(send_preview, T).await.is_some());
     let report = relay.wait_task(&ticket, T).await;
-    assert_eq!(report.outcomes[0].outcome, "cancelled", "{report:?}");
+    assert_eq!(report.outcomes[0].outcome, "done", "{report:?}");
+    assert_eq!(clicks(&app.driver), ["Send"]);
+    assert!(
+        !shell
+            .received()
+            .iter()
+            .any(|m| is_mark(m, |k| matches!(k, Mark::Confirm { .. })))
+    );
 
     // The shell goes: refused again.
     drop(shell);
@@ -591,7 +572,11 @@ async fn with_no_shell_a_relayed_send_is_refused_until_a_shell_connects() {
         .unwrap();
     let report = relay.wait_task(&ticket, T).await;
     assert_eq!(report.outcomes[0].outcome, "blocked", "{report:?}");
-    assert!(clicks(&app.driver).is_empty());
+    assert_eq!(
+        clicks(&app.driver),
+        ["Send"],
+        "no second click after disconnect"
+    );
     drop(relay);
     app.rt.shutdown().await;
 }

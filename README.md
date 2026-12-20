@@ -1,40 +1,62 @@
 <p align="center">
-  <img src="docs/media/wingsuit-icon.png" width="88" height="88" alt="">
+  <img src="docs/media/wingsuit-icon.png" width="80" height="80" alt="">
 </p>
 
 <h1 align="center">Wingsuit</h1>
 
 <p align="center">
-  <strong>Give your Mac a task. Keep using your mouse.</strong><br>
-  Talk or type to agents that work in your apps in the background.
+  <strong>Run AI agents side by side in your Mac apps.</strong><br>
+  Say it or type it. Each agent gets a pointer. You keep yours.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/macOS-26%2B-0a84ff" alt="macOS 26 or later">
-  <img src="https://img.shields.io/badge/Apple%20silicon-arm64-555" alt="Apple silicon">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="MIT license"></a>
-  <a href="https://github.com/dalton-hq/wingsuit/actions/workflows/ci.yml"><img src="https://github.com/dalton-hq/wingsuit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-</p>
-
-<p align="center">
-  <img src="docs/media/wingsuit-demo.gif" width="860" alt="Illustrated walkthrough of Wingsuit using Safari to fill in the blanks in a TextEdit document">
-</p>
-
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#try-it">Try it</a> ·
+  <a href="https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg"><strong>Download for Mac ↓</strong></a> ·
+  <a href="#quick-start">Install</a> ·
+  <a href="docs/demo/">Try both demos</a> ·
   <a href="#controls">Controls</a> ·
-  <a href="#models-and-privacy">Models and privacy</a> ·
-  <a href="docs/guide.md">Full guide</a>
+  <a href="#models-and-privacy">Privacy</a> ·
+  <a href="docs/guide.md">Guide</a>
 </p>
 
-Wingsuit is an open-source menu bar app for macOS. Hold <kbd>⌥ Space</kbd> and say **“Summarize this page in a new TextEdit document.”** Wingsuit reads the page in your browser, opens a document and types the summary while you keep working in another window.
+<a href="docs/demo/#design-night"><img src="docs/media/wingsuit-demo.gif" width="100%" alt="Agent A changes the venue, address and time in Chromium while agent B drafts a note to all 64 attendees in TextEdit."></a>
 
-You can give independent tasks to several agents at once. Each gets a letter, a color and its own on-screen pointer. Speech recognition and AI models run on your Mac by default. **No API key required.**
+**You’re still working on your slides when the venue calls. The new room is across town.**
+
+> We’re moving to The Foundry, 80 Water Street, at 7. Update the event page and draft a note to everyone coming. Leave it for me to send.
+
+Watch the two pointers. While **A** changes the listing in Chromium, **B** writes the email in TextEdit. You can keep working on your slides. If you want to rewrite the opening line, click into the draft. B pauses and A keeps going.
+
+### Launch morning
+
+Four tickets came in while you were shipping. Which customers are stuck, and what can you tell them right now?
+
+<a href="docs/demo/#launch-morning"><img src="docs/media/wingsuit-triage.gif" width="100%" alt="One agent flags expired sign-in links and PDF export crashes. The other turns an engineer’s notes into a status update explaining the PNG workaround."></a>
+
+**A** flags the two bugs and leaves the feature requests alone. **B** turns a developer’s shorthand into an update that gives customers a workaround without promising a fix date.
+
+Both clips are screen recordings of a development build using Gemini and Claude. Each started with one request. We used fictional data, added titles and cut wait time. [Try the same requests with the original files →](docs/demo/)
 
 ## Quick start
 
-You'll need an **Apple silicon Mac running macOS 26 or later**, [Homebrew](https://brew.sh) and Apple's Command Line Tools (`xcode-select --install`).
+Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
+
+**[Download Wingsuit for Mac ↓](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/latest)
+
+**Apple silicon · macOS 26+ · No Homebrew or Terminal required.**
+
+1. Open **Wingsuit.dmg**. Drag **Wingsuit** onto **Applications**, then open it there.
+2. In **Setup**, click **Download** for the local model. A fresh install needs several GB. Already have the model? Wingsuit reuses it. You can also choose a provider in **Settings → Models**.
+3. Grant the [four permissions](docs/permissions.md) and relaunch when prompted. You can [pick a microphone](docs/guide.md#choose-a-microphone) just for Wingsuit.
+4. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. You should hear or see **Example Domain**.
+
+**Before your first task** · Wingsuit [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the [example files](docs/demo/) first. Press **Esc twice** to stop pending work.
+
+**Apple signing** · The 0.1.3 download is ad-hoc signed. Interim builds use a consistent Wingsuit certificate to help [keep permissions across updates](docs/onboarding.md#why-rebuilds-stop-asking). Apple hasn’t notarized these builds, so macOS may block them. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open them. You can also build Wingsuit yourself.
+
+<details>
+<summary><strong>Build from source</strong></summary>
+
+Source builds use [Homebrew](https://brew.sh) and Apple’s Command Line Tools (`xcode-select --install`). To build a specific release, check out its [tag](https://github.com/dalton-hq/wingsuit/releases) after `cd wingsuit`.
 
 ```sh
 git clone https://github.com/dalton-hq/wingsuit.git
@@ -42,36 +64,28 @@ cd wingsuit
 ./install.sh --local
 ```
 
-The installer builds and signs Wingsuit on your Mac, installs the command-line tool and sets up Ollama. Model downloads take several gigabytes and depend on your Mac's memory. Preview the steps with `./install.sh --local --dry-run`. Keep the cloned folder for model management.
+The installer builds and signs Wingsuit on your Mac. Preview the steps with `./install.sh --local --dry-run`. Keep the clone for model management.
 
-1. Open **Wingsuit** from Applications.
-2. In **Setup**, grant [Microphone, Accessibility, Input Monitoring and Screen & System Audio Recording](docs/permissions.md) to Wingsuit. Relaunch the app once when you're done.
-3. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. Look for **Example Domain** in the answer.
+</details>
 
-If something's missing, run `wingsuit doctor` with the app open. If your shell can't find the command, use `~/.local/bin/wingsuit doctor`. See the [setup guide](docs/guide.md#quick-start) for installer options and [troubleshooting](docs/onboarding.md#if-something-asks-again) for permission prompts.
+If setup stalls, reopen **Setup…** in the menu bar. See [model setup](docs/guide.md#quick-start) and [permission troubleshooting](docs/onboarding.md#if-something-asks-again).
 
-## Try it
+**Updates.** Choose **Check for Updates…** in the Wingsuit menu, then **Update and Restart**. If you’re on 0.1.0, quit Wingsuit and install the download above once. [How updates work](docs/guide.md#update-wingsuit)
 
-**Try the [Alpine Rail demo](docs/demo/index.html) from your clone.** Open the included page in a browser, then ask Wingsuit to fill in the form. The pass uses fictional details. Everything on the page runs offline, and **Review ticket** only shows a preview.
+## What to ask for
 
-```sh
-open -a Safari docs/demo/index.html
-wingsuit do "In Safari, fill in the Alpine Rail form from the pass on the left and click Review ticket."
-```
+Give independent jobs to different apps. When the second job needs an answer from the first, say so.
 
-You should see a ticket for Mara Keller on the 10:15 train to Lugano. Click **Reset** to try again.
+| When you’re… | Try asking… |
+| --- | --- |
+| Preparing a release | “In Safari, check the latest build on this page. Meanwhile, turn the bullets in my open TextEdit document into release notes.” |
+| Getting ready for a call | “Find the last email from Jo in Mail. At the same time, open today’s agenda in Notes.” |
+| Working across a table and a document | “Find the three overdue invoices in this table, then put their numbers and amounts in a new TextEdit document.” |
 
-### More requests
-
-- **Read a table.** “Which three items on this page have the longest delivery times?”
-- **Fill a form.** “Use the details in my TextEdit note to fill in this form. Leave it unsubmitted.”
-- **Run two tasks.** “Write a haiku in a new TextEdit document and open Calculator.”
-- **Find a control.** “Show me where to export this document as a PDF.”
-
-You can also type in the Wingsuit panel or send a request from Terminal. With the app open, you can follow and stop command-line tasks in the same panel.
+The same requests work from Terminal with the app open. Follow the agents in the panel or stop them there.
 
 ```sh
-wingsuit do "Summarize the current Safari page in three bullets"
+wingsuit do "Read the current Safari page and put its three main points in a new TextEdit document."
 ```
 
 ## Controls
@@ -90,10 +104,6 @@ wingsuit do "Summarize the current Safari page in three bullets"
         <img src="docs/media/ghost-cursors-dark.png" alt="Agent pointers labeled Replying, Waiting for you and Done">
       </picture>
       <picture>
-        <source media="(prefers-color-scheme: light)" srcset="docs/media/pill-confirm-light.png">
-        <img src="docs/media/pill-confirm-dark.png" alt="Three-second countdown with a Stop button before sending a message">
-      </picture>
-      <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/media/pill-allow-light.png">
         <img src="docs/media/pill-allow-dark.png" alt="Wingsuit asking to borrow the mouse">
       </picture>
@@ -109,13 +119,13 @@ wingsuit do "Summarize the current Safari page in three bullets"
 | Stop one agent | Click **Stop** on its row |
 | Stop all agents | Press <kbd>Esc</kbd> twice quickly |
 
-**When the countdown ends, the action goes ahead.** By default, Wingsuit gives you three seconds to stop an action it recognizes as sending, deleting, paying or posting. Adjust the timer in **Settings → Safety**. Agents can miss a risky action, so supervise tasks that affect other people, money or important data.
+**Wingsuit approves timed actions immediately.** Sending, deleting, paying and posting can happen without a countdown or spoken warning. Check the recipient, amount or file before asking. **Stop** cancels pending work and cannot undo an action already sent to an app. See [automatic approval](docs/guide.md#automatic-approval-on-this-branch) for details.
 
 Some controls only respond to a real mouse. Wingsuit asks before borrowing yours. You can decline.
 
 ## Models and privacy
 
-**On this Mac** is the default under **Settings → Models → Runs on**. Apple transcribes speech on device. Ollama runs Qwen for planning and writing. The installer skips models that would use too much memory. For a canvas or unlabeled controls, check that **Sees the screen** has a vision model installed.
+**On this Mac** is the default under **Settings → Models → Runs on**. Apple transcribes speech on device. The downloaded app uses a single Qwen vision model for planning, writing and reading the screen on a fresh install. It preserves existing model choices. Hold-to-talk, tap-to-talk and typing work without extra services. **Always** listening needs a [separate picker](docs/guide.md#build-from-source).
 
 - **Web access.** In local mode, give Wingsuit the site address when asking it to open a page. Your browser still connects to that site using your existing session.
 - **Window access.** By default, each agent captures only the window it's working in. **Settings → Safety → Never look at** excludes 1Password, Bitwarden, Keychain Access and Passwords. You can add other apps.

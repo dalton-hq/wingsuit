@@ -40,13 +40,30 @@ pub const INSTALL_LOCAL_SCRIPT: &str = "scripts/install-local.sh";
 /// Kev's log in [`paths::logs_dir`].
 pub const KEV_LOG: &str = "kev.log";
 
-/// The Wingsuit checkout holding `models/` and `scripts/`: `$WINGSUIT_REPO`, else the one this
-/// binary was built from.
+/// Download builds carry these helpers in the signed app. Resolve the executable,
+/// not argv[0], because the CLI normally runs via a symlink in ~/.local/bin.
 pub fn repo_root() -> PathBuf {
-    match std::env::var_os("WINGSUIT_REPO").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    if let Some(dir) = std::env::var_os("WINGSUIT_REPO").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
+    if option_env!("WINGSUIT_PACKAGED").is_some() {
+        // macOS can report the path used to launch the process, including the link.
+        return std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()
+            .as_deref()
+            .and_then(bundle_resources)
+            .unwrap_or_else(|| PathBuf::from("/Applications/Wingsuit.app/Contents/Resources"));
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn bundle_resources(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    if !macos.ends_with("Contents/MacOS") {
+        return None;
+    }
+    Some(macos.parent()?.join("Resources"))
 }
 
 fn script(root: &Path, rel: &str) -> Result<PathBuf> {
@@ -265,7 +282,7 @@ pub async fn down(cfg: &Config) -> Result<Vec<String>> {
 /// Health of the picker, the quick server and Ollama.
 pub async fn status(cfg: &Config) -> Vec<Check> {
     let picker = doctor::picker_check(cfg).await;
-    let picker_ok = picker.ok;
+    let picker_ok = picker.ok && !picker.is_warning();
     vec![
         picker,
         doctor::quick_check(cfg, picker_ok).await,
@@ -300,6 +317,16 @@ mod tests {
 
     fn root() -> PathBuf {
         repo_root()
+    }
+
+    #[test]
+    fn downloaded_app_uses_helpers_inside_its_own_bundle() {
+        let app = Path::new("/Users/Guest/My Apps/Wingsuit.app");
+        assert_eq!(
+            bundle_resources(&app.join("Contents/MacOS/wingsuit-core")),
+            Some(app.join("Contents/Resources"))
+        );
+        assert_eq!(bundle_resources(Path::new("/tmp/wingsuit")), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The agent's file tool ([`Verb::File`]): list, read, write, copy and convert in folders
 //! directly under Home. The model names the folders and files; every check here is on the
 //! files themselves, never on the person's words. It never replaces or deletes anything, and
-//! what it creates counts down first.
+//! creation requires a live shell through publication.
 
 use std::sync::Arc;
 
@@ -167,14 +167,11 @@ async fn write(
     if let Some(did) = dry_run(ctx, &label, scratch) {
         return did;
     }
-    let epoch = match confirm::local_write(ctx, goal.utterance, "save", &label).await {
-        Ok(epoch) => epoch,
+    let allowed = match confirm::local_write(ctx, goal.utterance) {
+        Ok(allowed) => allowed,
         Err(out) => return refused(out),
     };
-    match prepared
-        .create_guarded(text, confirm::still_allowed(ctx, epoch))
-        .await
-    {
+    match prepared.create_guarded(text, allowed).await {
         Ok(_) => {
             // What the file holds now, read back, is what the agent and the check at the end
             // judge it by.
@@ -262,14 +259,11 @@ async fn copy(
     if let Some(did) = dry_run(ctx, &label, scratch) {
         return did;
     }
-    let epoch = match confirm::local_write(ctx, goal.utterance, "copy", &label).await {
-        Ok(epoch) => epoch,
+    let allowed = match confirm::local_write(ctx, goal.utterance) {
+        Ok(allowed) => allowed,
         Err(out) => return refused(out),
     };
-    match prepared
-        .create_guarded(&picks, confirm::still_allowed(ctx, epoch))
-        .await
-    {
+    match prepared.create_guarded(&picks, allowed).await {
         Ok(_) => created(&label, scratch, format!("done: copied {label}")).await,
         Err(TextFailure::Interrupted) => stopped(ctx),
         Err(why) => Did::failed(why.to_string()),
@@ -309,15 +303,14 @@ async fn convert(
     if let Some(did) = dry_run(ctx, &label, scratch) {
         return did;
     }
-    let epoch = match confirm::local_write(ctx, goal.utterance, "save", &label).await {
-        Ok(epoch) => epoch,
+    let allowed = match confirm::local_write(ctx, goal.utterance) {
+        Ok(allowed) => allowed,
         Err(out) => return refused(out),
     };
     let converted = match prepared.convert().await {
         Ok(converted) => converted,
         Err(why) => return Did::failed(why),
     };
-    let allowed = confirm::still_allowed(ctx, epoch);
     let check = allowed.clone();
     match converted.publish(allowed).await {
         Ok(()) => created(&label, scratch, format!("done: created {label}")).await,
@@ -347,7 +340,7 @@ fn holds_secret(ctx: &AgentCtx, text: &str) -> bool {
             .any(|s| !s.is_empty() && text.contains(s.as_str()))
 }
 
-/// In a dry run nothing is created, and nothing counts down.
+/// A dry run ends before approval or file creation.
 fn dry_run(ctx: &AgentCtx, label: &str, scratch: &mut Scratch) -> Option<Did> {
     ctx.cfg.dry_run.then(|| {
         scratch.delivered = Some(StepOutcome::WouldDo {
@@ -359,7 +352,7 @@ fn dry_run(ctx: &AgentCtx, label: &str, scratch: &mut Scratch) -> Option<Did> {
     })
 }
 
-/// The countdown ended without a yes.
+/// The file failed a pre-dispatch check.
 fn refused(out: StepOutcome) -> Did {
     match out {
         StepOutcome::Cancelled => Did::end(false, "stopped", DriveEnd::Cancelled),
@@ -368,7 +361,7 @@ fn refused(out: StepOutcome) -> Did {
     }
 }
 
-/// Stopped between the countdown and the file: nothing was created.
+/// Stopped before publication: nothing was created.
 fn stopped(ctx: &AgentCtx) -> Did {
     if ctx.cancel.is_cancelled() {
         Did::end(false, "stopped", DriveEnd::Cancelled)

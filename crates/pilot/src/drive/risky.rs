@@ -1,7 +1,6 @@
 //! The actions of a turn the model marks as risky: they send, delete, pay, post or can't be
-//! undone. Each counts down before it lands, so the person can stop it. The model reads the
-//! screen in whatever language it is in; the rule floor (`crate::risk`) still counts down what
-//! the model misses, and a mark never lowers it.
+//! undone. The rule floor (`crate::risk`) still catches what the model misses, and a mark
+//! never lowers it.
 
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -16,7 +15,7 @@ pub struct Marked {
 }
 
 /// Reads the marks, dropping none: a bare number, or a kind Wingsuit does not know, is still a
-/// mark ([`RiskCategory::Other`], which always counts down), and one that names no action reads
+/// mark ([`RiskCategory::Other`]), and one that names no action reads
 /// as 0, which [`of_turn`] takes for the whole turn.
 pub(crate) fn lenient<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Marked>, D::Error> {
     let number = |v: &Value| {

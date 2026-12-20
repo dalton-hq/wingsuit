@@ -27,7 +27,7 @@ use wingsuit_decide::{
 };
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_pilot::copy;
-use wingsuit_proto::messages::{BarKind, CoreMsg, Mark};
+use wingsuit_proto::messages::{CoreMsg, Mark};
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::MemorySink;
 
@@ -214,12 +214,21 @@ async fn runtime(
     socket: Option<std::path::PathBuf>,
     headless: bool,
 ) -> (Runtime, Arc<FakeDriver>) {
+    runtime_with_config(target, socket, headless, Config::default()).await
+}
+
+async fn runtime_with_config(
+    target: &'static str,
+    socket: Option<std::path::PathBuf>,
+    headless: bool,
+    cfg: Config,
+) -> (Runtime, Arc<FakeDriver>) {
     let driver = Arc::new(FakeDriver::default());
     driver.add_window(mail());
     driver.set_apps(vec!["Mail".into()]);
     let decider = Arc::new(FakeDecider::new(respond(target))) as Arc<dyn Decider>;
     let rt = Runtime::start(
-        Config::default(),
+        cfg,
         RunOpts {
             socket,
             driver: DriverChoice::Fake(driver.clone()),
@@ -264,26 +273,17 @@ async fn rig_full(target: &'static str, headless: bool) -> Rig {
 async fn send_rig(options: McpOptions) -> (Rig, FakeShell) {
     let (guard, home) = home().await;
     let socket = home.path().join("core.sock");
-    let (rt, driver) = runtime("Send", Some(socket.clone()), false).await;
+    let mut cfg = Config::default();
+    cfg.bar.cursor_speed_ms = 500;
+    let (rt, driver) = runtime_with_config("Send", Some(socket.clone()), false, cfg).await;
     let shell = attached_shell(&socket).await;
     (serve_rig(guard, home, rt, driver, options), shell)
 }
 
-/// Wait for the real confirmation messages before racing the task with Stop,
-/// cancellation or EOF. A transient busy flag could precede a refused review.
+/// Race Stop, cancellation or EOF against the cursor preview, before dispatch.
 async fn pending_send(rig: &mut Rig, shell: &mut FakeShell) -> Value {
-    let bar = shell
-        .recv_until(
-            |m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Confirm),
-            T,
-        )
-        .await;
-    assert!(bar.is_some(), "no confirmation on the pill");
-    assert!(
-        shell.received().iter().any(is_confirm),
-        "no overlay confirmation"
-    );
-    assert!(clicks(&rig.driver).is_empty(), "Send landed before review");
+    assert!(shell.recv_until(send_preview, T).await.is_some());
+    assert!(clicks(&rig.driver).is_empty(), "Send landed before preview");
     let status = payload(&rig.client.tool("status", json!({})).await);
     assert_eq!(status["busy"], true, "{status}");
     assert!(!status["agents"].as_array().unwrap().is_empty(), "{status}");
@@ -1017,9 +1017,9 @@ async fn a_missing_review_channel_blocks_send_even_without_the_headless_flag() {
     hang_up(rig).await;
 }
 
-/// Important 2b: with no shell attached, a send is refused, never counted down unseen.
+/// Important 2b: with no shell attached, a send is refused.
 #[tokio::test]
-async fn headless_send_is_blocked_and_says_where_to_confirm() {
+async fn headless_send_is_blocked_and_says_to_open_wingsuit() {
     let mut rig = rig_full("Send", true).await;
     rig.client.handshake().await;
     let r = rig
@@ -1129,20 +1129,11 @@ async fn with_the_app_running_tasks_go_through_its_core() {
     };
     assert!(shell.received().iter().any(ghost), "on the user's overlay");
 
-    // A send counts down on the user's screen, and the user's Stop stops it.
+    // Stop during the Send preview still cancels it.
     rig.client
         .send(call(501, "do_task", json!({"text": "click send"})))
         .await;
-    let confirm = |m: &CoreMsg| {
-        matches!(
-            m,
-            CoreMsg::OverlayDraw {
-                mark: Mark::Confirm { .. },
-                ..
-            }
-        )
-    };
-    assert!(shell.recv_until(confirm, T).await.is_some());
+    assert!(shell.recv_until(send_preview, T).await.is_some());
     let s = payload(&rig.client.tool("status", json!({})).await);
     assert_eq!(s["busy"], true, "status comes from the app's core: {s}");
     shell
@@ -1295,7 +1286,10 @@ async fn over_the_relay_status_shows_only_our_own_tasks() {
 async fn startup_takes_no_slot_and_an_idle_relay_is_released() {
     let (guard, home) = home().await;
     let socket = home.path().join("core.sock");
-    let (app, app_driver) = runtime("Send", Some(socket.clone()), false).await;
+    // Keep the fake cursor in flight longer than the idle interval.
+    let mut cfg = Config::default();
+    cfg.bar.cursor_speed_ms = 2000;
+    let (app, app_driver) = runtime_with_config("Send", Some(socket.clone()), false, cfg).await;
     let mut shell = attached_shell(&socket).await;
     let (own, own_driver) = runtime("Send", None, true).await;
     let mut rig = serve_rig(
@@ -1317,7 +1311,7 @@ async fn startup_takes_no_slot_and_an_idle_relay_is_released() {
     rig.client
         .tool("do_task", json!({"text": "click send", "wait": false}))
         .await;
-    assert!(shell.recv_until(is_confirm, T).await.is_some());
+    assert!(shell.recv_until(send_preview, T).await.is_some());
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(app.link().agent(1).is_some(), "a task is still out");
     rig.client.tool("stop", json!({})).await;
@@ -1345,13 +1339,13 @@ async fn startup_takes_no_slot_and_an_idle_relay_is_released() {
     app.shutdown().await;
 }
 
-fn is_confirm(m: &CoreMsg) -> bool {
+fn send_preview(m: &CoreMsg) -> bool {
     matches!(
         m,
         CoreMsg::OverlayDraw {
-            mark: Mark::Confirm { .. },
+            mark: Mark::GhostCursor { label, .. },
             ..
-        }
+        } if label.contains("Send")
     )
 }
 

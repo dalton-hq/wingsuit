@@ -1,4 +1,4 @@
-//! The risky-action rule floor: label and key patterns that always need a soft confirm,
+//! The risky-action rule floor: label and key patterns that are always risky,
 //! whatever any model says of them. The model marks what it adds (`crate::drive::risky`).
 
 use wingsuit_proto::screen::MenuCommand;
@@ -38,7 +38,7 @@ pub const RISKY_WORDS: &[&str] = &[
     "discard",
     "overwrite",
     "replace all",
-    // Irreversible, in no category of their own: `Other`, which always confirms.
+    // Irreversible actions without a more specific category.
     "don't save",
     "decline",
     "quit",
@@ -137,8 +137,7 @@ fn has_phrase(label_words: &[String], phrase: &str) -> bool {
             .any(|w| w == phrase_words.as_slice())
 }
 
-/// What kind of risky action a rule-floor match is. The user picks which kinds get the
-/// countdown; `Other` always does.
+/// What kind of risky action a rule-floor match is.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -172,8 +171,7 @@ impl RiskCategory {
         word.trim().eq_ignore_ascii_case(name)
     }
 
-    /// The category of an action judged twice: the one both say, else `Other`, so it is always
-    /// confirmed whichever categories the user turned off.
+    /// Conflicting assessments still flag the action as risky under `Other`.
     pub(crate) fn with(self, other: RiskCategory) -> RiskCategory {
         if self == other {
             self
@@ -221,8 +219,7 @@ const POST_WORDS: &[&str] = &["post", "publish", "tweet"];
 
 /// The category of a rule-floor match, or `None` when `label` and `keys` are not risky.
 ///
-/// A match with words or keys from two categories ("Submit order") is `Other`, so it is always
-/// confirmed whichever categories the user turned off.
+/// A match with words or keys from two categories ("Submit order") is `Other`.
 pub fn category(label: &str, keys: Option<&str>) -> Option<RiskCategory> {
     if !rule_floor(label, keys) {
         return None;
