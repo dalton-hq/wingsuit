@@ -17,7 +17,6 @@ use crate::error::DriverError;
 use crate::menu::{self, ItemInfo, MenuRead, MenuSource};
 
 pub(crate) mod activation;
-pub(crate) mod finder;
 mod location;
 mod reveal;
 pub(crate) mod text_range;
@@ -347,62 +346,6 @@ fn document_children(el: &Cf, timeout: Duration) -> Option<Vec<(String, Cf)>> {
         .collect()
 }
 
-/// Check the exact saved window before addressing app commands to it. The window-id
-/// lookup is private on macOS, so its absence disables editing without preventing startup.
-fn document_root(win: &WindowInfo, timeout: Duration) -> Option<Cf> {
-    let app = AxMenus::new(win.win.pid, timeout).ok()?;
-    if let Some(main) = attr(&app.app, "AXMainWindow").ok()? {
-        return Some(main);
-    }
-    let windows = array_items(attr(&app.app, "AXWindows").ok()??.0);
-    if let [only] = windows.as_slice() {
-        return Cf::retained(only.0);
-    }
-    // A background launch of TextEdit can have no AXMainWindow even after all
-    // the documents have loaded. Require independent agreement on the exact
-    // front document *within TextEdit*. No activation or ordering by title.
-    if !win.on_screen || win.bundle_id != "com.apple.TextEdit" || !(2..=5).contains(&windows.len())
-    {
-        return None;
-    }
-    let focused = match attr(&app.app, "AXFocusedWindow").ok()? {
-        Some(window) => Some(window_id(&window)?),
-        None => None,
-    };
-    for w in &windows {
-        set_timeout(w, timeout);
-        if string_attr(w, "AXSubrole")? != "AXStandardWindow"
-            || (window_id(w)? != win.win.window_id
-                && attr(w, "AXMain")
-                    .ok()?
-                    .is_some_and(|flag| borrowed_bool(flag.0) != Some(false)))
-        {
-            return None;
-        }
-    }
-    let window = background_document(
-        &windows,
-        win.win.window_id,
-        focused,
-        first_normal_window_is(win, true),
-        window_id,
-    )?;
-    Cf::retained(window.0)
-}
-
-fn background_document<T>(
-    windows: &[T],
-    id: u32,
-    focused: Option<u32>,
-    top_in_app: bool,
-    number: impl Fn(&T) -> Option<u32>,
-) -> Option<&T> {
-    if !top_in_app || number(windows.first()?)? != id || focused.is_some_and(|other| other != id) {
-        return None;
-    }
-    unique_window(windows, id, number)
-}
-
 fn window_id(window: &Cf) -> Option<u32> {
     let mut id = 0;
     // SAFETY: the named AX function takes a live AXUIElementRef and a CGWindowID
@@ -425,36 +368,6 @@ fn unique_window<T>(windows: &[T], id: u32, number: impl Fn(&T) -> Option<u32>) 
     let mut matches = windows.iter().filter(|w| number(w) == Some(id));
     let only = matches.next()?;
     matches.next().is_none().then_some(only)
-}
-
-fn first_normal_window_is(win: &WindowInfo, in_app: bool) -> bool {
-    const ON_SCREEN_EXCLUDING_DESKTOP: u32 = 1 | (1 << 4);
-    // SAFETY: Copy returns an owned array. Keep it alive while reading each
-    // dictionary's numeric fields, checking types before using borrowed data.
-    unsafe {
-        let Some(rows) = Cf::owned(CGWindowListCopyWindowInfo(ON_SCREEN_EXCLUDING_DESKTOP, 0))
-        else {
-            return false;
-        };
-        for row in array_items(rows.0) {
-            if CFGetTypeID(row.0) != CFDictionaryGetTypeID() {
-                return false;
-            }
-            let number = |key| borrowed_i64(CFDictionaryGetValue(row.0, key));
-            if number(kCGWindowLayer) == Some(0) {
-                let Some(pid) = number(kCGWindowOwnerPID) else {
-                    return false;
-                };
-                if pid == i64::from(win.win.pid) {
-                    return number(kCGWindowNumber) == Some(i64::from(win.win.window_id));
-                }
-                if !in_app {
-                    return false;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// WindowServer ordering on the current Space, without reading any window's contents.
@@ -564,47 +477,6 @@ pub(crate) fn browser_address(win: &WindowInfo, deadline: Instant) -> Option<Str
     (crate::driver::browser_url(&url) && address(&focused()?)? == url).then_some(url)
 }
 
-fn finder_window(win: &WindowInfo, timeout: Duration) -> Result<Cf, DriverError> {
-    let missing = || DriverError::NotFound("Finder window".into());
-    if !crate::driver::finder_window(win) {
-        return Err(missing());
-    }
-    let app = AxMenus::new(win.win.pid, timeout)?;
-    let windows = array_items(attr(&app.app, "AXWindows")?.ok_or_else(missing)?.0);
-    let window = unique_window(&windows, win.win.window_id, |w| {
-        set_timeout(w, timeout);
-        window_id(w)
-    })
-    .ok_or_else(missing)?;
-    if !same_finder_window(window, win) {
-        return Err(missing());
-    }
-    Cf::retained(window.0).ok_or_else(missing)
-}
-
-fn same_finder_window(window: &Cf, win: &WindowInfo) -> bool {
-    window_id(window) == Some(win.win.window_id)
-        && string_attr(window, "AXTitle").as_deref() == Some(win.title.as_str())
-        && string_attr(window, "AXRole").as_deref() == Some("AXWindow")
-        && matches!(attr(window, "AXMinimized"), Ok(Some(v)) if borrowed_bool(v.0) == Some(false))
-}
-
-/// Finder can omit AXDocument. A missing attribute and a stale identity
-/// are different outcomes, neither is permission to read any files.
-pub(crate) fn finder_document(
-    win: &WindowInfo,
-    timeout: Duration,
-) -> Result<Option<String>, DriverError> {
-    let missing = || DriverError::NotFound("Finder window".into());
-    let window = finder_window(win, timeout)?;
-    let url = attr(&window, "AXDocument")?
-        .map(|v| borrowed_string(v.0).ok_or_else(missing))
-        .transpose()?;
-    same_finder_window(&window, win)
-        .then_some(url)
-        .ok_or_else(missing)
-}
-
 fn checked_document(win: &WindowInfo, window: &Cf, timeout: Duration) -> Option<Vec<(String, Cf)>> {
     let ext = win.title.rsplit_once('.')?.1;
     set_timeout(window, timeout);
@@ -631,27 +503,6 @@ fn text_area(children: Vec<(String, Cf)>, timeout: Duration) -> Option<Cf> {
     only(document_children(&scroll, timeout)?, "AXTextArea")
 }
 
-/// cua-driver's display strings trim whitespace. Read the actual TextEdit value.
-pub(crate) fn document_text(win: &WindowInfo, timeout: Duration) -> Option<String> {
-    if win.bundle_id != "com.apple.TextEdit" || !win.title.to_ascii_lowercase().ends_with(".txt") {
-        return None;
-    }
-    let window = document_root(win, timeout)?;
-    complete_value(checked_document(win, &window, timeout)?, timeout)
-}
-
-fn supports_document_url(win: &WindowInfo) -> bool {
-    win.on_screen
-        && win.win.pid > 0
-        && win.win.window_id != 0
-        && !win.title.chars().any(char::is_control)
-        && match win.bundle_id.as_str() {
-            "com.apple.TextEdit" => win.title.to_ascii_lowercase().ends_with(".txt"),
-            "com.apple.Preview" => crate::driver::format_supported(win, false),
-            _ => false,
-        }
-}
-
 /// A saved rich-text document whose path an Apple Event may name ([`rich_text_url`]).
 fn supports_rich_text_url(win: &WindowInfo) -> bool {
     win.on_screen
@@ -671,41 +522,6 @@ fn document_by_id(win: &WindowInfo, timeout: Duration) -> Option<Cf> {
         window_id(window)
     })?;
     Cf::retained(target.0)
-}
-
-/// Probe only the IDs. Peers can be hidden, edited, or on another Space
-/// and their titles, contents and saved paths are not needed for this check.
-pub(crate) fn preview_has_no_peers(
-    win: &WindowInfo,
-    hidden: &[WindowRef],
-    timeout: Duration,
-) -> Option<bool> {
-    if win.bundle_id != "com.apple.Preview" || !supports_document_url(win) {
-        return None;
-    }
-    let read = viewport::Read(Instant::now() + timeout);
-    let app = AxMenus::new(win.win.pid, timeout).ok()?;
-    let list = read.get(&app.app, "AXWindows")?;
-    let windows = array_items(list.0);
-    // SAFETY: a nonempty result from array_items proves the type. Keep the
-    // array alive and reject any missing or unretainable entries.
-    if windows.is_empty() || unsafe { CFArrayGetCount(list.0) } != windows.len() as CFIndex {
-        return None;
-    }
-    let ids = windows.iter().map(|window| {
-        read.prepare(window)?;
-        window_id(window)
-    });
-    Some(crate::driver::preview_peers_absent(win, hidden, ids))
-}
-
-/// Resolve the saved source from AX only. Preview exports use the saved
-/// image, so refuse a visible edit indicator. TextEdit may still be saving.
-pub(crate) fn document_url(win: &WindowInfo, timeout: Duration) -> Option<String> {
-    if !supports_document_url(win) {
-        return None;
-    }
-    exact_document_url(win, timeout)
 }
 
 /// The saved file of this exact TextEdit RTF window, for an Apple Event to name. The same
@@ -750,31 +566,6 @@ fn exact_document_url(win: &WindowInfo, timeout: Duration) -> Option<String> {
         && string_attr(&current, "AXTitle")? == win.title
         && string_attr(&current, "AXDocument")? == url)
         .then_some(url)
-}
-
-/// AXMainWindow can be absent or can refer to a different invoice. Resolve
-/// only the requested window ID, then recheck the saved file and title.
-/// This is separate from the main-window guards on edits and key commands.
-pub(crate) fn read_only_document(win: &WindowInfo, timeout: Duration) -> Option<String> {
-    if !win.on_screen
-        || win.win.window_id == 0
-        || win.bundle_id != "com.apple.TextEdit"
-        || !win.title.to_ascii_lowercase().ends_with(".txt")
-    {
-        return None;
-    }
-    let window = document_by_id(win, timeout)?;
-    complete_value(checked_document(win, &window, timeout)?, timeout)
-}
-
-fn complete_value(children: Vec<(String, Cf)>, timeout: Duration) -> Option<String> {
-    let field = text_area(children, timeout)?;
-    let count = borrowed_i64(attr(&field, "AXNumberOfCharacters").ok()??.0)?;
-    if !(1..=4096).contains(&count) {
-        return None;
-    }
-    let text = string_attr(&field, "AXValue")?;
-    (text.encode_utf16().count() == count as usize).then_some(text)
 }
 
 fn format_window<'a, T>(
@@ -1243,36 +1034,6 @@ fn only_a_background_auxiliary_may_accompany_the_identified_main_document() {
 }
 
 #[test]
-fn only_a_current_plain_text_or_image_window_can_supply_a_file_url() {
-    let mut win = WindowInfo {
-        win: wingsuit_proto::screen::WindowRef {
-            pid: 12,
-            window_id: 7,
-        },
-        app_name: "TextEdit".into(),
-        bundle_id: "com.apple.TextEdit".into(),
-        title: "Plan.txt".into(),
-        frame: Default::default(),
-        on_screen: true,
-        focused: false,
-    };
-    assert!(supports_document_url(&win));
-    win.title = "Plan.png".into();
-    assert!(!supports_document_url(&win));
-    win.bundle_id = "com.apple.Preview".into();
-    win.app_name = "Preview".into();
-    assert!(supports_document_url(&win));
-    win.title = "Plan.png — Edited".into();
-    assert!(!supports_document_url(&win));
-    win.title = "Plan.png".into();
-    win.on_screen = false;
-    assert!(!supports_document_url(&win));
-    win.on_screen = true;
-    win.win.window_id = 0;
-    assert!(!supports_document_url(&win));
-}
-
-#[test]
 fn only_a_current_rich_text_window_can_name_its_file_for_scripting() {
     let mut win = WindowInfo {
         win: wingsuit_proto::screen::WindowRef {
@@ -1306,18 +1067,4 @@ fn only_a_current_rich_text_window_can_name_its_file_for_scripting() {
     win.bundle_id = "com.apple.Preview".into();
     win.app_name = "Preview".into();
     assert!(!supports_rich_text_url(&win));
-}
-
-#[test]
-fn multi_document_save_requires_accessibility_and_window_server_to_agree() {
-    let chosen = |ids: &[u32], focused, top| {
-        background_document(ids, 29, focused, top, |id| Some(*id)).copied()
-    };
-    assert_eq!(chosen(&[29, 17, 18], None, true), Some(29));
-    assert_eq!(chosen(&[29, 17, 18], Some(29), true), Some(29));
-    assert_eq!(chosen(&[29, 17, 18], Some(18), true), None);
-    assert_eq!(chosen(&[29, 17, 18], None, false), None);
-    assert_eq!(chosen(&[17, 29, 18], None, true), None);
-    assert_eq!(chosen(&[29, 29], None, true), None);
-    assert_eq!(chosen(&[], None, true), None);
 }

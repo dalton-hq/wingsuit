@@ -167,52 +167,6 @@ pub(crate) fn format_supported(win: &WindowInfo, require_selection: bool) -> boo
     }
 }
 
-/// A stale WindowServer entry must be absent from a complete, independently
-/// resolved list of this process's AXWindows. Missing IDs are not evidence.
-pub(crate) fn preview_peers_absent(
-    candidate: &WindowInfo,
-    hidden: &[WindowRef],
-    live: impl IntoIterator<Item = Option<u32>>,
-) -> bool {
-    if !candidate.on_screen
-        || candidate.bundle_id != "com.apple.Preview"
-        || candidate.win.pid <= 0
-        || candidate.win.window_id == 0
-        || hidden.is_empty()
-        || hidden.iter().any(|peer| {
-            peer.pid != candidate.win.pid || peer.window_id == 0 || *peer == candidate.win
-        })
-    {
-        return false;
-    }
-    let mut ids = std::collections::HashSet::new();
-    for id in live {
-        let Some(id) = id else { return false };
-        if id == 0 || !ids.insert(id) {
-            return false;
-        }
-    }
-    ids.contains(&candidate.win.window_id)
-        && hidden.iter().all(|peer| !ids.contains(&peer.window_id))
-}
-
-/// Local metadata for a visible Finder file. Never include in traces.
-#[derive(Clone, PartialEq, Eq)]
-pub struct FinderFile {
-    pub filename: String,
-    pub url: String,
-}
-
-/// Only a visible Finder window can supply a directory URL.
-pub fn finder_window(win: &WindowInfo) -> bool {
-    win.on_screen
-        && win.win.pid > 0
-        && win.win.window_id != 0
-        && win.app_name == "Finder"
-        && win.bundle_id == "com.apple.finder"
-        && !win.title.trim().is_empty()
-}
-
 /// This narrow check is only for the front browser after a visible launch.
 pub fn browser_window(win: &WindowInfo) -> bool {
     win.focused && web_window(win)
@@ -387,50 +341,6 @@ pub trait Driver: Send + Sync {
         win: WindowRef,
     ) -> Result<WindowSnapshot, DriverError> {
         self.page_snapshot(session, win).await
-    }
-
-    /// The exact Finder window's AXDocument. None if the attribute is not
-    /// supplied. Never guess from a row, the title or a path control.
-    async fn finder_document(&self, _win: &WindowInfo) -> Result<Option<String>, DriverError> {
-        Ok(None)
-    }
-
-    /// All file rows of one entirely visible Finder list. A row never
-    /// authorizes access to sibling files or walking the parent folder.
-    async fn finder_visible_files(&self, _win: &WindowInfo) -> Option<Vec<FinderFile>> {
-        None
-    }
-
-    /// The local AXDocument URL for this exact TextEdit or Preview window.
-    /// Never infer a file from a title, log the URL, or send it to a model.
-    async fn document_url(&self, _win: &WindowInfo) -> Option<String> {
-        None
-    }
-
-    /// A second, process-scoped window listing after opening an image.
-    /// Include hidden windows so the caller can still check for duplicates.
-    /// This never launches or activates Preview and cannot attest to a file.
-    async fn preview_windows(&self) -> Option<Vec<WindowInfo>> {
-        None
-    }
-
-    /// True only if the requested Preview window exists and all competing
-    /// offscreen WindowServer IDs are demonstrably absent from AXWindows.
-    async fn preview_has_no_peers(&self, _win: &WindowInfo, _hidden: &[WindowRef]) -> bool {
-        false
-    }
-
-    /// The complete contents of the named plain-text document, with whitespace intact.
-    /// A display snapshot alone may be clipped or trimmed and cannot be used to rewrite it.
-    /// None if the driver cannot attest to the window, field or complete value.
-    async fn document_text(&self, _win: &WindowInfo) -> Option<String> {
-        None
-    }
-
-    /// Read-only evidence may come from a non-main window if its exact identity
-    /// can be attested. Never use this result as authorization to edit or save.
-    async fn read_only_document(&self, win: &WindowInfo) -> Option<String> {
-        self.document_text(win).await
     }
 
     /// The app's main window is this saved TextEdit RTF or Preview image, with no sheet.

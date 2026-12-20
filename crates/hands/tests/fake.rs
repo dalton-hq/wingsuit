@@ -825,34 +825,6 @@ async fn a_menu_press_can_change_the_window_and_fail_like_any_call() {
     ));
 }
 
-#[tokio::test]
-async fn finder_documents_bind_to_a_single_on_screen_identity_and_no_other_element() {
-    let (fake, mut snap) = fake_with_notes();
-    let url = "file:///Users/sample/Groceries/";
-    fake.set_finder_documents(WIN, vec![Some(url.into()), None]);
-    assert!(fake.finder_document(&snap.info).await.is_err());
-    snap.info.app_name = "Finder".into();
-    snap.info.bundle_id = "com.apple.finder".into();
-    assert!(fake.finder_document(&snap.info).await.is_err());
-    snap.elements.push(element(
-        2,
-        "s1:2",
-        "AXRow",
-        "Groceries",
-        Some("file:///untrusted"),
-    ));
-    fake.add_window(snap.clone());
-    let mut changed = snap.info.clone();
-    changed.title.push('!');
-    assert!(fake.finder_document(&changed).await.is_err());
-    fake.set_on_screen("Finder", false);
-    assert!(fake.finder_document(&snap.info).await.is_err());
-    fake.set_on_screen("Finder", true);
-    assert_eq!(fake.finder_document(&snap.info).await, Ok(Some(url.into())));
-    assert_eq!(fake.finder_document(&snap.info).await, Ok(None));
-    assert!(fake.calls().is_empty());
-}
-
 /// A page that answers only the real mouse (LinkedIn Tango): an accessibility press and a
 /// background point click are delivered and change nothing. A point click in a session allowed
 /// the foreground lands on the element under the pointer and runs its effect.

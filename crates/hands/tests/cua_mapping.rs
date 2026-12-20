@@ -1660,58 +1660,6 @@ async fn list_windows_and_apps() {
 }
 
 #[tokio::test]
-async fn preview_refresh_is_scoped_to_one_running_process_and_keeps_offscreen_rows() {
-    let fake = FakeCua::new(&[]);
-    let driver = fake.driver();
-    let apps = |pid| {
-        json!({"structuredContent":{"apps":[
-            {"pid":pid,"bundle_id":"com.apple.Preview","running":true,"active":false}
-        ]}})
-    };
-    let list = |pid| {
-        json!({"structuredContent":{"windows":[
-            {"pid":pid,"window_id":501,"app_name":"Preview","title":"page.png","is_on_screen":true},
-            {"pid":pid,"window_id":502,"app_name":"Preview","title":"page.png","is_on_screen":false}
-        ]}})
-    };
-    fake.set("list_windows", list(900));
-    assert!(driver.preview_windows().await.is_none());
-    assert_eq!(fake.count("list_windows"), 0);
-    fake.set("list_apps", apps(900));
-    let windows = driver.preview_windows().await.unwrap();
-    assert_eq!(windows.len(), 2);
-    assert!(windows[0].on_screen && !windows[1].on_screen);
-    assert!(
-        windows
-            .iter()
-            .all(|win| win.bundle_id == "com.apple.Preview" && !win.focused)
-    );
-    assert_eq!(fake.last_args("list_windows"), json!({"pid":900}));
-    fake.set("list_windows", list(901));
-    assert!(driver.preview_windows().await.is_none());
-    fake.set("list_windows", list(900));
-    fake.once
-        .lock()
-        .unwrap()
-        .insert("list_apps".into(), apps(900));
-    fake.set("list_apps", apps(902));
-    assert!(driver.preview_windows().await.is_none());
-    let mut ambiguous = apps(900);
-    ambiguous["structuredContent"]["apps"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"pid":903,"bundle_id":"com.apple.Preview","running":true}));
-    fake.set("list_apps", ambiguous);
-    assert!(driver.preview_windows().await.is_none());
-    assert_eq!(fake.count("list_windows"), 3);
-    assert!(
-        fake.tool_calls()
-            .iter()
-            .all(|(_, tool, _)| matches!(tool.as_str(), "list_windows" | "list_apps"))
-    );
-}
-
-#[tokio::test]
 async fn open_app_never_activates() {
     let fake = FakeCua::new(&[]);
     let d = fake.driver();

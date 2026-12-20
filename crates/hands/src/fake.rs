@@ -231,9 +231,6 @@ struct State {
     /// Windows whose app can set a font size through its scripting interface, and how.
     scripting: HashMap<WindowRef, Scripting>,
     scroll_positions: HashMap<WindowRef, VecDeque<Option<ScrollPosition>>>,
-    finder_documents: HashMap<WindowRef, VecDeque<Option<String>>>,
-    document_urls: HashMap<WindowRef, String>,
-    finder_files: HashMap<WindowRef, VecDeque<Vec<crate::driver::FinderFile>>>,
     apps: Vec<String>,
     fail_next: Option<DriverError>,
     fail_on: HashMap<&'static str, VecDeque<DriverError>>,
@@ -481,23 +478,6 @@ impl FakeDriver {
         self.lock().scroll_positions.insert(win, positions.into());
     }
 
-    pub fn set_finder_visible_files(
-        &self,
-        win: WindowRef,
-        lists: Vec<Vec<crate::driver::FinderFile>>,
-    ) {
-        self.lock().finder_files.insert(win, lists.into());
-    }
-
-    /// Window-level URLs in order of observation, never inferred from a row.
-    pub fn set_finder_documents(&self, win: WindowRef, urls: Vec<Option<String>>) {
-        self.lock().finder_documents.insert(win, urls.into());
-    }
-
-    pub fn set_document_url(&self, win: WindowRef, url: impl Into<String>) {
-        self.lock().document_urls.insert(win, url.into());
-    }
-
     /// The menu-bar commands of app `pid` (`menu_commands`, `press_menu`).
     pub fn set_menus(&self, pid: i32, menus: Vec<MenuCommand>) {
         self.lock().menus.insert(pid, menus);
@@ -648,16 +628,6 @@ impl FakeDriver {
     /// The window's current state, without recording a call.
     pub fn snapshot_of(&self, win: WindowRef) -> Option<WindowSnapshot> {
         self.lock().windows.get(&win).cloned()
-    }
-
-    fn document_read(&self, win: &WindowInfo, method: &'static str) -> Option<String> {
-        let mut state = self.lock();
-        if state.refused(method) {
-            return None;
-        }
-        let snap = state.windows.get(&win.win)?;
-        let field = snap.elements.iter().find(|e| e.role == "AXTextArea")?;
-        field.value.clone()
     }
 
     /// Records the call, applies latency, then returns the queued failure if any. `Ok(false)`
@@ -812,70 +782,6 @@ impl Driver for FakeDriver {
             .as_ref()
             .filter(|s| crate::driver::browser_url(s))
             .cloned()
-    }
-
-    async fn finder_document(&self, win: &WindowInfo) -> Result<Option<String>, DriverError> {
-        let mut state = self.lock();
-        if !crate::driver::finder_window(win)
-            || !state.windows.get(&win.win).is_some_and(|s| s.info == *win)
-        {
-            return Err(not_found(win.win));
-        }
-        Ok(state
-            .finder_documents
-            .get_mut(&win.win)
-            .and_then(VecDeque::pop_front)
-            .flatten())
-    }
-
-    async fn finder_visible_files(
-        &self,
-        win: &WindowInfo,
-    ) -> Option<Vec<crate::driver::FinderFile>> {
-        let mut state = self.lock();
-        if !crate::driver::finder_window(win) || state.windows.get(&win.win)?.info != *win {
-            return None;
-        }
-        state.finder_files.get_mut(&win.win)?.pop_front()
-    }
-
-    async fn document_url(&self, win: &WindowInfo) -> Option<String> {
-        let mut state = self.lock();
-        if state.refused("document_url") || state.windows.get(&win.win)?.info != *win {
-            return None;
-        }
-        state.document_urls.get(&win.win).cloned()
-    }
-
-    async fn preview_windows(&self) -> Option<Vec<WindowInfo>> {
-        let state = self.lock();
-        let windows: Vec<_> = state
-            .windows
-            .values()
-            .filter(|s| s.info.bundle_id == "com.apple.Preview")
-            .map(|s| s.info.clone())
-            .collect();
-        let pid = windows.first()?.win.pid;
-        windows.iter().all(|w| w.win.pid == pid).then_some(windows)
-    }
-
-    async fn preview_has_no_peers(&self, win: &WindowInfo, hidden: &[WindowRef]) -> bool {
-        let state = self.lock();
-        let ids = state
-            .windows
-            .keys()
-            .filter(|id| id.pid == win.win.pid)
-            .map(|id| Some(id.window_id));
-        state.windows.get(&win.win).is_some_and(|w| w.info == *win)
-            && crate::driver::preview_peers_absent(win, hidden, ids)
-    }
-
-    async fn document_text(&self, win: &WindowInfo) -> Option<String> {
-        self.document_read(win, "document_text")
-    }
-
-    async fn read_only_document(&self, win: &WindowInfo) -> Option<String> {
-        self.document_read(win, "read_only_document")
     }
 
     async fn format_target(&self, win: &WindowInfo, require_selection: bool) -> bool {
@@ -1593,24 +1499,6 @@ async fn unsupported_web_press_never_falls_back_to_a_coordinate_click() {
         .await;
     assert!(matches!(result, Err(DriverError::BackgroundUnsupported(_))));
     assert_eq!(driver.calls().len(), before);
-}
-
-#[tokio::test]
-async fn a_document_url_requires_a_current_snapshot_for_that_exact_window() {
-    let driver = FakeDriver::default();
-    let mut win = driver.open_app("a", "TextEdit").await.unwrap();
-    win.bundle_id = "com.apple.TextEdit".into();
-    win.title = "Packing.txt".into();
-    let mut snap = driver.snapshot_of(win.win).unwrap();
-    snap.info = win.clone();
-    driver.add_window(snap.clone());
-    assert_eq!(driver.document_url(&win).await, None);
-    let url = "file:///Users/sample/Packing.txt";
-    driver.set_document_url(win.win, url);
-    assert_eq!(driver.document_url(&win).await.as_deref(), Some(url));
-    snap.info.title = "Another.txt".into();
-    driver.add_window(snap);
-    assert_eq!(driver.document_url(&win).await, None);
 }
 
 #[tokio::test]
