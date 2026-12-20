@@ -14,4 +14,4 @@ Latest user update: Use Calendar instead.
 Current app: Browser
 Original user request: Go to Calendar.
 Latest user update: Actually, stay here and use the Calendar button instead.
-{"intent":"use_controls","actions":[]}
+{"intent":"use_controls"}

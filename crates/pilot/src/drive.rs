@@ -2898,11 +2898,11 @@ async fn decide(
     } = input;
     let check_goal =
         check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
-    // 2B often copies a button name when shown the controls alongside the
-    // request. Give it one chance to open the requested app before seeing them.
+    // Keep distracting buttons out of 2B's first decision. Only a named
+    // blank field can be offered alongside the user's quoted words.
     let mut app_probe = check_goal
         .filter(|_| model == COMPACT_MODEL && (first || steered))
-        .map(|goal| compact::AppProbe::new(goal, &obs.snap.info.app_name, &ctx.cfg.instructions));
+        .map(|goal| compact::AppProbe::new(goal, obs, &ctx.cfg.instructions));
     let check_goal = check_goal.filter(|_| single_step);
     let occupied = if compact && untouched {
         compact::document(obs, &mut text)
@@ -3004,7 +3004,7 @@ async fn decide(
             if res.stop == StopReason::EndTurn {
                 app_decision = probe.resolve(&res.text, &mut req);
             }
-            if app_decision != compact::AppDecision::Open {
+            if app_decision != compact::AppDecision::Ready {
                 // The full window plan still has its normal document check or
                 // malformed-answer retry. Keep the same ticket and turn cap.
                 expires = (Instant::now() + gap).min(cap);
@@ -7260,7 +7260,11 @@ async fn run(
                     && window == win.win
                     && local.as_deref().is_some_and(compact::supports) =>
             {
-                compact::follow_up(verb, scratch.last_append.is_some())
+                compact::follow_up(
+                    verb,
+                    scratch.last_append.is_some(),
+                    local.as_deref() == Some(COMPACT_MODEL),
+                )
             }
             _ => None,
         };

@@ -10,28 +10,28 @@ User request: Please bring up Voice Memos to make a recording.
 {"intent":"switch_app","actions":[{"app":"Voice Memos","do":"open","front":false}]}
 Current app: Browser
 User request: Choose Console in the Developer menu.
-{"intent":"use_controls","actions":[]}
+{"intent":"use_controls"}
 Current app: Calendar
 User request: Switch to Calendar and click Today.
-{"intent":"use_controls","actions":[]}
+{"intent":"use_controls"}
 Current app: Mail
 User request: Type "Launch Calendar" into the message.
-{"intent":"type_text","actions":[]}
+{"intent":"type_text"}
 Current app: Mail
 User request: How do I open Calculator?
-{"intent":"explain","actions":[]}
+{"intent":"explain"}
 Current app: Browser
 User request: How can I switch to Calendar?
-{"intent":"explain","actions":[]}
+{"intent":"explain"}
 Current app: Atlas
 User request: Open the Calendar tab in this window.
-{"intent":"use_controls","actions":[]}
+{"intent":"use_controls"}
 Current app: Spreadsheet
 User request: Go to the Library screen with its button.
-{"intent":"use_controls","actions":[]}
+{"intent":"use_controls"}
 Current app: Reader
 User request: Open the annual report and scroll down.
-{"intent":"other","actions":[]}
+{"intent":"other"}
 Current app: Reader
 User request: Go to Calendar to check tomorrow.
 {"intent":"switch_app","actions":[{"app":"Calendar","do":"open","front":false}]}

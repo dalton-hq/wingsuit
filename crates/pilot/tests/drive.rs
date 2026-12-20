@@ -152,6 +152,9 @@ impl LlmClient for ScriptLlm {
                 .starts_with(include_str!("../src/prompts/drive-2b-app.md").trim())
             && !req
                 .system
+                .starts_with(include_str!("../src/prompts/drive-2b-field.md").trim())
+            && !req
+                .system
                 .starts_with(wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT)
         {
             self.others.lock().unwrap().push(req.clone());
@@ -1068,7 +1071,7 @@ fn compact_harness(llm: Arc<ScriptLlm>) -> Harness {
 }
 
 fn work_here() -> Turn {
-    says(json!({"intent":"use_controls","actions":[]}))
+    says(json!({"intent":"use_controls"}))
 }
 
 fn switch_to(app: &str) -> serde_json::Value {
@@ -1167,7 +1170,7 @@ async fn two_b_rechecks_the_destination_after_a_mid_task_correction() {
 #[tokio::test(start_paused = true)]
 async fn two_b_cannot_act_when_explaining_how_to_switch() {
     let llm = ScriptLlm::new(vec![
-        says(json!({"intent":"explain","actions":[]})),
+        says(json!({"intent":"explain"})),
         says(switch_to("Notes")),
         says(answer_turn("Open Notes from Applications.")),
     ]);
@@ -1239,9 +1242,154 @@ async fn two_b_skips_reopening_the_current_app_for_only_one_observation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_b_can_type_a_literal_in_one_call_then_check_the_result() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            assert!(!seen.contains("Hi Dana") && !seen.contains("Send"));
+            let n = n_of(seen, "Subject");
+            json!({"intent":"type_text","actions":[{"do":"type","n":n,"text":"Open Notes"}]})
+                .to_string()
+        }),
+        says(answer_turn("Done")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let mut draft = mail();
+    draft.elements[4].value = Some(String::new());
+    h.s.fake.add_window(draft);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal(r#"Put "Open Notes" in the subject field."#),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 1);
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(
+        value_of(&h.s.fake, "Subject").as_deref(),
+        Some("Open Notes")
+    );
+    assert_eq!(value_of(&h.s.fake, "Body").as_deref(), Some("Hi Dana, "));
+    assert!(llm.seen(1).contains("typed words are content"));
+    assert_eq!(llm.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_keeps_ambiguous_or_sensitive_writes_out_of_the_app_decision() {
+    for scenario in [
+        "occupied",
+        "hidden",
+        "unknown",
+        "duplicate",
+        "longer name",
+        "separate sentence",
+        "quoted label",
+        "document",
+        "secure",
+        "multiple",
+        "unnamed",
+        "updated",
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(json!({"intent":"type_text","actions":[{"do":"type","n":1,"text":"Red"}]})),
+            says(answer_turn("No change")),
+        ]);
+        let h = compact_harness(llm.clone());
+        let mut draft = mail();
+        draft.elements[4].value = Some(String::new());
+        let mut request = goal(r#"Type "Red" in Subject."#);
+        match scenario {
+            "occupied" => draft.elements[4].value = Some("Existing".into()),
+            "hidden" => {
+                draft.elements[4].label = "Password".into();
+                request = goal(r#"Type "Red" in Password."#);
+            }
+            "unknown" => draft.elements[4].value = None,
+            "duplicate" => draft
+                .elements
+                .push(el(6, "AXTextField", "Subject", r(10., 130.))),
+            "longer name" => {
+                draft.elements[5].label = "Subject code".into();
+                request = goal(r#"Type "Red" in Subject code."#);
+            }
+            "separate sentence" => request = goal(r#"Write "Red" in Color. Leave Subject alone."#),
+            "quoted label" => request = goal(r#"Write "Subject" in Color."#),
+            "document" => {
+                draft.elements[4].role = "AXTextArea".into();
+                draft.elements[4].frame.h = 400.;
+            }
+            "secure" => draft.elements[4].secure = true,
+            "multiple" => request = goal(r#"Type "Red" and "Blue" in Subject."#),
+            "unnamed" => request = goal(r#"Type "Red" in the subjectivity box."#),
+            "updated" => request = goal("Read the draft").adding(&[request.text]),
+            _ => unreachable!(),
+        }
+        h.s.fake.add_window(draft);
+        let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+        assert_eq!(out.actions, 0, "{scenario}");
+        assert!(!llm.seen(0).contains("Blank field"), "{scenario}");
+        assert!(llm.seen(1).contains("App: Mail"), "{scenario}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_rejects_an_unconfirmed_literal_or_an_extra_action() {
+    for corrupt in [
+        "wrong field",
+        "different text",
+        "replace",
+        "extra action",
+        "extra key",
+    ] {
+        let llm = ScriptLlm::new(vec![
+            Box::new(move |seen| {
+                let n = n_of(seen, "Subject");
+                let mut answer =
+                    json!({"intent":"type_text","actions":[{"do":"type","n":n,"text":"Red"}]});
+                match corrupt {
+                    "wrong field" => answer["actions"][0]["n"] = json!(n + 1),
+                    "different text" => answer["actions"][0]["text"] = json!("red"),
+                    "replace" => answer["actions"][0]["do"] = json!("set"),
+                    "extra action" => answer["actions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"do":"key","keys":"return"})),
+                    "extra key" => answer["actions"][0]["front"] = json!(true),
+                    _ => unreachable!(),
+                }
+                answer.to_string()
+            }),
+            says(answer_turn("No change")),
+        ]);
+        let h = compact_harness(llm.clone());
+        let mut draft = mail();
+        draft.elements[4].value = Some(String::new());
+        h.s.fake.add_window(draft);
+        let out = drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("Type “Red” in Subject."),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.actions, 0, "{corrupt}");
+        assert!(llm.seen(1).contains("App: Mail"), "{corrupt}");
+        let requests = llm.requests();
+        let schema = requests[1].1.json_schema.as_ref().unwrap();
+        assert!(
+            !schema["properties"]["actions"]["items"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|kind| kind["properties"]["do"]["enum"] == json!(["open"]))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_b_plans_a_literal_app_name_in_the_current_window() {
     let llm = ScriptLlm::new(vec![
-        says(json!({"intent":"type_text","actions":[]})),
+        says(json!({"intent":"type_text"})),
         Box::new(|seen| {
             json!({"actions":[{"do":"type","n":n_of(seen,"Body"),"text":"Open Notes"}]}).to_string()
         }),
@@ -1496,7 +1644,7 @@ async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() 
         let two_b = model == "qwen3.5:2b-q4_K_M";
         let mut turns = vec![says(answer_turn("It has 16 GB."))];
         if two_b {
-            turns.insert(0, says(json!({"intent":"other","actions":[]})));
+            turns.insert(0, says(json!({"intent":"other"})));
         }
         let llm = ScriptLlm::new(turns);
         let mut h = local_preset_harness(llm.clone(), model);
@@ -5077,6 +5225,59 @@ async fn live_local_how_to_open_an_app_is_a_question() {
     assert_eq!(out.win.win, MAIL);
     assert!(matches!(out.end, DriveEnd::Done { answer: Some(ref a) }
         if !a.trim().is_empty() && a.to_lowercase().contains("notes")));
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_app_names_in_form_fields() {
+    for (request, label, other, expected) in [
+        (
+            r#"Type "Books" as the category name in this budget."#,
+            "Category name",
+            "Monthly limit",
+            "Books",
+        ),
+        (
+            r#"In the equipment form, enter "Calculator" in the item field only."#,
+            "Item",
+            "Item number",
+            "Calculator",
+        ),
+        (
+            r#"Put "TV" in the asset tag field. Leave the serial number alone."#,
+            "Asset tag",
+            "Serial number",
+            "TV",
+        ),
+    ] {
+        let mut form = mail();
+        form.info.title = "Add record".into();
+        form.elements = vec![
+            el(0, "AXTextField", other, r(10., 10.)),
+            el(1, "AXButton", "Save", r(10., 70.)),
+            el(2, "AXTextField", label, r(10., 40.)),
+        ];
+        form.elements[0].value = Some("123".into());
+        form.elements[2].value = Some(String::new());
+        let s = switch_benchmark(form, notes());
+        let out = benchmark_task(&s, &mail_win(), request).await;
+        assert_eq!(out.actions, 1);
+        // No question was asked. A confirmation must not invent other data.
+        if let DriveEnd::Done {
+            answer: Some(ref answer),
+        } = out.end
+        {
+            assert!(
+                !answer.contains(|c: char| c.is_numeric() || c == '$'),
+                "unexpected quantity after entering {expected}: {answer}"
+            );
+        }
+        assert_eq!(value_of(&s.fake, label).as_deref(), Some(expected));
+        assert_eq!(value_of(&s.fake, other).as_deref(), Some("123"));
+        assert!(
+            opened(&s.fake).is_empty() && clicks(&s.fake).is_empty() && pressed(&s.fake).is_empty()
+        );
+    }
 }
 
 #[tokio::test]

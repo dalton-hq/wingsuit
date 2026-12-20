@@ -8,14 +8,10 @@
           "enum": [
             "use_controls"
           ]
-        },
-        "actions": {
-          "const": []
         }
       },
       "required": [
-        "intent",
-        "actions"
+        "intent"
       ],
       "additionalProperties": false
     },
@@ -71,14 +67,10 @@
           "enum": [
             "type_text"
           ]
-        },
-        "actions": {
-          "const": []
         }
       },
       "required": [
-        "intent",
-        "actions"
+        "intent"
       ],
       "additionalProperties": false
     },
@@ -90,14 +82,10 @@
           "enum": [
             "other"
           ]
-        },
-        "actions": {
-          "const": []
         }
       },
       "required": [
-        "intent",
-        "actions"
+        "intent"
       ],
       "additionalProperties": false
     },
@@ -109,14 +97,10 @@
           "enum": [
             "explain"
           ]
-        },
-        "actions": {
-          "const": []
         }
       },
       "required": [
-        "intent",
-        "actions"
+        "intent"
       ],
       "additionalProperties": false
     }
