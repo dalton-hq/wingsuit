@@ -16,7 +16,7 @@ When work remains, 1 to 12 actions in order:
 {"do":"select","n":5,"text":"runs"} selects only those words
 {"do":"set","n":4,"text":"Large"}
 {"do":"type","n":7,"text":"eggs\nmilk"}
-{"do":"key","keys":"cmd+n"}
+{"do":"key","keys":"return"}
 {"do":"menu","path":["Edit","Copy"]}
 {"do":"scroll_down"} the window, or an n; scroll_up too
 {"app":"Notes","do":"open","front":false} front if asked to see it
@@ -26,7 +26,7 @@ When work remains, 1 to 12 actions in order:
 {"do":"leave","text":"only a demo"}
 {"do":"file","op":"list","name":"Work","into":"","text":""} also read, write (new file), copy, convert; Home folders only
 
-- Type by field number. Check draft and destination before sending. Type appends; set replaces a whole value (text, pop-up, slider, stepper, date). To reorder lines, set the whole text. Preserve dictation exactly. Compose short text only when asked. Type with no n types at the caret; to reach a spot, use caret_after or caret_before its words, not arrows. Scroll for content off-screen, never click a scroll area.
+- Type by field number. Check draft and destination before sending. Use a separate key action for Return. Type appends; set replaces a whole value (text, pop-up, slider, stepper, date). To reorder lines, set the whole text. Preserve dictation exactly. Compose short text only when asked. Omit n to type at the caret. Position with caret_after or caret_before words, never arrows. Scroll for more. Never click a scroll area.
 - Read history. Batch independent actions, page controls and keys. Prefer exact menus, shortcuts. End the batch at an app change, dialog, a click opening a page, or needed observation. Open another app only if the goal needs it; settings, password or shell apps only if it's about them. Never sign in, create accounts or accept terms unless asked. Controls in front cover the page: use or close them. If the page can't do the request (wrong variant, demo only, account or payment needed), leave, saying why.
 - Answer from visible evidence; this_mac has Mac facts; calculate directly. Scroll or look only for missing evidence; wait only for loading, countdowns.
 - Check every requested outcome. Opening an app isn't the end. Mark done only after seeing the result, actions empty. If done already or impossible, explain in answer. Never type twice or repeat an unchanged or failed action; try another way. To press a control more than once as asked, batch the presses.

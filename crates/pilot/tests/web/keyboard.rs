@@ -140,6 +140,46 @@ const PRESS_RETURN: &str =
     r#"{"note":"Confirming","actions":[{"do":"key","keys":"return"}],"done":false}"#;
 
 #[tokio::test(start_paused = true)]
+async fn a_desktop_switch_during_readback_never_retypes_or_follows_a_replacement_page() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (hidden_reads, replaced) in [(7, false), (1, true), (usize::MAX, false)] {
+        let (p, llm) = editor(&[
+            DRAFT,
+            PRESS_RETURN,
+            r#"{"note":"Checked","actions":[],"answer":"Sent.","done":true}"#,
+            r#"{"verdict":"achieved","reason":"message appeared"}"#,
+        ]);
+        let win = guide_page().info.win;
+        let reads = AtomicUsize::new(0);
+        p.fake.on_read(win, move |s| {
+            s.elements[1].focused = true;
+            if s.elements[1].value.as_deref() == Some("Look at café #3?") {
+                let hidden = reads.fetch_add(1, Ordering::Relaxed) < hidden_reads;
+                s.info.on_screen = !hidden;
+                s.info.other_desktop = hidden;
+                if !hidden && replaced {
+                    s.elements[0].value = Some("workbench://app/another".into());
+                }
+            }
+        });
+        p.fake.on_keys(win, "return", |s| {
+            assert!(s.info.on_screen && !s.info.other_desktop);
+            s.elements[1].value = None;
+        });
+        let id = ask_while_typing(&p, "Type a question and submit it with Return").await;
+        allow_keyboard(&p, id).await;
+        assert_eq!(typed(&p.fake).len(), 2, "one refused and one accepted");
+        if replaced || hidden_reads == usize::MAX {
+            assert!(pressed(&p.fake).is_empty());
+            assert_eq!(turns(&llm).len(), 1);
+        } else {
+            assert_eq!(pressed(&p.fake), ["return"]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unverified_return_explains_the_missing_evidence_and_is_never_replayed() {
     let (p, llm) = editor(&[PRESS_RETURN, PRESS_RETURN]);
     panel(&p, "press return once").await;
@@ -353,6 +393,31 @@ async fn a_focused_field_click_does_not_need_to_change_the_text_to_have_worked()
     let after = observation(&llm, 2);
     assert!(after.contains("field has keyboard focus"), "{after}");
     assert!(pressed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_composer_line_break_waits_for_a_separate_keyboard_action_after_readback() {
+    let (p, llm) = editor(&[
+        r#"{"note":"Sending","actions":[{"do":"type","n":1,"text":"Hello!\n"}],"done":true}"#,
+        PRESS_RETURN,
+        r#"{"note":"Checked","actions":[],"answer":"Submitted.","done":true}"#,
+        r#"{"verdict":"achieved","reason":"message appeared"}"#,
+    ]);
+    let win = guide_page().info.win;
+    p.fake.on_read(win, |s| s.elements[1].focused = true);
+    p.fake.on_keys(win, "return", |s| {
+        assert_eq!(s.elements[1].value.as_deref(), Some("Hello!"));
+        s.elements[1].value = None;
+    });
+    let id = ask_while_typing(&p, "Send Hello! with Return").await;
+    allow_keyboard(&p, id).await;
+    let writes = typed(&p.fake);
+    assert_eq!(writes.len(), 2, "one refused, one accepted");
+    assert!(writes.iter().all(|(_, text)| text == "Hello!"));
+    assert!(observation(&llm, 1).contains("Return was not pressed"));
+    assert!(observation(&llm, 1).contains("Field 1 contains exactly what you typed"));
+    assert_eq!(pressed(&p.fake), ["return"]);
+    assert_eq!(p.fake.snapshot_of(win).unwrap().elements[1].value, None);
 }
 
 #[tokio::test(start_paused = true)]

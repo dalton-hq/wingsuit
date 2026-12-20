@@ -4764,6 +4764,80 @@ async fn typed_text_with_a_new_line_in_a_chat_is_classified_as_a_send() {
     .await;
     assert_eq!(approvals(&h), ["send"]);
     assert_eq!(typed(&h.s.fake).len(), 1);
+    assert_eq!(typed(&h.s.fake)[0].1, "running late");
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_composer_line_break_cannot_submit_a_draft_or_the_rest_of_a_stale_plan() {
+    for (text, draft) in [
+        ("hello\r\n", Some("hello")),
+        ("hi\nthere", None),
+        ("\r", None),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Writing",
+                vec![
+                    act(json!({"do":"type","text":text})),
+                    act(json!({"do":"key","keys":"return"})),
+                ],
+                true,
+            )),
+            says(turn("Checked", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        h.s.fake.add_window(chat());
+        drive(
+            &h.s.ctx,
+            &chat().info,
+            &goal("prepare a draft without sending"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(pressed(&h.s.fake).is_empty());
+        let writes = typed(&h.s.fake);
+        assert_eq!(writes.len(), usize::from(draft.is_some()));
+        assert_eq!(writes.first().map(|(_, s)| s.as_str()), draft);
+        assert!(llm.seen(1).contains("Return was not pressed"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_composer_write_cannot_click_send_or_submit_old_text_on_a_later_turn() {
+    for (target, text) in [("Send", "new\n"), ("Message", "two\nlines")] {
+        let llm = ScriptLlm::new(vec![
+            Box::new(move |seen: &str| {
+                let n = n_of(seen, target);
+                turn(
+                    "Writing",
+                    vec![act(json!({"do":"type","n":n,"text":text}))],
+                    false,
+                )
+                .to_string()
+            }),
+            says(turn(
+                "Sending",
+                vec![act(json!({"do":"key","keys":"return"}))],
+                true,
+            )),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let mut win = chat();
+        win.elements[1].value = Some("old draft".into());
+        h.s.fake.add_window(win.clone());
+        let out = drive(
+            &h.s.ctx,
+            &win.info,
+            &goal("send a new message"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(clicks(&h.s.fake).is_empty(), "{target}");
+        assert!(typed(&h.s.fake).is_empty(), "{target}");
+        assert!(pressed(&h.s.fake).is_empty(), "{target}");
+        assert!(matches!(out.end, DriveEnd::Stopped(_)));
+    }
 }
 
 #[tokio::test(start_paused = true)]

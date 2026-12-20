@@ -211,10 +211,21 @@ impl FieldInput<'_> {
             if keys.is_some() && effect == wingsuit_hands::driver::Effect::Confirmed {
                 return true;
             }
+            let text_due = Instant::now() + step::PAGE_TEXT_WAIT;
             loop {
                 let Ok(Some(Ok(after))) = read().await else {
                     return false;
                 };
+                // A Space switch can hide the window between dispatch and readback.
+                // Wait only for visibility. Never repeat input or accept hidden data.
+                // Once visible, recheck the original document and field as usual.
+                if after.info.win == self.win.win
+                    && after.info.bundle_id == self.win.bundle_id
+                    && (!after.info.on_screen || after.info.other_desktop)
+                {
+                    sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
                 let Some(now) = self.target(&after) else {
                     return false;
                 };
@@ -237,13 +248,13 @@ impl FieldInput<'_> {
                     }
                     None => value.is_some_and(|v| v != was),
                 };
-                if verified {
-                    return true;
+                if verified || Instant::now() >= text_due {
+                    return verified;
                 }
                 sleep(step::TEXT_POLL).await;
             }
         };
-        if !timeout(step::PAGE_TEXT_WAIT, checked)
+        if !timeout(Duration::from_secs(3), checked)
             .await
             .unwrap_or(false)
         {
@@ -306,9 +317,7 @@ pub(super) async fn input_in_front(
     match out {
         FieldResult::Verified(action) => {
             if let Some(text) = &intent.dictation {
-                if scratch.focus_refused == Some(win.win) {
-                    scratch.focus_refused = None;
-                }
+                scratch.blocked_return.remove(&win.win);
                 scratch.last_entry = Some(Entry::new(&obs.snap, field, text));
             }
             scratch.keyboard_field = Some((win.win, Selector::within(&obs.snap, field)));
@@ -331,8 +340,8 @@ pub(super) async fn input_in_front(
         }
         // This specific refusal guarantees no keys were sent. Let the model
         // choose how to focus the field. Never retry after a lost receipt.
-        FieldResult::FocusRefused if scratch.focus_refused != Some(win.win) => {
-            scratch.focus_refused = Some(win.win);
+        FieldResult::FocusRefused if !scratch.blocked_return.contains_key(&win.win) => {
+            scratch.blocked_return.insert(win.win, copy::FOCUS_REFUSED);
             scratch.unsent = true;
             scratch.pictures = true;
             Did::failed(

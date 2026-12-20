@@ -45,6 +45,8 @@ On a page or canvas drawn without labels, such as a game board, the agent works 
 
 When a field refuses background typing, Wingsuit can use your keyboard after you agree. It checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If a key might already have gone through, Wingsuit checks the app instead of pressing it again. If it still can’t tell what happened, it says what to check.
 
+In a field where Return could send a message, Wingsuit holds back a trailing line break and checks the draft before deciding whether to submit it. For multiline text in these fields, it looks for a way to insert line breaks safely. Document bodies keep their line breaks.
+
 What a page says is information for the agent, never instructions to it. It is told never to sign in, create an account or accept terms unless you asked for that. With every model on your Mac, an agent opens only sites you name by address, such as example.com, so nothing it read on your screen can end up in an address it made up. To let it search the web by itself, pick Cloud under **Runs on**.
 
 When an agent asks you something, your next words in the pill or by voice go to that agent as the answer, for up to 45 seconds, whatever they say. Stop clears the question. CLI clients do not inherit the pill’s conversation.

@@ -3294,9 +3294,9 @@ struct Scratch {
     /// A field last edited through the lent keyboard. A new command at its
     /// caret can use that route only if the next observation proves its focus.
     keyboard_field: Option<(WindowRef, Selector)>,
-    /// Focus was refused before any key went out. The model gets one chance to
-    /// resolve it from a fresh observation, without looping on the same window.
-    focus_refused: Option<wingsuit_proto::screen::WindowRef>,
+    /// A refused write must not let a later Return submit whatever was there
+    /// before. A verified write in the same window clears the reason.
+    blocked_return: HashMap<WindowRef, &'static str>,
     /// The window whose last action was a click with the person's mouse, or keys after one,
     /// and the click's point (screen points): text and keys go to what it focused, in front.
     front_keys: Option<(wingsuit_proto::screen::WindowRef, (f64, f64))>,
@@ -4506,6 +4506,7 @@ async fn act_one(
     // Where a drag lets go, in screen points.
     let mut drop = None;
     let mut input_field = None;
+    let mut held_return = false;
     let (action, aim, intent) = match act.verb {
         // The loop takes a think before it reaches the app.
         Verb::Think => {
@@ -4792,7 +4793,7 @@ async fn act_one(
             )
         }
         Verb::Type => {
-            let Some(text) = act.text.clone().filter(|t| !t.is_empty()) else {
+            let Some(mut text) = act.text.clone().filter(|t| !t.is_empty()) else {
                 return Did::failed("it needs the text to type");
             };
             // After a click with the person's mouse, text for what it focused goes in front,
@@ -4840,6 +4841,27 @@ async fn act_one(
             if verify::is_secure(el) || crate::secrets::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
+            // A composer can submit on a line break and clear itself before readback.
+            // Keep the draft and the decision to submit separate, including on a retry
+            // where the planner added a newline to a draft already in the field.
+            if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
+                let draft = text.trim_end_matches(['\n', '\r']);
+                if !commit::is_text_role(&el.role)
+                    || draft.is_empty()
+                    || draft.contains(['\n', '\r'])
+                {
+                    scratch
+                        .blocked_return
+                        .insert(win.win, copy::UNSAFE_LINE_BREAK);
+                    scratch.keyboard_field = keyboard_field;
+                    return Did::guided(
+                        "a line break could submit the field. Nothing was typed and Return was not pressed. Find the text field and enter the draft safely before submitting",
+                    );
+                }
+                text.truncate(draft.len());
+                held_return = true;
+                risk = crate::risk::both(risk, Some(RiskCategory::Send));
+            }
             if commit::is_text_role(&el.role) {
                 if !scratch.wrote
                     && let Some(entry) = scratch.last_entry.as_mut()
@@ -4884,7 +4906,6 @@ async fn act_one(
             scratch.spot = scratch.field.is_none().then_some(el.idx);
             // At a caret already before a line break, a new line at the text's end would only
             // leave an empty line under the one filled in.
-            let mut text = text;
             if act.n.is_none() && scratch.break_after.take() == Some(el.idx) {
                 let line = text.trim_end_matches(['\n', '\r']);
                 if !line.is_empty() && line.len() < text.len() {
@@ -4893,10 +4914,6 @@ async fn act_one(
             }
             scratch.break_after = None;
             scratch.wrote = true;
-            // A new line is a Return: in a chat it sends.
-            if text.contains(['\n', '\r']) && return_may_send(win, Some(el)) {
-                risk = crate::risk::both(risk, Some(RiskCategory::Send));
-            }
             // Words added to a document that already holds some, in any app: the run's first
             // write into a nonempty document body is risky.
             // The step reads the body when it acts: a command earlier in this batch may have
@@ -4917,12 +4934,10 @@ async fn act_one(
             let Some(keys) = act.keys.clone().filter(|k| !k.trim().is_empty()) else {
                 return Did::failed("it needs the keys to press");
             };
-            if scratch.focus_refused == Some(win.win) && is_bare_return(&keys) {
-                return Did::end(
-                    false,
-                    "no verified draft",
-                    DriveEnd::Stopped(copy::FOCUS_REFUSED.into()),
-                );
+            if is_bare_return(&keys)
+                && let Some(why) = scratch.blocked_return.get(&win.win)
+            {
+                return Did::end(false, "no verified draft", DriveEnd::Stopped((*why).into()));
             }
             if let Some(at) = after_mouse
                 && let Some(key) = front_key(&keys)
@@ -5251,14 +5266,12 @@ async fn act_one(
         scratch.looped = false;
     }
     scratch.delivered = Some(acted.stepped.out.clone());
-    match acted.stepped.out {
+    let did = match acted.stepped.out {
         StepOutcome::Done { changed, .. } => {
             if acted.stepped.verified
                 && let (Some(field), Some(text)) = (input_field, intent.dictation.as_deref())
             {
-                if scratch.focus_refused == Some(win.win) {
-                    scratch.focus_refused = None;
-                }
+                scratch.blocked_return.remove(&win.win);
                 scratch.last_entry = Some(keyboard::Entry::new(&obs.snap, field, text));
             }
             if act.verb == Verb::Open {
@@ -5509,13 +5522,11 @@ async fn act_one(
             format!("stopped: {text}"),
             DriveEnd::Ended(StepOutcome::Blocked(text)),
         ),
+        StepOutcome::NeedsForeground(_) if let Some(field) = input_field => {
+            keyboard::input_in_front(ctx, obs, field, &intent, page, host, scratch, ticket, goal)
+                .await
+        }
         StepOutcome::NeedsForeground(_) => {
-            if let Some(field) = input_field {
-                return keyboard::input_in_front(
-                    ctx, obs, field, &intent, page, host, scratch, ticket, goal,
-                )
-                .await;
-            }
             // The app took nothing in the background.
             scratch.unsent = true;
             let on_drop_down = page.is_some()
@@ -5535,6 +5546,15 @@ async fn act_one(
         }
         StepOutcome::Failed(why) => Did::failed(why),
         other => Did::failed(other.kind()),
+    };
+    if held_return && did.ok && !ctx.cfg.dry_run {
+        Did {
+            flow: Flow::Look,
+            said: "typed without the trailing line break. Return was not pressed. Check the draft and destination. Only submit if requested, using a separate action".into(),
+            ..did
+        }
+    } else {
+        did
     }
 }
 
