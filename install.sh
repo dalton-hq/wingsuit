@@ -163,7 +163,7 @@ else
   say run "shell/scripts/make-dev-identity.sh"
   "$ident" 2>&1 | sed 's/^/    /' || die "could not set up the signing identity."
   say run "make   (only what changed is rebuilt)"
-  make -C "$ROOT" CARGO="$(command -v cargo)" || die "make failed. See the output above."
+  make -C "$ROOT" || die "make failed. See the output above."
 fi
 
 # --- 5. install the app ------------------------------------------------------

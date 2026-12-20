@@ -1,6 +1,6 @@
 # Wingsuit build entry points. See CLAUDE.md for how agents should use them.
 SHELL := /bin/bash
-CARGO ?= $(HOME)/.cargo/bin/cargo
+CARGO ?= cargo
 export ORT_DYLIB_PATH ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
 
 .PHONY: all build test lint fmt deny prune setup setup-check setup-evals setup-evals-check evals-ready test-scripts test-signing test-launch launch-music launch-montage shell shell-test app run-app snapshots
