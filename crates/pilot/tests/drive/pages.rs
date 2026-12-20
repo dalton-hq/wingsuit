@@ -614,43 +614,49 @@ async fn a_page_s_drop_down_and_date_are_filled_in_the_background() {
     );
 }
 
-/// Live 2026-12-20, in a Chromium browser: the drop-down, closed, told only the option it showed,
-/// so "Evening" was "no such option" and the rest of the form waited. Typed into it, it is
-/// picked. An option that isn't there still says which ones are.
+/// Live 2026-12-20: a closed drop-down told only the option it showed (Chromium) or nothing at all
+/// (Safari), so the option's name is typed into it. One that isn't there picks nothing, and the
+/// model is told so: told only "nothing visibly changed", it tried 7 more turns and sent the form
+/// without the session.
 #[tokio::test(start_paused = true)]
 async fn a_drop_down_that_hides_its_options_takes_the_name_typed() {
-    for there in [true, false] {
-        let llm = ScriptLlm::new(vec![
-            Box::new(|seen: &str| {
-                let n = n_of(seen, "Session");
-                turn(
-                    "Picking the session",
-                    vec![act(json!({"do": "set", "n": n, "text": "Evening"}))],
-                    false,
-                )
-                .to_string()
-            }),
-            says(answer_turn("Picked.")),
-            says(answer_turn("Picked.")),
-        ]);
-        let page = form();
-        let h = on_page(&llm, &page);
-        let choices = "no such option; the choices are: \"Choose\"";
-        h.s.fake.fail_on(
-            "set_value",
-            wingsuit_hands::DriverError::NotFound(choices.into()),
-        );
-        if !there {
-            h.s.fake.drops_text(SAFARI);
+    let choices = "no such option; the choices are: \"Choose\"";
+    for refused in [
+        wingsuit_hands::DriverError::NotFound(choices.into()),
+        wingsuit_hands::DriverError::Permission("automation_consent_required".into()),
+    ] {
+        for there in [true, false] {
+            let llm = ScriptLlm::new(vec![
+                Box::new(|seen: &str| {
+                    let n = n_of(seen, "Session");
+                    turn(
+                        "Picking the session",
+                        vec![act(json!({"do": "set", "n": n, "text": "Evening"}))],
+                        false,
+                    )
+                    .to_string()
+                }),
+                says(answer_turn("Picked.")),
+                says(answer_turn("Picked.")),
+            ]);
+            let page = form();
+            let h = on_page(&llm, &page);
+            h.s.fake.fail_on("set_value", refused.clone());
+            if !there {
+                h.s.fake.drops_text(SAFARI);
+            }
+            run(&h, &page, "sign me up for the evening session").await;
+            assert_eq!(
+                typed_slowly(&h.s.fake),
+                [("m:5".to_string(), "Evening".to_string())]
+            );
+            let second = llm.seen(1);
+            assert_eq!(second.contains("→ done"), there, "{second}");
+            let nothing = "no option starts with \"Evening\"";
+            assert_eq!(second.contains(nothing), !there, "{second}");
+            let listed = !there && matches!(refused, wingsuit_hands::DriverError::NotFound(_));
+            assert_eq!(second.contains(choices), listed, "{second}");
         }
-        run(&h, &page, "sign me up for the evening session").await;
-        assert_eq!(
-            typed_slowly(&h.s.fake),
-            [("m:5".to_string(), "Evening".to_string())]
-        );
-        let second = llm.seen(1);
-        assert_eq!(second.contains("→ done"), there, "{second}");
-        assert_eq!(second.contains(choices), !there, "{second}");
     }
 }
 

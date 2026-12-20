@@ -1680,16 +1680,10 @@ async fn act(
                     // allowed, or tell nothing of its options while it is closed: the option's
                     // name is typed into it, closed, as by hand.
                     match set {
-                        Err(DriverError::Permission(_)) => {
-                            d.type_slowly(s, el, text).await.map(Some)
-                        }
-                        Err(refused @ DriverError::NotFound(_)) => {
-                            let typed = d.type_slowly(s, el, text).await;
-                            if typed.is_ok() && holds(ctx, win, target, text).await {
-                                typed.map(Some)
-                            } else {
-                                Err(refused)
-                            }
+                        Err(refused @ (DriverError::Permission(_) | DriverError::NotFound(_))) => {
+                            pick_typed(ctx, win, target, el, text, refused)
+                                .await
+                                .map(Some)
                         }
                         done => done.map(Some),
                     }
@@ -2060,24 +2054,47 @@ async fn check_action(
     (changed, passed, seen_after, mark)
 }
 
-/// Whether `target` of the page in `win` comes to hold `text`, given the time typed text has to
-/// show.
-async fn holds(ctx: &AgentCtx, win: &WindowInfo, target: &Target, text: &str) -> bool {
+/// Types an option's name into `target`, a page's closed drop-down whose options the driver
+/// `refused` to pick from. An option that isn't there picks nothing: an error that says so, as
+/// the closed drop-down does not.
+async fn pick_typed(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    target: &Target,
+    el: &ElementRef,
+    text: &str,
+    refused: DriverError,
+) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
+    let was = page_value(ctx, win, target).await;
+    let typed = ctx.driver.type_slowly(&ctx.session, el, text).await?;
     let until = Instant::now() + PAGE_TEXT_WAIT;
     loop {
         sleep(TEXT_POLL).await;
-        let now = ctx.driver.page_snapshot(&ctx.session, win.win).await.ok();
-        let value = now.as_ref().and_then(|snap| {
-            let el = target.selector()?.find_unique(snap)?;
-            el.value.as_deref()
-        });
-        if value.is_some_and(|value| same_value(value, text)) {
-            return true;
+        let now = page_value(ctx, win, target).await;
+        if now.as_deref().is_some_and(|now| same_value(now, text)) {
+            return Ok(typed);
         }
         if Instant::now() >= until {
-            return false;
+            // Another option, or one that can't be read: the next look shows it.
+            if now != was || now.is_none() {
+                return Ok(typed);
+            }
+            let listed = match refused {
+                DriverError::NotFound(listed) => format!("{listed}. "),
+                _ => String::new(),
+            };
+            return Err(DriverError::NotFound(format!(
+                "{listed}{}",
+                copy::no_option(text)
+            )));
         }
     }
+}
+
+/// The value `target` of the page in `win` holds now.
+async fn page_value(ctx: &AgentCtx, win: &WindowInfo, target: &Target) -> Option<String> {
+    let snap = ctx.driver.page_snapshot(&ctx.session, win.win).await.ok()?;
+    target.selector()?.find_unique(&snap)?.value.clone()
 }
 
 /// Whether a value read back is the one written: the same words in any case (a pop-up matches

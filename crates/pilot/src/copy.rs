@@ -129,6 +129,13 @@ pub fn blackout(app: &str) -> String {
     format!("I don't look at {app}. It's on your Never look at list.")
 }
 
+/// For the model: the option it named was typed into a page's closed drop-down and picked nothing.
+pub fn no_option(text: &str) -> String {
+    format!(
+        "no option starts with \"{text}\": typed into the closed drop-down, it picked nothing. The options stay hidden until it opens: set other words the page may use for it, or ask the person which they want"
+    )
+}
+
 /// A menu command that was gone or greyed out when it was pressed ("Playback › Play").
 pub fn menu_gone(path: &str) -> String {
     format!("{path} isn't available right now.")
