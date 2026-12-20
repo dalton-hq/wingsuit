@@ -1966,6 +1966,13 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
+    async fn take_open_menu(&self, win: WindowRef, wait: Duration) -> Vec<String> {
+        let read = tokio::task::spawn_blocking(move || {
+            crate::ax::open_menu::take(win.pid, wait, MENU_AX_TIMEOUT)
+        });
+        read.await.unwrap_or_default()
+    }
+
     async fn browser_address(&self, win: &WindowInfo) -> Option<String> {
         // list_windows must have just identified this browser. A forged
         // description or stale PID must not initiate an accessibility read.

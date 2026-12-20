@@ -18,6 +18,7 @@ use crate::menu::{self, ItemInfo, MenuRead, MenuSource};
 
 pub(crate) mod activation;
 mod location;
+pub mod open_menu;
 mod reveal;
 pub(crate) mod text_range;
 pub(crate) mod viewport;

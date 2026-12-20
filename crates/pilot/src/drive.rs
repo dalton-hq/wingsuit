@@ -315,6 +315,17 @@ pub trait DriveHost: Send + Sync {
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
+    /// [`Self::click_in_front`] on a control that may open a menu: the titles in it, read while
+    /// it is open. Giving the screen back closes it. Empty when the click opened none.
+    async fn menu_in_front(
+        &self,
+        _session: &str,
+        _win: wingsuit_proto::screen::WindowRef,
+        _x: f64,
+        _y: f64,
+    ) -> Option<Result<Vec<String>, String>> {
+        None
+    }
     /// Keys for what has focus in `win`, one after another, after a click there with the
     /// person's mouse: each goes to the window in front, under the same lend as the click, and
     /// the screen is given back after them. `None` when it was never lent.
@@ -4416,8 +4427,11 @@ async fn act_one(
             };
             let risky = crate::risk::both(marked, floor(&el.label));
             let lent = mouse_lent(scratch, host, win);
-            let asked =
-                act.verb == Verb::Click && wants_mouse(act) && (lent || scratch.picture.is_some());
+            // No picture shows what a page's closed drop-down holds.
+            let drop_down = page.is_some() && el.role == DROP_DOWN;
+            let asked = act.verb == Verb::Click
+                && wants_mouse(act)
+                && (lent || drop_down || scratch.picture.is_some());
             // Pressed on an earlier turn without a change, and pressed again on the same screen:
             // the background can't reach it. It goes by the person's mouse, on their yes. A
             // risky control does only when the model asks for the mouse after seeing that
@@ -4511,7 +4525,7 @@ async fn act_one(
                             n: 0,
                             changed: true,
                         });
-                        Did::ok(landed.said())
+                        landed.did()
                     }
                     Err(did) => did,
                 };
@@ -4897,7 +4911,8 @@ async fn act_one(
             )
             .await
             {
-                Ok(landed @ (Pointed::Moved | Pointed::Late | Pointed::Seen)) => {
+                Ok(Pointed::Still) => {}
+                Ok(landed) => {
                     return Did {
                         ok: true,
                         said: match landed {
@@ -4908,7 +4923,6 @@ async fn act_one(
                         guided: false,
                     };
                 }
-                Ok(Pointed::Still) => {}
                 Err(did) => return did,
             }
         }
@@ -5092,7 +5106,7 @@ async fn act_one(
                     Ok(landed) => {
                         // It landed: an earlier press found to change nothing is old news.
                         scratch.unchanged_click.retain(|(w, ..)| *w != win.win);
-                        return Did::ok(landed.said());
+                        return landed.did();
                     }
                     Err(did) => return did,
                 }
@@ -5186,12 +5200,18 @@ async fn act_one(
         StepOutcome::NeedsForeground(_) => {
             // The app took nothing in the background.
             scratch.unsent = true;
+            let on_drop_down = page.is_some()
+                && act
+                    .n
+                    .and_then(|n| element(obs, n))
+                    .is_some_and(|el| el.role == DROP_DOWN);
             Did::failed(match (act.verb, press_of(act)) {
                 (Verb::Menu, _) => copy::DRIVE_NO_MENUS,
                 (Verb::Drag, _) => NO_BACKGROUND_DRAG,
                 (_, Some(Press::Right)) => RIGHT_CLICK_REFUSED,
                 (_, Some(Press::Double)) => DOUBLE_CLICK_REFUSED,
                 (_, Some(Press::Cmd | Press::Shift)) => NO_BACKGROUND_MODIFIER,
+                (Verb::Click, _) if on_drop_down => DROP_DOWN_CLOSED,
                 _ => "the app doesn't take that in the background",
             })
         }
@@ -5515,8 +5535,8 @@ async fn pointer_ladder(
             scratch.point_lands = Some(win.win);
             return Ok(Pointed::Moved);
         }
-        landed @ (Pointed::Late | Pointed::Seen) => return Ok(landed),
         Pointed::Still => {}
+        landed => return Ok(landed),
     }
     if scratch.pointer_asked == Some(win.win) {
         return Ok(Pointed::Still);
@@ -5574,6 +5594,12 @@ impl MouseCause {
 /// moved it, or renamed it, so nothing was pressed. It is still there, so the model is told how
 /// to reach it again rather than that it is gone.
 const NOT_PRESSED: &str = "that control changed or moved before the click, so nothing was pressed. Choose again from this turn's elements; if the same one fails this way again, click its spot in the picture";
+
+/// The role of a page's drop-down, and of a button of its own that opens a menu in the page.
+const DROP_DOWN: &str = "AXPopUpButton";
+
+/// A press on a page's drop-down, which opens only in front.
+const DROP_DOWN_CLOSED: &str = "a page's drop-down opens only in front. To pick an option, set it to the option's name: that works in the background. When you don't know its options, mouse_click it: the result lists them";
 
 /// A press that went out, after which the page moved before the press could be checked.
 const PRESSED_THEN_MOVED: &str = "pressed once, then the page moved before it could be checked. Check the next picture before pressing it again";
@@ -5869,7 +5895,7 @@ async fn mouse_click(
     };
     // Whatever it did, the next turn sees the window.
     scratch.pictures = true;
-    if pointed.is_ok() {
+    if pointed.is_ok() && !matches!(pointed, Ok(Pointed::Menu(_))) {
         scratch.front_keys = Some((win.win, target.at.center()));
     }
     match pointed {
@@ -5889,7 +5915,7 @@ async fn mouse_click(
                 n: 0,
                 changed: true,
             });
-            Did::ok(landed.said())
+            landed.did()
         }
     }
 }
@@ -5995,7 +6021,7 @@ fn seen_not_landing(scratch: &Scratch, win: &WindowInfo) -> bool {
 const LOOK_BEFORE_THE_MOUSE: &str = "pressed, and clicked at its point, but the page did not change. The next turn shows a picture of the window: never press this again unless the picture shows the press did not land; if the page can't take it there (finished, closed or off), go another way or finish";
 
 /// What a click at a control's centre did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pointed {
     /// The press before it had landed after all: nothing was clicked.
     Late,
@@ -6004,18 +6030,44 @@ enum Pointed {
     /// The document reads the same, but the control looks different, from this click or from the
     /// press before it (then nothing was clicked).
     Seen,
+    /// Clicked, and it opened a menu with these titles, closed again since.
+    Menu(Vec<String>),
     /// Clicked (or the click failed), and the document did not change.
     Still,
 }
 
 impl Pointed {
     /// What the next turn is told of a click that landed.
-    fn said(self) -> &'static str {
+    fn did(self) -> Did {
         match self {
-            Pointed::Seen => LOOKS_DIFFERENT,
-            _ => "done",
+            Pointed::Seen => Did::ok(LOOKS_DIFFERENT),
+            // The rest of the batch was planned without knowing the options.
+            Pointed::Menu(titles) => Did {
+                flow: Flow::Look,
+                ..Did::ok(menu_said(&titles))
+            },
+            _ => Did::ok("done"),
         }
     }
+}
+
+/// The most of a menu's titles the model is told, in characters: about 250 countries.
+const MENU_CHARS: usize = 4_000;
+
+/// What a click that opened a menu of `titles` is said to have done.
+fn menu_said(titles: &[String]) -> String {
+    let mut options = String::new();
+    for (i, title) in titles.iter().enumerate() {
+        if options.len() > MENU_CHARS {
+            options.push_str(&format!(" and {} more", titles.len() - i));
+            break;
+        }
+        if i > 0 {
+            options.push_str(", ");
+        }
+        options.push_str(&format!("\"{}\"", clip(title, 120)));
+    }
+    format!("done: it opened. Its options: {options}. It is closed again: set it to one of them")
 }
 
 /// A press of the same control that went out before a click at its point, and showed nothing in
@@ -6155,19 +6207,35 @@ async fn by_pointer(
         return Err(Did::failed(UNDER));
     }
     let control = el.frame;
+    let opens_menu = front && el.role == DROP_DOWN;
     let (x, y) = control.center();
     match ticket.current(ctx) {
         Ok(true) => {}
         Ok(false) => return Err(changed()),
         Err(end) => return Err(Did::end(false, "stopped", end)),
     }
-    let clicked = if front {
-        host.click_in_front(&ctx.session, win.win, x, y).await
+    let clicked = if opens_menu {
+        match host.menu_in_front(&ctx.session, win.win, x, y).await {
+            Some(Ok(titles)) if !titles.is_empty() => {
+                ctx.tracer.mark(
+                    names::DRIVE_POINTER,
+                    Some(goal.utterance),
+                    Some(&ctx.name),
+                    json!({"front": true, "options": titles.len()}),
+                );
+                return Ok(Pointed::Menu(titles));
+            }
+            clicked => clicked.map(|done| done.map(drop)),
+        }
+    } else if front {
+        let clicked = host.click_in_front(&ctx.session, win.win, x, y).await;
+        clicked.map(|done| done.map(drop))
     } else {
         Some(
             ctx.driver
                 .click_point(&ctx.session, win.win, x, y)
                 .await
+                .map(drop)
                 .map_err(|e| e.to_string()),
         )
     };

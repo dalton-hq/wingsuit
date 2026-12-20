@@ -614,6 +614,20 @@ impl DriveHost for RecHost {
         let _ = fake.set_foreground_allowed(session, false).await;
         Some(done)
     }
+    async fn menu_in_front(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Option<Result<Vec<String>, String>> {
+        let fake = self.mouse.lock().unwrap().clone()?;
+        fake.set_foreground_allowed(session, true).await.ok()?;
+        let done = fake.click_point(session, win, x, y).await;
+        let menu = fake.take_open_menu(win, Duration::ZERO).await;
+        let _ = fake.set_foreground_allowed(session, false).await;
+        Some(done.map(|_| menu).map_err(|e| e.to_string()))
+    }
     async fn keys_in_front(
         &self,
         session: &str,

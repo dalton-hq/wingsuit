@@ -548,7 +548,10 @@ fn typed_slowly(fake: &FakeDriver) -> Vec<(String, String)> {
     fake.calls()
         .into_iter()
         .filter_map(|c| match c {
-            DriverCall::TypeSlowly { target, text, .. } => Some((target.token, text)),
+            DriverCall::TypeSlowly { target, text, .. } => {
+                let token = target.token.split('@').next().unwrap_or_default();
+                Some((token.to_string(), text))
+            }
             _ => None,
         })
         .collect()
@@ -642,6 +645,7 @@ async fn a_drop_down_that_hides_its_options_takes_the_name_typed() {
             let page = form();
             let h = on_page(&llm, &page);
             h.s.fake.fail_on("set_value", refused.clone());
+            h.s.fake.fresh_tokens(SAFARI);
             if !there {
                 h.s.fake.drops_text(SAFARI);
             }
@@ -658,6 +662,56 @@ async fn a_drop_down_that_hides_its_options_takes_the_name_typed() {
             assert_eq!(second.contains(choices), listed, "{second}");
         }
     }
+}
+
+/// Live 2026-12-20: asked which sessions a page's drop-down offers, the loop opened it with the
+/// person's mouse three times and never saw the options: the menu is no part of the window, and it
+/// closed as the screen was given back. Its titles are read while it is open. The first click, in
+/// the background, says how to get there, and needs no picture: none shows a closed menu.
+#[tokio::test(start_paused = true)]
+async fn a_drop_down_opened_with_the_mouse_tells_its_options() {
+    let press = |how: &'static str| -> Box<dyn Fn(&str) -> String + Send + Sync> {
+        Box::new(move |seen: &str| {
+            let n = n_of(seen, "Session");
+            turn(
+                "Opening the sessions",
+                vec![
+                    act(json!({"do": how, "n": n})),
+                    act(json!({"do": "key", "keys": "down"})),
+                ],
+                false,
+            )
+            .to_string()
+        })
+    };
+    let llm = ScriptLlm::new(vec![
+        press("click"),
+        press("mouse_click"),
+        says(answer_turn("Morning and Evening.")),
+        says(answer_turn("Morning and Evening.")),
+    ]);
+    let page = form();
+    let h = on_page(&llm, &page);
+    h.s.fake.needs_foreground("click");
+    h.s.fake
+        .opens_menu(SAFARI, &["Choose", "Morning", "Evening"]);
+    *h.host.mouse.lock().unwrap() = Some(h.s.fake.clone());
+    let end = run(&h, &page, "which sessions can I pick?").await;
+    assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+    let second = llm.seen(1);
+    assert!(second.contains("mouse_click it"), "{second}");
+    assert_eq!(h.host.mouse_asks.load(Ordering::SeqCst), 1);
+    let third = llm.seen(2);
+    assert!(
+        third.contains("\"Choose\", \"Morning\", \"Evening\""),
+        "{third}"
+    );
+    // What was planned before the options were known waits for a turn that knows them.
+    let mut calls = h.s.fake.calls().into_iter();
+    assert!(
+        !calls.any(|c| matches!(c, DriverCall::PressKeys { .. })),
+        "{third}"
+    );
 }
 
 /// A page shows typed text a moment after the keys went out. A check that read too soon said

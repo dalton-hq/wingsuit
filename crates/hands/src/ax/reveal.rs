@@ -68,8 +68,26 @@ fn selected(id: u32, main: Option<bool>, app_main: Option<u32>, focus: Option<u3
         && focus.is_none_or(|n| n == id)
 }
 
-/// No titles, contents or screenshots from other applications.
+/// Where the app `pid` has menus open on screen, front to back.
+pub(super) fn open_menus(pid: i32) -> Vec<Rect> {
+    /// `kCGPopUpMenuWindowLevel`.
+    const POP_UP_MENU: i64 = 101;
+    rows_at(POP_UP_MENU)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.win.pid == pid && row.frame.w > 0. && row.frame.h > 0.)
+        .map(|row| row.frame)
+        .collect()
+}
+
+/// The normal windows on screen, front to back.
 fn stack() -> Option<Vec<Layer>> {
+    rows_at(0)
+}
+
+/// The windows on screen at level `wanted`, front to back. No titles, contents or screenshots
+/// from other applications.
+fn rows_at(wanted: i64) -> Option<Vec<Layer>> {
     const ON_SCREEN_EXCLUDING_DESKTOP: u32 = 1 | (1 << 4);
     let mut stack = Vec::new();
     // SAFETY: hold each copied dictionary for the lifetime of all borrowed
@@ -82,7 +100,7 @@ fn stack() -> Option<Vec<Layer>> {
             }
             let get = |key| CFDictionaryGetValue(row.0, key);
             let level = borrowed_i64(get(kCGWindowLayer))?;
-            if level != 0 {
+            if level != wanted {
                 continue;
             }
             let bounds = get(kCGWindowBounds);

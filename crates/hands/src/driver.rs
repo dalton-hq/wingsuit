@@ -344,6 +344,13 @@ pub trait Driver: Send + Sync {
         self.type_text(session, target, text).await
     }
 
+    /// The titles in the menu the app of `win` has open on screen, waiting up to `wait` for one
+    /// to open, and closes it. Nothing when none opens. A page's drop-down tells its options only
+    /// while it is open, and it stays open only while its window is in front.
+    async fn take_open_menu(&self, _win: WindowRef, _wait: std::time::Duration) -> Vec<String> {
+        Vec::new()
+    }
+
     /// One key (`return`) or a chord (`cmd+z`), sent to `win`.
     async fn press_keys(
         &self,

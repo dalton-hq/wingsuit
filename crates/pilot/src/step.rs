@@ -2065,12 +2065,16 @@ async fn pick_typed(
     text: &str,
     refused: DriverError,
 ) -> Result<wingsuit_hands::ActionOutcome, DriverError> {
-    let was = page_value(ctx, win, target).await;
-    let typed = ctx.driver.type_slowly(&ctx.session, el, text).await?;
+    // Reading the page makes the control read before it stale: the keys go to this one.
+    let (el, was) = match page_control(ctx, win, target).await {
+        Some((fresh, was)) => (fresh, was),
+        None => (el.clone(), None),
+    };
+    let typed = ctx.driver.type_slowly(&ctx.session, &el, text).await?;
     let until = Instant::now() + PAGE_TEXT_WAIT;
     loop {
         sleep(TEXT_POLL).await;
-        let now = page_value(ctx, win, target).await;
+        let now = page_control(ctx, win, target).await.and_then(|(_, v)| v);
         if now.as_deref().is_some_and(|now| same_value(now, text)) {
             return Ok(typed);
         }
@@ -2091,10 +2095,15 @@ async fn pick_typed(
     }
 }
 
-/// The value `target` of the page in `win` holds now.
-async fn page_value(ctx: &AgentCtx, win: &WindowInfo, target: &Target) -> Option<String> {
+/// `target` of the page in `win` as it is now, and the value it holds.
+async fn page_control(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    target: &Target,
+) -> Option<(ElementRef, Option<String>)> {
     let snap = ctx.driver.page_snapshot(&ctx.session, win.win).await.ok()?;
-    target.selector()?.find_unique(&snap)?.value.clone()
+    let el = target.selector()?.find_unique(&snap)?;
+    Some((ElementRef::from_element(win.win, el), el.value.clone()))
 }
 
 /// Whether a value read back is the one written: the same words in any case (a pop-up matches

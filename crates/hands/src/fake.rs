@@ -242,6 +242,10 @@ struct State {
     /// Pointer-only windows that also take a background point click (LinkedIn Tango in Dia).
     points_land: HashSet<WindowRef>,
     drops_text: HashSet<WindowRef>,
+    /// Windows that give every control a new token each time they are read, as the driver does.
+    fresh_tokens: HashSet<WindowRef>,
+    /// The menu a window opens when one of its controls is clicked in front.
+    menus_open: HashMap<WindowRef, Vec<String>>,
     /// Pointer-only windows whose presses the driver says probably did nothing.
     presses_noop: HashSet<WindowRef>,
     /// What changes in a window on its own each time it is read (a game's clock).
@@ -535,6 +539,18 @@ impl FakeDriver {
 
     /// `win` takes typed text and shows none of it, like a web editor that draws its own words
     /// and answers only real keys.
+    /// Every read of `win` gives its controls new tokens: one from an earlier read is stale.
+    pub fn fresh_tokens(&self, win: WindowRef) {
+        self.lock().fresh_tokens.insert(win);
+    }
+
+    /// A click in front in `win` opens a menu of `titles`, which only [`Driver::take_open_menu`]
+    /// tells.
+    pub fn opens_menu(&self, win: WindowRef, titles: &[&str]) {
+        let titles = titles.iter().map(|t| t.to_string()).collect();
+        self.lock().menus_open.insert(win, titles);
+    }
+
     pub fn drops_text(&self, win: WindowRef) {
         self.lock().drops_text.insert(win);
     }
@@ -737,6 +753,15 @@ impl Driver for FakeDriver {
                 && let Some(snap) = state.windows.get_mut(&win)
             {
                 tick(snap);
+            }
+            if state.fresh_tokens.contains(&win)
+                && let Some(snap) = state.windows.get_mut(&win)
+            {
+                for e in &mut snap.elements {
+                    let (base, read) = e.token.split_once('@').unwrap_or((&e.token, "0"));
+                    let read = read.parse::<u32>().unwrap_or_default() + 1;
+                    e.token = format!("{base}@{read}");
+                }
             }
         }
         let mut snap = self.snapshot_of(win).ok_or_else(|| not_found(win))?;
@@ -1013,6 +1038,14 @@ impl Driver for FakeDriver {
         }
         // cua-driver never verifies a drag.
         Ok(outcome(Effect::Unverifiable, "dragged"))
+    }
+
+    async fn take_open_menu(&self, win: WindowRef, _wait: std::time::Duration) -> Vec<String> {
+        let s = self.lock();
+        match s.foreground.is_empty() {
+            true => Vec::new(),
+            false => s.menus_open.get(&win).cloned().unwrap_or_default(),
+        }
     }
 
     async fn click_point(

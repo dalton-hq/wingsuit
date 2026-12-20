@@ -3803,6 +3803,35 @@ impl drive::DriveHost for PanelHost<'_> {
         }
     }
 
+    async fn menu_in_front(
+        &self,
+        session: &str,
+        win: wingsuit_proto::screen::WindowRef,
+        x: f64,
+        y: f64,
+    ) -> Option<Result<Vec<String>, String>> {
+        let driver = self.turn.shared.driver.clone();
+        // Read beside the click: the driver gives the front back as the click returns, and the
+        // menu closes with it.
+        let opened = async move {
+            let click = driver.click_point(session, win, x, y);
+            let menu = driver.take_open_menu(win, MENU_OPENS);
+            tokio::pin!(click, menu);
+            tokio::select! {
+                titles = &mut menu => (click.await, titles),
+                done = &mut click => {
+                    let late = tokio::time::timeout(MENU_LATE, menu).await;
+                    (done, late.unwrap_or_default())
+                }
+            }
+        };
+        match self.turn.in_front(copy::DRIVE_POINTER, opened).await? {
+            Ok((Ok(_), menu)) => Some(Ok(menu)),
+            Ok((Err(e), _)) => Some(Err(e.to_string())),
+            Err(why) => Some(Err(why)),
+        }
+    }
+
     async fn keys_in_front(
         &self,
         session: &str,
@@ -4066,6 +4095,11 @@ const SENT_ON_SETTLE: Duration = Duration::from_millis(1200);
 /// How long a background open gets to show in some window's title before the browser's front
 /// window is asked for its address: a page opened where the same one was changes no title.
 const SAME_TITLE_WAIT: Duration = Duration::from_millis(700);
+
+/// How long a click in front may take to open a menu, and how long one may still open after the
+/// click returned.
+const MENU_OPENS: Duration = Duration::from_millis(2000);
+const MENU_LATE: Duration = Duration::from_millis(300);
 
 /// Preserve hidden copies of the requested app. With an unknown target
 /// (including the default browser), keep the full cross-app inventory.
