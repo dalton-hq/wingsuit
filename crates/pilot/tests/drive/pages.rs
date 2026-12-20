@@ -614,6 +614,46 @@ async fn a_page_s_drop_down_and_date_are_filled_in_the_background() {
     );
 }
 
+/// Live 2026-12-20, in a Chromium browser: the drop-down, closed, told only the option it showed,
+/// so "Evening" was "no such option" and the rest of the form waited. Typed into it, it is
+/// picked. An option that isn't there still says which ones are.
+#[tokio::test(start_paused = true)]
+async fn a_drop_down_that_hides_its_options_takes_the_name_typed() {
+    for there in [true, false] {
+        let llm = ScriptLlm::new(vec![
+            Box::new(|seen: &str| {
+                let n = n_of(seen, "Session");
+                turn(
+                    "Picking the session",
+                    vec![act(json!({"do": "set", "n": n, "text": "Evening"}))],
+                    false,
+                )
+                .to_string()
+            }),
+            says(answer_turn("Picked.")),
+            says(answer_turn("Picked.")),
+        ]);
+        let page = form();
+        let h = on_page(&llm, &page);
+        let choices = "no such option; the choices are: \"Choose\"";
+        h.s.fake.fail_on(
+            "set_value",
+            wingsuit_hands::DriverError::NotFound(choices.into()),
+        );
+        if !there {
+            h.s.fake.drops_text(SAFARI);
+        }
+        run(&h, &page, "sign me up for the evening session").await;
+        assert_eq!(
+            typed_slowly(&h.s.fake),
+            [("m:5".to_string(), "Evening".to_string())]
+        );
+        let second = llm.seen(1);
+        assert_eq!(second.contains("→ done"), there, "{second}");
+        assert_eq!(second.contains(choices), !there, "{second}");
+    }
+}
+
 /// A page shows typed text a moment after the keys went out. A check that read too soon said
 /// "nothing visibly changed" of a name that was there, and the next turn doubted it.
 #[tokio::test(start_paused = true)]

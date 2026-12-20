@@ -1672,15 +1672,27 @@ async fn act(
                 d.type_slowly(s, el, text).await.map(Some)
             }
             Some(text) if matches!(aim, Some(Aim::Value(_))) => {
-                match d.set_value(s, el, text).await {
-                    // The browser hands over a drop-down only by a script the person never
-                    // allowed: the option's name is typed into it, closed, as by hand.
-                    Err(DriverError::Permission(_))
-                        if on_a_page(aim) && target.role == "AXPopUpButton" =>
-                    {
-                        d.type_slowly(s, el, text).await.map(Some)
+                let set = d.set_value(s, el, text).await;
+                if !on_a_page(aim) || target.role != "AXPopUpButton" {
+                    set.map(Some)
+                } else {
+                    // A browser may hand over a drop-down only by a script the person never
+                    // allowed, or tell nothing of its options while it is closed: the option's
+                    // name is typed into it, closed, as by hand.
+                    match set {
+                        Err(DriverError::Permission(_)) => {
+                            d.type_slowly(s, el, text).await.map(Some)
+                        }
+                        Err(refused @ DriverError::NotFound(_)) => {
+                            let typed = d.type_slowly(s, el, text).await;
+                            if typed.is_ok() && holds(ctx, win, target, text).await {
+                                typed.map(Some)
+                            } else {
+                                Err(refused)
+                            }
+                        }
+                        done => done.map(Some),
                     }
-                    done => done.map(Some),
                 }
             }
             Some(text) => d.type_text(s, el, text).await.map(Some),
@@ -2046,6 +2058,26 @@ async fn check_action(
         .attr("passed", json!(passed))
         .end();
     (changed, passed, seen_after, mark)
+}
+
+/// Whether `target` of the page in `win` comes to hold `text`, given the time typed text has to
+/// show.
+async fn holds(ctx: &AgentCtx, win: &WindowInfo, target: &Target, text: &str) -> bool {
+    let until = Instant::now() + PAGE_TEXT_WAIT;
+    loop {
+        sleep(TEXT_POLL).await;
+        let now = ctx.driver.page_snapshot(&ctx.session, win.win).await.ok();
+        let value = now.as_ref().and_then(|snap| {
+            let el = target.selector()?.find_unique(snap)?;
+            el.value.as_deref()
+        });
+        if value.is_some_and(|value| same_value(value, text)) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+    }
 }
 
 /// Whether a value read back is the one written: the same words in any case (a pop-up matches

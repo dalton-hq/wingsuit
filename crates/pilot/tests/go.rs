@@ -202,6 +202,32 @@ async fn an_address_that_sends_the_tab_on_to_another_site_is_opened() {
     assert!(began.elapsed().as_secs() < 8, "{:?}", began.elapsed());
 }
 
+/// Live 2026-12-20: asked for a page the browser's front tab already showed, the open made a new
+/// tab with the very same title, so no window seemed to change: 14.6 s, then "Couldn't open that
+/// page". Its exact address tells it. A page of that title at another address never counts.
+#[tokio::test(start_paused = true)]
+async fn a_page_the_browser_already_shows_is_found_by_its_address() {
+    let go = format!(
+        r#"{{"note":"Opening the pricing page","actions":[{{"do":"go","url":"{PRICING}","app":"Safari"}}],"done":false,"answer":null,"ask":null}}"#
+    );
+    let answer = r#"{"note":"Found it","actions":[],"done":true,"answer":"The Pro plan is $12 a month.","ask":null}"#;
+    let verdict = r#"{"verdict":"achieved","reason":"the page shows $12 a month"}"#;
+    for (stays, found) in [(PRICING, true), ("https://other.example/pricing", false)] {
+        let (p, browser, brain) = go_pilot(&[&go, answer, verdict, answer, verdict]);
+        p.fake.add_window(page(stays));
+        *browser.instead.lock().unwrap() = Some(page(stays));
+        let began = tokio::time::Instant::now();
+        type_in(&p, "how much is the pro plan on their pricing page").await;
+        idle(&p).await;
+        let after = seen(&brain, 1);
+        assert_eq!(after.contains("is open in Safari"), found, "{after}");
+        assert_eq!(after.contains("$12 a month"), found, "{after}");
+        if found {
+            assert!(began.elapsed().as_secs() < 8, "{:?}", began.elapsed());
+        }
+    }
+}
+
 /// The person's own page that only changes its title meanwhile is never taken for it: the open
 /// goes to the browser's front window, so a window behind is not where it landed.
 #[tokio::test(start_paused = true)]

@@ -2533,6 +2533,7 @@ impl Turn {
         };
         note(&format!("Checking {}", page.host()));
         let mut opened = false;
+        let mut opened_at: Option<tokio::time::Instant> = None;
         let mut saw_candidate = false;
         let mut launch_issue = "no_candidate";
         let mut pending_title = None;
@@ -2698,6 +2699,29 @@ impl Turn {
                         candidates.push(win);
                     }
                 }
+            }
+            // A background open can put its tab in the browser's front window under the very title
+            // that was there (the same page, open already): no window seems to have changed. Its
+            // address tells it, and only the exact one counts below.
+            if !fresh
+                && candidates.is_empty()
+                && opened_at.is_some_and(|at| at.elapsed() >= SAME_TITLE_WAIT)
+                && let Some(win) = windows.iter().find(|win| {
+                    win.on_screen
+                        && requested_browser(win)
+                        && sysprompt::usable(win)
+                        && !web::private_window(&win.title)
+                        && self.cfg.blackout_list().allows(&win.bundle_id)
+                        && before.iter().any(|b| b.on_screen && b.win == win.win)
+                })
+                && self
+                    .ctx
+                    .driver
+                    .browser_address(win)
+                    .await
+                    .is_none_or(|at| web::matches_destination(&page.url, &at))
+            {
+                candidates.push(win);
             }
             // A focused name is a hint, never identity. Check its actual
             // document before looking at or revealing any of the other copies.
@@ -2951,6 +2975,7 @@ impl Turn {
                     .end();
                 result.map_err(|_| StepOutcome::Failed(copy::web_failed(page.browser.as_ref())))?;
                 opened = true;
+                opened_at = Some(tokio::time::Instant::now());
             }
             if deadline.passed() {
                 self.ctx.tracer.mark(
@@ -4035,12 +4060,15 @@ async fn list_windows(
     windows_for(shared, cancel, None).await
 }
 
-/// Preserve hidden copies of the requested app. With an unknown target
-/// (including the default browser), keep the full cross-app inventory.
 /// How long a tab that was sent on to another site must stay at one address to be the page that
 /// opened.
 const SENT_ON_SETTLE: Duration = Duration::from_millis(1200);
+/// How long a background open gets to show in some window's title before the browser's front
+/// window is asked for its address: a page opened where the same one was changes no title.
+const SAME_TITLE_WAIT: Duration = Duration::from_millis(700);
 
+/// Preserve hidden copies of the requested app. With an unknown target
+/// (including the default browser), keep the full cross-app inventory.
 async fn windows_for(
     shared: &Shared,
     cancel: &CancellationToken,

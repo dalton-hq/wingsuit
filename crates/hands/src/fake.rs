@@ -1217,6 +1217,9 @@ impl Driver for FakeDriver {
         {
             return Ok(refused());
         }
+        if self.lock().drops_text.contains(&target.win) {
+            return Ok(outcome(Effect::Unverifiable, "typed"));
+        }
         self.with_element(target, |snap, i| {
             snap.elements[i].value = Some(text.to_string());
         })?;
