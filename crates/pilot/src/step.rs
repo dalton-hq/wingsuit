@@ -46,7 +46,7 @@ use crate::agent::AgentCtx;
 use crate::commit::{self, ActionClass, Phase, Verdict};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
-use crate::drive::{edit, format::Command as FormatCommand, link};
+use crate::drive::{edit, link};
 use crate::loopdet::LoopVerdict;
 use crate::menu::menu_risky;
 use crate::risk::{self, RiskCategory};
@@ -271,8 +271,6 @@ pub(crate) enum Aim {
     Link(link::Request),
     /// A dialog glyph bound to one verified page, caption and position.
     Dismiss(Box<crate::drive::dismiss::Target>),
-    /// A native command on an existing, named main document.
-    Format(FormatCommand),
     /// An element of the window, found again by (role, label, path).
     Element(Selector),
     /// A point in global screen points, with the OCR text under it when there is any.
@@ -408,10 +406,6 @@ async fn attempt(
     }
 
     // 3. Snapshot and list (or the app list, for an app the loop opens).
-    let formatting = match forced.aim {
-        Aim::Format(command) => Some(command),
-        _ => None,
-    };
     let dismiss = matches!(forced.aim, Aim::Dismiss(_));
     let page_link = dismiss || matches!(forced.aim.target(), Aim::Link(_));
     // A value written whole (`set`), not typed in.
@@ -527,11 +521,7 @@ async fn attempt(
     if action == ActionKind::Focus || (action == ActionKind::Drag && !dropped) {
         return StepOutcome::Failed(format!("{} is not supported", action_verb(action)));
     }
-    // An exact size has no key: the driver sets it through the app's scripting.
-    if action == ActionKind::Shortcut
-        && keys.is_none()
-        && !matches!(formatting, Some(FormatCommand::Size(_)))
-    {
+    if action == ActionKind::Shortcut && keys.is_none() {
         return StepOutcome::Failed(copy::NO_SHORTCUT.to_string());
     }
 
@@ -628,7 +618,6 @@ async fn attempt(
         })
         .filter(|cat| ctx.cfg.needs_confirm(*cat));
     let mut confirm_id = None;
-    let mut font_sizes = None;
     // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
     let mut held = false;
     loop {
@@ -680,11 +669,10 @@ async fn attempt(
         let current_revision = viewport::revision(ctx, win);
         if revision != current_revision {
             revision = current_revision;
-            // Page, text, formatting and dictation actions have stronger
+            // Page, text and dictation actions have stronger
             // mandatory readbacks below. Other UI targets need a fresh
             // identity and preview when the user has moved the viewport.
             if !page_link
-                && formatting.is_none()
                 && (target.element.is_some() || target.point.is_some())
                 && action != ActionKind::Scroll
             {
@@ -738,24 +726,14 @@ async fn attempt(
                 }
             }
         }
-        // Recheck the format target or browser origin after the glide, pause or
-        // countdown. Use the new element token only while the proof still holds.
-        if page_link || formatting.is_some() || reviewed {
+        // Recheck the browser origin after the glide, pause or countdown. Use the new
+        // element token only while the proof still holds.
+        if page_link || reviewed {
             let f = forced;
             let snap = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
-                snap = async {
-                    if let Some(command) = formatting {
-                        if !ctx.driver.format_target(win, command.needs_selection()).await {
-                            return Err(DriverError::NotFound(edit::CHANGED.into()));
-                        }
-                        if command.needs_selection() {
-                            font_sizes = ctx.driver.font_sizes(win).await;
-                        }
-                    }
-                    read_snapshot(ctx, win.win, intent, page_link).await
-                } => snap,
+                snap = read_snapshot(ctx, win.win, intent, page_link) => snap,
             };
             let fresh = snap
                 .ok()
@@ -945,8 +923,6 @@ async fn attempt(
                     action,
                     value,
                     page: page_link,
-                    formatting,
-                    font_sizes,
                     viewport,
                     lost_scroll,
                     target: &current,
@@ -962,12 +938,6 @@ async fn attempt(
             landed.passed = passed;
             if action == ActionKind::Scroll && passed.is_none() {
                 return uncertain_scroll(ctx, cursor, intent);
-            }
-            if formatting.is_some() && passed == Some(false) {
-                clear(ctx, &[cursor]);
-                return StepOutcome::Failed(
-                    "I couldn't verify the change. Please check the document.".into(),
-                );
             }
             // A whole value written again replaces it again: never a doubled write.
             let uncertain_write = action == ActionKind::Type
@@ -1060,12 +1030,8 @@ pub(crate) struct DriveActed {
     pub noop: bool,
 }
 
-/// One action the task loop chose, through the step's own pipeline from the blackout check
-/// on: the commit rules (the risk floor and the countdown), the ghost cursor, background
-/// delivery, the check after it and the undo log. The model chose it, so it is taken at full
-/// confidence; it is never retried or composed: the loop looks
-/// again and decides. `risk` makes it risky in that category whatever its label says (a Return
-/// that may send).
+/// [`drive_planned_action`] with no observation ticket: for unit tests of one aim.
+#[cfg(test)]
 pub(crate) async fn drive_action(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1077,6 +1043,12 @@ pub(crate) async fn drive_action(
     drive_action_inner(ctx, win, intent, action, aim, risk, Landed::default()).await
 }
 
+/// One action the task loop chose, through the step's own pipeline from the blackout check
+/// on: the commit rules (the risk floor and the countdown), the ghost cursor, background
+/// delivery, the check after it and the undo log. The model chose it, so it is taken at full
+/// confidence; it is never retried or composed: the loop looks
+/// again and decides. `risk` makes it risky in that category whatever its label says (a Return
+/// that may send).
 pub(crate) async fn drive_planned_action(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -2284,30 +2256,7 @@ async fn act(
                 opened = Some(w);
                 None
             }),
-            (ActionKind::Shortcut, _)
-                if let Some(Aim::Format(FormatCommand::Size(points))) = aim =>
-            {
-                match d.set_font_size(win, *points).await {
-                    Ok(out) => {
-                        span = span.attr(
-                            "format_route",
-                            json!(wingsuit_hands::driver::FormatRoute::AppleEvents),
-                        );
-                        Ok(Some(out))
-                    }
-                    Err(error) => Err(error),
-                }
-            }
             (ActionKind::Shortcut, _) => match intent.keys.as_deref() {
-                Some(keys) if matches!(aim, Some(Aim::Format(cmd)) if *cmd != FormatCommand::Save) => {
-                    match d.press_format_keys(s, win, keys).await {
-                        Ok((out, route)) => {
-                            span = span.attr("format_route", json!(route));
-                            Ok(Some(out))
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
                 Some(keys) => d.press_keys(s, win.win, keys).await.map(Some),
                 None => Err(DriverError::NotFound(copy::NO_SHORTCUT.to_string())),
             },
@@ -2400,8 +2349,6 @@ struct Acted<'a> {
     /// A whole value written with `set_value` (`set`): the check reads the value back.
     value: bool,
     page: bool,
-    formatting: Option<FormatCommand>,
-    font_sizes: Option<Vec<f64>>,
     viewport: Option<ScrollPosition>,
     lost_scroll: Option<&'a scroll::ReceiptGuard>,
     target: &'a Target,
@@ -2603,40 +2550,6 @@ async fn check_action(
             }
             let moved = seen_after.is_some();
             (moved, Some(moved))
-        }
-        Check::Window(_) if let Some(command) = acted.formatting => {
-            // Prefer direct evidence when the app exposes text styles. An
-            // arbitrary change to the window cannot prove a font edit or Save.
-            let mut matched = ctx
-                .driver
-                .format_target(win, command == FormatCommand::SelectAll)
-                .await;
-            let confirmed = acted.effect == Effect::Confirmed;
-            // The application may still be rebuilding its AX children after a
-            // format change or Save. Retry only the read, never the command.
-            if !matched && (command != FormatCommand::Save || confirmed) {
-                sleep(Duration::from_millis(120)).await;
-                matched = ctx
-                    .driver
-                    .format_target(win, command == FormatCommand::SelectAll)
-                    .await;
-            }
-            let passed = match command {
-                FormatCommand::Save => Some(matched && confirmed),
-                FormatCommand::SelectAll => Some(matched),
-                _ if let Some(before) = &acted.font_sizes => {
-                    let ok = matched
-                        && ctx
-                            .driver
-                            .font_sizes(win)
-                            .await
-                            .is_some_and(|after| command.matches_sizes(before, &after));
-                    Some(ok)
-                }
-                _ if matched && acted.effect == Effect::Unverifiable => None,
-                _ => Some(matched && confirmed),
-            };
-            (passed == Some(true), passed)
         }
         Check::Window(before)
             if acted.value
@@ -2858,21 +2771,9 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
             under.as_deref(),
             intent.for_models().trim(),
         )),
-        Aim::Keys | Aim::Format(_) => Some(Target {
+        Aim::Keys => Some(Target {
             n: 0,
-            label: if let Aim::Format(cmd) = f.aim {
-                let snap = seen.snapshot()?;
-                if snap.info.win != win.win
-                    || snap.info.title != win.title
-                    || snap.info.bundle_id != win.bundle_id
-                    || sysprompt::asks_to_allow(snap)
-                {
-                    return None;
-                }
-                cmd.chord().0.to_owned()
-            } else {
-                intent.keys.as_deref().map(copy::keys_label)?
-            },
+            label: intent.keys.as_deref().map(copy::keys_label)?,
             role: KEYS_ROLE.into(),
             frame: None,
             element: None,

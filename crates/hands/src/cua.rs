@@ -75,9 +75,6 @@ pub const MENU_AX_TIMEOUT: Duration = Duration::from_millis(250);
 pub const MENU_BUDGET: Duration = Duration::from_millis(600);
 /// How long an app's menu read is reused (pinned). Any action on the app drops it.
 pub const MENU_TTL: Duration = Duration::from_secs(3);
-/// How long a scripted change waits, mostly for the user's answer to the one-time Automation
-/// consent prompt. An event to a consenting app answers within its own 2 s reply limit.
-const SCRIPT_WAIT: Duration = Duration::from_secs(45);
 /// A window capture that has not answered by now never will in time for its step. Shorter than
 /// the pilot's own deadline, so it is the driver that drops the stuck connection.
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_millis(1800);
@@ -2155,24 +2152,6 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
-    async fn format_target(&self, win: &WindowInfo, require_selection: bool) -> bool {
-        let win = win.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::ax::format_target(&win, require_selection, MENU_AX_TIMEOUT)
-        })
-        .await
-        .unwrap_or(false)
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn font_sizes(&self, win: &WindowInfo) -> Option<Vec<f64>> {
-        let win = win.clone();
-        tokio::task::spawn_blocking(move || crate::ax::font_sizes(&win, MENU_AX_TIMEOUT))
-            .await
-            .ok()?
-    }
-
-    #[cfg(target_os = "macos")]
     async fn select_text(
         &self,
         win: &WindowInfo,
@@ -2244,35 +2223,6 @@ impl Driver for CuaMcpDriver {
         tokio::task::spawn_blocking(move || crate::ax::text_range::caret(&win, &role, frame))
             .await
             .ok()?
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn scripted_font_size(&self, win: &WindowInfo) -> bool {
-        let win = win.clone();
-        tokio::task::spawn_blocking(move || crate::script::may_set_font_size(&win))
-            .await
-            .unwrap_or(false)
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn set_font_size(
-        &self,
-        win: &WindowInfo,
-        points: u32,
-    ) -> Result<ActionOutcome, DriverError> {
-        let document = win.clone();
-        self.forget_menus(win.win.pid);
-        let set = tokio::task::spawn_blocking(move || {
-            crate::script::set_font_size(&document, points, MENU_AX_TIMEOUT)
-        });
-        // The first event waits on the user's answer to the one-time consent prompt. Unanswered
-        // by now, the caller presses the menu commands instead; the event was never sent.
-        let result = match tokio::time::timeout(SCRIPT_WAIT, set).await {
-            Ok(joined) => joined.map_err(|e| DriverError::Io(e.to_string()))?,
-            Err(_) => Err(DriverError::Permission("automation: no answer yet".into())),
-        };
-        self.forget_menus(win.win.pid);
-        result
     }
 
     async fn click(
@@ -2490,31 +2440,6 @@ impl Driver for CuaMcpDriver {
             );
         }
         out
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn press_format_keys(
-        &self,
-        session: &str,
-        win: &WindowInfo,
-        keys: &str,
-    ) -> Result<(ActionOutcome, crate::driver::FormatRoute), DriverError> {
-        let document = win.clone();
-        let chord = keys.to_owned();
-        self.forget_menus(win.win.pid);
-        let pressed = tokio::task::spawn_blocking(move || {
-            crate::ax::press_format(&document, &chord, MENU_AX_TIMEOUT, MENU_BUDGET)
-        })
-        .await
-        .map_err(|e| DriverError::Io(e.to_string()))?;
-        self.forget_menus(win.win.pid);
-        match pressed? {
-            Some(outcome) => Ok(outcome),
-            None => self
-                .press_keys(session, win.win, keys)
-                .await
-                .map(|out| (out, crate::driver::FormatRoute::Shortcut)),
-        }
     }
 
     #[cfg(target_os = "macos")]

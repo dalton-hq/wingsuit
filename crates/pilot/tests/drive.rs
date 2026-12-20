@@ -8481,7 +8481,6 @@ fn each_kind_of_action_carries_only_its_fields() {
             "scroll",
             "select",
             "set",
-            "size",
             "think",
             "type",
             "wait",

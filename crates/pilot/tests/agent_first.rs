@@ -473,11 +473,12 @@ const MEMO: WindowRef = WindowRef {
     window_id: 9,
 };
 
-/// A font size for one named document is the loop's to do with its `size` tool: the guard that
-/// asks "which document?" about a file name never sees a title word and "doc" in a formatting
-/// request, and no rule parses the size out of the sentence.
+/// A font size for one named document is the loop's to do with the app's own menus: the guard
+/// that asks "which document?" about a file name never sees a title word and "doc" in a
+/// formatting request, no rule parses the size out of the sentence, and no tool is kept for one
+/// app's fonts.
 #[tokio::test(start_paused = true)]
-async fn a_font_size_request_reaches_the_loop_which_sizes_and_saves_with_its_own_tools() {
+async fn a_font_size_request_reaches_the_loop_which_uses_the_apps_own_menus() {
     let d = desk();
     let win = info(MEMO, "TextEdit", "com.apple.TextEdit", "memo.rtf", true);
     d.add_window(WindowSnapshot {
@@ -486,42 +487,51 @@ async fn a_font_size_request_reaches_the_loop_which_sizes_and_saves_with_its_own
         t_ns: 1,
     });
     d.set_key_effect(MEMO, "cmd+s", wingsuit_hands::Effect::Confirmed);
-    d.set_font_sizes(MEMO, vec![12.]);
-    d.set_font_ladder(MEMO, vec![10., 11., 12., 13., 14., 18.]);
+    d.set_menus(
+        MEMO.pid,
+        vec![wingsuit_proto::screen::MenuCommand {
+            path: vec!["Format".into(), "Font".into(), "Bigger".into()],
+            enabled: true,
+            shortcut: Some("cmd+plus".into()),
+        }],
+    );
     let (p, brain) = harness(
         d,
         &[
             r#"{"note":"To the memo","actions":[{"do":"open","app":"TextEdit","front":false}],"done":false}"#,
-            r#"{"note":"Sizing","actions":[{"do":"size","n":14},{"do":"key","keys":"cmd+s"}],"done":false}"#,
+            r#"{"note":"Sizing","actions":[{"do":"menu","path":["Format","Font","Bigger"]},{"do":"key","keys":"cmd+s"}],"done":false}"#,
             DONE,
         ],
     );
-    panel(&p, "set the font in that memo doc to 14 pt and save it").await;
-    assert_eq!(
-        pressed(&p.fake),
-        ["cmd+a", "cmd++", "cmd++", "cmd+s"],
-        "{:?}",
-        status(&p)
-    );
+    panel(&p, "make the font in that memo doc bigger and save it").await;
     assert!(
-        matches!(
-            status(&p).outcomes.as_slice(),
-            [(_, StepOutcome::Done { .. })]
-        ),
+        p.fake.calls().iter().any(|c| c.method() == "press_menu"),
         "{:?}",
-        status(&p)
+        p.fake.calls()
     );
+    assert_eq!(pressed(&p.fake), ["cmd+s"], "{:?}", status(&p));
     assert!(input(&brain, 0).contains("memo doc"));
 }
 
-/// An exact size is offered to the cloud planner as a tool; the small local planner keeps its
-/// short list.
+/// No planner is offered a font-size tool for one app: the model sizes text through the app's
+/// own menus or Fonts panel, and a turn that still writes `size` is refused as unknown.
 #[test]
-fn the_cloud_planner_is_offered_the_size_tool() {
+fn no_planner_is_offered_a_size_tool() {
     let cloud = wingsuit_pilot::drive::drive_schema().to_string();
-    assert!(cloud.contains("\"size\""), "{cloud}");
-    assert!(wingsuit_pilot::drive::DRIVE_PROMPT.contains(r#"{"do": "size""#));
+    assert!(!cloud.contains("\"size\""), "{cloud}");
+    assert!(!wingsuit_pilot::drive::DRIVE_PROMPT.contains(r#"{"do": "size""#));
     assert!(!include_str!("../src/prompts/drive-local.json").contains("\"size\""));
+    assert!(!include_str!("../src/prompts/drive-local.md").contains("\"size\""));
+    assert!(
+        wingsuit_pilot::drive::parse_turn(
+            r#"{"note":"","actions":[{"do":"size","n":14}],"done":false}"#
+        )
+        .is_err()
+    );
+    assert!(
+        !wingsuit_pilot::drive::VERIFY_PROMPT.contains("The text is now 14 pt."),
+        "the audit names no tool that is gone"
+    );
 }
 
 /// Both planners can close what covers a page and leave a page that cannot do the request:

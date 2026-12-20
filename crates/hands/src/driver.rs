@@ -140,33 +140,6 @@ pub struct ActionOutcome {
     pub detail: String,
 }
 
-/// Which background path delivered a document command. Safe to trace without
-/// copying driver summaries or document information.
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FormatRoute {
-    Shortcut,
-    Menu,
-    TextRange,
-    /// The app's scripting interface: an exact change, sent without activating the app.
-    AppleEvents,
-}
-
-/// Only the document formats for which the pilot has a guarded operation.
-pub(crate) fn format_supported(win: &WindowInfo, require_selection: bool) -> bool {
-    let Some((_, suffix)) = win.title.rsplit_once('.') else {
-        return false;
-    };
-    match win.bundle_id.as_str() {
-        "com.apple.TextEdit" => suffix.eq_ignore_ascii_case("rtf"),
-        "com.apple.Preview" if !require_selection => matches!(
-            suffix.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "tiff" | "tif" | "heic"
-        ),
-        _ => false,
-    }
-}
-
 /// This narrow check is only for the front browser after a visible launch.
 pub fn browser_window(win: &WindowInfo) -> bool {
     win.focused && web_window(win)
@@ -343,18 +316,6 @@ pub trait Driver: Send + Sync {
         self.page_snapshot(session, win).await
     }
 
-    /// The app's main window is this saved TextEdit RTF or Preview image, with no sheet.
-    /// When requested, also verify the full, nonempty TextEdit body is selected.
-    async fn format_target(&self, _win: &WindowInfo, _require_selection: bool) -> bool {
-        false
-    }
-
-    /// Point sizes indexed by UTF-16 offset for a short, verified TextEdit
-    /// document. No text or font names leave the native read.
-    async fn font_sizes(&self, _win: &WindowInfo) -> Option<Vec<f64>> {
-        None
-    }
-
     /// Selects the first `text` inside the text field or text area `el` of `win` (as the last
     /// snapshot showed it), through Accessibility: the app is never activated, and neither the
     /// focus nor the pointer moves. `ok` only when the selection reads back as exactly `text`.
@@ -434,37 +395,6 @@ pub trait Driver: Send + Sync {
         win: WindowRef,
         keys: &str,
     ) -> Result<ActionOutcome, DriverError>;
-
-    /// Whether [`set_font_size`](Self::set_font_size) can reach this saved TextEdit RTF: the
-    /// route exists and macOS has not refused it. Asks nobody, so it never shows a prompt.
-    async fn scripted_font_size(&self, _win: &WindowInfo) -> bool {
-        false
-    }
-
-    /// Sets every character of `win`'s document to `points` through the app's scripting
-    /// interface, without activating it. TextEdit's Bigger and Smaller only work while it is
-    /// the active app; this works in the background. The first use may show macOS's one-time
-    /// Automation consent prompt. The effect is unverifiable: read the sizes back.
-    async fn set_font_size(
-        &self,
-        _win: &WindowInfo,
-        _points: u32,
-    ) -> Result<ActionOutcome, DriverError> {
-        Err(DriverError::NotFound("no scripting route".into()))
-    }
-
-    /// A guarded TextEdit or Preview formatting command. Save always uses
-    /// `press_keys` so that the driver can verify its effect on disk.
-    async fn press_format_keys(
-        &self,
-        session: &str,
-        win: &WindowInfo,
-        keys: &str,
-    ) -> Result<(ActionOutcome, FormatRoute), DriverError> {
-        self.press_keys(session, win.win, keys)
-            .await
-            .map(|out| (out, FormatRoute::Shortcut))
-    }
 
     /// Sample the exact window and target viewport without capturing pixels or document
     /// contents. Returns None when no unique viewport can be established.
