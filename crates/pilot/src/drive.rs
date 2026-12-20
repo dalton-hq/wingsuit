@@ -6971,6 +6971,8 @@ async fn run(
         let careful = setback || last_mind != Some(Mind::Deep);
         let added = host.steer();
         if !added.is_empty() {
+            // The completed batch only answered the previous request.
+            claimed = None;
             take_added(&added, &mut unheard, &mut steered, &mut history);
         }
         let goal = &steered;
@@ -7205,9 +7207,7 @@ async fn run(
         if turn == 1 {
             host.progress(Progress::Plan);
         }
-        // Whether this turn was meant to see the window, so a turn that asked for a picture and
-        // got none is never asked again for it.
-        let claim = claimed.take();
+        let checking_batch = claimed.is_some();
         // Something new over the page is seen, not only read.
         let in_front: Vec<Rect> = obs
             .fronts
@@ -7217,7 +7217,9 @@ async fn run(
             .collect();
         let came_in_front = in_front.iter().any(|f| !scratch.in_front.contains(f));
         scratch.in_front = in_front;
-        let seeing = claim.is_none() && !hidden && (deep || scratch.pictures || came_in_front);
+        // Whether this turn was meant to see the window, so a turn that asked for a picture and
+        // got none is never asked again for it.
+        let seeing = !checking_batch && !hidden && (deep || scratch.pictures || came_in_front);
         let image = if seeing {
             turn_image(ctx, win, &obs, here.is_some()).await
         } else {
@@ -7242,11 +7244,11 @@ async fn run(
         if escalate {
             escalations += 1;
         }
-        let span = span.attr("claim", json!(claim.is_some()));
-        if claim.is_none() {
+        let span = span.attr("claim", json!(checking_batch));
+        if !checking_batch {
             last_mind = Some(mind);
         }
-        let (plan, model, ms) = match claim {
+        let (plan, model, ms) = match claimed.take() {
             Some(plan) => (Ok(plan), String::new(), 0),
             None => tokio::select! {
                 biased;
@@ -7394,8 +7396,14 @@ async fn run(
             {
                 Ok(Some(Ok(Some(now)))) if now != obs.state => {
                     restaled += 1;
-                    retry_plan = true;
-                    history.push(CHANGED_SINCE_READ.into());
+                    if checking_batch {
+                        // A late redraw invalidates the observation. The actions already
+                        // ran, so carry their completion forward for a fresh audit.
+                        claimed = Some(plan);
+                    } else {
+                        retry_plan = true;
+                        history.push(CHANGED_SINCE_READ.into());
+                    }
                     continue;
                 }
                 Err(end) => return end,

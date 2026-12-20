@@ -9210,6 +9210,69 @@ async fn a_batch_said_to_finish_the_goal_is_audited_on_the_next_look_without_a_t
     );
 }
 
+/// A finished action can change the window again between the observation and
+/// its freshness check. Refresh the evidence for the audit, not the action.
+#[tokio::test(start_paused = true)]
+async fn a_late_redraw_after_a_completed_batch_does_not_repeat_the_input() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for count in [1, 2] {
+        let press = || act(json!({"do": "key", "keys": "cmd+]"}));
+        let batch = turn("Advance", (0..count).map(|_| press()).collect(), true);
+        let llm = ScriptLlm::new(vec![says(batch.clone()), says(batch)]);
+        llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"advanced"}"#]);
+        let h = cloud_harness(llm.clone());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let arm = reads.clone();
+        h.s.fake.on_keys(NOTES, "cmd+]", move |s| {
+            arm.store(1, Ordering::SeqCst);
+            s.elements[0].value = Some("Transition".into());
+        });
+        h.s.fake.on_read(NOTES, move |s| {
+            // First the step's verification, then the audit observation. The
+            // window finishes drawing just as the loop checks that observation.
+            if reads.load(Ordering::SeqCst) != 0 && reads.fetch_add(1, Ordering::SeqCst) == 3 {
+                s.elements[0].value = Some("Finished drawing".into());
+            }
+        });
+        let request = if count == 1 {
+            "go forward once"
+        } else {
+            "go forward twice"
+        };
+        let out = drive(&h.s.ctx, &notes_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(pressed(&h.s.fake), vec!["cmd+]"; count]);
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+        assert_eq!(llm.requests().len(), 1);
+        assert_eq!(llm.audits().len(), 1);
+        let checked = text_of(&llm.audits()[0], 0);
+        assert!(checked.contains("Finished drawing"), "{checked}");
+    }
+}
+
+/// A new instruction can legitimately request the same action again. A claim
+/// made for the old goal cannot consume the new instruction.
+#[tokio::test(start_paused = true)]
+async fn new_words_after_a_completed_batch_can_request_another_press() {
+    let advance = turn(
+        "Advance",
+        vec![act(json!({"do":"key", "keys":"cmd+]"}))],
+        true,
+    );
+    let llm = ScriptLlm::new(vec![says(advance.clone()), says(advance)]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"advanced"}"#]);
+    let h = cloud_harness(llm.clone());
+    h.s.fake.on_keys(NOTES, "cmd+]", |s| {
+        s.elements[0].value.get_or_insert_default().push('!');
+    });
+    let host = adding_before_second_look("one more time");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("go forward"), &host).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(pressed(&h.s.fake), ["cmd+]", "cmd+]"]);
+    assert!(llm.seen(1).contains("They added: one more time"));
+    assert_eq!(llm.audits().len(), 1);
+}
+
 /// The audit of such a batch says what is missing, and the model goes on from there.
 #[tokio::test(start_paused = true)]
 async fn a_batch_said_to_finish_the_goal_and_found_short_goes_on_with_the_reason() {
