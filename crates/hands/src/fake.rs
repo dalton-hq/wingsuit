@@ -205,6 +205,8 @@ struct State {
     typing_at: HashMap<WindowRef, usize>,
     scroll_positions: HashMap<WindowRef, VecDeque<Option<ScrollPosition>>>,
     apps: Vec<String>,
+    /// The apps that open web links, as LaunchServices would list them.
+    web_apps: Vec<crate::driver::App>,
     fail_next: Option<DriverError>,
     fail_on: HashMap<&'static str, VecDeque<DriverError>>,
     screen_locked: bool,
@@ -464,6 +466,18 @@ impl FakeDriver {
         self.lock().apps = apps;
     }
 
+    /// The installed apps that open web links, by (name, bundle id): [`Driver::opens_web`] is
+    /// true for these alone, and [`Driver::apps`] lists them.
+    pub fn set_web_apps(&self, apps: &[(&str, &str)]) {
+        self.lock().web_apps = apps
+            .iter()
+            .map(|(name, bundle_id)| crate::driver::App {
+                name: (*name).into(),
+                bundle_id: (*bundle_id).into(),
+            })
+            .collect();
+    }
+
     /// The next call of any method fails once with `err`.
     pub fn fail_next(&self, err: DriverError) {
         self.lock().fail_next = Some(err);
@@ -674,6 +688,18 @@ impl Driver for FakeDriver {
         Ok(self.lock().apps.clone())
     }
 
+    async fn apps(&self) -> Result<Vec<crate::driver::App>, DriverError> {
+        self.enter(DriverCall::ListApps).await?;
+        Ok(self.lock().web_apps.clone())
+    }
+
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.lock()
+            .web_apps
+            .iter()
+            .any(|app| app.bundle_id.eq_ignore_ascii_case(bundle))
+    }
+
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         self.enter(DriverCall::Snapshot {
             session: session.into(),
@@ -694,6 +720,9 @@ impl Driver for FakeDriver {
     }
 
     async fn browser_address(&self, win: &WindowInfo) -> Option<String> {
+        if !self.opens_web(&win.bundle_id) {
+            return None;
+        }
         let state = self.lock();
         let page = state.windows.get(&win.win)?;
         if page.info != *win || !crate::driver::browser_window(win) {

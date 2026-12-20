@@ -52,7 +52,7 @@ struct FakeBrowser {
 
 #[async_trait]
 impl Opener for FakeBrowser {
-    async fn open(&self, url: &str, _: Option<Browser>, mode: OpenMode) -> Result<(), String> {
+    async fn open(&self, url: &str, _: Option<&Browser>, mode: OpenMode) -> Result<(), String> {
         self.opened.lock().unwrap().push((url.into(), mode));
         self.driver.add_window(page(url));
         Ok(())

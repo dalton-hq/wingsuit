@@ -33,7 +33,6 @@ struct FakeOpener {
     covered: bool,
     disappeared: bool,
     on_show: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    default: Option<Browser>,
     fails: bool,
 }
 
@@ -67,20 +66,19 @@ impl Opener for FakeOpener {
     async fn open(
         &self,
         url: &str,
-        browser: Option<Browser>,
+        browser: Option<&Browser>,
         mode: OpenMode,
     ) -> Result<(), String> {
         self.modes.lock().unwrap().push(mode);
-        self.opened.lock().unwrap().push((url.into(), browser));
+        self.opened
+            .lock()
+            .unwrap()
+            .push((url.into(), browser.cloned()));
         if self.fails {
             Err("Unable to find application named 'Safari'".into())
         } else {
             Ok(())
         }
-    }
-
-    async fn default_browser(&self) -> Option<Browser> {
-        self.default
     }
 }
 

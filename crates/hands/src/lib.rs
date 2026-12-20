@@ -9,6 +9,7 @@ pub mod error;
 pub mod fake;
 pub mod mcp;
 pub mod menu;
+pub mod web_apps;
 
 pub use driver::{ActionOutcome, Driver, Effect, ElementRef, ScrollPosition, StyledRun};
 pub use error::DriverError;

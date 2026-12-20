@@ -2534,7 +2534,8 @@ impl Turn {
             && !self.cfg.dry_run
             && page
                 .browser
-                .is_some_and(|b| self.cfg.blackout_list().allows(b.bundle_id()));
+                .as_ref()
+                .is_some_and(|b| self.cfg.blackout_list().allows(&b.bundle_id));
         let mut old_copies = Vec::new();
         // Windows whose title changed at some point after the open. A tab that loads into a
         // window the person already had changes its title while it loads, and can settle back
@@ -2565,9 +2566,13 @@ impl Turn {
             {
                 return Err(StepOutcome::Waiting(copy::MACOS_PROMPT.into()));
             }
+            // A window of an app that opens web links: the one asked for, else any.
             let requested_browser = |win: &WindowInfo| {
-                web::Browser::from_bundle_id(&win.bundle_id)
-                    .is_some_and(|b| page.browser.is_none_or(|want| want == b))
+                self.ctx.driver.opens_web(&win.bundle_id)
+                    && page
+                        .browser
+                        .as_ref()
+                        .is_none_or(|want| want.is(&win.bundle_id))
             };
             // The launch can succeed in a different Space. Never open another
             // site over it just because we cannot see the new document here.
@@ -2807,7 +2812,9 @@ impl Turn {
                     visibility_note = true;
                     note(&format!(
                         "Bring {} into view. I’m still checking for the page.",
-                        page.browser.map_or("the browser", web::Browser::name)
+                        page.browser
+                            .as_ref()
+                            .map_or("the browser", |b| b.name.as_str())
                     ));
                 }
             }
@@ -2844,7 +2851,7 @@ impl Turn {
                     if !exposed {
                         let label = copy::web_label(
                             page.host(),
-                            web::Browser::from_bundle_id(&win.bundle_id),
+                            web::Browser::of(self.ctx.driver.as_ref(), &win).as_ref(),
                         );
                         web::reveal_page(
                             &self.ctx,
@@ -2876,7 +2883,7 @@ impl Turn {
                 if self.cfg.dry_run {
                     return Err(StepOutcome::WouldDo {
                         action: ActionKind::Open,
-                        label: copy::web_label(page.host(), page.browser),
+                        label: copy::web_label(page.host(), page.browser.as_ref()),
                         n: 0,
                     });
                 }
@@ -2887,7 +2894,7 @@ impl Turn {
                     } else {
                         page.host()
                     },
-                    page.browser,
+                    page.browser.as_ref(),
                 );
                 if !step::preview_open(&self.ctx, self.utterance, &label).await {
                     return Err(StepOutcome::Cancelled);
@@ -2898,11 +2905,11 @@ impl Turn {
                     .start(names::DRIVER_ACTION)
                     .utterance(self.utterance)
                     .agent(self.name());
-                let result = opener.open(&page.url, page.browser, mode).await;
+                let result = opener.open(&page.url, page.browser.as_ref(), mode).await;
                 span.attr("action", json!("open"))
                     .attr("ok", json!(result.is_ok()))
                     .end();
-                result.map_err(|_| StepOutcome::Failed(copy::web_failed(page.browser)))?;
+                result.map_err(|_| StepOutcome::Failed(copy::web_failed(page.browser.as_ref())))?;
                 opened = true;
             }
             if deadline.passed() {
@@ -2920,7 +2927,7 @@ impl Turn {
                 // Opened, and only a window on another desktop (or minimized) shows it: say
                 // where it is, however it was opened.
                 if launch_issue == "offscreen" {
-                    let browser = page.browser.map_or("browser", web::Browser::name);
+                    let browser = page.browser.as_ref().map_or("browser", |b| b.name.as_str());
                     return Err(StepOutcome::Failed(format!(
                         "I can’t see the {browser} window on this desktop. Bring it into view and try again."
                     )));
@@ -2941,7 +2948,7 @@ impl Turn {
             windows = windows_for(
                 &self.shared,
                 self.cancel(),
-                page.browser.map(web::Browser::bundle_id),
+                page.browser.as_ref().map(|b| b.bundle_id.as_str()),
             )
             .await
             .map_err(|err| err.map_or(StepOutcome::Cancelled, |_| failed()))?;
@@ -3641,7 +3648,7 @@ impl drive::DriveHost for PanelHost<'_> {
             .await
             .map_err(|err| {
                 err.map_or(StepOutcome::Cancelled, |_| {
-                    StepOutcome::Failed(copy::web_failed(page.browser))
+                    StepOutcome::Failed(copy::web_failed(page.browser.as_ref()))
                 })
             })?;
         // In view only when the model said the person asked to see it, on their own request.
@@ -3652,7 +3659,7 @@ impl drive::DriveHost for PanelHost<'_> {
         };
         turn.launch_page(page, &windows, mode)
             .await?
-            .ok_or_else(|| StepOutcome::Failed(copy::web_failed(page.browser)))
+            .ok_or_else(|| StepOutcome::Failed(copy::web_failed(page.browser.as_ref())))
     }
 
     async fn ask_pointer(&self, win: &WindowInfo) -> bool {

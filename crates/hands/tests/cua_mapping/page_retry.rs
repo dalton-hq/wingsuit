@@ -53,7 +53,7 @@ fn browser(first: Value, second: Value) -> FakeCua {
 #[tokio::test]
 async fn late_browser_toolbar_replaces_the_entire_snapshot_once() {
     let fake = browser(no_toolbar(), page());
-    let snap = fake.driver().page_snapshot("A", WIN).await.unwrap();
+    let snap = fake.web_driver().page_snapshot("A", WIN).await.unwrap();
     assert_eq!(snap.info.win, WIN);
     assert_eq!(snap.elements.len(), 7);
     assert_eq!(snap.elements[1].value.as_deref(), Some(URL));
@@ -91,14 +91,14 @@ async fn a_truncated_page_with_only_nested_controls_gets_one_more_read() {
     let mut next = page();
     next["elements"][4]["enabled"] = json!(true);
     let fake = browser(first.clone(), next);
-    let latest = fake.driver().page_snapshot("A", WIN).await.unwrap();
+    let latest = fake.web_driver().page_snapshot("A", WIN).await.unwrap();
     assert_eq!(latest.elements[4].token, "new:4");
     assert!(latest.elements[4].enabled);
     assert_eq!(fake.count("get_window_state"), 2);
 
     // A second truncated result never starts a third read.
     let fake = browser(first.clone(), first);
-    fake.driver().page_snapshot("A", WIN).await.unwrap();
+    fake.web_driver().page_snapshot("A", WIN).await.unwrap();
     assert_eq!(fake.count("get_window_state"), 2);
 }
 
@@ -116,7 +116,6 @@ async fn incomplete_or_untrusted_pages_do_not_trigger_a_larger_walk() {
         ("truncation_reason", json!("timeout")),
         ("truncation_reason", json!("max_depth")),
         ("degraded", json!(true)),
-        ("app_name", json!("Other")),
         ("window_title", json!("Private Browsing")),
         ("window_id", json!(999)),
     ] {
@@ -142,16 +141,20 @@ async fn incomplete_or_untrusted_pages_do_not_trigger_a_larger_walk() {
     }
     for (i, first) in cases.into_iter().enumerate() {
         let fake = browser(first, page());
-        fake.driver().page_snapshot("A", WIN).await.unwrap();
+        fake.web_driver().page_snapshot("A", WIN).await.unwrap();
         assert_eq!(fake.count("get_window_state"), 1, "case {i}");
     }
     let fake = browser(no_toolbar(), page());
     fake.set("list_apps", json!({"structuredContent":{"apps":[]}}));
+    fake.web_driver().page_snapshot("A", WIN).await.unwrap();
+    assert_eq!(fake.count("get_window_state"), 1);
+    // An app that shows a web document but does not open web links is no browser.
+    let fake = browser(no_toolbar(), page());
     fake.driver().page_snapshot("A", WIN).await.unwrap();
     assert_eq!(fake.count("get_window_state"), 1);
 
     let fake = browser(no_toolbar(), no_toolbar());
-    let driver = fake.driver();
+    let driver = fake.web_driver();
     driver.snapshot("A", WIN).await.unwrap();
     driver.article_snapshot("A", WIN).await.unwrap();
     assert_eq!(fake.count("get_window_state"), 2);
@@ -182,7 +185,7 @@ async fn a_changed_or_unverified_second_document_cannot_supply_tokens() {
     cases.push(navigating);
     for (i, second) in cases.into_iter().enumerate() {
         let fake = browser(no_toolbar(), second);
-        let result = fake.driver().page_snapshot("A", WIN).await;
+        let result = fake.web_driver().page_snapshot("A", WIN).await;
         assert!(
             matches!(result, Err(DriverError::StaleElement(_))),
             "case {i}"
@@ -195,7 +198,7 @@ async fn a_changed_or_unverified_second_document_cannot_supply_tokens() {
 async fn a_failed_second_walk_never_falls_back_to_the_first_tokens() {
     let fake = browser(no_toolbar(), page());
     fake.set("get_window_state", json!({"isError":true}));
-    let result = fake.driver().page_snapshot("A", WIN).await;
+    let result = fake.web_driver().page_snapshot("A", WIN).await;
     assert!(matches!(result, Err(DriverError::Protocol(_))));
     assert_eq!(fake.count("get_window_state"), 2);
 }

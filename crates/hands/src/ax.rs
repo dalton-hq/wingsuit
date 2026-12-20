@@ -113,6 +113,8 @@ unsafe extern "C" {
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFURLGetTypeID() -> CFTypeID;
     fn CFURLGetString(url: CFTypeRef) -> CFTypeRef;
+    fn CFURLCreateWithString(alloc: CFTypeRef, string: CFTypeRef, base: CFTypeRef) -> CFTypeRef;
+    fn CFURLCopyFileSystemPath(url: CFTypeRef, style: CFIndex) -> CFTypeRef;
     fn CFAttributedStringGetTypeID() -> CFTypeID;
     fn CFAttributedStringGetString(value: CFTypeRef) -> CFTypeRef;
     fn CFAttributedStringGetAttribute(
@@ -148,6 +150,16 @@ unsafe extern "C" {
     fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
 }
 
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    fn LSCopyAllHandlersForURLScheme(scheme: CFTypeRef) -> CFTypeRef;
+    fn LSCopyDefaultApplicationURLForURL(
+        url: CFTypeRef,
+        roles: u32,
+        error: *mut CFTypeRef,
+    ) -> CFTypeRef;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     static kCGWindowLayer: CFTypeRef;
@@ -159,6 +171,51 @@ unsafe extern "C" {
     fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
+}
+
+/// The bundle ids of every app LaunchServices lists as opening `https` links: the browsers on this
+/// Mac, whatever they are called. Read from LaunchServices' database: no app is launched or asked.
+/// Empty when it won't read.
+pub fn web_handlers() -> Vec<String> {
+    let scheme = Cf::string("https");
+    // SAFETY: a Copy result (+1) owned by `Cf`; its elements are borrowed from it and type-checked
+    // by `borrowed_string`.
+    unsafe {
+        let Some(list) = Cf::owned(LSCopyAllHandlersForURLScheme(scheme.0)) else {
+            return Vec::new();
+        };
+        if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        (0..CFArrayGetCount(list.0))
+            .filter_map(|i| borrowed_string(CFArrayGetValueAtIndex(list.0, i)))
+            .collect()
+    }
+}
+
+/// Where the app macOS opens `https` links in is installed. Read from LaunchServices' database:
+/// no app is launched or asked.
+pub fn default_web_app() -> Option<String> {
+    const ALL_ROLES: u32 = u32::MAX;
+    const POSIX: CFIndex = 0;
+    // Only the scheme counts: the address is never opened.
+    let any = Cf::string("https://example.com/");
+    // SAFETY: each Create or Copy result (+1) is owned by a `Cf` and released once; `any` and
+    // the URLs outlive the calls that borrow them; no error object is asked for.
+    unsafe {
+        let url = Cf::owned(CFURLCreateWithString(
+            std::ptr::null(),
+            any.0,
+            std::ptr::null(),
+        ))?;
+        let app = Cf::owned(LSCopyDefaultApplicationURLForURL(
+            url.0,
+            ALL_ROLES,
+            std::ptr::null_mut(),
+        ))?;
+        let path = Cf::owned(CFURLCopyFileSystemPath(app.0, POSIX))?;
+        borrowed_string(path.0)
+    }
 }
 
 /// Whether this login session's screen is locked: nothing reaches any app until the person
@@ -411,9 +468,10 @@ pub fn raise_window_if(
     reveal::show(&app.app, window, win.win, timeout, unchanged, current)
 }
 
-/// Only the focused window's native document address. Safari may keep
-/// that attribute on the active document root. Never inspect an address
-/// field, web content, other windows, or a screenshot to resolve a URL.
+/// Only the focused window's native document address. A browser may keep
+/// that attribute on the active document root instead. Never inspect an
+/// address field, web content, other windows, or a screenshot to resolve a URL.
+/// The caller checks that the app opens web links.
 pub(crate) fn browser_address(win: &WindowInfo, deadline: Instant) -> Option<String> {
     let read = viewport::Read(deadline);
     let app = AxMenus::new(
@@ -440,10 +498,7 @@ pub(crate) fn browser_address(win: &WindowInfo, deadline: Instant) -> Option<Str
             None => {
                 read.prepare(window)?;
                 let Some(url) = attr(window, "AXURL").ok()? else {
-                    if win.bundle_id != "com.apple.Safari" {
-                        return None;
-                    }
-                    return location::safari(&read, window);
+                    return location::document_address(&read, window);
                 };
                 // SAFETY: the attribute owns this URL until the borrowed
                 // string has been copied. Check its type before conversion.

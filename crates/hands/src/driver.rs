@@ -140,12 +140,15 @@ pub struct ActionOutcome {
     pub detail: String,
 }
 
-/// This narrow check is only for the front browser after a visible launch.
+/// This narrow check is only for the front browser after a visible launch. Whether the app is a
+/// browser at all is the caller's question: [`Driver::opens_web`].
 pub fn browser_window(win: &WindowInfo) -> bool {
     win.focused && web_window(win)
 }
 
-/// Background AX actions require the same verified browser, without focus.
+/// Background AX actions require the same window shape, without focus: a bound, titled window
+/// on screen whose title marks no private mode. Whether its app opens web links is
+/// [`Driver::opens_web`]; the page itself is proved by its one top-level web document.
 pub(crate) fn web_window(win: &WindowInfo) -> bool {
     if !win.on_screen
         || win.win.pid <= 0
@@ -156,23 +159,9 @@ pub(crate) fn web_window(win: &WindowInfo) -> bool {
         return false;
     }
     let title = win.title.to_ascii_lowercase();
-    let private = title
+    !title
         .split(|c: char| !c.is_alphanumeric())
-        .any(|part| matches!(part, "incognito" | "inprivate" | "private"));
-    !private
-        && matches!(
-            (
-                win.bundle_id.to_ascii_lowercase().as_str(),
-                win.app_name.as_str()
-            ),
-            ("com.apple.safari", "Safari")
-                | ("com.google.chrome", "Google Chrome" | "Chrome")
-                | ("org.mozilla.firefox", "Firefox")
-                | ("company.thebrowser.browser", "Arc")
-                | ("com.brave.browser", "Brave Browser" | "Brave")
-                | ("com.microsoft.edgemac", "Microsoft Edge" | "Edge")
-                | ("company.thebrowser.dia", "Dia")
-        )
+        .any(|part| matches!(part, "incognito" | "inprivate" | "private"))
 }
 
 /// Keep the exact URL for the caller's destination check. Do not expose
@@ -198,6 +187,35 @@ pub(crate) fn browser_url(value: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+/// A browser window's address field, found by where it is and never by what it is called, so in
+/// any language and any browser: the widest text field in the window's toolbar, outside the page.
+/// A search box or find bar beside it is narrower. Indices into `elements`: none when the browser
+/// shows no address field, several when equally wide ones can't be told apart.
+pub fn address_fields(elements: &[Element]) -> Vec<usize> {
+    let inside = |e: &Element, role: &str| e.path.split('/').any(|part| part == role);
+    let fields: Vec<(usize, f64)> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.role == "AXTextField" && inside(e, "AXToolbar") && !inside(e, "AXWebArea")
+        })
+        .map(|(i, e)| (i, e.frame.w))
+        .collect();
+    let widest = fields.iter().map(|(_, w)| *w).fold(f64::MIN, f64::max);
+    fields
+        .into_iter()
+        .filter(|(_, w)| *w >= widest)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// An app on this Mac: what the person reads and its bundle id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    pub name: String,
+    pub bundle_id: String,
 }
 
 /// A press other than a plain click, for [`Driver::press_as`].
@@ -255,6 +273,18 @@ pub trait Driver: Send + Sync {
 
     /// Running and installed app names.
     async fn list_apps(&self) -> Result<Vec<String>, DriverError>;
+
+    /// Running and installed apps, with their bundle ids. Apps without one are left out.
+    async fn apps(&self) -> Result<Vec<App>, DriverError> {
+        Ok(Vec::new())
+    }
+
+    /// Whether macOS lists `bundle` (in any case) among the apps that open web links:
+    /// LaunchServices' `https` handlers, read from its database, never by asking the app. A
+    /// window of such an app is a browser window; its one top-level web document is a page.
+    fn opens_web(&self, _bundle: &str) -> bool {
+        false
+    }
 
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError>;
 

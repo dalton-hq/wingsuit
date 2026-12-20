@@ -14,7 +14,7 @@ pub(super) struct ReceiptGuard {
 
 impl ReceiptGuard {
     pub(super) fn watch(ctx: &AgentCtx, win: &WindowInfo) -> Option<Self> {
-        if browser_window(win) || win.title.is_empty() || !sysprompt::usable(win) {
+        if browser_window(ctx, win) || win.title.is_empty() || !sysprompt::usable(win) {
             return None;
         }
         let gate = ctx.gate.watch();

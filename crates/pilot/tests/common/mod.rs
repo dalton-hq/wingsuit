@@ -324,6 +324,12 @@ impl Driver for AxPress {
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
         self.0.list_apps().await
     }
+    async fn apps(&self) -> Result<Vec<wingsuit_hands::driver::App>, DriverError> {
+        self.0.apps().await
+    }
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.0.opens_web(bundle)
+    }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         self.0.snapshot(session, win).await
     }
@@ -411,6 +417,12 @@ impl Driver for Blind {
     }
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
         self.fake.list_apps().await
+    }
+    async fn apps(&self) -> Result<Vec<wingsuit_hands::driver::App>, DriverError> {
+        self.fake.apps().await
+    }
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.fake.opens_web(bundle)
     }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         let mut snap = self.fake.snapshot(session, win).await?;
@@ -503,6 +515,12 @@ impl Driver for Bullets {
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
         self.0.list_apps().await
     }
+    async fn apps(&self) -> Result<Vec<wingsuit_hands::driver::App>, DriverError> {
+        self.0.apps().await
+    }
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.0.opens_web(bundle)
+    }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         let mut snap = self.0.snapshot(session, win).await?;
         for e in snap.elements.iter_mut().filter(|e| e.secure) {
@@ -582,6 +600,12 @@ impl Driver for Deaf {
     }
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
         self.0.list_apps().await
+    }
+    async fn apps(&self) -> Result<Vec<wingsuit_hands::driver::App>, DriverError> {
+        self.0.apps().await
+    }
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.0.opens_web(bundle)
     }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         self.0.snapshot(session, win).await
@@ -667,6 +691,12 @@ impl Driver for Vanishing {
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
         self.deaf.list_apps().await
     }
+    async fn apps(&self) -> Result<Vec<wingsuit_hands::driver::App>, DriverError> {
+        self.deaf.apps().await
+    }
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.deaf.opens_web(bundle)
+    }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         let mut snap = self.deaf.snapshot(session, win).await?;
         if *self.captured.lock().unwrap() {
@@ -734,10 +764,13 @@ impl Driver for Vanishing {
     }
 }
 
+/// The test Mac: Mail and a password vault on screen, and Safari, the one app that opens web
+/// links.
 pub fn mail_driver() -> Arc<FakeDriver> {
     let d = Arc::new(FakeDriver::default());
     d.add_window(mail());
     d.add_window(vault());
+    d.set_web_apps(&[("Safari", "com.apple.Safari")]);
     d
 }
 

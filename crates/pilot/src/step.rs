@@ -1782,7 +1782,7 @@ async fn read_snapshot(
 fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> CandidateList {
     let span = ctx.tracer.start(names::CANDIDATES);
     let list = if intent.bare_dictation() {
-        dictation_fields(snap, ctx.cfg.max_pick)
+        dictation_fields(snap, ctx.cfg.max_pick, browser_window(ctx, &snap.info))
     } else {
         candidates::build_hiding(
             snap,
@@ -1799,13 +1799,9 @@ fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> Candida
     list
 }
 
-fn browser_window(win: &WindowInfo) -> bool {
-    use crate::web::Browser;
-    Browser::from_bundle_id(&win.bundle_id).is_some()
-        || Browser::ALL.iter().any(|b| {
-            win.app_name.eq_ignore_ascii_case(b.app())
-                || win.app_name.eq_ignore_ascii_case(b.name())
-        })
+/// Whether `win`'s app opens web links (`Driver::opens_web`): a browser, whatever it is called.
+fn browser_window(ctx: &AgentCtx, win: &WindowInfo) -> bool {
+    ctx.driver.opens_web(&win.bundle_id)
 }
 
 fn navigation_field(e: &Element) -> bool {
@@ -1874,8 +1870,8 @@ fn focused_web_editor<'a>(
 /// Bare dictation asks only where to type. Keep the original AX references local and
 /// expose only the field roles and focus. Filter before truncation so a blank editor
 /// below a large toolbar is still available even when it has no focus flag.
-fn dictation_fields(snap: &WindowSnapshot, max: usize) -> CandidateList {
-    let browser = browser_window(&snap.info);
+/// `browser`: the window's app opens web links.
+fn dictation_fields(snap: &WindowSnapshot, max: usize, browser: bool) -> CandidateList {
     let editor = browser
         .then(|| focused_web_editor(snap, &snap.info))
         .flatten();

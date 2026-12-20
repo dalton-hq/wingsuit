@@ -819,6 +819,12 @@ impl FakeCua {
         }
     }
 
+    /// A driver on a Mac where the fixtures' browser opens web links.
+    fn web_driver(&self) -> CuaMcpDriver {
+        self.driver()
+            .with_web_handlers(Arc::new(|| vec!["com.apple.Safari".into()]))
+    }
+
     fn driver(&self) -> CuaMcpDriver {
         let fake = self.clone();
         CuaMcpDriver::with_connector(move || {
@@ -1659,6 +1665,29 @@ async fn list_windows_and_apps() {
     assert_eq!(fake.last_args("list_apps"), json!({}));
 }
 
+/// The apps with their bundle ids, for what the agent names (a browser to open a page in) to be
+/// checked against macOS's own lists. An app the driver lists without a bundle id is left out.
+#[tokio::test]
+async fn apps_carry_their_bundle_ids() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "list_apps",
+        json!({"structuredContent":{"apps":[
+            {"name":"Kite","bundle_id":"com.example.Kite","pid":0},
+            {"name":"Helper","pid":12},
+            {"name":"Kite","bundle_id":"com.example.kite","pid":40}
+        ]}}),
+    );
+    let apps = fake.driver().apps().await.unwrap();
+    assert_eq!(
+        apps,
+        vec![wingsuit_hands::driver::App {
+            name: "Kite".into(),
+            bundle_id: "com.example.Kite".into()
+        }]
+    );
+}
+
 #[tokio::test]
 async fn open_app_never_activates() {
     let fake = FakeCua::new(&[]);
@@ -2387,6 +2416,44 @@ async fn safari_display_variants_keep_only_the_original_document_url() {
             assert_eq!(page.elements[i].value, None, "{shown}");
         }
     }
+}
+
+/// The address field is the widest text field in the window's toolbar, whatever it is called: a
+/// localized browser's field still vetoes a page that is being left, and a narrower search box
+/// or find bar beside it says nothing about the address.
+#[tokio::test]
+async fn the_address_field_is_found_by_structure_not_by_its_label() {
+    let fake = FakeCua::new(&[]);
+    let driver = fake.driver();
+    let page = |address: &str, find: &str, focused: &str| {
+        fake.replies
+            .lock()
+            .unwrap()
+            .get_mut("get_window_state")
+            .unwrap()["structuredContent"]["elements"] = json!([
+            {"role":"AXWindow","element_index":0},
+            {"role":"AXToolbar","element_index":1,"parent_index":0},
+            {"role":"AXTextField","element_index":2,"parent_index":1,"label":"Finden","value":find,
+             "focused": focused == "find","frame":{"x":900,"y":10,"w":160,"h":28}},
+            {"role":"AXTextField","element_index":3,"parent_index":1,"label":"Adresse und Suche",
+             "value":address,"focused": focused == "address",
+             "frame":{"x":200,"y":10,"w":600,"h":28}},
+            {"role":"AXWebArea","element_index":4,"parent_index":0,"url":"https://site.test/asked"}
+        ]);
+    };
+    let shown = async |address: &str, find: &str, focused: &str| {
+        page(address, find, focused);
+        let snap = driver.page_snapshot("A", TEXTEDIT).await.unwrap();
+        snap.elements[4].value.clone()
+    };
+    let asked = Some("https://site.test/asked".to_owned());
+    assert_eq!(
+        shown("https://site.test/asked", "other.test", "").await,
+        asked
+    );
+    assert_eq!(shown("https://site.test/asked", "", "find").await, asked);
+    assert_eq!(shown("https://other.test/", "", "").await, None);
+    assert_eq!(shown("https://site.test/asked", "", "address").await, None);
 }
 
 #[tokio::test]

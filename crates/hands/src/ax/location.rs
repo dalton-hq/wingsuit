@@ -1,5 +1,5 @@
-//! Safari does not always publish AXDocument on the window. Follow only
-//! its structural containers to one document root. Never descend into the
+//! A browser does not always publish AXDocument or AXURL on the window. Follow
+//! only its structural containers to one document root. Never descend into the
 //! document, browser chrome or tab strip, or inspect their text.
 use super::{Cf, viewport, web_button};
 
@@ -29,7 +29,8 @@ fn document<T>(window: &T, children: impl Fn(&T) -> Option<Vec<(String, T)>>) ->
     None
 }
 
-pub(super) fn safari(read: &viewport::Read, window: &Cf) -> Option<String> {
+/// The address of the one web document a window's containers lead to, in any browser.
+pub(super) fn document_address(read: &viewport::Read, window: &Cf) -> Option<String> {
     let root = document(window, |element| read.children(element))?;
     web_button::document_address(read, &root)
 }

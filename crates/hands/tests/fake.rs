@@ -67,10 +67,17 @@ fn fake_with_notes() -> (FakeDriver, WindowSnapshot) {
     (fake, snap)
 }
 
+/// A driver on a Mac where one app, a browser no list knows, opens web links.
+fn web_fake() -> FakeDriver {
+    let fake = FakeDriver::default();
+    fake.set_web_apps(&[("Kite", "com.example.Kite")]);
+    fake
+}
+
 fn browser_window() -> WindowSnapshot {
     let mut page = notes_window();
-    page.info.app_name = "Safari".into();
-    page.info.bundle_id = "com.apple.Safari".into();
+    page.info.app_name = "Kite".into();
+    page.info.bundle_id = "com.example.Kite".into();
     page.info.focused = true;
     page.elements = vec![
         element(
@@ -86,9 +93,37 @@ fn browser_window() -> WindowSnapshot {
     page
 }
 
+/// A page is a page by what the app is (LaunchServices says it opens web links) and by its tree,
+/// whatever the browser is called: LaunchServices may list its bundle id in another case.
+#[tokio::test]
+async fn page_detected_in_unknown_browser_bundle() {
+    let fake = web_fake();
+    let mut page = browser_window();
+    page.info.bundle_id = "com.example.kite".into();
+    fake.add_window(page.clone());
+    assert!(fake.opens_web("com.example.kite"));
+    assert_eq!(
+        fake.browser_address(&page.info).await.as_deref(),
+        Some("https://example.com/guide")
+    );
+}
+
+/// An app that shows web content in its own window (a chat app, a mail message) but does not
+/// open web links is no browser: its document's address is never a page's.
+#[tokio::test]
+async fn app_web_view_without_https_handler_is_not_a_page() {
+    let fake = web_fake();
+    let mut page = browser_window();
+    page.info.app_name = "Chat".into();
+    page.info.bundle_id = "com.example.Chat".into();
+    fake.add_window(page.clone());
+    assert!(!fake.opens_web("com.example.Chat"));
+    assert_eq!(fake.browser_address(&page.info).await, None);
+}
+
 #[tokio::test]
 async fn browser_address_reads_only_the_current_top_level_document() {
-    let fake = FakeDriver::default();
+    let fake = web_fake();
     let mut page = browser_window();
     assert_eq!(fake.browser_address(&page.info).await, None);
     fake.add_window(page.clone());
@@ -112,7 +147,6 @@ async fn browser_address_reads_only_the_current_top_level_document() {
 #[tokio::test]
 async fn browser_address_rejects_unsupported_windows_and_ambiguous_or_missing_document_metadata() {
     for case in [
-        "app",
         "bundle",
         "private",
         "incognito",
@@ -131,8 +165,7 @@ async fn browser_address_rejects_unsupported_windows_and_ambiguous_or_missing_do
     ] {
         let mut page = browser_window();
         match case {
-            "app" => page.info.app_name = "Notes".into(),
-            "bundle" => page.info.bundle_id = "com.apple.Safari.untrusted".into(),
+            "bundle" => page.info.bundle_id = "com.example.Kite.untrusted".into(),
             "private" => page.info.title.push_str(" — Private Browsing"),
             "incognito" => page.info.title.push_str(" - Incognito"),
             "blank" => page.info.title.clear(),
@@ -164,7 +197,7 @@ async fn browser_address_rejects_unsupported_windows_and_ambiguous_or_missing_do
             "malformed" => page.elements[0].value = Some("https:///example.com".into()),
             _ => unreachable!(),
         }
-        let fake = FakeDriver::default();
+        let fake = web_fake();
         fake.add_window(page.clone());
         assert!(fake.browser_address(&page.info).await.is_none(), "{case}");
         assert!(fake.calls().is_empty());

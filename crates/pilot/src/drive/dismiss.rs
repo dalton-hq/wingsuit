@@ -1160,7 +1160,10 @@ mod tests {
         let (mut snap, png) = sample(1, true, &[170], true);
         let page = crate::web::WebRequest {
             url: "https://example.org/help".into(),
-            browser: Some(crate::web::Browser::Safari),
+            browser: Some(crate::web::Browser {
+                bundle_id: "com.apple.Safari".into(),
+                name: "Safari".into(),
+            }),
         };
         snap.info.app_name = "Safari".into();
         snap.info.bundle_id = "com.apple.Safari".into();
@@ -1495,6 +1498,12 @@ mod tests {
         }
         async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
             self.fake.list_apps().await
+        }
+        async fn apps(&self) -> Result<Vec<wingsuit_hands::driver::App>, DriverError> {
+            self.fake.apps().await
+        }
+        fn opens_web(&self, bundle: &str) -> bool {
+            self.fake.opens_web(bundle)
         }
         async fn snapshot(
             &self,
@@ -1909,6 +1918,7 @@ mod tests {
         ) -> (AgentCtx, Arc<PageDriver>, Arc<FakeLlm>) {
             let fake = Arc::new(FakeDriver::default());
             fake.add_window(snap.clone());
+            fake.set_web_apps(&[(&snap.info.app_name, &snap.info.bundle_id)]);
             let driver = Arc::new(PageDriver {
                 fake,
                 image: std::sync::Mutex::new(png),
@@ -2018,7 +2028,10 @@ mod tests {
             let (ready, done) = embedded(true);
             let page = WebRequest {
                 url: waiting.elements[0].value.clone().unwrap(),
-                browser: Some(crate::web::Browser::Safari),
+                browser: Some(crate::web::Browser {
+                    bundle_id: "com.apple.Safari".into(),
+                    name: "Safari".into(),
+                }),
             };
             let (ctx, driver, llm) = setup(&waiting, first, &[CLOSE, DONE]);
             // The ad's own countdown ends on its own: its footer becomes a Continue button.
@@ -2068,6 +2081,8 @@ mod tests {
             snap.info.app_name = "Reader".into();
             snap.info.bundle_id = "org.example.reader".into();
             let (ctx, driver, llm) = setup(&snap, png, &[CLOSE, DONE]);
+            // The app shows web content and opens no web links: no browser.
+            driver.fake.set_web_apps(&[]);
             drive(&ctx, &snap.info, &goal(), &Host).await;
             assert_eq!(driver.presses.load(Ordering::SeqCst), 0);
             assert!(!clicked(&driver));

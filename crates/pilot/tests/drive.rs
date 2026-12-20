@@ -302,6 +302,12 @@ impl Driver for Menus {
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
         self.fake.list_apps().await
     }
+    async fn apps(&self) -> Result<Vec<wingsuit_hands::driver::App>, DriverError> {
+        self.fake.apps().await
+    }
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.fake.opens_web(bundle)
+    }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
         let due = {
             let mut pending = self.pending.lock().unwrap();
@@ -546,7 +552,7 @@ impl DriveHost for RecHost {
         _front: bool,
     ) -> Result<(WindowInfo, String), StepOutcome> {
         self.went.lock().unwrap().push(page.url.clone());
-        self.went_in.lock().unwrap().push(page.browser);
+        self.went_in.lock().unwrap().push(page.browser.clone());
         self.loads
             .lock()
             .unwrap()
@@ -3284,6 +3290,8 @@ async fn an_unnumbered_type_uses_only_fields_offered_from_the_document() {
         let mut page = browser_with_tabs();
         let mut tool = el(6, "AXTextField", "Find in browser", r(110., 36.));
         tool.focused = true;
+        // A find bar is narrower than the address field beside it.
+        tool.frame.w = 40.;
         tool.path = "AXWindow/AXToolbar/AXTextField".into();
         page.elements.push(tool);
         if offered {
@@ -8221,6 +8229,8 @@ fn go_harness(llm: &Arc<ScriptLlm>, cloud: bool, page: &WindowSnapshot) -> Harne
         Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
     }
     h.s.fake.add_window(page.clone());
+    h.s.fake
+        .set_web_apps(&[("Safari", "com.apple.Safari"), ("Kite", "com.example.Kite")]);
     h.s.fake.on_click("m:2", show_price);
     h.s.ctx
         .leases
@@ -8279,14 +8289,15 @@ async fn the_agent_opens_a_web_address_itself_and_works_on_that_page() {
     assert_eq!(out.win.win, SAFARI);
 }
 
-/// A page goes to the browser the model names, else the person's own (the default), where they
-/// are signed in, even from a page in another browser.
+/// A page goes to the browser the model names, among the apps on this Mac that open web links,
+/// whatever they are called, else the person's own (the default), where they are signed in, even
+/// from a page in another browser.
 /// Live 2026-12-19: asked to open links in Safari, a go with no browser landed in Dia, the
 /// default; the model can now name Safari. Then the user asked for their LinkedIn details from a
 /// form: the agent, in a Safari tab, opened LinkedIn in Safari, where they are not signed in, and
 /// stopped on the sign-in.
 #[tokio::test(start_paused = true)]
-async fn a_page_goes_to_the_browser_the_model_names_else_the_persons_own() {
+async fn go_opens_in_model_named_installed_browser() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Opening the pricing page",
@@ -8294,9 +8305,9 @@ async fn a_page_goes_to_the_browser_the_model_names_else_the_persons_own() {
             false,
         )),
         says(turn(
-            "Opening the docs in Dia",
+            "Opening the docs in Kite",
             vec![act(
-                json!({"do": "go", "url": "https://example.com/docs", "app": "dia"}),
+                json!({"do": "go", "url": "https://example.com/docs", "app": "kite"}),
             )],
             false,
         )),
@@ -8317,14 +8328,52 @@ async fn a_page_goes_to_the_browser_the_model_names_else_the_persons_own() {
     .await;
     // The model can name the browser; with none named, the person's own.
     use wingsuit_pilot::web::Browser;
-    assert_eq!(
-        *h.host.went_in.lock().unwrap(),
-        [None, Some(Browser::Dia), None]
-    );
+    let kite = Browser {
+        bundle_id: "com.example.Kite".into(),
+        name: "Kite".into(),
+    };
+    assert_eq!(*h.host.went_in.lock().unwrap(), [None, Some(kite), None]);
+}
+
+/// A window shows the model only its page when its app opens web links, whatever the browser is
+/// called. An app that shows web content in its own window (a chat app) but opens no web links
+/// is a window like any other, its own controls and all.
+#[tokio::test(start_paused = true)]
+async fn a_page_in_a_browser_no_list_knows_shows_its_document_and_an_app_web_view_its_window() {
+    for (app, bundle, page) in [
+        ("Kite", "com.example.Kite", true),
+        ("Chat", "com.example.Chat", false),
+    ] {
+        let llm = ScriptLlm::new(vec![Box::new(move |seen: &str| {
+            assert_eq!(seen.contains("New message"), !page, "{app}: {seen}");
+            assert!(seen.contains("Pro plan"), "{app}: {seen}");
+            answer_turn("Seen.").to_string()
+        })]);
+        let mut snap = pricing();
+        snap.info.app_name = app.into();
+        snap.info.bundle_id = bundle.into();
+        let mut own = el(4, "AXButton", "New message", r(200., 30.));
+        own.path = "AXWindow/AXToolbar/AXButton".into();
+        snap.elements.push(own);
+        let h = go_harness(&llm, true, &snap);
+        h.s.fake.set_web_apps(&[("Kite", "com.example.Kite")]);
+        let _ = drive(
+            &h.s.ctx,
+            &snap.info,
+            &goal("what does the pro plan cost"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(
+            llm.requests().len(),
+            1,
+            "{app}: the model saw the window once"
+        );
+    }
 }
 
 /// A go that names an app that is no browser opens nothing, and the agent hears which browsers
-/// it can name.
+/// it can name: the apps on this Mac that open web links.
 #[tokio::test(start_paused = true)]
 async fn a_page_named_for_an_app_that_is_no_browser_is_not_opened() {
     let llm = ScriptLlm::new(vec![
@@ -8336,11 +8385,16 @@ async fn a_page_named_for_an_app_that_is_no_browser_is_not_opened() {
             false,
         )),
         Box::new(|seen: &str| {
-            assert!(seen.contains(copy::GO_UNKNOWN_BROWSER), "{seen}");
+            assert!(
+                seen.contains(&copy::go_unknown_browser(&["Safari", "Kite"])),
+                "{seen}"
+            );
             answer_turn("I can't open a page in TextEdit.").to_string()
         }),
     ]);
     let h = go_harness(&llm, true, &pricing());
+    h.s.fake
+        .set_web_apps(&[("Safari", "com.apple.Safari"), ("Kite", "com.example.Kite")]);
     let _ = drive(
         &h.s.ctx,
         &notes_win(),
@@ -13061,7 +13115,7 @@ async fn the_browser_a_go_opens_is_the_model_s_choice_whatever_the_words_say() {
         )),
         says(turn(
             "Looking it up",
-            vec![act(json!({"do": "go", "url": PRICING, "app": "Dia"}))],
+            vec![act(json!({"do": "go", "url": PRICING, "app": "Kite"}))],
             false,
         )),
         says(answer_turn("Open.")),
@@ -13075,7 +13129,11 @@ async fn the_browser_a_go_opens_is_the_model_s_choice_whatever_the_words_say() {
     )
     .await;
     use wingsuit_pilot::web::Browser;
-    assert_eq!(*h.host.went_in.lock().unwrap(), [None, Some(Browser::Dia)]);
+    let kite = Browser {
+        bundle_id: "com.example.Kite".into(),
+        name: "Kite".into(),
+    };
+    assert_eq!(*h.host.went_in.lock().unwrap(), [None, Some(kite)]);
 }
 
 /// A page a go opened is given a moment to show its controls before the next turn reads it.

@@ -305,8 +305,18 @@ pub const DRIVE_SAY_WHY: &str = "Say in your note why the goal needs that app, o
 /// On this Mac alone, the agent opens only sites the request named.
 pub const GO_NAMED_SITES: &str =
     "Working on this Mac only, I open just the sites the request names.";
-/// `go` named an app that is not a browser it can open a page in.
-pub const GO_UNKNOWN_BROWSER: &str = "go opens pages in Safari, Chrome, Firefox, Arc, Brave, Edge or Dia. For another app, open it and type the address into its address bar.";
+/// `go` named an app that is not a browser it can open a page in: the apps on this Mac that open
+/// web links, by name.
+pub fn go_unknown_browser(browsers: &[&str]) -> String {
+    let which = if browsers.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", browsers.join(", "))
+    };
+    format!(
+        "go opens pages only in an app on this Mac that opens web links{which}. For another app, open it and type the address into its address bar."
+    )
+}
 /// The model named an element or menu that is not on screen.
 pub const DRIVE_NOT_THERE: &str = "That isn't on screen any more.";
 
@@ -343,17 +353,17 @@ pub fn drive_blackout(app: &str) -> String {
 }
 
 /// The step's words for a page opened by rule: "example.com in Safari".
-pub fn web_label(host: &str, browser: Option<Browser>) -> String {
+pub fn web_label(host: &str, browser: Option<&Browser>) -> String {
     format!(
         "{host} in {}",
-        browser.map_or("your browser", Browser::name)
+        browser.map_or("your browser", |b| b.name.as_str())
     )
 }
 
 /// `open` refused: most often the browser isn't installed.
-pub fn web_failed(browser: Option<Browser>) -> String {
+pub fn web_failed(browser: Option<&Browser>) -> String {
     match browser {
-        Some(b) => format!("Couldn't open that page in {}.", b.name()),
+        Some(b) => format!("Couldn't open that page in {}.", b.name),
         None => "Couldn't open that page.".to_string(),
     }
 }

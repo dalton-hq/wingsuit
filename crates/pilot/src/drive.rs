@@ -751,6 +751,8 @@ struct Observed {
     text_frames: Vec<(u32, Rect)>,
     /// Read as a page: `show` reads it again the same way.
     page: bool,
+    /// The window's app opens web links (`Driver::opens_web`): a browser.
+    web: bool,
     /// Whether a cover the page's tree reports is on screen.
     cover: dismiss::Cover,
     /// The `<styles>` block, empty when no text area told its fonts.
@@ -1468,7 +1470,7 @@ async fn observe(
             let mut others = Vec::new();
             for w in windows {
                 if w.on_screen && w.win != win.win && blackout.allows(&w.bundle_id) {
-                    let line = other_window(&w, &typed);
+                    let line = other_window(&w, &typed, ctx.driver.opens_web(&w.bundle_id));
                     if !others.contains(&line) {
                         others.push(line);
                         if others.len() == MAX_WINDOWS {
@@ -1611,6 +1613,7 @@ async fn observe(
         unlisted,
         text_frames,
         page,
+        web: ctx.driver.opens_web(&win.bundle_id),
         cover,
         styles,
         carets,
@@ -1784,7 +1787,7 @@ async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<W
             && w.win != win.win
             && blackout.allows(&w.bundle_id)
             && !sysprompt::is_prompt(w)
-            && web::Browser::from_bundle_id(&w.bundle_id).is_none()
+            && !ctx.driver.opens_web(&w.bundle_id)
             && bare(&w.title) == title
             && match &app {
                 Some(app) => w.app_name.to_lowercase() == *app,
@@ -1795,12 +1798,10 @@ async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<W
     found.next().is_none().then_some(first)
 }
 
-fn other_window(w: &WindowInfo, typed: &[String]) -> String {
+/// `browser`: its app opens web links.
+fn other_window(w: &WindowInfo, typed: &[String], browser: bool) -> String {
     let title = w.title.trim();
-    if sysprompt::is_prompt(w)
-        || web::Browser::from_bundle_id(&w.bundle_id).is_some()
-        || title.is_empty()
-    {
+    if sysprompt::is_prompt(w) || browser || title.is_empty() {
         return sysprompt::mention(w);
     }
     format!(
@@ -3288,7 +3289,7 @@ fn progress_action(
         }
     }
     let document = obs.snap.elements.iter().any(|e| is_document_body(win, e));
-    let browser = web::Browser::from_bundle_id(&win.bundle_id).is_some();
+    let browser = obs.web;
     let close = || {
         if browser {
             "Close the tab"
@@ -3802,10 +3803,16 @@ async fn go(
     // where they are signed in: never in another browser only because the agent was in it.
     let named = act.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
     let model = match named {
-        Some(app) => match web::Browser::named(app) {
-            Some(browser) => Some(browser),
-            None => return Did::failed(copy::GO_UNKNOWN_BROWSER),
-        },
+        Some(app) => {
+            let installed = web::Browser::installed(ctx.driver.as_ref()).await;
+            match web::Browser::named(app, &installed) {
+                Some(browser) => Some(browser),
+                None => {
+                    let names: Vec<&str> = installed.iter().map(|b| b.name.as_str()).collect();
+                    return Did::failed(copy::go_unknown_browser(&names));
+                }
+            }
+        }
         None => None,
     };
     asked.browser = model;
@@ -3862,7 +3869,7 @@ async fn go(
     );
     scratch.went = Some(WebRequest {
         url: address,
-        browser: web::Browser::from_bundle_id(&win.bundle_id),
+        browser: web::Browser::of(ctx.driver.as_ref(), win),
     });
     Did {
         ok: true,
@@ -6350,7 +6357,7 @@ async fn run(
         // The reasoning model thinks hard where something must be worked out: its first turn,
         // and a turn after a setback. Carrying on after a step that worked, it thinks less.
         let careful = setback || last_mind != Some(Mind::Deep);
-        if page.is_some() && web::Browser::from_bundle_id(&win.bundle_id).is_none() {
+        if page.is_some() && !ctx.driver.opens_web(&win.bundle_id) {
             return DriveEnd::Stopped(copy::DRIVE_PAGE_CHANGED.into());
         }
         let added = host.steer();
@@ -6371,7 +6378,7 @@ async fn run(
         if ctx.driver.screen_locked().await {
             return blocked_end(ctx, copy::SCREEN_LOCKED);
         }
-        let existing_page = web::Browser::from_bundle_id(&win.bundle_id).filter(|_| page.is_none());
+        let existing_page = web::Browser::of(ctx.driver.as_ref(), win).filter(|_| page.is_none());
         // After a setback the turn sees more, a bounded number of times per goal: in the cloud
         // a picture of the window, on this Mac the screen's words.
         let mut escalate = scratch.widen && escalations < MAX_ESCALATIONS;

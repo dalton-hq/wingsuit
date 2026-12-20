@@ -154,7 +154,7 @@ impl FakeBrowser {
 
 #[async_trait::async_trait]
 impl Opener for FakeBrowser {
-    async fn open(&self, url: &str, _: Option<Browser>, mode: OpenMode) -> Result<(), String> {
+    async fn open(&self, url: &str, _: Option<&Browser>, mode: OpenMode) -> Result<(), String> {
         self.0.lock().unwrap().push((url.into(), mode));
         Ok(())
     }

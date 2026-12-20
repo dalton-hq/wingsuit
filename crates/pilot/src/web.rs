@@ -17,16 +17,13 @@ use wingsuit_proto::secret;
 
 use crate::{agent::AgentCtx, copy, drive::edit, step::StepOutcome};
 
-/// A browser the user can name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Browser {
-    Safari,
-    Chrome,
-    Firefox,
-    Arc,
-    Brave,
-    Edge,
-    Dia,
+/// A browser: an app on this Mac that opens web links, as macOS lists them
+/// (`Driver::opens_web`), whatever it is called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Browser {
+    pub bundle_id: String,
+    /// What the person reads.
+    pub name: String,
 }
 
 /// A request that only needs a page opened.
@@ -233,30 +230,18 @@ pub(crate) fn checked_address<'a>(
     if crate::sysprompt::asks_to_allow(snap) {
         return Err("permission_prompt");
     }
-    let inside = |e: &Element, role: &str| e.path.split('/').any(|part| part == role);
-    let mut bars = snap.elements.iter().filter(|e| {
-        e.role == "AXTextField"
-            && inside(e, "AXToolbar")
-            && !inside(e, "AXWebArea")
-            && matches!(
-                e.label.to_ascii_lowercase().as_str(),
-                "smart search field" | "address and search bar" | "address bar"
-            )
-    });
-    let bar = bars.next();
-    if bars.next().is_some() {
+    let fields = wingsuit_hands::driver::address_fields(&snap.elements);
+    if fields.len() > 1 {
         return Err("toolbar_ambiguous");
     }
+    let bar = fields.first().map(|i| &snap.elements[*i]);
     match bar {
         Some(bar) if bar.focused => return Err("toolbar_editing"),
         Some(bar) if bar.secure || !bar.enabled => return Err("toolbar_unavailable"),
-        Some(_) => {}
-        // A browser that shows no address bar (Dia) still reports the page's own address on its
-        // top-level document, and that address alone verifies the page. Elsewhere a window
-        // without one is a tab still loading, and an app's own web view is no browser page.
-        None if Browser::from_bundle_id(&win.bundle_id).is_some_and(|b| !b.shows_address_bar()) => {
-        }
-        None => return Err("toolbar_missing"),
+        // A browser that shows no address field still reports the page's own address on its
+        // top-level document, and that address alone verifies the page. Whether the app is a
+        // browser at all (and not an app's own web view) is `Driver::opens_web`, asked first.
+        Some(_) | None => {}
     }
     let mut roots = snap.elements.iter().filter(|e| top_level_document(e));
     let root = roots.next().ok_or("document_missing")?;
@@ -293,73 +278,59 @@ fn bare(token: &str) -> &str {
 }
 
 impl Browser {
-    /// What the user reads.
-    pub fn name(self) -> &'static str {
-        match self {
-            Browser::Safari => "Safari",
-            Browser::Chrome => "Chrome",
-            Browser::Firefox => "Firefox",
-            Browser::Arc => "Arc",
-            Browser::Brave => "Brave",
-            Browser::Edge => "Edge",
-            Browser::Dia => "Dia",
-        }
-    }
-
-    /// The application's name, for `open -a`.
-    pub(crate) fn app(self) -> &'static str {
-        match self {
-            Browser::Chrome => "Google Chrome",
-            Browser::Brave => "Brave Browser",
-            Browser::Edge => "Microsoft Edge",
-            _ => self.name(),
-        }
-    }
-
-    /// The browser a model named: by what the user reads ("Chrome"), its application name
-    /// ("Google Chrome") or its bundle id, in any case.
-    pub fn named(name: &str) -> Option<Browser> {
-        let name = name.trim();
-        Self::ALL.into_iter().find(|b| {
-            [b.name(), b.app(), b.bundle_id()]
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(name))
+    /// The browser `win` belongs to, when its app opens web links.
+    pub(crate) fn of(driver: &dyn wingsuit_hands::Driver, win: &WindowInfo) -> Option<Browser> {
+        driver.opens_web(&win.bundle_id).then(|| Browser {
+            bundle_id: win.bundle_id.clone(),
+            name: win.app_name.clone(),
         })
     }
 
-    pub(crate) fn from_bundle_id(id: &str) -> Option<Browser> {
-        Self::ALL
-            .into_iter()
-            .find(|b| b.bundle_id().eq_ignore_ascii_case(id))
-    }
-
-    pub(crate) const ALL: [Self; 7] = [
-        Self::Safari,
-        Self::Chrome,
-        Self::Firefox,
-        Self::Arc,
-        Self::Brave,
-        Self::Edge,
-        Self::Dia,
-    ];
-
-    pub(crate) fn bundle_id(self) -> &'static str {
-        match self {
-            Self::Safari => "com.apple.Safari",
-            Self::Chrome => "com.google.Chrome",
-            Self::Firefox => "org.mozilla.firefox",
-            Self::Arc => "company.thebrowser.Browser",
-            Self::Brave => "com.brave.Browser",
-            Self::Edge => "com.microsoft.edgemac",
-            Self::Dia => "company.thebrowser.dia",
+    /// The installed and running apps that open web links.
+    pub(crate) async fn installed(driver: &dyn wingsuit_hands::Driver) -> Vec<Browser> {
+        let mut found: Vec<Browser> = Vec::new();
+        for app in driver.apps().await.unwrap_or_default() {
+            if driver.opens_web(&app.bundle_id) && !found.iter().any(|b| b.is(&app.bundle_id)) {
+                found.push(Browser {
+                    bundle_id: app.bundle_id,
+                    name: app.name,
+                });
+            }
         }
+        found
     }
 
-    /// Whether its windows show accessibility an address bar. Dia's do not: a window holds only
-    /// the page, whose own address the browser reports on the document (read 2026-12-17). In the
-    /// others a window without one is a tab still loading.
-    pub(crate) fn shows_address_bar(self) -> bool {
-        !matches!(self, Self::Dia)
+    /// Whether a window of `bundle` is one of this browser's.
+    pub fn is(&self, bundle: &str) -> bool {
+        self.bundle_id.eq_ignore_ascii_case(bundle)
+    }
+
+    /// The browser among `apps` a model named: by its name or its bundle id, in any case, else by
+    /// words of its name ("chrome" for Google Chrome) when one alone has them all.
+    pub fn named(name: &str, apps: &[Browser]) -> Option<Browser> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(b) = apps
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(name) || b.is(name))
+        {
+            return Some(b.clone());
+        }
+        let words = |s: &str| -> Vec<String> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let asked = words(name);
+        let mut found = apps.iter().filter(|b| {
+            let has = words(&b.name);
+            !asked.is_empty() && asked.iter().all(|w| has.contains(w))
+        });
+        let first = found.next()?;
+        found.next().is_none().then(|| first.clone())
     }
 }
 
@@ -371,8 +342,9 @@ impl WebRequest {
         snap: &'a WindowSnapshot,
         win: &WindowInfo,
     ) -> Option<&'a str> {
-        let browser = Browser::from_bundle_id(&win.bundle_id)?;
-        if self.browser.is_some_and(|b| b != browser) {
+        // A request bound to a browser is verified in that browser alone. An unbound one is
+        // checked only in windows whose app opens web links (`Driver::opens_web`).
+        if self.browser.as_ref().is_some_and(|b| !b.is(&win.bundle_id)) {
             return None;
         }
         let address = https_address(snap, win)?;
@@ -571,6 +543,7 @@ pub enum OpenMode {
 }
 
 impl OpenMode {
+    /// `open`'s options for showing `app` by its name.
     pub(crate) fn args(self, app: Option<&str>) -> Option<Vec<String>> {
         let mut args = Vec::new();
         if self == Self::Background {
@@ -597,8 +570,12 @@ impl OpenMode {
 #[async_trait]
 pub trait Opener: Send + Sync {
     /// Opens `url` in `browser` (or the default browser).
-    async fn open(&self, url: &str, browser: Option<Browser>, mode: OpenMode)
-    -> Result<(), String>;
+    async fn open(
+        &self,
+        url: &str,
+        browser: Option<&Browser>,
+        mode: OpenMode,
+    ) -> Result<(), String>;
 
     /// Reveals a running application without resubmitting its file or URL.
     async fn show_app(&self, _app: &str) -> Result<(), String> {
@@ -628,11 +605,6 @@ pub trait Opener: Send + Sync {
         }
         self.show_window(win).await
     }
-
-    /// The user's default browser, when it is one of these.
-    async fn default_browser(&self) -> Option<Browser> {
-        None
-    }
 }
 
 /// How long `open` (or the preference read) gets to return.
@@ -647,7 +619,7 @@ impl Opener for MacOpener {
     async fn open(
         &self,
         url: &str,
-        browser: Option<Browser>,
+        browser: Option<&Browser>,
         mode: OpenMode,
     ) -> Result<(), String> {
         let args = open_args(url, browser, mode).ok_or("invalid web address")?;
@@ -688,16 +660,6 @@ impl Opener for MacOpener {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
-    }
-
-    async fn default_browser(&self) -> Option<Browser> {
-        let home = std::env::var("HOME").ok()?;
-        let plist = format!(
-            "{home}/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
-        );
-        let args = ["-extract", "LSHandlers", "json", "-o", "-", &plist].map(String::from);
-        let json = run("/usr/bin/plutil", &args).await.ok()?;
-        default_from_handlers(&json)
     }
 }
 
@@ -748,15 +710,14 @@ pub(crate) fn names_site(text: &str, url: &str) -> bool {
 
 /// Browser privacy indicators are separate title components. Don't treat
 /// articles discussing private browsing as a browser mode.
-/// A browser window in private mode, by its title. Its pages are never read,
-/// captured or acted on.
+/// A window in private mode, by its title, in any app: its pages are never read, captured or
+/// acted on. An app that is no browser and names a window so is left alone the same way.
 pub(crate) fn private_browser_window(win: &WindowInfo) -> bool {
-    Browser::from_bundle_id(&win.bundle_id).is_some()
-        && (private_window(&win.title)
-            || matches!(
-                win.title.trim().to_ascii_lowercase().as_str(),
-                "private browsing" | "private window" | "incognito" | "inprivate"
-            ))
+    private_window(&win.title)
+        || matches!(
+            win.title.trim().to_ascii_lowercase().as_str(),
+            "private browsing" | "private window" | "incognito" | "inprivate"
+        )
 }
 
 pub(crate) fn private_window(title: &str) -> bool {
@@ -786,7 +747,7 @@ pub(crate) async fn reveal_page(
         || ctx.cfg.dry_run
         || !ctx.cfg.blackout_list().allows(&win.bundle_id)
         || !crate::sysprompt::usable(win)
-        || Browser::from_bundle_id(&win.bundle_id).is_none()
+        || !ctx.driver.opens_web(&win.bundle_id)
     {
         return Err(changed());
     }
@@ -861,27 +822,28 @@ async fn run(tool: &str, args: &[String]) -> Result<String, String> {
     }
 }
 
-fn open_args(url: &str, browser: Option<Browser>, mode: OpenMode) -> Option<Vec<String>> {
+fn open_args(url: &str, browser: Option<&Browser>, mode: OpenMode) -> Option<Vec<String>> {
     if !url.starts_with("https://") && !url.starts_with("http://") || url.contains(char::is_control)
     {
         return None;
     }
-    let mut args = mode.args(browser.map(Browser::app))?;
+    let mut args = mode.args(None)?;
+    if let Some(browser) = browser {
+        // `open` has no end-of-options marker. A bundle id is reverse-DNS words only.
+        let id = browser.bundle_id.as_str();
+        if id.is_empty()
+            || id.starts_with(['-', '.'])
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            || id.contains("..")
+        {
+            return None;
+        }
+        args.extend(["-b".to_owned(), id.to_owned()]);
+    }
     args.push(url.to_owned());
     Some(args)
-}
-
-/// The browser LaunchServices' handler list (as JSON) gives web pages to. With no entry for
-/// `https` it is Safari; `None` for a browser not in [`Browser`], or a list that won't read.
-pub(crate) fn default_from_handlers(json: &str) -> Option<Browser> {
-    let handlers: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
-    let https = handlers
-        .iter()
-        .find(|h| h["LSHandlerURLScheme"].as_str() == Some("https"));
-    match https {
-        Some(h) => Browser::from_bundle_id(h["LSHandlerRoleAll"].as_str()?),
-        None => Some(Browser::Safari),
-    }
 }
 
 // ---------------------------------------------------------------- wikipedia
@@ -948,19 +910,45 @@ fn url_of(word: &str, webby: bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Browser::{Arc, Brave, Chrome, Dia, Edge, Safari};
     use super::*;
 
+    fn browser(name: &str, bundle_id: &str) -> Browser {
+        Browser {
+            bundle_id: bundle_id.into(),
+            name: name.into(),
+        }
+    }
+
+    /// The browsers are the apps on this Mac that open web links: a model names one by its name,
+    /// by words of it ("chrome" for Google Chrome) or by its bundle id. No list of browsers.
     #[test]
-    fn a_browser_is_named_by_its_name_its_app_or_its_bundle_id() {
-        assert_eq!(Browser::named("safari"), Some(Safari));
-        assert_eq!(Browser::named(" Google Chrome "), Some(Chrome));
-        assert_eq!(Browser::named("chrome"), Some(Chrome));
-        assert_eq!(Browser::named("Brave Browser"), Some(Brave));
-        assert_eq!(Browser::named("company.thebrowser.Browser"), Some(Arc));
-        assert_eq!(Browser::named("DIA"), Some(Dia));
-        assert_eq!(Browser::named("TextEdit"), None);
-        assert_eq!(Browser::named(""), None);
+    fn a_browser_is_named_by_its_name_a_word_of_it_or_its_bundle_id() {
+        let kite = browser("Kite", "com.example.Kite");
+        let chrome = browser("Google Chrome", "com.example.Chrome");
+        let brave = browser("Brave Browser", "com.example.Brave");
+        let apps = [kite.clone(), chrome.clone(), brave.clone()];
+        assert_eq!(Browser::named("kite", &apps), Some(kite.clone()));
+        assert_eq!(
+            Browser::named(" Google Chrome ", &apps),
+            Some(chrome.clone())
+        );
+        assert_eq!(Browser::named("chrome", &apps), Some(chrome));
+        assert_eq!(Browser::named("Brave", &apps), Some(brave));
+        assert_eq!(
+            Browser::named("COM.EXAMPLE.KITE", &apps),
+            Some(kite.clone())
+        );
+        assert_eq!(Browser::named("TextEdit", &apps), None);
+        assert_eq!(Browser::named("", &apps), None);
+        assert_eq!(Browser::named("kite", &[]), None);
+        // Its whole name wins over a word of another's; two that share the word are no answer.
+        let beta = browser("Kite Beta", "com.example.KiteBeta");
+        assert_eq!(
+            Browser::named("kite", &[kite, beta.clone()]),
+            Some(browser("Kite", "com.example.Kite"))
+        );
+        let dev = browser("Kite Dev", "com.example.KiteDev");
+        assert_eq!(Browser::named("kite", &[beta, dev]), None);
     }
 
     #[test]
@@ -1253,9 +1241,10 @@ mod tests {
     #[test]
     fn open_arguments_show_only_an_interactive_destination() {
         use OpenMode::{Background, Visible};
+        let kite = browser("Kite", "com.example.Kite");
         assert_eq!(
-            open_args("https://example.com", Some(Chrome), Visible).unwrap(),
-            ["-a", "Google Chrome", "https://example.com"]
+            open_args("https://example.com", Some(&kite), Visible).unwrap(),
+            ["-b", "com.example.Kite", "https://example.com"]
         );
         assert_eq!(
             open_args("https://example.com", None, Visible).unwrap(),
@@ -1274,34 +1263,21 @@ mod tests {
             ["-g", "https://example.com"]
         );
         assert_eq!(
-            open_args("https://example.com", Some(Chrome), Background).unwrap(),
-            ["-g", "-a", "Google Chrome", "https://example.com"]
+            open_args("https://example.com", Some(&kite), Background).unwrap(),
+            ["-g", "-b", "com.example.Kite", "https://example.com"]
         );
-        assert_eq!(
-            open_args("https://example.com", Some(Brave), Background).unwrap()[2],
-            "Brave Browser"
-        );
-        assert_eq!(
-            open_args("https://example.com", Some(Edge), Background).unwrap()[2],
-            "Microsoft Edge"
-        );
+        // `open` has no end-of-options marker: a bundle id is reverse-DNS words, nothing else.
+        for bad in ["", "-a", "../Kite", "com.example\nKite", "com example"] {
+            let odd = browser("Kite", bad);
+            assert_eq!(
+                open_args("https://example.com", Some(&odd), Visible),
+                None,
+                "{bad}"
+            );
+        }
     }
 
-    #[test]
-    fn the_default_browser_is_read_from_the_handler_list() {
-        let chrome = r#"[{"LSHandlerURLScheme":"mailto","LSHandlerRoleAll":"com.apple.mail"},
-            {"LSHandlerURLScheme":"https","LSHandlerRoleAll":"com.google.chrome"}]"#;
-        assert_eq!(default_from_handlers(chrome), Some(Chrome));
-        let dia = r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"company.thebrowser.dia"}]"#;
-        assert_eq!(default_from_handlers(dia), Some(Dia));
-        let none = r#"[{"LSHandlerContentType":"public.html","LSHandlerRoleAll":"x"}]"#;
-        assert_eq!(default_from_handlers(none), Some(Safari));
-        let other = r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"com.example.other"}]"#;
-        assert_eq!(default_from_handlers(other), None);
-        assert_eq!(default_from_handlers("not json"), None);
-    }
-
-    fn dia_node(role: &str, label: &str, path: &str, value: Option<&str>) -> Element {
+    fn labelled(role: &str, label: &str, path: &str, value: Option<&str>) -> Element {
         Element {
             selected: false,
             idx: 0,
@@ -1317,15 +1293,15 @@ mod tests {
         }
     }
 
-    fn dia_window(elements: Vec<Element>) -> WindowSnapshot {
+    fn page_window(elements: Vec<Element>) -> WindowSnapshot {
         WindowSnapshot {
             info: WindowInfo {
                 win: wingsuit_proto::screen::WindowRef {
                     pid: 9,
                     window_id: 80650,
                 },
-                app_name: "Dia".into(),
-                bundle_id: "company.thebrowser.dia".into(),
+                app_name: "Kite".into(),
+                bundle_id: "com.example.Kite".into(),
                 title: "Tango | LinkedIn".into(),
                 frame: wingsuit_proto::screen::Rect::default(),
                 on_screen: true,
@@ -1336,15 +1312,16 @@ mod tests {
         }
     }
 
-    /// Dia shows accessibility no address bar, only the page; the browser itself reports the
-    /// page's address on its top-level document, so that address verifies the page. Anything
-    /// less settled than one https document still does not.
+    /// A browser may show accessibility no address bar, only the page (Dia, read 2026-12-17); the
+    /// browser itself reports the page's address on its top-level document, so that address
+    /// verifies the page, in any browser. Anything less settled than one https document still
+    /// does not. Whether the app is a browser at all is `Driver::opens_web`, asked before.
     #[test]
     fn a_window_without_an_address_bar_is_verified_by_its_document() {
         const GAME: &str = "https://www.linkedin.com/games/tango";
-        let page = |url: Option<&str>| dia_node("AXWebArea", "Tango", "AXWindow/AXWebArea", url);
-        let button = dia_node("AXButton", "Start", "AXWindow/AXWebArea/AXButton", None);
-        let snap = dia_window(vec![page(Some(GAME)), button.clone()]);
+        let page = |url: Option<&str>| labelled("AXWebArea", "Tango", "AXWindow/AXWebArea", url);
+        let button = labelled("AXButton", "Start", "AXWindow/AXWebArea/AXButton", None);
+        let snap = page_window(vec![page(Some(GAME)), button.clone()]);
         assert_eq!(checked_address(&snap, &snap.info), Ok(GAME));
         for (elements, reason) in [
             (vec![page(None), button.clone()], "https_unverified"),
@@ -1358,37 +1335,62 @@ mod tests {
             ),
             (vec![button.clone()], "document_missing"),
         ] {
-            let snap = dia_window(elements);
+            let snap = page_window(elements);
             assert_eq!(checked_address(&snap, &snap.info), Err(reason));
         }
-        let mut editing = dia_node(
-            "AXTextField",
-            "address bar",
-            "AXWindow/AXToolbar/AXTextField",
-            Some(GAME),
-        );
-        editing.focused = true;
-        let snap = dia_window(vec![page(Some(GAME)), editing]);
+    }
+
+    /// The address field is the one text field in the window's toolbar, outside the page, in any
+    /// language and any browser: found by where it is, never by what it is called.
+    #[test]
+    fn address_field_found_by_structure_with_localized_label() {
+        const PAGE: &str = "https://example.com/pricing";
+        let doc = || labelled("AXWebArea", "Preise", "AXWindow/AXWebArea", Some(PAGE));
+        let field = |value: &str, focused: bool| {
+            let mut f = labelled(
+                "AXTextField",
+                "Adresse und Suche",
+                "AXWindow/AXGroup/AXToolbar/AXTextField",
+                Some(value),
+            );
+            f.focused = focused;
+            f
+        };
+        let check = |elements: Vec<Element>| {
+            let snap = page_window(elements);
+            checked_address(&snap, &snap.info).map(str::to_owned)
+        };
+        assert_eq!(check(vec![doc(), field(PAGE, false)]), Ok(PAGE.into()));
         assert_eq!(
-            checked_address(&snap, &snap.info),
+            check(vec![doc(), field("https://other.example/", false)]),
+            Err("toolbar_disagrees"),
+            "the field was found: it shows another address"
+        );
+        assert_eq!(
+            check(vec![doc(), field(PAGE, true)]),
             Err("toolbar_editing"),
-            "an address bar the user is typing in still stops it"
+            "an address field the user is typing in stops it"
         );
-        let mut loading = dia_window(vec![page(Some(GAME)), button.clone()]);
-        loading.info.app_name = "Safari".into();
-        loading.info.bundle_id = "com.apple.Safari".into();
-        assert_eq!(
-            checked_address(&loading, &loading.info),
-            Err("toolbar_missing"),
-            "a Safari tab without its address bar is still loading"
+        let in_page = labelled(
+            "AXTextField",
+            "Search",
+            "AXWindow/AXWebArea/AXToolbar/AXTextField",
+            Some("https://other.example/"),
         );
-        let mut app = dia_window(vec![page(Some(GAME)), button]);
-        app.info.app_name = "Slack".into();
-        app.info.bundle_id = "com.tinyspeck.slackmacgap".into();
         assert_eq!(
-            checked_address(&app, &app.info),
-            Err("toolbar_missing"),
-            "an app's own web view is not a browser page"
+            check(vec![doc(), in_page]),
+            Ok(PAGE.into()),
+            "a field inside the page is the page's own"
+        );
+        // A search box beside it is narrower, and says nothing about the address.
+        let mut find = field("other.example", true);
+        find.frame.w = 40.;
+        let mut wide = field(PAGE, false);
+        wide.frame.w = 600.;
+        assert_eq!(check(vec![doc(), find, wide]), Ok(PAGE.into()));
+        assert_eq!(
+            check(vec![doc(), field(PAGE, false), field(PAGE, false)]),
+            Err("toolbar_ambiguous")
         );
     }
 

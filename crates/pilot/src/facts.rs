@@ -34,7 +34,8 @@ pub struct Facts {
     pub zone: Option<String>,
     /// `None` when this Mac has no battery.
     pub battery: Option<Battery>,
-    /// The person's default web browser, "Dia": where they are signed in to their sites.
+    /// The name of the app macOS opens web links in, "Dia": where the person is signed in to
+    /// their sites.
     pub default_browser: Option<String>,
 }
 
@@ -230,6 +231,8 @@ type Kept = tokio::sync::Mutex<Option<(tokio::time::Instant, Facts)>>;
 /// battery and the appearance are kept for 5 s, the rest for a minute.
 pub struct SystemFacts {
     commands: std::sync::Arc<dyn Commands>,
+    /// The name of the app macOS opens web links in.
+    browser: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
     slow: Kept,
     live: Kept,
 }
@@ -243,15 +246,26 @@ impl Default for SystemFacts {
 impl SystemFacts {
     pub fn new() -> Self {
         Self::with_commands(std::sync::Arc::new(Shell))
+            .with_default_browser(wingsuit_hands::web_apps::default_app)
     }
 
     /// [`SystemFacts`] that reads through `commands`.
     pub fn with_commands(commands: std::sync::Arc<dyn Commands>) -> Self {
         Self {
             commands,
+            browser: std::sync::Arc::new(|| None),
             slow: Kept::default(),
             live: Kept::default(),
         }
+    }
+
+    /// Use `read` to name the app macOS opens web links in. Nothing unless a caller says so.
+    pub fn with_default_browser(
+        mut self,
+        read: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.browser = std::sync::Arc::new(read);
+        self
     }
 
     /// One command's output. `None` when it failed, said nothing or took too long.
@@ -263,17 +277,8 @@ impl SystemFacts {
     async fn slow_facts(&self) -> Facts {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let df_args = ["-k", home.as_str()];
-        let handlers = format!(
-            "{home}/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
-        );
-        let plutil_args = [
-            "-extract",
-            "LSHandlers",
-            "json",
-            "-o",
-            "-",
-            handlers.as_str(),
-        ];
+        let read = self.browser.clone();
+        let browser = tokio::task::spawn_blocking(move || read());
         let (name, version, computer, hw, chip, mem, df, browser) = tokio::join!(
             self.output("/usr/bin/sw_vers", &["-productName"]),
             self.output("/usr/bin/sw_vers", &["-productVersion"]),
@@ -282,7 +287,7 @@ impl SystemFacts {
             self.output("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
             self.output("/usr/sbin/sysctl", &["-n", "hw.memsize"]),
             self.output("/bin/df", &df_args),
-            self.output("/usr/bin/plutil", &plutil_args),
+            browser,
         );
         let model = match (hw, chip) {
             (Some(hw), Some(chip)) => Some(format!("{hw} ({chip})")),
@@ -295,10 +300,7 @@ impl SystemFacts {
             model,
             memory_bytes: mem.and_then(|m| m.parse().ok()),
             free_bytes: df.as_deref().and_then(parse_df),
-            default_browser: browser
-                .as_deref()
-                .and_then(crate::web::default_from_handlers)
-                .map(|b| b.name().to_string()),
+            default_browser: browser.ok().flatten(),
             ..Facts::default()
         }
     }
@@ -472,9 +474,6 @@ mod tests {
                 "/usr/bin/defaults" => self.style.lock().unwrap().clone(),
                 "/usr/bin/pmset" => said(&self.battery.lock().unwrap()),
                 "/usr/sbin/scutil" => said(&self.computer.lock().unwrap()),
-                "/usr/bin/plutil" => said(
-                    r#"[{"LSHandlerURLScheme":"https","LSHandlerRoleAll":"company.thebrowser.dia"}]"#,
-                ),
                 "/usr/bin/sw_vers" if args == ["-productVersion"] => said("26.5"),
                 _ => None,
             }
@@ -550,10 +549,16 @@ mod tests {
     #[tokio::test]
     async fn the_default_browser_is_read_and_listed() {
         let commands = std::sync::Arc::new(Scripted::default());
-        let f = SystemFacts::with_commands(commands).read().await;
-        assert_eq!(f.default_browser.as_deref(), Some("Dia"));
+        let f = SystemFacts::with_commands(commands.clone())
+            .with_default_browser(|| Some("Kite".into()))
+            .read()
+            .await;
+        assert_eq!(f.default_browser.as_deref(), Some("Kite"));
         let block = f.block("apply to the job");
-        assert!(block.contains("Default browser: Dia"), "{block}");
+        assert!(block.contains("Default browser: Kite "), "{block}");
+        // macOS not saying is no browser: none is assumed.
+        let f = SystemFacts::with_commands(commands).read().await;
+        assert_eq!(f.default_browser, None);
     }
 
     #[test]

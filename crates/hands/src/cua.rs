@@ -892,6 +892,8 @@ pub struct CuaMcpDriver {
     unseen: Unseen,
     /// Tells a background app it is not active after a key action ([`Release`]).
     release: Release,
+    /// Which apps open web links ([`Driver::opens_web`]).
+    web_apps: crate::web_apps::WebApps,
 }
 
 /// Which on-screen windows nobody can see: fully transparent, or with no area. Apps keep such
@@ -931,6 +933,18 @@ fn window_server_unseen() -> Option<HashSet<WindowRef>> {
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+/// The apps that open web links, as LaunchServices lists them ([`Driver::opens_web`]).
+fn launch_services_web_handlers() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::ax::web_handlers()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
     }
 }
 
@@ -1160,6 +1174,7 @@ fn direct_navigation(loaded: &str, target: &str, label: &str) -> bool {
 /// document can still be live after the toolbar has started navigating.
 /// During that interval expose neither URL, including the toolbar fallback.
 fn page_addresses<'a>(elements: &mut [Element], rows: &'a [Value]) -> Option<LoadedPage<'a>> {
+    let fields = crate::driver::address_fields(elements);
     let mut root = None;
     let mut bar = None;
     let mut invalid = false;
@@ -1174,12 +1189,7 @@ fn page_addresses<'a>(elements: &mut [Element], rows: &'a [Value]) -> Option<Loa
             }
         } else if e.role == "AXTextField" && e.path.split('/').any(|p| p == "AXToolbar") {
             let value = e.value.take();
-            if !e.path.split('/').any(|p| p == "AXWebArea")
-                && matches!(
-                    e.label.to_ascii_lowercase().as_str(),
-                    "smart search field" | "address and search bar" | "address bar"
-                )
-            {
+            if fields.contains(&i) {
                 invalid |= !e.path.starts_with("AXWindow/") || e.focused || e.secure || !e.enabled;
                 invalid |= bar.replace((i, value)).is_some();
             }
@@ -1361,7 +1371,7 @@ impl CuaMcpDriver {
         });
         if let Some(first) = retry {
             self.fill_app(&mut snap.info).await;
-            if crate::driver::web_window(&snap.info) {
+            if crate::driver::web_window(&snap.info) && self.opens_web(&snap.info.bundle_id) {
                 // One additional read in the same session. It invalidates every
                 // earlier token, so never splice observations or fall back.
                 let mut args = arguments();
@@ -1474,7 +1484,8 @@ impl CuaMcpDriver {
             Box::pin(async move { McpClient::spawn(&binary, args, &EMBEDDED_ENV).await })
         })
         .with_unseen(window_server_unseen)
-        .with_release(window_server_release);
+        .with_release(window_server_release)
+        .with_web_handlers(Arc::new(launch_services_web_handlers));
         driver.daemon = Some(Daemon {
             child,
             binary,
@@ -1494,6 +1505,7 @@ impl CuaMcpDriver {
         })
         .with_unseen(window_server_unseen)
         .with_release(window_server_release)
+        .with_web_handlers(Arc::new(launch_services_web_handlers))
     }
 
     /// Use `connector` to open every MCP connection (tests pass in-memory ones).
@@ -1508,7 +1520,15 @@ impl CuaMcpDriver {
             primed: Mutex::new(crate::menu::PrimedMenus::default()),
             unseen: Arc::new(|| None),
             release: Arc::new(|_| {}),
+            web_apps: crate::web_apps::WebApps::new(Arc::new(Vec::new)),
         }
+    }
+
+    /// Use `read` to list the apps that open web links ([`Driver::opens_web`]). LaunchServices in
+    /// the app; no app unless a test says so.
+    pub fn with_web_handlers(mut self, read: crate::web_apps::ReadHandlers) -> Self {
+        self.web_apps = crate::web_apps::WebApps::new(read);
+        self
     }
 
     /// Use `release` to tell a background app it is not active after a key action ([`Release`]).
@@ -1945,7 +1965,11 @@ impl CuaMcpDriver {
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<ActionOutcome, DriverError> {
         let stale = || DriverError::StaleElement("web button".into());
-        if !current() || !crate::driver::web_window(win) || !crate::driver::browser_url(address) {
+        if !current()
+            || !crate::driver::web_window(win)
+            || !self.opens_web(&win.bundle_id)
+            || !crate::driver::browser_url(address)
+        {
             return Err(stale());
         }
         if !self.cached_app(win.win.pid).1 {
@@ -2072,6 +2096,26 @@ impl Driver for CuaMcpDriver {
         Ok(visible)
     }
 
+    async fn apps(&self) -> Result<Vec<crate::driver::App>, DriverError> {
+        let mut apps: Vec<crate::driver::App> = Vec::new();
+        for row in self.refresh_apps().await? {
+            let (name, bundle_id) = (s(&row, "name"), s(&row, "bundle_id"));
+            if !name.is_empty()
+                && !bundle_id.is_empty()
+                && !apps
+                    .iter()
+                    .any(|a| a.bundle_id.eq_ignore_ascii_case(&bundle_id))
+            {
+                apps.push(crate::driver::App { name, bundle_id });
+            }
+        }
+        Ok(apps)
+    }
+
+    fn opens_web(&self, bundle: &str) -> bool {
+        self.web_apps.opens(bundle)
+    }
+
     async fn list_apps(&self) -> Result<Vec<String>, DriverError> {
         let mut names: Vec<String> = Vec::new();
         for app in self.refresh_apps().await? {
@@ -2094,7 +2138,11 @@ impl Driver for CuaMcpDriver {
         let (Some(app), true) = self.cached_app(win.win.pid) else {
             return None;
         };
-        if !app.active || app.bundle_id != win.bundle_id || !crate::driver::browser_window(win) {
+        if !app.active
+            || app.bundle_id != win.bundle_id
+            || !crate::driver::browser_window(win)
+            || !self.opens_web(&win.bundle_id)
+        {
             return None;
         }
         let win = win.clone();
