@@ -36,7 +36,7 @@ use tokio::time::{Instant, sleep, timeout};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
 use wingsuit_hands::driver::{App, Press};
-use wingsuit_llm::ollama::SMALL_MODEL;
+use wingsuit_llm::ollama::{COMPACT_MODEL, SMALL_MODEL};
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -2858,6 +2858,8 @@ struct PlanInput<'a> {
     untouched: bool,
     /// Short goal to repeat when checking which app to act in.
     check_goal: Option<&'a str>,
+    /// New instructions that have not been seen by the planner yet.
+    steered: bool,
 }
 
 /// One model turn, with one retry for a malformed answer or a compact document check.
@@ -2892,8 +2894,16 @@ async fn decide(
         obs,
         untouched,
         check_goal,
+        steered,
     } = input;
-    let check_goal = check_goal.filter(|_| single_step && !obs.theirs && !obs.unread);
+    let check_goal =
+        check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
+    // 2B often copies a button name when shown the controls alongside the
+    // request. Give it one chance to open the requested app before seeing them.
+    let mut app_probe = check_goal
+        .filter(|_| model == COMPACT_MODEL && (first || steered))
+        .map(|goal| compact::AppProbe::new(goal, &obs.snap.info.app_name, &ctx.cfg.instructions));
+    let check_goal = check_goal.filter(|_| single_step);
     let occupied = if compact && untouched {
         compact::document(obs, &mut text)
     } else {
@@ -2948,12 +2958,23 @@ async fn decide(
     // A quick answer that came to nothing for its length goes to the reasoning model at once:
     // the same model asked again takes as long to say as little.
     let hands_over = mind == Mind::Quick && can_escalate(llm);
-    for attempt in 0..2 {
+    let mut app_decision = compact::AppDecision::Observe;
+    let mut retried = false;
+    loop {
         cost.attempts += 1;
+        let request = app_probe.as_ref().map_or(&req, |probe| &probe.request);
         let res = match ticket
             .planning(
                 ctx,
-                while_writing(client.as_ref(), &model, &req, expires, gap, cap, hands_over),
+                while_writing(
+                    client.as_ref(),
+                    &model,
+                    request,
+                    expires,
+                    gap,
+                    cap,
+                    hands_over,
+                ),
             )
             .await
         {
@@ -2979,9 +3000,22 @@ async fn decide(
         cost.output_tokens += u64::from(res.output_tokens);
         // A backup's answer is traced as its own.
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
+        if let Some(probe) = app_probe.take() {
+            if res.stop == StopReason::EndTurn {
+                app_decision = probe.resolve(&res.text, &mut req);
+            }
+            if app_decision != compact::AppDecision::Open {
+                // The full window plan still has its normal document check or
+                // malformed-answer retry. Keep the same ticket and turn cap.
+                expires = (Instant::now() + gap).min(cap);
+                continue;
+            }
+        }
         let parsed = match res.stop {
             StopReason::EndTurn => parse_turn(&res.text).and_then(|turn| {
-                if single_step && turn.actions.len() > 1 {
+                if !app_decision.allows(&turn) {
+                    Err("follow the current app decision and use only the allowed actions".into())
+                } else if single_step && turn.actions.len() > 1 {
                     Err("choose only the next action, then observe its result".into())
                 } else if check_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
                     Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
@@ -3014,7 +3048,7 @@ async fn decide(
                 let Some(check) = occupied.and_then(|doc| doc.proposed_write(&turn)) else {
                     return (Ok(turn), model, ms_since(started));
                 };
-                if attempt != 0 {
+                if retried {
                     break;
                 }
                 // Ask from the original observation, without anchoring on the proposed write.
@@ -3024,7 +3058,7 @@ async fn decide(
                 // The original turn cap and overall goal deadline still apply.
                 expires = (Instant::now() + gap).min(cap);
             }
-            Err(why) if attempt == 0 => {
+            Err(why) if !retried => {
                 garbled = true;
                 host.progress(Progress::RetryPlan);
                 req.messages.push(LlmMessage {
@@ -3040,6 +3074,7 @@ async fn decide(
             }
             Err(_) => break,
         }
+        retried = true;
     }
     (Err(NoPlan::Confused), model, ms_since(started))
 }
@@ -7223,7 +7258,7 @@ async fn run(
             Some((n, window, verb))
                 if n == history.len()
                     && window == win.win
-                    && local.as_deref() == Some(SMALL_MODEL) =>
+                    && local.as_deref().is_some_and(compact::supports) =>
             {
                 compact::follow_up(verb, scratch.last_append.is_some())
             }
@@ -7275,6 +7310,7 @@ async fn run(
                     obs: &obs,
                     untouched: !scratch.added_to.contains(&win.win),
                     check_goal: (follow_up.is_none() && goal.text.len() <= 512).then_some(&goal.text),
+                    steered: !unheard.words.is_empty(),
                 }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();

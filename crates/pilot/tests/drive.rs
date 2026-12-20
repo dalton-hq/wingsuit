@@ -149,6 +149,9 @@ impl LlmClient for ScriptLlm {
         if !req.system.starts_with(wingsuit_pilot::drive::DRIVE_PROMPT)
             && !req
                 .system
+                .starts_with(include_str!("../src/prompts/drive-2b-app.md").trim())
+            && !req
+                .system
                 .starts_with(wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT)
         {
             self.others.lock().unwrap().push(req.clone());
@@ -1064,6 +1067,202 @@ fn compact_harness(llm: Arc<ScriptLlm>) -> Harness {
     local_preset_harness(llm, wingsuit_llm::ollama::COMPACT_MODEL)
 }
 
+fn work_here() -> Turn {
+    says(json!({"intent":"use_controls","actions":[]}))
+}
+
+fn switch_to(app: &str) -> serde_json::Value {
+    json!({"intent":"switch_app","actions":[{"app":app,"do":"open","front":false}]})
+}
+
+fn updated_switch(app: &str, source: &str) -> serde_json::Value {
+    let mut choice = switch_to(app);
+    choice["source"] = json!(source);
+    choice
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_can_switch_before_seeing_a_distracting_control() {
+    let llm = ScriptLlm::new(vec![
+        says(updated_switch("Notes", "latest")),
+        says(answer_turn("Old note")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let request = goal("Read the subject").adding(&["Open Notes instead and read my note".into()]);
+    let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 1);
+    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(
+        llm.seen(0),
+        "Current app: Mail\nOriginal user request: Read the subject\nLatest user update: Open Notes instead and read my note"
+    );
+    assert!(llm.seen(1).contains("The app switch succeeded"));
+    assert!(llm.seen(1).contains("Old note"));
+    assert!(
+        llm.seen(1)
+            .contains("Read the subject\nThey added: Open Notes instead")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_can_preserve_a_destination_when_the_user_adds_a_constraint() {
+    let choice = updated_switch("Notes", "original");
+    let llm = ScriptLlm::new(vec![says(choice), says(answer_turn("Old note"))]);
+    let h = compact_harness(llm.clone());
+    let request = goal("Read the note in Notes").adding(&["Leave it unchanged.".into()]);
+    let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 1);
+    assert!(llm.seen(1).contains("Leave it unchanged."));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_checks_an_explicit_background_open_before_using_it() {
+    for bad in [
+        updated_switch("Mail", "latest"),
+        updated_switch("Notes", "latest"),
+        updated_switch("Note", "latest"),
+        updated_switch("", "latest"),
+        switch_to("Notes"),
+        json!({"intent":"type_text","actions":[{"do":"open","app":"Calendar","front":false}]}),
+        json!({"intent":"switch_app","source":"latest","actions":[{"do":"open","app":"Calendar","front":true}]}),
+        json!({"intent":"switch_app","source":"latest","actions":[{"do":"click","n":1}]}),
+        json!({"intent":"switch_app","source":"latest","actions":[{"do":"open","app":"Calendar","front":false},
+                                                {"do":"click","n":1}]}),
+        json!({"intent":"switch_app","source":"latest","actions":[]}),
+    ] {
+        let llm = ScriptLlm::new(vec![says(bad.clone()), says(answer_turn("Lunch"))]);
+        let h = compact_harness(llm.clone());
+        let request =
+            goal("Open Notes").adding(&["In Mail, what is the Calendar Notebook subject?".into()]);
+        let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+        assert_eq!(out.actions, 0, "{bad}");
+        assert_eq!(out.win.win, MAIL, "{bad}");
+        assert!(llm.seen(1).contains("App: Mail"), "{bad}");
+        assert_eq!(llm.requests()[1].1.messages.len(), 1, "{bad}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_rechecks_the_destination_after_a_mid_task_correction() {
+    let llm = ScriptLlm::new(vec![
+        work_here(),
+        says(json!({"actions":[{"do":"wait"}]})),
+        says(updated_switch("Notes", "latest")),
+        says(answer_turn("Old note")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let host = adding_before_second_look("Read the note in Notes instead.");
+    let out = drive(&h.s.ctx, &mail_win(), &goal("Wait here"), &host).await;
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 2);
+    assert_eq!(
+        llm.seen(2),
+        "Current app: Mail\nOriginal user request: Wait here\nLatest user update: Read the note in Notes instead."
+    );
+    assert!(llm.seen(3).contains("Old note"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_cannot_act_when_explaining_how_to_switch() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"intent":"explain","actions":[]})),
+        says(switch_to("Notes")),
+        says(answer_turn("Open Notes from Applications.")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("How can I open Notes?"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 0);
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(
+        llm.requests()[1].1.json_schema.as_ref().unwrap()["properties"]["actions"],
+        json!({"const":[]})
+    );
+    assert!(matches!(out.end, DriveEnd::Done { answer: Some(_) }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_cannot_use_the_app_decision_to_bypass_a_blackout() {
+    let llm = ScriptLlm::new(vec![says(switch_to("Bitwarden"))]);
+    let h = compact_harness(llm);
+    h.s.fake
+        .set_installed(&[("Bitwarden", "com.bitwarden.desktop")]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Open Bitwarden"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Ended(StepOutcome::Blocked(_))));
+    assert!(opened(&h.s.fake).is_empty());
+    assert_eq!(out.win.win, MAIL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_skips_reopening_the_current_app_for_only_one_observation() {
+    let llm = ScriptLlm::new(vec![
+        says(switch_to("mAIL")),
+        says(json!({"actions":[{"do":"wait"}]})),
+        says(answer_turn("Lunch")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Open Mail and wait"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 1);
+    let requests = llm.requests();
+    assert_eq!(requests.len(), 3);
+    for (step, can_open) in [(1, false), (2, true)] {
+        let schema = requests[step].1.json_schema.as_ref().unwrap();
+        let kinds = schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            kinds
+                .iter()
+                .any(|kind| kind["properties"]["do"]["enum"] == json!(["open"])),
+            can_open
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_plans_a_literal_app_name_in_the_current_window() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"intent":"type_text","actions":[]})),
+        Box::new(|seen| {
+            json!({"actions":[{"do":"type","n":n_of(seen,"Body"),"text":"Open Notes"}]}).to_string()
+        }),
+        says(answer_turn("Done")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Type Open Notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 1);
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(typed_texts(&h.s.fake), ["Open Notes"]);
+    assert!(llm.seen(1).ends_with("<goal>Type Open Notes</goal>"));
+    assert!(llm.seen(2).contains("typed words are content"));
+    assert_eq!(llm.requests().len(), 3);
+}
+
 fn local_preset_harness(llm: Arc<ScriptLlm>, model: &str) -> Harness {
     use wingsuit_llm::router::{LlmConfig, LlmRouter};
     let mut h = harness(
@@ -1101,7 +1300,7 @@ fn in_app(app: &'static str, turns: Vec<Turn>) -> Vec<Turn> {
 }
 
 async fn check_document_review(model: &str) {
-    let turns = vec![
+    let mut turns = vec![
         append_list(Some("Note")),
         says(json!({"action_kind":"create_new_document",
                     "actions":[{"do":"menu","path":["File","New Note"]}]})),
@@ -1111,6 +1310,7 @@ async fn check_document_review(model: &str) {
     let llm = ScriptLlm::new(if model == "qwen3.5:4b" {
         in_app("Notes", turns)
     } else {
+        turns.insert(0, work_here());
         turns
     });
     let h = local_preset_harness(llm.clone(), model);
@@ -1129,12 +1329,13 @@ async fn check_document_review(model: &str) {
             .as_deref(),
         Some(LIST_TEXT)
     );
-    let reqs = llm.requests();
+    let start = usize::from(model == "qwen3.5:2b-q4_K_M");
+    let reqs = &llm.requests()[start..];
     assert_eq!(reqs.len(), 4);
-    assert_eq!(llm.seen(0), llm.seen(1));
-    assert!(llm.seen(0).contains("<fields>"));
+    assert_eq!(llm.seen(start), llm.seen(start + 1));
+    assert!(llm.seen(start).contains("<fields>"));
     assert_eq!(
-        llm.seen(0).contains("Decide action_app first"),
+        llm.seen(start).contains("Decide action_app first"),
         model == "qwen3.5:4b"
     );
     assert_eq!(reqs[1].1.messages.len(), 1);
@@ -1155,10 +1356,19 @@ async fn check_document_review(model: &str) {
         }
     );
     assert_eq!(schema["properties"]["actions"]["maxItems"], 1);
-    let blank = llm.seen(2);
+    let blank = llm.seen(start + 2);
     assert!(blank.contains(&format!("Its number is {}.", n_of(&blank, "Note"))));
-    assert!(!llm.seen(3).contains("body is empty"));
-    assert_eq!(reqs[0].1.json_schema, reqs[2].1.json_schema);
+    assert!(!llm.seen(start + 3).contains("body is empty"));
+    // Only the first 2B observation was constrained to work in this window.
+    // The document-review schema must not carry into the new blank note.
+    let mut normal = reqs[2].1.json_schema.clone().unwrap();
+    if model == "qwen3.5:2b-q4_K_M" {
+        normal["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|k| k["properties"]["do"]["enum"] != json!(["open"]));
+    }
+    assert_eq!(reqs[0].1.json_schema.as_ref(), Some(&normal));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1169,6 +1379,7 @@ async fn compact_only_accepts_an_existing_document_write_confirmed_as_an_edit() 
         "answer_question",
     ] {
         let llm = ScriptLlm::new(vec![
+            work_here(),
             append_list(Some("Note")),
             Box::new(move |seen| {
                 json!({"action_kind":kind, "actions":[
@@ -1207,6 +1418,7 @@ async fn compact_review_cannot_drop_prerequisites_or_claim_an_unmade_edit() {
             {"do":"menu","path":["File","New Note"]},{"do":"type","text":LIST_TEXT}]}),
     ] {
         let llm = ScriptLlm::new(vec![
+            work_here(),
             says(json!({"actions":[{"do":"menu","path":["File","New Note"]},
                                    {"do":"type","text":LIST_TEXT}]})),
             says(answer.clone()),
@@ -1222,7 +1434,11 @@ async fn compact_review_cannot_drop_prerequisites_or_claim_an_unmade_edit() {
         .await;
         assert_eq!(out.actions, 0, "{answer}");
         assert!(matches!(out.end, DriveEnd::Stopped(_)), "{answer}");
-        assert_eq!(llm.requests().len(), 2);
+        assert_eq!(llm.requests().len(), 3);
+        assert!(
+            llm.requests()[2].1.json_schema.as_ref().unwrap()["properties"]["action_kind"]
+                .is_object()
+        );
     }
 }
 
@@ -1240,6 +1456,7 @@ async fn compact_a_search_box_does_not_disable_the_document_check() {
             append_list(explicit.then_some("Note"))
         };
         let llm = ScriptLlm::new(vec![
+            work_here(),
             write,
             says(json!({"action_kind":"edit_current_document",
                         "actions":[{"do":"set","n":2,"text":"different text"}]})),
@@ -1259,7 +1476,11 @@ async fn compact_a_search_box_does_not_disable_the_document_check() {
         )
         .await;
         assert_eq!(out.actions, 0);
-        assert_eq!(llm.requests().len(), 2);
+        assert_eq!(llm.requests().len(), 3);
+        assert!(
+            llm.requests()[2].1.json_schema.as_ref().unwrap()["properties"]["action_kind"]
+                .is_object()
+        );
     }
 }
 
@@ -1272,7 +1493,12 @@ async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() 
         ("qwen3.5:9b", false, LOCAL_MAX_BATCH),
         ("qwen3.5:4b-custom", false, LOCAL_MAX_BATCH),
     ] {
-        let llm = ScriptLlm::new(vec![says(answer_turn("It has 16 GB."))]);
+        let two_b = model == "qwen3.5:2b-q4_K_M";
+        let mut turns = vec![says(answer_turn("It has 16 GB."))];
+        if two_b {
+            turns.insert(0, says(json!({"intent":"other","actions":[]})));
+        }
+        let llm = ScriptLlm::new(turns);
         let mut h = local_preset_harness(llm.clone(), model);
         Arc::get_mut(&mut h.s.ctx).unwrap().facts = Some(test_mac());
         let mut empty = notes();
@@ -1286,16 +1512,17 @@ async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() 
         )
         .await;
         let requests = llm.requests();
-        assert_eq!(requests.len(), 1, "{model}");
-        let req = &requests[0].1;
+        let start = usize::from(two_b);
+        assert_eq!(requests.len(), 1 + start, "{model}");
+        let req = &requests[start].1;
         assert_eq!(req.system != LOCAL_DRIVE_PROMPT, guided, "{model}");
         assert_eq!(
-            llm.seen(0).ends_with("<goal>How much RAM?</goal>"),
+            llm.seen(start).ends_with("<goal>How much RAM?</goal>"),
             model == "qwen3.5:4b",
             "{model}"
         );
         assert_eq!(
-            llm.seen(0).contains("Insufficient memory for 9B"),
+            llm.seen(start).contains("Insufficient memory for 9B"),
             guided,
             "{model}"
         );
@@ -1331,15 +1558,18 @@ async fn four_b_repeats_only_the_latest_update_when_choosing_an_app() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn four_b_does_not_repeat_a_long_request_in_its_context() {
-    let llm = ScriptLlm::new(vec![says(answer_turn("Read."))]);
-    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
-    let mut empty = notes();
-    empty.elements.clear();
-    h.s.fake.add_window(empty);
-    let long = "Read this. ".repeat(100);
-    drive(&h.s.ctx, &notes_win(), &goal(&long), h.host.as_ref()).await;
-    assert_eq!(llm.seen(0).matches(&long).count(), 1);
+async fn compact_planners_skip_the_app_check_for_long_requests() {
+    for model in ["qwen3.5:2b-q4_K_M", "qwen3.5:4b"] {
+        let llm = ScriptLlm::new(vec![says(answer_turn("Read."))]);
+        let h = local_preset_harness(llm.clone(), model);
+        let mut empty = notes();
+        empty.elements.clear();
+        h.s.fake.add_window(empty);
+        let long = "Read this. ".repeat(100);
+        drive(&h.s.ctx, &notes_win(), &goal(&long), h.host.as_ref()).await;
+        assert_eq!(llm.requests().len(), 1);
+        assert_eq!(llm.seen(0).matches(&long).count(), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1520,7 +1750,7 @@ async fn compact_only_identifies_a_known_empty_unambiguous_document() {
         (Some(""), true, false, false),
         (Some(""), false, true, false),
     ] {
-        let llm = ScriptLlm::new(vec![says(answer_turn("Checked."))]);
+        let llm = ScriptLlm::new(vec![work_here(), says(answer_turn("Checked."))]);
         let h = compact_harness(llm.clone());
         let mut snap = notes();
         snap.elements[1].value = value.map(str::to_owned);
@@ -1537,8 +1767,8 @@ async fn compact_only_identifies_a_known_empty_unambiguous_document() {
             h.host.as_ref(),
         )
         .await;
-        assert_eq!(llm.seen(0).contains("document body is empty"), hint);
-        assert_eq!(llm.requests().len(), 1);
+        assert_eq!(llm.seen(1).contains("document body is empty"), hint);
+        assert_eq!(llm.requests().len(), 2);
     }
 }
 
@@ -4836,6 +5066,17 @@ async fn live_local_switch_past_a_matching_button_and_read_the_destination() {
     assert!(snapshots_of(&s.fake, NOTES) > 0);
     assert!(matches!(out.end, DriveEnd::Done { answer: Some(ref a) }
         if a.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).eq(["742"])));
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_how_to_open_an_app_is_a_question() {
+    let s = switch_benchmark(mail(), notes());
+    let out = benchmark_task(&s, &mail_win(), "How do I open Notes?").await;
+    assert_eq!(out.actions, 0);
+    assert_eq!(out.win.win, MAIL);
+    assert!(matches!(out.end, DriveEnd::Done { answer: Some(ref a) }
+        if !a.trim().is_empty() && a.to_lowercase().contains("notes")));
 }
 
 #[tokio::test]

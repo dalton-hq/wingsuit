@@ -1,0 +1,124 @@
+{
+  "anyOf": [
+    {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "type": "string",
+          "enum": [
+            "use_controls"
+          ]
+        },
+        "actions": {
+          "const": []
+        }
+      },
+      "required": [
+        "intent",
+        "actions"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "type": "string",
+          "enum": [
+            "switch_app"
+          ]
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "type": "string"
+              },
+              "do": {
+                "enum": [
+                  "open"
+                ],
+                "type": "string"
+              },
+              "front": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "app",
+              "do",
+              "front"
+            ],
+            "type": "object"
+          },
+          "maxItems": 1,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "intent",
+        "actions"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "type": "string",
+          "enum": [
+            "type_text"
+          ]
+        },
+        "actions": {
+          "const": []
+        }
+      },
+      "required": [
+        "intent",
+        "actions"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "type": "string",
+          "enum": [
+            "other"
+          ]
+        },
+        "actions": {
+          "const": []
+        }
+      },
+      "required": [
+        "intent",
+        "actions"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "type": "string",
+          "enum": [
+            "explain"
+          ]
+        },
+        "actions": {
+          "const": []
+        }
+      },
+      "required": [
+        "intent",
+        "actions"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}
