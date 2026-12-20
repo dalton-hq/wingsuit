@@ -1,56 +1,20 @@
-//! Commit rules: how safe an action is, and whether to fire, confirm, ask or wait on it.
+//! Commit rules: how safe an action is, and whether it counts down first.
 
 use serde::{Deserialize, Serialize};
 use wingsuit_proto::screen::ActionKind;
 
 use crate::risk::rule_floor;
 
-/// Where the user is in their turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    MidSentence,
-    EndOfTurn,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionClass {
     /// Reversible and non-destructive: open, focus, scroll, put the caret somewhere.
     Safe,
-    /// Typing the user's own words.
+    /// Typing words.
     Dictation,
     StateChange,
-    /// Rule-floor match or a high risk score: needs a soft confirm.
+    /// The loop marked it or the rule floor matched: it counts down first.
     Risky,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Thresholds {
-    pub safe: f32,
-    pub state: f32,
-    pub ask: f32,
-    pub risky_score: u8,
-}
-
-impl Default for Thresholds {
-    fn default() -> Self {
-        Self {
-            safe: 0.8,
-            state: 0.7,
-            ask: 0.45,
-            risky_score: 4,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Fire,
-    /// Show the countdown, then fire unless cancelled.
-    FireAfterConfirm,
-    Ask,
-    Wait,
 }
 
 /// A role reduced to lowercase letters and digits without its `AX` prefix, so "AXTextField",
@@ -97,11 +61,9 @@ pub fn classify(
     target_role: &str,
     target_label: &str,
     keys: Option<&str>,
-    risk_score: u8,
     dictation: bool,
-    t: &Thresholds,
 ) -> ActionClass {
-    if rule_floor(target_label, keys) || risk_score >= t.risky_score {
+    if rule_floor(target_label, keys) {
         return ActionClass::Risky;
     }
     if dictation && action == ActionKind::Type {
@@ -113,46 +75,5 @@ pub fn classify(
             ActionClass::Safe
         }
         _ => ActionClass::StateChange,
-    }
-}
-
-pub fn verdict(class: ActionClass, conf: f32, phase: Phase, t: &Thresholds) -> Verdict {
-    match (class, phase) {
-        (ActionClass::Safe, Phase::MidSentence) => {
-            if conf >= t.safe {
-                Verdict::Fire
-            } else {
-                Verdict::Wait
-            }
-        }
-        (ActionClass::Safe, Phase::EndOfTurn) | (ActionClass::StateChange, Phase::EndOfTurn) => {
-            if conf >= t.state {
-                Verdict::Fire
-            } else {
-                Verdict::Ask
-            }
-        }
-        (ActionClass::Dictation, Phase::MidSentence) => {
-            if conf >= t.ask {
-                Verdict::Fire
-            } else {
-                Verdict::Wait
-            }
-        }
-        (ActionClass::Dictation, Phase::EndOfTurn) => {
-            if conf >= t.ask {
-                Verdict::Fire
-            } else {
-                Verdict::Ask
-            }
-        }
-        (ActionClass::StateChange | ActionClass::Risky, Phase::MidSentence) => Verdict::Wait,
-        (ActionClass::Risky, Phase::EndOfTurn) => {
-            if conf >= t.state {
-                Verdict::FireAfterConfirm
-            } else {
-                Verdict::Ask
-            }
-        }
     }
 }

@@ -196,8 +196,6 @@ fn brain() -> Brain {
             ("note body", "Note body", 0.9, "click"),
             ("scroll down", "Your reply", 0.9, "scroll"),
             ("write", "Note body|Your reply", 0.9, "type"),
-            // Words said with no command before them reach no model: only "type into the
-            // focused text field" (`step::DICTATION_ONLY`).
             ("focused text field", "Note body|Your reply", 0.9, "type"),
         ],
     }

@@ -1,7 +1,7 @@
 //! Words that hold a value for a password field, or may, never go to a model
-//! ([`plan::holds_secret`]). Words that only name such a field are an ordinary request.
+//! ([`secrets::holds_secret`]). Words that only name such a field are an ordinary request.
 
-use wingsuit_pilot::plan::{holds_secret, names_secret};
+use wingsuit_pilot::secrets::{holds_secret, names_secret};
 
 #[test]
 fn a_value_said_for_a_secret_field_is_held_back_wherever_it_is_said() {

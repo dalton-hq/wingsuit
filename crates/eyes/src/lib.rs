@@ -3,8 +3,6 @@
 pub mod blackout;
 pub mod candidates;
 pub mod diff;
-pub mod menu;
-pub mod ocr;
 pub mod pixels;
 pub mod roles;
 pub mod sparse;

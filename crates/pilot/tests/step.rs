@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use wingsuit_pilot::commit::Thresholds;
 use wingsuit_pilot::config::{ListenMode, PilotConfig};
 use wingsuit_pilot::risk::{RiskCategory, category};
 use wingsuit_pilot::step::StepOutcome;
@@ -13,7 +12,6 @@ use wingsuit_proto::screen::ActionKind;
 #[test]
 fn config_defaults_match_brief() {
     let c = PilotConfig::default();
-    assert_eq!(c.thresholds, Thresholds::default());
     assert_eq!(c.countdown_ms, 3000);
     assert_eq!(
         c.confirm,
@@ -27,8 +25,6 @@ fn config_defaults_match_brief() {
     );
     assert_eq!(c.cursor_speed_ms, 180);
     assert_eq!(c.mark_ttl_ms, 4000);
-    assert_eq!(c.max_pick, 40);
-    assert_eq!(c.max_quick, 20);
     assert_eq!(c.decide_timeout_ms, 1500);
     assert_eq!(c.loop_limit, 3);
     assert!(c.capture_only_leased);

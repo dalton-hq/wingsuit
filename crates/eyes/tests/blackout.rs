@@ -1,7 +1,4 @@
 use wingsuit_eyes::blackout::Blackout;
-use wingsuit_eyes::ocr::elements_from_ocr;
-use wingsuit_proto::messages::TextBox;
-use wingsuit_proto::screen::Rect;
 
 #[test]
 fn blackout_blocks_bundle() {
@@ -33,42 +30,6 @@ fn case_insensitive() {
 #[test]
 fn empty_blackout_allows_all() {
     assert!(Blackout::new(Vec::<String>::new()).allows("com.1password.1password"));
-}
-
-#[test]
-fn ocr_boxes_become_elements() {
-    let boxes = vec![
-        TextBox {
-            text: "Revenue".into(),
-            frame: Rect {
-                x: 1.0,
-                y: 2.0,
-                w: 30.0,
-                h: 10.0,
-            },
-            confidence: 0.9,
-        },
-        TextBox {
-            text: "Costs".into(),
-            frame: Rect {
-                x: 50.0,
-                y: 2.0,
-                w: 30.0,
-                h: 10.0,
-            },
-            confidence: 0.8,
-        },
-    ];
-    let els = elements_from_ocr(&boxes);
-    assert_eq!(els.len(), 2);
-    assert_eq!(els[1].idx, 1);
-    assert_eq!(els[1].token, "ocr:1");
-    assert_eq!(els[0].role, "AXStaticText");
-    assert_eq!(els[0].label, "Revenue");
-    assert_eq!(els[0].frame, boxes[0].frame);
-    assert!(els[0].enabled && !els[0].focused);
-    assert_eq!(els[0].path, "ocr");
-    assert_eq!(els[0].value, None);
 }
 
 #[test]

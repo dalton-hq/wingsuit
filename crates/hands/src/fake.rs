@@ -207,6 +207,8 @@ struct State {
     apps: Vec<String>,
     /// The apps that open web links, as LaunchServices would list them.
     web_apps: Vec<crate::driver::App>,
+    /// Installed apps that open no web links, for [`Driver::apps`].
+    installed: Vec<crate::driver::App>,
     fail_next: Option<DriverError>,
     fail_on: HashMap<&'static str, VecDeque<DriverError>>,
     screen_locked: bool,
@@ -469,13 +471,12 @@ impl FakeDriver {
     /// The installed apps that open web links, by (name, bundle id): [`Driver::opens_web`] is
     /// true for these alone, and [`Driver::apps`] lists them.
     pub fn set_web_apps(&self, apps: &[(&str, &str)]) {
-        self.lock().web_apps = apps
-            .iter()
-            .map(|(name, bundle_id)| crate::driver::App {
-                name: (*name).into(),
-                bundle_id: (*bundle_id).into(),
-            })
-            .collect();
+        self.lock().web_apps = named_apps(apps);
+    }
+
+    /// The other installed apps, by (name, bundle id), as [`Driver::apps`] lists them.
+    pub fn set_installed(&self, apps: &[(&str, &str)]) {
+        self.lock().installed = named_apps(apps);
     }
 
     /// The next call of any method fails once with `err`.
@@ -662,6 +663,15 @@ impl FakeDriver {
     }
 }
 
+fn named_apps(apps: &[(&str, &str)]) -> Vec<crate::driver::App> {
+    apps.iter()
+        .map(|(name, bundle_id)| crate::driver::App {
+            name: (*name).into(),
+            bundle_id: (*bundle_id).into(),
+        })
+        .collect()
+}
+
 #[async_trait]
 impl Driver for FakeDriver {
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
@@ -690,7 +700,8 @@ impl Driver for FakeDriver {
 
     async fn apps(&self) -> Result<Vec<crate::driver::App>, DriverError> {
         self.enter(DriverCall::ListApps).await?;
-        Ok(self.lock().web_apps.clone())
+        let s = self.lock();
+        Ok(s.web_apps.iter().chain(&s.installed).cloned().collect())
     }
 
     fn opens_web(&self, bundle: &str) -> bool {

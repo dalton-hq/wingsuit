@@ -1660,7 +1660,6 @@ mod tests {
     async fn an_unread_icon_requires_review_and_fresh_pixels_before_the_click() {
         use crate::{
             agent::AgentCtx,
-            commit::Phase,
             config::PilotConfig,
             step::{self, Aim, Intent, StepOutcome},
             ui::RecordingUi,
@@ -1792,10 +1791,10 @@ mod tests {
             let intent = Intent {
                 utterance: 1,
                 text: "Dismiss dialog".into(),
-                hint: Some(ActionKind::Click),
+                n: 0,
                 dictation: None,
                 keys: None,
-                phase: Phase::EndOfTurn,
+                up: false,
             };
             let aim = Aim::Dismiss(target);
             let result =

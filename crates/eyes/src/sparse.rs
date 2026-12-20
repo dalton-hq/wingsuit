@@ -8,7 +8,6 @@ use wingsuit_proto::messages::TextBox;
 use wingsuit_proto::screen::WindowSnapshot;
 
 use crate::candidates::actionable;
-use crate::ocr::elements_from_ocr;
 
 /// Fewer actionable elements than this, and a window is sparse (pinned).
 pub const SPARSE_BELOW: usize = 25;
@@ -59,34 +58,4 @@ pub fn tree_misses(snap: &WindowSnapshot, boxes: &[TextBox]) -> Option<f64> {
         .collect();
     let missed = shown.iter().filter(|w| !said.contains(*w)).count();
     Some(missed as f64 / shown.len() as f64)
-}
-
-/// The window's elements with the OCR's lines after them, as one snapshot to list candidates
-/// from. The OCR lines are numbered after the tree's last `idx`; a line that only repeats an
-/// actionable element's label is dropped (the element is the better target). The result is
-/// for candidates only: the check after an action diffs the driver's own snapshot.
-pub fn merge_ocr(snap: &WindowSnapshot, boxes: &[TextBox]) -> WindowSnapshot {
-    let next = snap.elements.iter().map(|e| e.idx + 1).max().unwrap_or(0);
-    let named: Vec<String> = snap
-        .elements
-        .iter()
-        .filter(|e| actionable(e))
-        .map(|e| e.label.trim().to_lowercase())
-        .collect();
-    let mut elements = snap.elements.clone();
-    elements.extend(
-        elements_from_ocr(boxes)
-            .into_iter()
-            .filter(|e| !named.contains(&e.label.trim().to_lowercase()))
-            .map(|mut e| {
-                e.idx += next;
-                e.token = format!("ocr:{}", e.idx);
-                e
-            }),
-    );
-    WindowSnapshot {
-        info: snap.info.clone(),
-        elements,
-        t_ns: snap.t_ns,
-    }
 }

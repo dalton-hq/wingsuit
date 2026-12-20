@@ -3,6 +3,8 @@
 //! Hermetic: a scripted LLM whose turns read the observation they are sent, a `FakeDriver`
 //! wrapped with menu commands, a scripted picker that is never asked, and paused time.
 
+#[path = "drive/apps.rs"]
+mod apps;
 mod common;
 #[path = "drive/files.rs"]
 mod file_tool;
@@ -4419,118 +4421,6 @@ async fn other_windows_mention_a_prompt_but_never_its_app() {
     assert_eq!(snapshots_of(&h.s.fake, ALERT), 0);
 }
 
-/// No action in System Settings, Keychain Access, Passwords, Terminal or Activity Monitor
-/// unless the words name it; never opening one unasked.
-#[tokio::test(start_paused = true)]
-async fn sensitive_apps_need_naming() {
-    // Started in Terminal for a goal that does not name it: nothing is acted on there.
-    let llm = ScriptLlm::new(vec![
-        Box::new(|seen: &str| {
-            let n = n_of(seen, "New Tab");
-            turn("Clicking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
-        }),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    h.s.fake.add_window(terminal());
-    drive(
-        &h.s.ctx,
-        &terminal().info,
-        &goal("is it dark mode"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
-    assert!(llm.seen(1).contains("Terminal"), "{}", llm.seen(1));
-    // Named, it acts.
-    let llm = ScriptLlm::new(vec![
-        Box::new(|seen: &str| {
-            let n = n_of(seen, "New Tab");
-            turn("Clicking", vec![act(json!({"do": "click", "n": n}))], false).to_string()
-        }),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm, vec![]);
-    h.s.fake.add_window(terminal());
-    drive(
-        &h.s.ctx,
-        &terminal().info,
-        &goal("new tab in terminal"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert_eq!(acted(&h.s.fake), vec!["click"]);
-
-    // Opening System Settings for a question that does not name it: refused, even with a why.
-    for app in [
-        "System Settings",
-        "Keychain Access",
-        "Passwords",
-        "Terminal",
-        "Activity Monitor",
-    ] {
-        let llm = ScriptLlm::new(vec![
-            says(turn(
-                "Checking the version there",
-                vec![act(json!({"do": "open", "app": app}))],
-                false,
-            )),
-            says(turn("Done", vec![], true)),
-        ]);
-        let h = harness(PilotConfig::default(), llm, vec![]);
-        drive(
-            &h.s.ctx,
-            &mail_win(),
-            &goal("which macos am i on"),
-            h.host.as_ref(),
-        )
-        .await;
-        assert!(acted(&h.s.fake).is_empty(), "{app}: {:?}", h.s.fake.calls());
-    }
-}
-
-/// Opening an app the goal does not name needs a why in the note.
-#[tokio::test(start_paused = true)]
-async fn opening_an_unnamed_app_needs_a_why() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "",
-            vec![act(json!({"do": "open", "app": "Notes"}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    drive(
-        &h.s.ctx,
-        &mail_win(),
-        &goal("save the address somewhere"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
-    assert!(llm.seen(1).contains(copy::DRIVE_SAY_WHY), "{}", llm.seen(1));
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Notes keeps the address",
-            vec![act(json!({"do": "open", "app": "Notes"}))],
-            false,
-        )),
-        says(turn("Done", vec![], true)),
-    ]);
-    let h = harness(PilotConfig::default(), llm, vec![]);
-    drive(
-        &h.s.ctx,
-        &mail_win(),
-        &goal("save the address somewhere"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert!(
-        acted(&h.s.fake).contains(&"open_app") || h.host.entered.lock().unwrap().contains(&NOTES)
-    );
-}
-
 // ---------------------------------------------------------------- a loop Return is a send
 
 const CHAT: WindowRef = WindowRef {
@@ -5593,6 +5483,10 @@ async fn a_blackout_app_is_never_launched_by_the_loop() {
             false,
         ))]);
         let h = harness(PilotConfig::default(), llm, vec![]);
+        h.s.fake.set_installed(&[
+            ("1Password", "com.1password.1password"),
+            ("Bitwarden", "com.bitwarden.desktop"),
+        ]);
         let out = drive(
             &h.s.ctx,
             &mail_win(),

@@ -45,8 +45,6 @@ pub const KEYS: &[&str] = &[
     "models.quick_endpoint",
     "models.quick_model",
     "models.decide_timeout_ms",
-    "models.llm_pick_timeout_ms",
-    "models.vision_timeout_ms",
     "models.ollama_url",
     "models.llm_plan",
     "models.llm_deep",
@@ -55,10 +53,6 @@ pub const KEYS: &[&str] = &[
     "models.llm_backup",
     "models.local_plan",
     "models.local_deep",
-    "safety.safe_threshold",
-    "safety.state_threshold",
-    "safety.ask_threshold",
-    "safety.risky_score",
     "safety.countdown_ms",
     "safety.confirm_send",
     "safety.confirm_delete",
@@ -66,6 +60,7 @@ pub const KEYS: &[&str] = &[
     "safety.confirm_post",
     "safety.capture_only_leased",
     "safety.blackout",
+    "safety.sensitive_apps",
     "privacy.local_only",
     "privacy.cloud_consent",
     "privacy.cloud_consent_asked",
@@ -182,10 +177,6 @@ pub struct Models {
     pub quick_endpoint: String,
     pub quick_model: String,
     pub decide_timeout_ms: u32,
-    /// How long an unsure step waits for the Plan role's pick before it moves on.
-    pub llm_pick_timeout_ms: u32,
-    /// How long an unsure step waits for one vision call before it moves on.
-    pub vision_timeout_ms: u32,
     pub ollama_url: String,
     pub llm_plan: String,
     pub llm_deep: String,
@@ -213,8 +204,6 @@ impl Default for Models {
             quick_endpoint: KEV_ENDPOINT.into(),
             quick_model: KEV_SMALL.into(),
             decide_timeout_ms: 1500,
-            llm_pick_timeout_ms: 10_000,
-            vision_timeout_ms: 20_000,
             ollama_url: "http://127.0.0.1:11434".into(),
             llm_plan: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
@@ -230,11 +219,6 @@ impl Default for Models {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Safety {
-    pub safe_threshold: f64,
-    pub state_threshold: f64,
-    pub ask_threshold: f64,
-    /// Model risk scores at or above this (1–5) count as risky.
-    pub risky_score: u8,
     pub countdown_ms: u32,
     pub confirm_send: bool,
     pub confirm_delete: bool,
@@ -243,15 +227,13 @@ pub struct Safety {
     pub capture_only_leased: bool,
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
+    /// Bundle ids of the apps Wingsuit counts down before it works in, or opens.
+    pub sensitive_apps: Vec<String>,
 }
 
 impl Default for Safety {
     fn default() -> Self {
         Self {
-            safe_threshold: 0.8,
-            state_threshold: 0.7,
-            ask_threshold: 0.45,
-            risky_score: 4,
             countdown_ms: 3000,
             confirm_send: true,
             confirm_delete: true,
@@ -259,6 +241,7 @@ impl Default for Safety {
             confirm_post: true,
             capture_only_leased: true,
             blackout: wingsuit_eyes::blackout::Blackout::default_ids(),
+            sensitive_apps: wingsuit_pilot::config::default_sensitive(),
         }
     }
 }
@@ -532,29 +515,14 @@ impl Config {
         serde_json::to_value(self).expect("config is plain data and always serializes")
     }
 
-    /// Checks the ranges the type system can't: thresholds, countdown, risk score, agent
+    /// Checks the ranges the type system can't: the countdown, the agent
     /// limits, and that local-only mode is on unless the user consented to the cloud.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let s = &self.safety;
-        for (key, v) in [
-            ("safety.safe_threshold", s.safe_threshold),
-            ("safety.state_threshold", s.state_threshold),
-            ("safety.ask_threshold", s.ask_threshold),
-        ] {
-            if !(0.0..=1.0).contains(&v) {
-                return Err(invalid(key, format!("{v} is not between 0 and 1")));
-            }
-        }
         if !COUNTDOWNS_MS.contains(&s.countdown_ms) {
             return Err(invalid(
                 "safety.countdown_ms",
                 format!("{} is not one of 2000, 3000, 5000", s.countdown_ms),
-            ));
-        }
-        if !(1..=5).contains(&s.risky_score) {
-            return Err(invalid(
-                "safety.risky_score",
-                format!("{} is not between 1 and 5", s.risky_score),
             ));
         }
         if self.agents.max_agents == 0 {

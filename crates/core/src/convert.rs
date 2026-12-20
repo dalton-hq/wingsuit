@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use wingsuit_llm::router::{LlmConfig, ModelRef, Provider};
-use wingsuit_pilot::commit::Thresholds;
 use wingsuit_pilot::config::{ListenMode as PilotListenMode, PilotConfig};
 use wingsuit_pilot::risk::RiskCategory;
 use wingsuit_pilot::status::{PilotStatus, TaskRecord};
@@ -34,23 +33,16 @@ pub fn pilot_config(cfg: &Config) -> PilotConfig {
         }
     }
     PilotConfig {
-        thresholds: Thresholds {
-            safe: s.safe_threshold as f32,
-            state: s.state_threshold as f32,
-            ask: s.ask_threshold as f32,
-            risky_score: s.risky_score,
-        },
         countdown_ms: s.countdown_ms,
         confirm,
         cursor_speed_ms: cfg.bar.cursor_speed_ms,
         mark_ttl_ms: cfg.bar.mark_ttl_ms,
         decide_timeout_ms: cfg.models.decide_timeout_ms,
-        llm_pick_timeout_ms: cfg.models.llm_pick_timeout_ms,
-        vision_timeout_ms: cfg.models.vision_timeout_ms,
         loop_limit: cfg.agents.loop_limit as usize,
         max_agents: cfg.agents.max_agents as usize,
         capture_only_leased: s.capture_only_leased,
         blackout: s.blackout.clone(),
+        sensitive: s.sensitive_apps.clone(),
         listen_mode: match cfg.general.listen_mode {
             ListenMode::Hold => PilotListenMode::Hold,
             ListenMode::Tap => PilotListenMode::Tap,
@@ -333,15 +325,12 @@ mod tests {
     #[test]
     fn pilot_config_follows_the_settings() {
         let mut cfg = Config::default();
-        cfg.safety.safe_threshold = 0.9;
         cfg.safety.countdown_ms = 5000;
         cfg.safety.confirm_pay = false;
         cfg.general.listen_mode = ListenMode::Always;
         cfg.bar.cursor_speed_ms = 0;
         cfg.agents.loop_limit = 5;
         let p = pilot_config(&cfg);
-        assert_eq!(p.thresholds.safe, 0.9);
-        assert_eq!(p.thresholds.ask, 0.45);
         assert_eq!(p.countdown_ms, 5000);
         assert!(!p.confirm.contains(&RiskCategory::Pay));
         assert!(p.confirm.contains(&RiskCategory::Send));
@@ -353,24 +342,15 @@ mod tests {
         cfg.agents.max_agents = 2;
         assert_eq!(pilot_config(&cfg).max_agents, 2);
         assert_eq!(p.blackout, cfg.safety.blackout);
+        assert_eq!(p.sensitive, cfg.safety.sensitive_apps);
+        cfg.safety.sensitive_apps = vec!["com.example.bank".into()];
+        assert!(pilot_config(&cfg).asks_first("com.example.Bank"));
         assert!(!p.dry_run);
         assert_eq!(p.training_log, None, "off unless the user opts in");
 
         cfg.general.training_log = true;
         let p = pilot_config(&cfg);
         assert!(p.training_log.unwrap().ends_with("logs/training.jsonl"));
-    }
-
-    #[test]
-    fn model_deadlines_follow_the_settings() {
-        let mut cfg = Config::default();
-        assert_eq!(cfg.models.llm_pick_timeout_ms, 10_000);
-        assert_eq!(cfg.models.vision_timeout_ms, 20_000);
-        cfg.models.llm_pick_timeout_ms = 4_000;
-        cfg.models.vision_timeout_ms = 9_000;
-        let p = pilot_config(&cfg);
-        assert_eq!(p.llm_pick_timeout_ms, 4_000);
-        assert_eq!(p.vision_timeout_ms, 9_000);
     }
 
     #[test]

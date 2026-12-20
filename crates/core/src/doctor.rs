@@ -650,7 +650,7 @@ fn picker_model_check(cfg: &Config) -> Check {
         Check::warn(
             "picker_model",
             format!(
-                "the picker is at {}, not Kev's default {}; Wingsuit's thresholds are tuned for Kev",
+                "the picker is at {}, not Kev's default {}",
                 where_(&m.picker_endpoint),
                 where_(KEV_ENDPOINT)
             ),

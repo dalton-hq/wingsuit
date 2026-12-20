@@ -1,6 +1,5 @@
 //! Local, single-step wheel commands. No guessing a direction, app or pane.
 use super::{AgentCtx, Target, browser_window, sysprompt, verify};
-use crate::{files, text};
 use wingsuit_proto::screen::{Element, WindowInfo, WindowSnapshot};
 
 /// Direction alone cannot attribute a movement to a wheel with a lost
@@ -79,126 +78,6 @@ pub(super) fn same_view(
         && (old.role == "AXTextArea" || old.frame.y == new.frame.y)
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) struct Request {
-    pub(super) up: bool,
-    app: Option<String>,
-}
-
-fn current(words: &[&str]) -> bool {
-    let words = match words {
-        ["the" | "this" | "my", rest @ ..] => rest,
-        _ => words,
-    };
-    matches!(
-        words,
-        ["page" | "window" | "document" | "app" | "tab"]
-            | [
-                "current" | "active" | "focused",
-                "page" | "window" | "document" | "app" | "tab"
-            ]
-    )
-}
-
-fn amount<'a>(words: &'a [&str]) -> &'a [&'a str] {
-    match words {
-        [rest @ .., "a", "little", "bit", "more"]
-        | [rest @ .., "a", "little" | "bit", "more"]
-        | [rest @ .., "some", "more"]
-        | [rest @ .., "more"]
-        | [rest @ .., "a", "little", "bit"]
-        | [rest @ .., "a", "little" | "bit" | "notch"]
-        | [rest @ .., "slightly"] => rest,
-        _ => words,
-    }
-}
-
-/// Only a single direction and an optional destination. Leave quantities, endpoints,
-/// dependent steps, dictation and questions to the normal planner.
-pub(crate) fn parse(said: &str) -> Option<Request> {
-    if !said.split_whitespace().any(|w| {
-        w.trim_matches(|c: char| !c.is_alphanumeric())
-            .eq_ignore_ascii_case("scroll")
-    }) {
-        return None;
-    }
-    let bare = text::words(&text::unfilled(said));
-    let words: Vec<_> = bare.split_whitespace().collect();
-    if words.iter().any(|w| {
-        matches!(
-            *w,
-            "and" | "then" | "until" | "to" | "if" | "or" | "not" | "don't" | "never" | "but"
-        )
-    }) {
-        return None;
-    }
-    let verb = words.iter().position(|w| *w == "scroll")?;
-    let before = match &words[..verb] {
-        [] | ["just"] => None,
-        ["in" | "on" | "inside", app @ ..] if !app.is_empty() => Some(app),
-        _ => return None,
-    };
-    let rest = amount(&words[verb + 1..]);
-    let dir = rest.iter().position(|w| {
-        matches!(
-            *w,
-            "up" | "upward" | "upwards" | "down" | "downward" | "downwards"
-        )
-    })?;
-    let object = amount(&rest[..dir]);
-    let object = object.strip_suffix(&["back"]).unwrap_or(object);
-    let tail = &rest[dir + 1..];
-    let before_app = tail
-        .iter()
-        .position(|w| matches!(*w, "in" | "on" | "inside"))
-        .unwrap_or(0);
-    if !amount(&tail[..before_app]).is_empty() {
-        return None;
-    }
-    let after = match &tail[before_app..] {
-        [] | ["here"] => None,
-        ["in" | "on" | "inside", app @ ..] if !app.is_empty() => Some(app),
-        _ => return None,
-    };
-    let named_object = !object.is_empty() && object != ["it"] && !current(object);
-    let target = match (before, named_object, after) {
-        (None, false, None) => None,
-        (Some(app), false, None) | (None, false, Some(app)) => Some(app),
-        (None, true, None) => Some(object),
-        _ => return None,
-    };
-    let app = match target {
-        Some(name) if !current(name) => {
-            if name.len() > 5
-                || name.iter().any(|w| {
-                    matches!(
-                        *w,
-                        "scroll" | "up" | "down" | "in" | "on" | "twice" | "through"
-                    )
-                })
-                || matches!(name, [_, .., "lines" | "pages"])
-            {
-                return None;
-            }
-            let name = name.strip_prefix(&["the"]).unwrap_or(name);
-            let name = match name {
-                [rest @ .., "app" | "window"] => rest,
-                _ => name,
-            };
-            if name.is_empty() {
-                return None;
-            }
-            let name = name.join(" ");
-            Some(files::known_app(&name).map_or(name, |app| app.to_lowercase()))
-        }
-        _ => None,
-    };
-    Some(Request {
-        up: rest[dir].starts_with("up"),
-        app,
-    })
-}
-
 /// Scrollable content only. A toolbar, nested web frame or arbitrary button is
 /// never a substitute for the document, even if it is the only visible control.
 pub(super) fn target(win: &WindowInfo, snap: &WindowSnapshot) -> Option<Target> {
@@ -248,5 +127,5 @@ pub(super) fn target(win: &WindowInfo, snap: &WindowSnapshot) -> Option<Target> 
         ([el], _, _) | ([], [el], _) | ([], [], [el]) => *el,
         _ => return None,
     };
-    Some(Target::element(0, win.win, picked))
+    Some(Target::element(win.win, picked))
 }

@@ -29,21 +29,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::{Instant, sleep};
-use wingsuit_eyes::candidates::{self, Candidate, CandidateList};
-use wingsuit_eyes::menu::{self as menus, MAX_MENU_CANDIDATES, MENU_ROLE};
-
-use wingsuit_eyes::roles::short_role;
-use wingsuit_eyes::text::words;
 use wingsuit_hands::driver::Press;
 use wingsuit_hands::{DriverError, Effect, ElementRef, ScrollPosition};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
-use wingsuit_proto::screen::{
-    ActionKind, Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot,
-};
+use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
-use crate::commit::{self, ActionClass, Phase, Verdict};
+use crate::commit::{self, ActionClass};
 use crate::confirm::{ConfirmOutcome, countdown};
 use crate::copy;
 use crate::drive::{edit, link};
@@ -61,37 +54,16 @@ mod viewport;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Intent {
     pub utterance: u64,
-    /// The command text, as heard.
+    /// What the action is, for the ghost cursor and the records: its target's label.
     pub text: String,
-    /// What the user's words suggest doing; it ranks the candidates.
-    pub hint: Option<ActionKind>,
-    /// Words to type exactly as said.
+    /// The number the model called the element by, 0 for anything else.
+    pub n: u32,
+    /// Words to type exactly as given, or the whole value to write.
     pub dictation: Option<String>,
-    /// The chord a `Shortcut` presses (`plan::shortcut_for`).
+    /// The chord a `Shortcut` presses.
     pub keys: Option<String>,
-    pub phase: Phase,
-}
-
-/// What a model is told a step of words said with no command before them is about.
-pub const DICTATION_ONLY: &str = "type into the focused text field";
-
-impl Intent {
-    fn bare_dictation(&self) -> bool {
-        self.dictation
-            .as_ref()
-            .is_some_and(|words| words.trim() == self.text.trim())
-    }
-
-    /// The step's text as any model (the picker, the Plan or Deep role) may see it. When the
-    /// text is its own dictated words, they may be a password for a field not yet known: no
-    /// model gets them, and the step is picked by role and position only ([`DICTATION_ONLY`]).
-    pub fn for_models(&self) -> &str {
-        if self.bare_dictation() {
-            DICTATION_ONLY
-        } else {
-            &self.text
-        }
-    }
+    /// For a scroll: up, else down.
+    pub up: bool,
 }
 
 /// What a step did. As JSON it is externally tagged in snake case: `{"done": {…}}`,
@@ -152,32 +124,15 @@ impl StepOutcome {
     }
 }
 
-/// How many apps are offered for "open X" (pinned).
-const APP_OPTIONS: usize = 20;
 /// The fastest cursor setting: a brief flash instead of a glide.
 const FLASH_MS: u64 = 50;
-/// A scroll moves this many lines: positive scrolls up, negative down (`Driver::scroll`).
+/// A scroll moves this many lines.
 const SCROLL_LINES: i32 = 5;
 // A wheel event is cheap, but the driver's generic RPC deadline is several seconds.
 const SCROLL_DELIVERY: Duration = Duration::from_millis(900);
 const SCROLL_READ: Duration = Duration::from_millis(500);
 /// How far (points) a re-rendered element's centre may move and still be the same element.
 const REFIND_RADIUS: f64 = 8.0;
-/// How alike the spoken name and an app's name must be for "open X" to mean that app.
-const APP_SIMILARITY: f64 = 0.8;
-/// A spoken name shorter than this (in chars) matches an app only exactly.
-const APP_FUZZY_MIN_CHARS: usize = 4;
-/// What a name scores when it starts with the spoken words, or holds them word for word.
-const APP_PREFIX_SCORE: f64 = 0.9;
-/// Vendor words an app's short name drops: "Google Chrome" is also "Chrome" (pinned).
-const APP_VENDORS: [&str; 6] = [
-    "google",
-    "microsoft",
-    "adobe",
-    "apple",
-    "mozilla",
-    "jetbrains",
-];
 /// How often the countdown checks in.
 const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
 
@@ -205,9 +160,9 @@ const PRESS_ONLY_ROLES: [&str; 11] = [
     "AXSlider",
     MENU_ROLE,
 ];
-/// Traced when a step reads the app's menu bar: `{"count": n}` or `{"error": …}`.
-const MENUS_READ: &str = "driver.menus";
-/// The role given to app candidates.
+/// The role given to a menu-bar command.
+const MENU_ROLE: &str = "menu item";
+/// The role given to an app to open.
 const APP_ROLE: &str = "app";
 /// The role given to a shortcut the task loop presses in the window.
 const KEYS_ROLE: &str = "keys";
@@ -248,17 +203,14 @@ impl From<StepOutcome> for Stepped {
 enum Halt {
     /// The same action met the same screen once too often.
     Looped,
-    /// What deep think pointed at is not in the window any more.
+    /// What the action is aimed at is not in the window any more.
     Lost,
 }
 
-/// What deep think said to try instead, for one more attempt; or one action the task loop
-/// chose (`drive.rs`).
+/// One action the task loop chose (`drive.rs`).
 struct Forced {
     action: ActionKind,
     aim: Aim,
-    /// The confidence the commit rules see.
-    conf: f32,
     /// The loop judged it risky on its own (a Return that may send): it counts down as this
     /// category whatever its label says.
     risk: Option<RiskCategory>,
@@ -407,7 +359,7 @@ async fn attempt(
         return StepOutcome::Blocked(copy::MACOS_PROMPT.to_string());
     }
 
-    // 3. Snapshot and list (or the app list, for an app the loop opens).
+    // 3. The window as it is now.
     let dismiss = matches!(forced.aim, Aim::Dismiss(_));
     let page_link = dismiss || matches!(forced.aim.target(), Aim::Link(_));
     // A value written whole (`set`), not typed in.
@@ -423,30 +375,20 @@ async fn attempt(
         return StepOutcome::Failed(changed.into());
     }
     let mut revision = viewport::revision(ctx, win);
-    let observed = match forced.aim.target() {
-        Aim::Link(_) | Aim::Dismiss(_) => {
-            read_snapshot(ctx, win.win, intent, true)
-                .await
-                .map(|snap| Seen::Window {
-                    list: build_list(ctx, &snap, intent),
-                    snap,
-                    menus: Menus::default(),
-                })
-        }
-        // The loop names the app: the app list is that one app.
-        Aim::App(app) => Ok(Seen::Apps(vec![(1, app.clone())])),
-        _ => observe(ctx, win, intent, false).await,
-    };
-    let mut seen = match observed {
-        Ok(seen) => seen,
-        Err(DriverError::ScreenLocked) => {
-            show_problem(ctx, copy::SCREEN_LOCKED);
-            return StepOutcome::Blocked(copy::SCREEN_LOCKED.into());
-        }
-        Err(e) => return StepOutcome::Failed(e.to_string()),
+    let mut seen = match forced.aim.target() {
+        // The loop names the app to open: no window is read for it.
+        Aim::App(_) => None,
+        _ => match read_snapshot(ctx, win.win, intent, page_link).await {
+            Ok(snap) => Some(snap),
+            Err(DriverError::ScreenLocked) => {
+                show_problem(ctx, copy::SCREEN_LOCKED);
+                return StepOutcome::Blocked(copy::SCREEN_LOCKED.into());
+            }
+            Err(e) => return StepOutcome::Failed(e.to_string()),
+        },
     };
     // A window that asks to Allow access is a macOS prompt too, whatever app shows it.
-    if seen.snapshot().is_some_and(sysprompt::asks_to_allow) {
+    if seen.as_ref().is_some_and(sysprompt::asks_to_allow) {
         show_problem(ctx, copy::MACOS_PROMPT);
         return StepOutcome::Blocked(copy::MACOS_PROMPT.to_string());
     }
@@ -456,17 +398,15 @@ async fn attempt(
         landed.halt = Some(Halt::Lost);
         return StepOutcome::Deferred;
     }
-    landed.fingerprint = seen.snapshot().map(fingerprint);
-    // 4. The loop's own target, at the loop's confidence. No score was made for it: its own
-    // label's rule floor decides what is risky.
-    let Some(mut target) = forced_target(&seen, win, intent, forced) else {
+    landed.fingerprint = seen.as_ref().map(fingerprint);
+    // 4. The loop's own target.
+    let Some(mut target) = forced_target(seen.as_ref(), win, intent, forced) else {
         landed.halt = Some(Halt::Lost);
         return StepOutcome::Deferred;
     };
-    let (action, conf, risk_score) = (forced.action, forced.conf, 0);
+    let action = forced.action;
     landed.action = Some(action);
 
-    let t = ctx.cfg.thresholds;
     let mut stale = 0u8;
     // Typing is kept only with words to type and a target that takes them; otherwise it
     // is a click (a menu command is pressed). A value written whole goes to the element
@@ -493,14 +433,7 @@ async fn attempt(
     let keys = (action == ActionKind::Shortcut)
         .then_some(intent.keys.as_deref())
         .flatten();
-    let class = classify(
-        action,
-        &target,
-        keys,
-        risk_score,
-        intent.dictation.is_some(),
-        &t,
-    );
+    let class = classify(action, &target, keys, intent.dictation.is_some());
     // A point only pixels located, with no text under it: nothing says it is safe. Nor
     // does a loop action the loop itself judged risky, nor the run's first words added to a
     // document body that already holds some, in any app.
@@ -516,16 +449,7 @@ async fn attempt(
     } else {
         class
     };
-    let verdict = commit::verdict(class, conf, intent.phase, &t);
-    match verdict {
-        Verdict::Wait => return StepOutcome::Deferred,
-        // The loop's own action never asks a person which one: the loop plans again.
-        Verdict::Ask => {
-            landed.halt = Some(Halt::Lost);
-            return StepOutcome::Deferred;
-        }
-        Verdict::Fire | Verdict::FireAfterConfirm => {}
-    }
+    let risky = class == ActionClass::Risky;
     // A drag needs somewhere to let go: only the task loop's own drag names one.
     let dropped = matches!(forced.aim, Aim::Drag(..));
     if action == ActionKind::Focus || (action == ActionKind::Drag && !dropped) {
@@ -540,12 +464,12 @@ async fn attempt(
         return StepOutcome::WouldDo {
             action,
             label: target.label,
-            n: target.n,
+            n: intent.n,
         };
     }
 
     // No shell to show a countdown or take a Stop: a risky step never lands unseen.
-    let review = if class == ActionClass::Risky || verdict == Verdict::FireAfterConfirm {
+    let review = if risky {
         if nobody_there(ctx) {
             let text = copy::HEADLESS_RISKY.to_string();
             show_problem(ctx, &text);
@@ -562,13 +486,13 @@ async fn attempt(
     // window can replace its document without a hand or wheel event.
     let reviewed = review.is_some()
         && landed.ticket.as_ref().is_some_and(|t| t.managed())
-        && seen.snapshot().is_some();
+        && seen.as_ref().is_some();
 
     // Repeated manual scrolls are intentional. A planner scrolling the same
     // unchanged view indefinitely is stuck, even if it changes element numbers.
-    if let Some(snap) = seen.snapshot() {
+    if let Some(snap) = seen.as_ref() {
         let key = if action == ActionKind::Scroll {
-            format!("scroll:{:?}:{}", win.win, scroll_lines(&intent.text))
+            format!("scroll:{:?}:{}", win.win, scroll_lines(intent))
         } else {
             format!("{}:{}:{}", action_verb(action), target.role, target.label)
         };
@@ -607,7 +531,7 @@ async fn attempt(
                 }
                 _ if target.menu.is_some() => (None, app_windows(ctx, win.win.pid).await, None),
                 ActionKind::Click | ActionKind::Select | ActionKind::Drag if !dismiss
-                    && seen.snapshot().is_some() =>
+                    && seen.as_ref().is_some() =>
                     (None, None, verify::capture(ctx, win).await),
                 _ => (None, None, None),
             };
@@ -620,7 +544,7 @@ async fn attempt(
     // user taking the window back) holds the step here, before the commit point; a pause
     // during the countdown freezes it, and it starts over in full on resume because the
     // user's attention was elsewhere.
-    let confirm = (verdict == Verdict::FireAfterConfirm)
+    let confirm = risky
         .then(|| {
             risk::both(risk::category(risk_words(&target), keys), forced.risk)
                 .unwrap_or(RiskCategory::Other)
@@ -688,7 +612,7 @@ async fn attempt(
                 let refreshed = tokio::select! {
                     biased;
                     ()=ctx.cancel.cancelled()=>return cancelled(ctx,&[cursor]),
-                    result=viewport::refresh(ctx,win,intent,&seen,&target)=>result,
+                    result=viewport::refresh(ctx,win,intent,seen.as_ref(),&target)=>result,
                 };
                 let Some((current, updated)) = refreshed else {
                     clear(ctx, &[cursor]);
@@ -698,7 +622,7 @@ async fn attempt(
                 };
                 let moved = target.frame != updated.frame;
                 target = updated;
-                seen = current;
+                seen = Some(current);
                 before_png = None;
                 if moved {
                     draw_cursor(ctx, cursor, win, intent, &target, action);
@@ -757,14 +681,9 @@ async fn attempt(
             let fresh = snap
                 .ok()
                 .filter(|_| edit::leased(ctx, win.win))
-                .filter(|s| !reviewed || seen.snapshot().is_some_and(|old| same_review(old, s)))
-                .map(|snap| Seen::Window {
-                    list: build_list(ctx, &snap, intent),
-                    snap,
-                    menus: Menus::default(),
-                });
-            let Some((fresh, mut updated)) =
-                fresh.and_then(|s| forced_target(&s, win, intent, f).map(|target| (s, target)))
+                .filter(|s| !reviewed || seen.as_ref().is_some_and(|old| same_review(old, s)));
+            let Some((fresh, mut updated)) = fresh
+                .and_then(|s| forced_target(Some(&s), win, intent, f).map(|target| (s, target)))
             else {
                 // This refusal precedes dispatch. A caller can re-observe
                 // the page and bind a still-eligible target. A driver's
@@ -776,20 +695,16 @@ async fn attempt(
                 return StepOutcome::Failed(changed.into());
             };
             if let Aim::Dismiss(dialog) = &f.aim {
-                let Some(snap) = fresh.snapshot() else {
-                    clear(ctx, &[cursor]);
-                    return StepOutcome::Failed(changed.into());
-                };
                 before_png = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
                     image = async {
-                        let png = dialog.pixels(ctx, win, snap).await?;
+                        let png = dialog.pixels(ctx, win, &fresh).await?;
                         // A redirect during capture can leave an identical
                         // glyph at the same position on a different page.
                         let latest = read_snapshot(ctx, win.win, intent, true).await.ok()?;
                         if dialog.requires_ax() {
-                            updated = Target::element(0, win.win, dialog.button(&latest, win)?);
+                            updated = Target::element(win.win, dialog.button(&latest, win)?);
                         } else {
                             dialog.target(&latest, win)?;
                         }
@@ -805,7 +720,7 @@ async fn attempt(
             if action == ActionKind::Scroll {
                 target.label = scroll_direction(intent).into();
             }
-            seen = fresh;
+            seen = Some(fresh);
         }
         // 10. Commit point. The last cancellation (and pause) check before the driver call.
         if ctx.cancel.is_cancelled() {
@@ -875,7 +790,7 @@ async fn attempt(
                 if action == ActionKind::Scroll
                     && !matches!(err, DriverError::BackgroundUnsupported(_)) =>
             {
-                return uncertain_scroll(ctx, cursor, intent);
+                return uncertain_scroll(ctx, cursor);
             }
             Err(DriverError::StaleElement(_)) if page_link => {
                 clear(ctx, &[cursor]);
@@ -883,20 +798,15 @@ async fn attempt(
             }
             Err(DriverError::StaleElement(_)) if stale < 2 => {
                 stale += 1;
-                let snap = match snapshot(ctx, win.win, intent).await {
+                let snap = match read_snapshot(ctx, win.win, intent, false).await {
                     Ok(snap) => snap,
                     Err(e) => break Err(e),
                 };
-                let refound = match seen.snapshot() {
+                let refound = match seen.as_ref() {
                     Some(before) if stale == 1 && may_refind => refind(before, &snap, &current),
                     _ => None,
                 };
-                let list = build_list(ctx, &snap, intent);
-                seen = Seen::Window {
-                    snap,
-                    list,
-                    menus: Menus::default(),
-                };
+                seen = Some(snap);
                 match refound {
                     Some(fresh) => current = fresh,
                     None => break Err(DriverError::StaleElement(current.label.clone())),
@@ -911,21 +821,20 @@ async fn attempt(
             landed.effect = Some(effect);
             landed.role = current.element.is_some().then(|| current.role.clone());
             landed.sel = current.selector();
-            landed.before = seen.snapshot().cloned();
+            landed.before = seen.clone();
             // Never repeat what may already have landed for good: a risky action, or one the
             // user confirmed (a second Send behind a second countdown).
             // Nor a password: typed twice, it is wrong.
             landed.retry = !dismiss
                 && current.element.is_some()
                 && !current.secure
-                && class != ActionClass::Risky
-                && verdict != Verdict::FireAfterConfirm
+                && !risky
                 && (matches!(action, ActionKind::Click | ActionKind::Select)
                     || (action == ActionKind::Type && intent.dictation.is_some()));
             landed.class = Some(class);
             landed.confirmed = confirm_id.is_some();
             // 13. Check what changed.
-            let check = match (seen.snapshot(), was_running) {
+            let check = match (seen.as_ref(), was_running) {
                 (Some(before), _) => Check::Window(before),
                 (None, Some(was_running)) => Check::App {
                     name: &current.label,
@@ -947,16 +856,13 @@ async fn attempt(
                     target: &current,
                     effect,
                     before_png,
-                    menu: current.menu.is_some().then(|| MenuBefore {
-                        menus: seen.menus(),
-                        windows: windows_before.take(),
-                    }),
+                    menu: current.menu.is_some().then(|| windows_before.take()),
                 },
             )
             .await;
             landed.passed = passed;
             if action == ActionKind::Scroll && passed.is_none() {
-                return uncertain_scroll(ctx, cursor, intent);
+                return uncertain_scroll(ctx, cursor);
             }
             // A whole value written again replaces it again: never a doubled write.
             let uncertain_write = action == ActionKind::Type
@@ -981,7 +887,7 @@ async fn attempt(
             StepOutcome::Done {
                 action,
                 label: current.label,
-                n: current.n,
+                n: intent.n,
                 changed,
             }
         }
@@ -1120,7 +1026,6 @@ async fn drive_action_inner(
     let forced = Forced {
         action,
         aim,
-        conf: 1.0,
         risk,
         first_write,
     };
@@ -1128,8 +1033,10 @@ async fn drive_action_inner(
     let looped = matches!(landed.halt, Some(Halt::Looped));
     let lost = matches!(landed.halt, Some(Halt::Lost));
     let cant_tell = match &out {
-        StepOutcome::Done { label, .. }
-            if landed.passed != Some(true)
+        // An app that opened shows itself: the loop looks for its window next.
+        StepOutcome::Done { action, label, .. }
+            if *action != ActionKind::Open
+                && landed.passed != Some(true)
                 && (landed.class == Some(ActionClass::Risky) || landed.confirmed) =>
         {
             Some(copy::cant_tell(label))
@@ -1161,34 +1068,10 @@ async fn drive_action_inner(
     }
 }
 
-// ---------------------------------------------------------------- what the step can pick from
-
-/// The candidates: elements of one window snapshot, or app names for "open X".
-/// One lives per step and is never moved in bulk, so the window variant stays unboxed.
-#[allow(clippy::large_enum_variant)]
-enum Seen {
-    Window {
-        snap: WindowSnapshot,
-        list: CandidateList,
-        /// The app's menu-bar commands, and those in `list`.
-        menus: Menus,
-    },
-    Apps(Vec<(u32, String)>),
-}
-
-/// An app's menu-bar commands as a step sees them.
-#[derive(Default, Clone)]
-struct Menus {
-    /// Every command read (the `menu_name` rule looks at all of them).
-    all: Vec<MenuCommand>,
-    /// The ones in the candidate list: number, command, and the frame of its menu's title in
-    /// the menu bar (where the ghost cursor points), when known.
-    listed: Vec<(u32, MenuCommand, Option<Rect>)>,
-}
+// ---------------------------------------------------------------- what the step acts on
 
 /// The thing an action is aimed at.
 struct Target {
-    n: u32,
     label: String,
     role: String,
     /// `None` for apps.
@@ -1212,9 +1095,8 @@ struct Target {
 }
 
 impl Target {
-    fn element(n: u32, win: WindowRef, el: &Element) -> Self {
+    fn element(win: WindowRef, el: &Element) -> Self {
         Self {
-            n,
             label: el.label.clone(),
             role: el.role.clone(),
             frame: Some(el.frame),
@@ -1228,16 +1110,15 @@ impl Target {
         }
     }
 
-    /// Something only pixels located: clicked at its centre.
-    fn pixels(n: u32, label: &str, role: &str, frame: Rect) -> Self {
+    /// Something that is no element of the window: an app, a chord, a menu command.
+    fn named(label: &str, role: &str) -> Self {
         Self {
-            n,
             label: label.to_string(),
             role: role.to_string(),
-            frame: Some(frame),
+            frame: None,
             element: None,
             path: None,
-            point: Some(frame.center()),
+            point: None,
             secure: false,
             unread: false,
             menu: None,
@@ -1245,8 +1126,17 @@ impl Target {
         }
     }
 
-    /// A point only pixels located (a Holo or Claude point): labelled by the OCR text under it
-    /// when there is any, else by the user's words and `unread`.
+    /// Something only pixels located: clicked at its centre.
+    fn pixels(label: &str, role: &str, frame: Rect) -> Self {
+        Self {
+            frame: Some(frame),
+            point: Some(frame.center()),
+            ..Self::named(label, role)
+        }
+    }
+
+    /// A point only pixels located: labelled by the text under it when there is any, else by
+    /// the action's own words and `unread`.
     fn point(x: f64, y: f64, under: Option<&str>, said: &str) -> Self {
         let at = Rect {
             x,
@@ -1256,7 +1146,7 @@ impl Target {
         };
         Self {
             unread: under.is_none(),
-            ..Self::pixels(1, under.unwrap_or(said), POINT_ROLE, at)
+            ..Self::pixels(under.unwrap_or(said), POINT_ROLE, at)
         }
     }
 
@@ -1269,70 +1159,6 @@ impl Target {
             twin: None,
             by_text: false,
         })
-    }
-}
-
-impl Seen {
-    fn snapshot(&self) -> Option<&WindowSnapshot> {
-        match self {
-            Seen::Window { snap, .. } => Some(snap),
-            Seen::Apps(_) => None,
-        }
-    }
-
-    /// The app's menu-bar commands, as read for this step.
-    fn menus(&self) -> &[MenuCommand] {
-        match self {
-            Seen::Window { menus, .. } => &menus.all,
-            _ => &[],
-        }
-    }
-
-    /// Whether candidate `n` is a menu command.
-    fn is_menu(&self, n: u32) -> bool {
-        matches!(
-            self,
-            Seen::Window { menus, .. } if menus.listed.iter().any(|(m, ..)| *m == n)
-        )
-    }
-
-    fn target(&self, n: u32) -> Option<Target> {
-        match self {
-            Seen::Window { menus, .. } if self.is_menu(n) => {
-                let (_, cmd, frame) = menus.listed.iter().find(|(m, ..)| *m == n)?;
-                Some(Target {
-                    n,
-                    label: menus::path_text(&cmd.path),
-                    role: MENU_ROLE.into(),
-                    frame: *frame,
-                    element: None,
-                    path: None,
-                    point: None,
-                    secure: false,
-                    unread: false,
-                    menu: Some(cmd.path.clone()),
-                    filled: false,
-                })
-            }
-            Seen::Window { snap, list, .. } => {
-                let c = list.by_n(n)?;
-                let el = snap.elements.iter().find(|e| e.idx == c.element_idx)?;
-                Some(Target::element(n, snap.info.win, el))
-            }
-            Seen::Apps(apps) => apps.iter().find(|(m, _)| *m == n).map(|(_, a)| Target {
-                n,
-                label: a.clone(),
-                role: APP_ROLE.into(),
-                frame: None,
-                element: None,
-                path: None,
-                point: None,
-                secure: false,
-                unread: false,
-                menu: None,
-                filled: false,
-            }),
-        }
     }
 }
 
@@ -1364,187 +1190,12 @@ fn refind(before: &WindowSnapshot, after: &WindowSnapshot, old: &Target) -> Opti
         return None;
     }
     let i = was.iter().position(|e| &e.token == token)?;
-    Some(Target::element(old.n, after.info.win, now[i]))
-}
-
-/// The words after "open", "launch" or "switch to"; with only an `Open` hint, all of them.
-/// `None` when neither applies.
-/// Filler at either end, and the "up" of "pull up X", are not part of it
-/// ([`crate::text::unfilled`]).
-fn app_words(intent: &Intent) -> Option<String> {
-    let text = crate::text::unfilled(&intent.text).to_lowercase();
-    let mut it = text.split_whitespace();
-    let first = it
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c: char| !c.is_alphanumeric());
-    let rest = |n: usize| {
-        text.split_whitespace()
-            .skip(n)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    match first {
-        "open" | "launch" => Some(rest(1)),
-        "switch" if it.next() == Some("to") => Some(rest(2)),
-        _ => (intent.hint == Some(ActionKind::Open)).then_some(text),
-    }
-}
-
-/// What the user called the app: the words after "open", with stopwords ("the", "my", …)
-/// gone already (`words`) and a trailing "app", "application" or "window" dropped ("Spotify.app"
-/// is "spotify app", so it is dropped too).
-fn bare_app_words(said: &str) -> String {
-    let mut bare = words(said);
-    if bare
-        .last()
-        .is_some_and(|w| matches!(w.as_str(), "app" | "application" | "window"))
-    {
-        bare.pop();
-    }
-    bare.join(" ")
-}
-
-/// The names `app` answers to, lowercased: its name, its short name (without a vendor word:
-/// "Google Chrome" is also "chrome").
-fn app_names(app: &str) -> Vec<String> {
-    let name = words(app);
-    let mut names = vec![name.join(" ")];
-    if let [vendor, rest @ ..] = name.as_slice()
-        && !rest.is_empty()
-        && APP_VENDORS.contains(&vendor.as_str())
-    {
-        names.push(rest.join(" "));
-    }
-    names.retain(|n| !n.is_empty());
-    names
-}
-
-/// Whether `said` as a whole names one of `apps`. What is left of it ([`bare_app_words`]) must
-/// be one of an app's names ([`app_names`], any case), or fuzzily alike to one of them
-/// ([`fuzzy_names`]). An app's name inside a longer phrase is not that app ("open the
-/// attachment preview" stays in the window), and neither is a word inside a longer app name
-/// ("open the code" is not Visual Studio Code).
-pub(crate) fn names_an_app(apps: &[String], said: &str) -> bool {
-    let bare = bare_app_words(said);
-    if bare.is_empty() {
-        return false;
-    }
-    apps.iter().any(|app| {
-        app_names(app)
-            .iter()
-            .any(|n| bare == *n || fuzzy_names(&bare, n))
-    })
-}
-
-/// Whether `said` names `app` as whole words anywhere: its name, short name or alias, the
-/// possessive too. No everyday-word rule: for checking that the user asked for an app.
-pub(crate) fn mentions_app(app: &str, said: &str) -> bool {
-    let said: Vec<String> = crate::text::words(&said.replace('’', "'"))
-        .split(' ')
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            w.strip_suffix("'s")
-                .or_else(|| w.strip_suffix('\''))
-                .unwrap_or(w)
-                .to_string()
-        })
-        .collect();
-    app_names(app).iter().any(|name| {
-        let n: Vec<&str> = name.split(' ').collect();
-        said.windows(n.len())
-            .any(|w| w.iter().zip(&n).all(|(a, b)| a == b))
-    })
-}
-
-/// How well `bare` names `app`: `(exact, score)`. Exact is one of its names; a name that starts
-/// with the words, or holds them word for word, scores [`APP_PREFIX_SCORE`]; anything else is
-/// how alike they are ([`similarity`]).
-fn app_score(bare: &str, app: &str) -> (bool, f64) {
-    let said: Vec<&str> = bare.split(' ').collect();
-    let mut best = (false, 0.0f64);
-    for name in app_names(app) {
-        if name == bare {
-            return (true, 1.0);
-        }
-        let parts: Vec<&str> = name.split(' ').collect();
-        let score = if name.starts_with(bare) || parts.windows(said.len()).any(|w| w == said) {
-            APP_PREFIX_SCORE
-        } else {
-            similarity(bare, &name)
-        };
-        best.1 = best.1.max(score);
-    }
-    best
-}
-
-/// The apps for the picker (or the ask), best named first and numbered from 1, at most `max`.
-/// Equal scores keep the installed order.
-fn rank_apps(apps: &[String], said: &str, max: usize) -> Vec<(u32, String)> {
-    let bare = bare_app_words(said);
-    let mut scored: Vec<(usize, f64)> = apps
-        .iter()
-        .enumerate()
-        .map(|(i, a)| (i, app_score(&bare, a).1))
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored
-        .into_iter()
-        .take(max)
-        .enumerate()
-        .map(|(i, (idx, _))| (i as u32 + 1, apps[idx].clone()))
-        .collect()
-}
-
-/// A near miss ("safri" → Safari): at least [`APP_SIMILARITY`] alike, but never when one is a
-/// prefix of the other (a singular noun is not the app with its plural name: "message" is not
-/// Messages, "photo" is not Photo Booth), and never for fewer than [`APP_FUZZY_MIN_CHARS`].
-fn fuzzy_names(said: &str, name: &str) -> bool {
-    said.chars().count() >= APP_FUZZY_MIN_CHARS
-        && !said.starts_with(name)
-        && !name.starts_with(said)
-        && similarity(said, name) >= APP_SIMILARITY
-}
-
-/// 1 − (edit distance ÷ the longer length), over chars. The distance counts a swap of two
-/// neighbours as one edit ("spotfiy" is one edit from "spotify"). Empty text is like nothing.
-fn similarity(a: &str, b: &str) -> f64 {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let longest = a.len().max(b.len());
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    // Optimal string alignment: rows i-2, i-1 and i of the distance table.
-    let mut before: Vec<usize> = Vec::new();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for i in 0..a.len() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for j in 0..b.len() {
-            let sub = prev[j] + usize::from(a[i] != b[j]);
-            let mut d = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
-            if i > 0 && j > 0 && a[i] == b[j - 1] && a[i - 1] == b[j] {
-                d = d.min(before[j - 1] + 1);
-            }
-            cur[j + 1] = d;
-        }
-        before = std::mem::replace(&mut prev, cur);
-    }
-    1.0 - prev[b.len()] as f64 / longest as f64
-}
-
-/// The app list for "open X": only when the words ask to open, launch or switch to something
-/// (or the hint is `Open`) and what follows names an app. "open a new tab" and "switch to the
-/// inbox" stay in the window. A failed app lookup also stays in the window.
-async fn app_list(ctx: &AgentCtx, intent: &Intent) -> Option<Vec<String>> {
-    let said = app_words(intent)?;
-    let apps = ctx.driver.list_apps().await.ok()?;
-    names_an_app(&apps, &said).then_some(apps)
+    Some(Target::element(after.info.win, now[i]))
 }
 
 /// Whether `app` has an on-screen window. A running app with only off-screen windows (the
 /// user closed its last one) counts as not running, so "open X" asks it for a window.
-async fn app_running(ctx: &AgentCtx, app: &str) -> bool {
+pub(crate) async fn app_running(ctx: &AgentCtx, app: &str) -> bool {
     ctx.driver.visible_windows().await.is_ok_and(|ws| {
         ws.iter()
             .any(|w| w.on_screen && w.app_name.eq_ignore_ascii_case(app))
@@ -1573,24 +1224,18 @@ async fn scroll_call<T>(
     result
 }
 
-fn uncertain_scroll(ctx: &AgentCtx, cursor: u64, intent: &Intent) -> StepOutcome {
+fn uncertain_scroll(ctx: &AgentCtx, cursor: u64) -> StepOutcome {
     clear(ctx, &[cursor]);
     let note = "I couldn't confirm the scroll, so I stopped.";
-    if !ctx.cancel.is_cancelled() {
-        show_problem(ctx, note);
-    } else if intent.phase != Phase::MidSentence {
+    if ctx.cancel.is_cancelled() {
         return StepOutcome::Cancelled;
     }
-    // Even a cancelled speech partial must tell the final that input may have landed.
+    show_problem(ctx, note);
     StepOutcome::Blocked(note.into())
 }
 
 fn scroll_direction(intent: &Intent) -> &'static str {
-    if scroll_lines(&intent.text) > 0 {
-        "up"
-    } else {
-        "down"
-    }
+    if intent.up { "up" } else { "down" }
 }
 
 /// A local Accessibility read on a single, unambiguous native view. Optional
@@ -1637,131 +1282,13 @@ async fn viewport_moved(
     }
 }
 
-/// The scroll for these words: the first whole word "up" or "down" decides ("scroll down to
-/// the sign up button" scrolls down); with neither, it scrolls down.
-fn scroll_lines(text: &str) -> i32 {
-    let lines = if text
-        .split_whitespace()
-        .zip(text.split_whitespace().skip(1))
-        .any(|(a, b)| {
-            (a.eq_ignore_ascii_case("one") || a == "1")
-                && b.trim_end_matches(['.', ',', '!', '?'])
-                    .eq_ignore_ascii_case("line")
-        }) {
-        1
-    } else {
+/// The lines a scroll moves: positive up, negative down (`Driver::scroll`).
+fn scroll_lines(intent: &Intent) -> i32 {
+    if intent.up {
         SCROLL_LINES
-    };
-    if let Some(request) = scroll::parse(text) {
-        return if request.up { lines } else { -lines };
+    } else {
+        -SCROLL_LINES
     }
-    let first = text
-        .split(|c: char| !c.is_alphanumeric())
-        .find(|w| w.eq_ignore_ascii_case("up") || w.eq_ignore_ascii_case("down"));
-    match first {
-        Some(w) if w.eq_ignore_ascii_case("up") => lines,
-        _ => -lines,
-    }
-}
-
-/// The candidates. With `apps`, "open X" words get the app list instead of the window.
-async fn observe(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    intent: &Intent,
-    apps: bool,
-) -> Result<Seen, DriverError> {
-    if apps && let Some(apps) = app_list(ctx, intent).await {
-        let span = ctx.tracer.start(names::CANDIDATES);
-        let said = app_words(intent).unwrap_or_default();
-        let ranked = rank_apps(&apps, &said, APP_OPTIONS);
-        span.utterance(intent.utterance)
-            .agent(&ctx.name)
-            .attr("count", json!(ranked.len()))
-            .attr("apps", json!(true))
-            .end();
-        return Ok(Seen::Apps(ranked));
-    }
-    let snap = snapshot(ctx, win.win, intent).await?;
-    // A fresh step also sees the app's menu bar; a replay or a forced pick only the window.
-    if !apps || intent.bare_dictation() {
-        let list = build_list(ctx, &snap, intent);
-        return Ok(Seen::Window {
-            snap,
-            list,
-            menus: Menus::default(),
-        });
-    }
-    let all = read_menus(ctx, win.win, intent).await;
-    let (list, menus) = list_with_menus(ctx, &snap, intent, all).await;
-    Ok(Seen::Window { snap, list, menus })
-}
-
-/// The window's candidates with the menu commands the words touch among them.
-async fn list_with_menus(
-    ctx: &AgentCtx,
-    snap: &WindowSnapshot,
-    intent: &Intent,
-    all: Vec<MenuCommand>,
-) -> (CandidateList, Menus) {
-    let span = ctx.tracer.start(names::CANDIDATES);
-    let (list, listed) = candidates::build_with_menus(
-        snap,
-        intent.for_models(),
-        intent.hint,
-        ctx.cfg.max_pick,
-        &ctx.typed_secrets(),
-        &all,
-        MAX_MENU_CANDIDATES,
-    );
-    span.utterance(intent.utterance)
-        .agent(&ctx.name)
-        .attr("count", json!(list.items.len()))
-        .attr("menus", json!(listed.len()))
-        .end();
-    let mut menus = Menus {
-        all,
-        listed: Vec::new(),
-    };
-    for (n, cmd) in listed {
-        let frame = title_frame(ctx, snap.info.win, &cmd).await;
-        menus.listed.push((n, cmd, frame));
-    }
-    (list, menus)
-}
-
-/// The app's menu-bar commands, or none when they cannot be read (the step goes on with the
-/// window alone). Traced as `driver.menus` with the count or the error.
-async fn read_menus(ctx: &AgentCtx, win: WindowRef, intent: &Intent) -> Vec<MenuCommand> {
-    let span = ctx
-        .tracer
-        .start(MENUS_READ)
-        .utterance(intent.utterance)
-        .agent(&ctx.name);
-    match ctx.driver.menu_commands(win).await {
-        Ok(all) => {
-            span.attr("count", json!(all.len())).end();
-            all
-        }
-        Err(e) => {
-            span.attr("error", json!(e.to_string())).end();
-            Vec::new()
-        }
-    }
-}
-
-/// Where the menu bar shows `cmd`'s menu, for the ghost cursor.
-async fn title_frame(ctx: &AgentCtx, win: WindowRef, cmd: &MenuCommand) -> Option<Rect> {
-    let top = cmd.path.first()?;
-    ctx.driver.menu_title_frame(win, top).await
-}
-
-async fn snapshot(
-    ctx: &AgentCtx,
-    win: WindowRef,
-    intent: &Intent,
-) -> Result<WindowSnapshot, DriverError> {
-    read_snapshot(ctx, win, intent, false).await
 }
 
 async fn read_snapshot(
@@ -1787,142 +1314,10 @@ async fn read_snapshot(
     out
 }
 
-fn build_list(ctx: &AgentCtx, snap: &WindowSnapshot, intent: &Intent) -> CandidateList {
-    let span = ctx.tracer.start(names::CANDIDATES);
-    let list = if intent.bare_dictation() {
-        dictation_fields(snap, ctx.cfg.max_pick, browser_window(ctx, &snap.info))
-    } else {
-        candidates::build_hiding(
-            snap,
-            intent.for_models(),
-            intent.hint,
-            ctx.cfg.max_pick,
-            &ctx.typed_secrets(),
-        )
-    };
-    span.utterance(intent.utterance)
-        .agent(&ctx.name)
-        .attr("count", json!(list.items.len()))
-        .end();
-    list
-}
-
 /// Whether `win`'s app opens web links (`Driver::opens_web`): a browser, whatever it is called.
 fn browser_window(ctx: &AgentCtx, win: &WindowInfo) -> bool {
     ctx.driver.opens_web(&win.bundle_id)
 }
-
-fn navigation_field(e: &Element) -> bool {
-    e.role == "AXSearchField"
-        || e.path.split('/').any(|part| {
-            matches!(
-                part,
-                "AXToolbar" | "AXMenuBar" | "AXSearchField" | "AXPopover" | "AXComboBox"
-            )
-        })
-        || words(&e.label)
-            .iter()
-            .any(|word| matches!(word.as_str(), "search" | "find" | "omnibox" | "url"))
-        || e.label.eq_ignore_ascii_case("address bar")
-}
-
-/// A browser can expose dozens of form fields and its address bar on every
-/// page. Only the current, unambiguous document editor can take unprompted text.
-fn focused_web_editor<'a>(
-    snap: &'a WindowSnapshot,
-    win: &WindowInfo,
-) -> Option<(&'a Element, &'a str)> {
-    if !win.focused || !snap.info.focused || !snap.info.on_screen {
-        return None;
-    }
-    let mut focused = snap.elements.iter().filter(|e| {
-        e.focused
-            && (commit::is_text_role(&e.role) || matches!(e.role.as_str(), "AXComboBox" | "AXCell"))
-    });
-    let field = focused.next()?;
-    if focused.next().is_some()
-        || !matches!(field.role.as_str(), "AXTextArea" | "AXTextField")
-        || verify::is_secure(field)
-        || !candidates::actionable(field)
-        || !field.frame.intersects(&snap.info.frame)
-        || navigation_field(field)
-        || field.path.split('/').filter(|p| *p == "AXWebArea").count() != 1
-        || field
-            .path
-            .split('/')
-            .any(|p| matches!(p, "AXMenu" | "AXList" | "AXRow" | "AXTable"))
-    {
-        return None;
-    }
-    let url = crate::web::https_address(snap, win)?;
-    let parsed = url::Url::parse(url).ok()?;
-    let search = |s: &str| {
-        words(s)
-            .iter()
-            .any(|w| matches!(w.as_str(), "search" | "results"))
-    };
-    if search(&snap.info.title)
-        || search(parsed.path())
-        || parsed
-            .host_str()
-            .is_some_and(|host| host.starts_with("search."))
-        || parsed
-            .query_pairs()
-            .any(|(k, _)| matches!(k.as_ref(), "q" | "query" | "search"))
-    {
-        return None;
-    }
-    Some((field, url))
-}
-
-/// Bare dictation asks only where to type. Keep the original AX references local and
-/// expose only the field roles and focus. Filter before truncation so a blank editor
-/// below a large toolbar is still available even when it has no focus flag.
-/// `browser`: the window's app opens web links.
-fn dictation_fields(snap: &WindowSnapshot, max: usize, browser: bool) -> CandidateList {
-    let editor = browser
-        .then(|| focused_web_editor(snap, &snap.info))
-        .flatten();
-    let mut fields: Vec<_> = snap
-        .elements
-        .iter()
-        .filter(|e| {
-            if browser {
-                return editor.is_some_and(|(field, _)| std::ptr::eq(field, *e));
-            }
-            candidates::actionable(e)
-                && e.frame.intersects(&snap.info.frame)
-                && !navigation_field(e)
-                && (commit::is_text_role(&e.role)
-                    || e.role == "AXComboBox"
-                    || (e.focused && e.role == "AXCell"))
-        })
-        .collect();
-    fields.sort_by_key(|e| !e.focused);
-    let items = fields
-        .into_iter()
-        .take(max)
-        .enumerate()
-        .map(|(i, field)| {
-            let n = i as u32 + 1;
-            let focus = if field.focused { " · focused" } else { "" };
-            Candidate {
-                n,
-                element_idx: field.idx,
-                score: if field.focused { 1.0 } else { 0.0 },
-                line: format!("{n}. {}{focus}", short_role(&field.role)),
-            }
-        })
-        .collect();
-    CandidateList {
-        win: snap.info.win,
-        items,
-    }
-}
-
-// ---------------------------------------------------------------- decide
-
-// ---------------------------------------------------------------- ask
 
 /// Nobody can answer a question or a card: headless, or the shell has already left.
 pub(crate) fn nobody_there(ctx: &AgentCtx) -> bool {
@@ -2013,7 +1408,7 @@ fn draw_cursor(
         names::OVERLAY_SHOWN,
         Some(intent.utterance),
         Some(&ctx.name),
-        json!({"mark": "ghost_cursor", "action": action, "label": target.label, "n": target.n}),
+        json!({"mark": "ghost_cursor", "action": action, "label": target.label, "n": intent.n}),
     );
 }
 
@@ -2213,7 +1608,7 @@ pub(crate) async fn count_down(
     };
     let target = Target {
         frame: at,
-        ..Target::pixels(0, label, POINT_ROLE, at.unwrap_or_default())
+        ..Target::pixels(label, POINT_ROLE, at.unwrap_or_default())
     };
     let mut mark = None;
     loop {
@@ -2260,7 +1655,7 @@ async fn act(
         .agent(&ctx.name)
         .attr("action", json!(action))
         .attr("label", json!(target.label))
-        .attr("n", json!(target.n))
+        .attr("n", json!(intent.n))
         .attr("agent", json!(ctx.name));
     let s = ctx.session.as_str();
     let d = &ctx.driver;
@@ -2381,13 +1776,11 @@ async fn act(
                 Some(text) => d.type_text(s, el, text).await.map(Some),
                 None => d.click(s, el).await.map(Some),
             },
-            (ActionKind::Scroll, Some(el)) => scroll_call(
-                ctx,
-                SCROLL_DELIVERY,
-                d.scroll(s, el, scroll_lines(&intent.text)),
-            )
-            .await
-            .map(Some),
+            (ActionKind::Scroll, Some(el)) => {
+                scroll_call(ctx, SCROLL_DELIVERY, d.scroll(s, el, scroll_lines(intent)))
+                    .await
+                    .map(Some)
+            }
             _ => Err(DriverError::NotFound(format!(
                 "no {} target",
                 action_verb(action)
@@ -2440,15 +1833,8 @@ struct Acted<'a> {
     effect: Effect,
     /// The window's pixels before the action, when this agent may take them.
     before_png: Option<Vec<u8>>,
-    /// For a menu command: the app's menus and windows before the press.
-    menu: Option<MenuBefore<'a>>,
-}
-
-/// The app as it was before a menu command was pressed.
-struct MenuBefore<'a> {
-    menus: &'a [MenuCommand],
-    /// The app's window ids, when they could be read.
-    windows: Option<Vec<u32>>,
+    /// For a menu command: the app's window ids before the press, when they could be read.
+    menu: Option<Option<Vec<u32>>>,
 }
 
 /// The ids of app `pid`'s on-screen windows, sorted; `None` when they cannot be read.
@@ -2466,15 +1852,9 @@ async fn app_windows(ctx: &AgentCtx, pid: i32) -> Option<Vec<u32>> {
     Some(ids)
 }
 
-/// Whether a menu press visibly did something beyond its window: the app's menus read
-/// differently (Play became Pause), or its windows came or went (File › New).
-async fn menu_moved(ctx: &AgentCtx, win: &WindowInfo, before: &MenuBefore<'_>) -> bool {
-    let menus = ctx.driver.menu_commands(win.win).await.ok();
-    let menus_moved = menus.is_some_and(|now| !before.menus.is_empty() && now != before.menus);
-    if menus_moved {
-        return true;
-    }
-    match &before.windows {
+/// Whether the app's windows came or went (File › New) since `before`.
+async fn windows_moved(ctx: &AgentCtx, win: &WindowInfo, before: &Option<Vec<u32>>) -> bool {
+    match before {
         Some(was) => app_windows(ctx, win.win.pid)
             .await
             .is_some_and(|now| &now != was),
@@ -2582,7 +1962,7 @@ async fn check_action(
             let read = read_snapshot(ctx, win.win, intent, acted.page);
             let (snapshot, movement) = tokio::join!(scroll_call(ctx, SCROLL_READ, read), async {
                 let position = acted.viewport?;
-                viewport_moved(ctx, win, acted.target, position, scroll_lines(&intent.text)).await
+                viewport_moved(ctx, win, acted.target, position, scroll_lines(intent)).await
             });
             match snapshot {
                 Ok(after)
@@ -2695,8 +2075,8 @@ async fn check_action(
                 match &acted.menu {
                     // A menu command: its window or its app changed, or nothing shows it (done,
                     // unverified: never pressed again).
-                    Some(m) => {
-                        let ok = v.ok || confirmed || menu_moved(ctx, win, m).await;
+                    Some(windows) => {
+                        let ok = v.ok || confirmed || windows_moved(ctx, win, windows).await;
                         (ok, ok.then_some(true))
                     }
                     None => (v.ok, Some(v.ok || confirmed)),
@@ -2762,8 +2142,6 @@ fn field_values<'a>(
     (was, now)
 }
 
-// ---------------------------------------------------------------- LLM paths
-
 /// The commit rules' class for an action on `target`. A menu command is judged by its title
 /// (the loop has judged its shortcut), and the window's own close button is Risky: closing is
 /// never guessed.
@@ -2771,9 +2149,7 @@ fn classify(
     action: ActionKind,
     target: &Target,
     keys: Option<&str>,
-    risk_score: u8,
     dictation: bool,
-    t: &commit::Thresholds,
 ) -> ActionClass {
     let title = target
         .menu
@@ -2790,7 +2166,7 @@ fn classify(
     } else {
         title
     };
-    commit::classify(action, &target.role, title, keys, risk_score, dictation, t)
+    commit::classify(action, &target.role, title, keys, dictation)
 }
 
 /// The words the risk rules read for `target`: none for a key press, whose label is only the
@@ -2812,82 +2188,54 @@ fn takes_typing(target: &Target) -> bool {
         && !PRESS_ONLY_ROLES.contains(&target.role.as_str())
 }
 
-/// The target deep think named, in the window as it is now.
-fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> Option<Target> {
+/// What the loop's action is aimed at, in the window as it is now.
+fn forced_target(
+    seen: Option<&WindowSnapshot>,
+    win: &WindowInfo,
+    intent: &Intent,
+    f: &Forced,
+) -> Option<Target> {
     match f.aim.target() {
         Aim::Dismiss(dialog) => {
             if f.action != ActionKind::Click {
                 return None;
             }
             if dialog.requires_ax() {
-                return Some(Target::element(
-                    0,
-                    win.win,
-                    dialog.button(seen.snapshot()?, win)?,
-                ));
+                return Some(Target::element(win.win, dialog.button(seen?, win)?));
             }
-            let icon = dialog.target(seen.snapshot()?, win)?;
+            let icon = dialog.target(seen?, win)?;
             Some(Target {
                 // A shape with no readable label keeps the pixel risk floor.
                 unread: true,
-                ..Target::pixels(0, dialog.label(), POINT_ROLE, icon)
+                ..Target::pixels(dialog.label(), POINT_ROLE, icon)
             })
         }
         Aim::Link(request) => {
-            let el = request.target(seen.snapshot()?, win)?;
-            Some(Target::element(0, win.win, el))
+            let el = request.target(seen?, win)?;
+            Some(Target::element(win.win, el))
         }
         Aim::Element(sel) => {
-            let Seen::Window { snap, list, .. } = seen else {
-                return None;
-            };
-            let el = sel.find_unique(snap)?;
-            let n = list
-                .items
-                .iter()
-                .find(|c| c.element_idx == el.idx)
-                .map_or(0, |c| c.n);
-            Some(Target::element(n, snap.info.win, el))
+            let snap = seen?;
+            Some(Target::element(snap.info.win, sel.find_unique(snap)?))
         }
-        Aim::Point(x, y, under) => Some(Target::point(
-            *x,
-            *y,
-            under.as_deref(),
-            intent.for_models().trim(),
-        )),
-        Aim::Keys => Some(Target {
-            n: 0,
-            label: intent
+        Aim::Point(x, y, under) => {
+            Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
+        }
+        Aim::Keys => {
+            let label = intent
                 .keys
                 .as_deref()
                 .map(|keys| match intent.text.trim() {
                     "" => copy::keys_label(keys),
                     named => named.to_string(),
-                })?,
-            role: KEYS_ROLE.into(),
-            frame: None,
-            element: None,
-            path: None,
-            point: None,
-            secure: false,
-            unread: false,
-            menu: None,
-            filled: false,
-        }),
+                })?;
+            Some(Target::named(&label, KEYS_ROLE))
+        }
         Aim::Menu(path) => Some(Target {
-            n: 0,
-            label: copy::menu_label(path),
-            role: MENU_ROLE.into(),
-            frame: None,
-            element: None,
-            path: None,
-            point: None,
-            secure: false,
-            unread: false,
             menu: Some(path.clone()),
-            filled: false,
+            ..Target::named(&copy::menu_label(path), MENU_ROLE)
         }),
-        Aim::App(_) => seen.target(1),
+        Aim::App(app) => Some(Target::named(app, APP_ROLE)),
         // `target` never returns a wrapper.
         Aim::Value(_) | Aim::As(..) | Aim::Drag(..) => None,
     }
@@ -2910,36 +2258,4 @@ fn cancelled(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
     clear(ctx, ids);
     ctx.ui.send(CoreMsg::Bar(bar_idle()));
     StepOutcome::Cancelled
-}
-
-// ---------------------------------------------------------------- training log
-
-#[cfg(test)]
-mod tests {
-    use super::names_an_app;
-
-    #[test]
-    fn one_line_scroll_is_a_single_step_and_preserves_direction() {
-        assert_eq!(super::scroll_lines("Scroll down one line"), -1);
-        assert_eq!(super::scroll_lines("Scroll UP 1 line."), 1);
-        assert_eq!(super::scroll_lines("Scroll down"), -super::SCROLL_LINES);
-        assert_eq!(
-            super::scroll_lines("Scroll up one page"),
-            super::SCROLL_LINES
-        );
-    }
-
-    fn apps(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| n.to_string()).collect()
-    }
-
-    /// The "open X" rule stays: an app's name inside a longer phrase after "open" is not the
-    /// app ("open the attachment preview" stays in the window).
-    #[test]
-    fn names_an_app_still_wants_the_whole_object() {
-        let running = apps(&["Preview", "Notes"]);
-        assert!(!names_an_app(&running, "the attachment preview"));
-        assert!(names_an_app(&running, "preview"));
-        assert!(names_an_app(&running, "the notes app"));
-    }
 }

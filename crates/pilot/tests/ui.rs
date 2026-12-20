@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use wingsuit_pilot::copy::{borrow, waiting_bar};
+use wingsuit_pilot::copy::borrow;
 use wingsuit_pilot::ui::*;
 use wingsuit_proto::messages::{
     AgentDot, AgentState, BarButton, BarFeedback, BarKind, BarState, CoreMsg, Mark,
@@ -60,7 +60,7 @@ fn bar_builders_match_pdf_states() {
     assert_eq!(waiting.agents, vec![dot("B", AgentState::Waiting)]);
     assert_eq!((waiting.button, waiting.countdown_ms), (None, None));
 
-    let hint = bar_waiting("B", &waiting_bar("Which column?", 2));
+    let hint = bar_waiting("B", "Which column? 1 or 2");
     assert_eq!(hint.text, "Which column?");
     assert_eq!(hint.detail.as_deref(), Some("1 or 2"));
     // No hint after the question, or no question at all: everything stays in `text`.

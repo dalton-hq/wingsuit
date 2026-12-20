@@ -1,12 +1,8 @@
-//! Seeing a window the accessibility tree does not describe: OCR, and the Deep role's points.
+//! Seeing a window the accessibility tree does not describe: its text read by [`Ocr`], and
+//! pictures of it sized and cut for a model.
 //!
-//! The step falls back to vision when a snapshot has fewer than three actionable elements. It
-//! takes the window's pixels only when it may (`verify::may_capture`: never an app on the
-//! blackout list, and with `capture_only_leased` only a window this agent leases), reads them
-//! with [`Ocr`], and clicks the centre of the text the picker chooses. With no text match, the
-//! Deep role points: Holo locally (normalised 0–1000, [`holo_point`]) or Claude in the cloud
-//! (pixels of the image as sent, [`claude_point`]). Either way the point goes through the same
-//! commit rules, ghost cursor and countdown as any other action.
+//! The pixels are taken only when they may be (`verify::may_capture`: never an app on the
+//! blackout list, and with `capture_only_leased` only a window this agent leases).
 //!
 //! Every Claude call is a single turn: one user message, never a replayed history.
 
@@ -14,7 +10,6 @@ use std::io::Cursor;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use serde_json::Value;
 use wingsuit_llm::{LlmMessage, Part, Role};
 use wingsuit_proto::messages::TextBox;
 use wingsuit_proto::screen::Rect;
@@ -24,8 +19,6 @@ pub const CLAUDE_MAX_EDGE: u32 = 2576;
 /// …and at most this many visual tokens, one per 28 × 28 px tile.
 const CLAUDE_MAX_TOKENS: u64 = 4784;
 const CLAUDE_TILE: u64 = 28;
-/// Holo answers in thousandths of the image on each axis.
-const HOLO_SCALE: f64 = 1000.0;
 
 /// Reads the text in a window's pixels. `origin` is the window's frame in global screen
 /// points; the boxes come back in global screen points too.
@@ -61,43 +54,6 @@ impl Ocr for FakeOcr {
         *self.calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(self.boxes.clone())
     }
-}
-
-// ---------------------------------------------------------------- points
-
-/// Holo's answer as a point in `frame`. Accepts `[x, y]`, `{"point": [x, y]}` or
-/// `{"point_2d": [x, y]}`, with an optional trailing `;`. Values are 0–1000 on each axis and
-/// map to `frame.x + x / 1000 × frame.w` (and the same for y). Anything else is `None`.
-pub fn holo_point(json: &str, frame: Rect) -> Option<(f64, f64)> {
-    let text = json.trim().trim_end_matches(';').trim();
-    let value: Value = serde_json::from_str(text).ok()?;
-    let pair = match &value {
-        Value::Array(_) => &value,
-        Value::Object(map) => map.get("point_2d").or_else(|| map.get("point"))?,
-        _ => return None,
-    };
-    let [x, y] = pair.as_array()?.as_slice() else {
-        return None;
-    };
-    let (x, y) = (x.as_f64()?, y.as_f64()?);
-    let range = 0.0..=HOLO_SCALE;
-    if !range.contains(&x) || !range.contains(&y) {
-        return None;
-    }
-    Some((
-        frame.x + x / HOLO_SCALE * frame.w,
-        frame.y + y / HOLO_SCALE * frame.h,
-    ))
-}
-
-/// A Claude point (pixels of the image as sent, origin top-left) as a point in `frame`, the
-/// window the image shows.
-pub fn claude_point(px: (f64, f64), image_size: (u32, u32), frame: Rect) -> (f64, f64) {
-    let (w, h) = (
-        f64::from(image_size.0.max(1)),
-        f64::from(image_size.1.max(1)),
-    );
-    (frame.x + px.0 / w * frame.w, frame.y + px.1 / h * frame.h)
 }
 
 // ---------------------------------------------------------------- images

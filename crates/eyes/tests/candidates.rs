@@ -1,7 +1,7 @@
 use wingsuit_eyes::candidates::{
-    HIDDEN, actionable, app_candidates, build, build_hiding, hide, line, line_hiding,
+    CandidateList, HIDDEN, actionable, build, build_hiding, hide, line, line_hiding,
 };
-use wingsuit_proto::screen::{ActionKind, Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 fn el(idx: u32, role: &str, label: &str, value: Option<&str>, frame: Rect) -> Element {
     Element {
@@ -79,8 +79,13 @@ fn mail() -> WindowSnapshot {
     ])
 }
 
-fn labels(snap: &WindowSnapshot, hint: Option<ActionKind>, said: &str, max: usize) -> Vec<String> {
-    build(snap, said, hint, max)
+fn lines(list: &CandidateList) -> String {
+    let lines: Vec<&str> = list.items.iter().map(|c| c.line.as_str()).collect();
+    lines.join("\n")
+}
+
+fn labels(snap: &WindowSnapshot, said: &str, max: usize) -> Vec<String> {
+    build(snap, said, max)
         .items
         .iter()
         .map(|c| snap.elements[c.element_idx as usize].label.clone())
@@ -90,7 +95,7 @@ fn labels(snap: &WindowSnapshot, hint: Option<ActionKind>, said: &str, max: usiz
 #[test]
 fn send_ranks_first() {
     let s = mail();
-    let list = build(&s, "click send", Some(ActionKind::Click), 20);
+    let list = build(&s, "click send", 20);
     let first = list.by_n(1).unwrap();
     assert_eq!(s.elements[first.element_idx as usize].label, "Send");
     assert_eq!(list.win, s.info.win);
@@ -103,13 +108,13 @@ fn prefix_matches() {
         el(1, "AXCell", "Notes", None, r(10.0, 40.0)),
         el(2, "AXCell", "Revenue", None, r(10.0, 70.0)),
     ]);
-    assert_eq!(labels(&s, None, "rev", 20)[0], "Revenue");
+    assert_eq!(labels(&s, "rev", 20)[0], "Revenue");
 }
 
 #[test]
 fn disabled_and_offscreen_excluded() {
     let s = mail();
-    let l = labels(&s, None, "archive hidden", 20);
+    let l = labels(&s, "archive hidden", 20);
     assert!(!l.contains(&"Archive".to_string()));
     assert!(!l.contains(&"Hidden".to_string()));
     assert!(
@@ -132,31 +137,16 @@ fn max_respected() {
             )
         })
         .collect();
-    assert_eq!(build(&snap(els), "item", None, 5).items.len(), 5);
+    assert_eq!(build(&snap(els), "item", 5).items.len(), 5);
 }
 
 #[test]
 fn numbered_from_one() {
-    let list = build(&mail(), "send", None, 20);
+    let list = build(&mail(), "send", 20);
     let ns: Vec<u32> = list.items.iter().map(|c| c.n).collect();
     assert_eq!(ns, vec![1, 2, 3]);
     assert!(list.by_n(0).is_none());
     assert!(list.by_n(4).is_none());
-    assert_eq!(list.options().get("1"), Some(&list.items[0].line));
-}
-
-#[test]
-fn render_cuts_whole_lines() {
-    let list = build(&mail(), "send", None, 20);
-    let full = list.render(10_000);
-    assert_eq!(full.lines().count(), 3);
-    let cut = list.render(25);
-    assert!(cut.chars().count() <= 25);
-    assert_eq!(cut, list.items[0].line);
-    for l in cut.lines() {
-        assert!(list.items.iter().any(|c| c.line == l));
-    }
-    assert_eq!(list.render(0), "");
 }
 
 #[test]
@@ -164,7 +154,7 @@ fn no_match_reading_order() {
     let s = mail();
     // Reading order: y then x. Save draft (100,20) < Send (200,20) < reply (20,200).
     assert_eq!(
-        labels(&s, None, "banana", 20),
+        labels(&s, "banana", 20),
         vec!["Save draft", "Send", "Your reply"]
     );
 }
@@ -197,22 +187,6 @@ fn line_truncates_value_and_label() {
 }
 
 #[test]
-fn hint_prior_prefers_fields_for_type() {
-    let s = snap(vec![
-        el(0, "AXButton", "Reply", None, r(10.0, 10.0)),
-        el(1, "AXTextArea", "Reply", None, r(10.0, 50.0)),
-    ]);
-    assert_eq!(
-        build(&s, "reply", Some(ActionKind::Type), 5).items[0].element_idx,
-        1
-    );
-    assert_eq!(
-        build(&s, "reply", Some(ActionKind::Click), 5).items[0].element_idx,
-        0
-    );
-}
-
-#[test]
 fn actionable_checks() {
     let s = mail();
     assert!(actionable(&s.elements[1]));
@@ -221,40 +195,6 @@ fn actionable_checks() {
     let mut zero = s.elements[1].clone();
     zero.frame.w = 0.0;
     assert!(!actionable(&zero));
-}
-
-#[test]
-fn app_candidates_rank() {
-    let apps: Vec<String> = ["Mail", "Safari", "Numbers", "Notes"]
-        .map(String::from)
-        .to_vec();
-    let got = app_candidates(&apps, "open numbers", 3);
-    assert_eq!(got.len(), 3);
-    assert_eq!(got[0], (1, "Numbers".to_string()));
-    assert_eq!(got[1].0, 2);
-}
-
-#[test]
-fn scroll_hint_offers_scroll_areas() {
-    let s = snap(vec![
-        el(0, "AXButton", "Go", None, r(10.0, 10.0)),
-        el(
-            1,
-            "AXScrollArea",
-            "",
-            None,
-            Rect {
-                x: 0.0,
-                y: 100.0,
-                w: 500.0,
-                h: 400.0,
-            },
-        ),
-    ]);
-    assert_eq!(build(&s, "scroll down", None, 5).items.len(), 1);
-    let list = build(&s, "scroll down", Some(ActionKind::Scroll), 5);
-    assert_eq!(list.items.len(), 2);
-    assert!(list.items.iter().any(|c| c.element_idx == 1));
 }
 
 // ---------------------------------------------------------------- values never shown
@@ -274,8 +214,8 @@ fn a_field_named_for_a_secret_never_shows_its_value() {
     ] {
         let e = el(1, "AXTextField", label, Some("123"), r(0.0, 0.0));
         assert_eq!(line(1, &e), format!("1. field \"{label}\" = \"{HIDDEN}\""));
-        let list = build(&snap(vec![e]), "click pay", None, 10);
-        let lines = list.render(10_000);
+        let list = build(&snap(vec![e]), "click pay", 10);
+        let lines = lines(&list);
         assert!(!lines.contains("123") && lines.contains(label), "{lines}");
     }
     let name = el(1, "AXTextField", "Name", Some("Dana"), r(0.0, 0.0));
@@ -305,8 +245,8 @@ fn a_secret_typed_earlier_is_never_shown() {
         format!("2. area \"{HIDDEN}\" = \"{HIDDEN}\"")
     );
     let pay = el(3, "AXButton", "Pay", None, r(0.0, 80.0));
-    let list = build_hiding(&snap(vec![code, echo, pay]), "click pay", None, 10, &typed);
-    let lines = list.render(10_000);
+    let list = build_hiding(&snap(vec![code, echo, pay]), "click pay", 10, &typed);
+    let lines = lines(&list);
     assert!(!lines.contains("5566") && lines.contains("Pay"), "{lines}");
     // Nothing typed: shown as before.
     let plain = el(1, "AXTextField", "Enter code", Some("5566"), r(0.0, 0.0));
@@ -337,5 +277,26 @@ fn a_selected_element_says_so() {
         line(4, &row).ends_with("\"Inbox\" · selected"),
         "{}",
         line(4, &row)
+    );
+}
+
+/// The window's own buttons are always offered, whatever the words say and in any language,
+/// and always last: on top of the cap, so they never take a better element's place.
+#[test]
+fn the_windows_own_buttons_come_last_and_never_take_a_place() {
+    let s = snap(vec![
+        el(0, "AXButton", "close window", None, r(10.0, 5.0)),
+        el(1, "AXButton", "minimize window", None, r(30.0, 5.0)),
+        el(2, "AXTextField", "Search", None, r(200.0, 5.0)),
+        el(3, "AXButton", "Send", None, r(200.0, 40.0)),
+    ]);
+    for said in ["close it", "cierra la ventana", "send"] {
+        let got = labels(&s, said, 20);
+        assert_eq!(got.len(), 4, "{said}");
+        assert_eq!(got[2..], ["close window", "minimize window"], "{said}");
+    }
+    assert_eq!(
+        labels(&s, "send", 1),
+        ["Send", "close window", "minimize window"]
     );
 }

@@ -12,16 +12,16 @@ pub(super) async fn refresh(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
-    seen: &Seen,
+    seen: Option<&WindowSnapshot>,
     prior: &Target,
-) -> Option<(Seen, Target)> {
-    let before = seen.snapshot()?;
+) -> Option<(WindowSnapshot, Target)> {
+    let before = seen?;
     let selector = prior.selector()?;
     let old = selector.find_unique(before)?;
     if old.label.trim().is_empty() || !edit::leased(ctx, win.win) {
         return None;
     }
-    let next = snapshot(ctx, win.win, intent).await.ok()?;
+    let next = read_snapshot(ctx, win.win, intent, false).await.ok()?;
     let el = selector.find_unique(&next)?;
     let (x, y) = el.frame.center();
     if next.info.win != win.win
@@ -42,11 +42,6 @@ pub(super) async fn refresh(
     {
         return None;
     }
-    let updated = Target::element(prior.n, win.win, el);
-    let current = Seen::Window {
-        list: build_list(ctx, &next, intent),
-        snap: next,
-        menus: Menus::default(),
-    };
-    Some((current, updated))
+    let updated = Target::element(win.win, el);
+    Some((next, updated))
 }

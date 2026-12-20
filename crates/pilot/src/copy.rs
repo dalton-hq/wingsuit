@@ -2,7 +2,6 @@
 
 use wingsuit_proto::screen::ActionKind;
 
-use crate::spans::COMMAND_VERBS;
 use crate::web::Browser;
 
 pub const CONFIRM_SUBTITLE: &str = "Say stop to cancel";
@@ -76,35 +75,8 @@ pub fn confirm_title(verb: &str, object: Option<&str>, ms: u32) -> String {
     }
 }
 
-/// "update the Q4 totals" → "Q4 totals": drops a leading command verb, then a leading
-/// the/a/an/my.
-pub fn object_phrase(text: &str) -> String {
-    let mut words: Vec<&str> = text.split_whitespace().collect();
-    let lower = |w: &str| w.to_lowercase();
-    if words
-        .first()
-        .is_some_and(|w| COMMAND_VERBS.contains(&lower(w).as_str()))
-    {
-        words.remove(0);
-    }
-    if words
-        .first()
-        .is_some_and(|w| matches!(lower(w).as_str(), "the" | "a" | "an" | "my"))
-    {
-        words.remove(0);
-    }
-    words.join(" ")
-}
-
-/// The bar text while the pilot works out what you meant: "Finding Q4 totals".
-pub fn thinking(text: &str) -> String {
-    let object = object_phrase(text);
-    if object.is_empty() {
-        "Thinking".to_string()
-    } else {
-        format!("Finding {object}")
-    }
-}
+/// The bar while the pilot works out what was asked.
+pub const THINKING: &str = "Thinking";
 
 pub fn step_text(action: ActionKind, label: &str) -> String {
     match action {
@@ -116,16 +88,6 @@ pub fn step_text(action: ActionKind, label: &str) -> String {
         ActionKind::Drag => format!("Dragging {label}"),
         ActionKind::Shortcut => format!("Pressing {label}"),
         ActionKind::Focus => format!("Going to {label}"),
-    }
-}
-
-/// The bar text while waiting on a numbered choice: "Which one? 1–4".
-pub fn waiting_bar(question: &str, n: usize) -> String {
-    match n {
-        0 => question.to_string(),
-        1 => format!("{question} 1"),
-        2 => format!("{question} 1 or 2"),
-        _ => format!("{question} 1–{n}"),
     }
 }
 
@@ -298,8 +260,6 @@ pub const DRIVE_NO_PASSWORDS: &str = "I don't type passwords.";
 pub const DRIVE_NO_MENUS: &str = "Its menus can't be used in the background.";
 /// What a countdown calls a click on something with no name of its own.
 pub const THIS_SPOT: &str = "this spot";
-/// The loop opened an app the words do not name without saying why.
-pub const DRIVE_SAY_WHY: &str = "Say in your note why the goal needs that app, or don't open it.";
 /// On this Mac alone, the agent opens only sites the request named.
 pub const GO_NAMED_SITES: &str =
     "Working on this Mac only, I open just the sites the request names.";
@@ -341,11 +301,6 @@ pub fn quoted(text: &str) -> String {
 }
 
 /// An app the loop opened that is on the blackout list.
-/// The loop tried to act in, or open, a sensitive app the words do not name.
-pub fn drive_sensitive(app: &str) -> String {
-    format!("I don't touch {app} unless you ask.")
-}
-
 pub fn drive_blackout(app: &str) -> String {
     format!("{app} is on your Never look at list, so I stopped there.")
 }

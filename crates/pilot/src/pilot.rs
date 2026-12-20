@@ -4,11 +4,8 @@
 //! on a model or the driver, so Esc Esc is handled the moment it arrives. The work runs in
 //! tasks:
 //!
-//! - A **probe** tries the first command span mid-sentence once it is stable, under its own
-//!   child token. Only safe steps fire then (`run_step` with `Phase::MidSentence`); the next
-//!   partial that no longer agrees with it cancels it, up to its commit point.
 //! - A **turn** runs the request at the end of the turn: the `for_me` gate (Always mode only),
-//!   then each task through `run_step` in agent "A", and voice edits of the last dictation.
+//!   then the task loop in agent "A" ([`crate::drive`]).
 //!
 //! **Single flight.** Every task first waits for every task started before it, so one request
 //! runs at a time. Within a request whose tasks span apps, one agent per app (A, B, …) works
@@ -56,10 +53,10 @@ use crate::crew;
 use crate::drive;
 use crate::events::{PilotEvent, TaskTag};
 use crate::facts::MacFacts;
-use crate::files::{self, Files};
+use crate::files::Files;
 use crate::gate::PauseGate;
 use crate::notice::NoticeUi;
-use crate::plan::{self};
+use crate::risk::RiskCategory;
 use crate::skills::SkillStore;
 use crate::status::{AgentStatus, PilotStatus, Progress, TASK_HISTORY, TaskRecord};
 use crate::step::{self, StepOutcome};
@@ -1534,7 +1531,7 @@ impl Controller {
 
     /// "Thinking" on the bar, and `ack.shown`.
     fn ack(&self, utterance: Option<u64>) {
-        self.shared.bar(bar_thinking(&copy::thinking("")));
+        self.shared.bar(bar_thinking(copy::THINKING));
         self.shared
             .tracer
             .mark(names::ACK_SHOWN, utterance, Some(AGENT), json!({}));
@@ -2346,7 +2343,7 @@ impl Turn {
     /// value.
     async fn private_words(&self) -> Option<&'static str> {
         let typed = self.ctx.typed_secrets();
-        if plan::holds_secret(&self.text)
+        if crate::secrets::holds_secret(&self.text)
             || typed
                 .iter()
                 .any(|s| !s.is_empty() && self.text.contains(s.as_str()))
@@ -3261,6 +3258,31 @@ impl Turn {
                 n: 0,
             });
         }
+        if drive::asks_first(&self.ctx, app).await {
+            // The app has no window yet: the countdown shows where the one in front is.
+            let place = WindowInfo {
+                win: WindowRef {
+                    pid: 0,
+                    window_id: 0,
+                },
+                app_name: app.to_owned(),
+                bundle_id: String::new(),
+                title: String::new(),
+                frame: windows.first().map(|w| w.frame).unwrap_or_default(),
+                on_screen: false,
+                focused: false,
+            };
+            step::count_down(
+                &self.ctx,
+                &place,
+                self.utterance,
+                RiskCategory::Other,
+                ActionKind::Open,
+                app,
+                None,
+            )
+            .await?;
+        }
         let opened = tokio::select! {
             biased;
             () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
@@ -3451,7 +3473,7 @@ impl Turn {
             return;
         };
         let blackout = self.cfg.blackout_list();
-        if files::bundle_id(label).is_some_and(|id| !blackout.allows(id))
+        if drive::private_app(&self.ctx, label).await
             || win.is_some_and(|w| !blackout.allows(&w.bundle_id))
             || !self.checkpoint().await
         {

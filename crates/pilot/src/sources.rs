@@ -8,7 +8,7 @@ fn parts(s: &str) -> impl Iterator<Item = &str> {
 /// Whether `value` names or holds something secret. Such words never reach a cloud model,
 /// a new file or a file name.
 pub(crate) fn confidential(value: &str) -> bool {
-    crate::plan::names_secret(value)
+    crate::secrets::names_secret(value)
         || parts(value).any(|s| {
             matches!(
                 s.to_ascii_lowercase().as_str(),

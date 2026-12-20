@@ -28,8 +28,6 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "quick_endpoint": "http://127.0.0.1:8080/v1/systemone",
             "quick_model": picker_model,
             "decide_timeout_ms": 1500,
-            "llm_pick_timeout_ms": 10000,
-            "vision_timeout_ms": 20000,
             "ollama_url": "http://127.0.0.1:11434",
             "llm_plan": "claude-haiku-5-5",
             "llm_deep": "claude-haiku-5-5",
@@ -40,10 +38,6 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
         },
         "safety": {
-            "safe_threshold": 0.8,
-            "state_threshold": 0.7,
-            "ask_threshold": 0.45,
-            "risky_score": 4,
             "countdown_ms": 3000,
             "confirm_send": true,
             "confirm_delete": true,
@@ -56,6 +50,13 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
                 "com.bitwarden.desktop",
                 "com.apple.keychainaccess",
                 "com.apple.Passwords",
+            ],
+            "sensitive_apps": [
+                "com.apple.systempreferences",
+                "com.apple.keychainaccess",
+                "com.apple.Passwords",
+                "com.apple.Terminal",
+                "com.apple.ActivityMonitor",
             ],
         },
         "privacy": {
@@ -179,8 +180,9 @@ fn save_load_roundtrip() {
     let mut c = Config::defaults_for_ram(16 * GIB);
     c.set_key("general.listen_mode", json!("tap")).unwrap();
     c.set_key("safety.countdown_ms", json!(5000)).unwrap();
-    c.set_key("safety.ask_threshold", json!(0.5)).unwrap();
     c.set_key("safety.blackout", json!(["com.example.vault"]))
+        .unwrap();
+    c.set_key("safety.sensitive_apps", json!(["com.example.bank"]))
         .unwrap();
     c.set_key("bar.corner", json!("top_right")).unwrap();
     c.set_key("bar.orientation", json!("vertical")).unwrap();
@@ -230,7 +232,32 @@ fn partial_file_keeps_ram_defaults_for_missing_keys() {
     // Keys the file leaves out come from the RAM-aware defaults, and speech stays Apple's.
     assert_eq!(c.models.picker_model, "jaredpalmer/kev-4b");
     assert_eq!(c.models.stt, SttEngine::Apple);
-    assert_eq!(c.safety.ask_threshold, 0.45);
+    assert_eq!(
+        c.safety.sensitive_apps,
+        Config::default().safety.sensitive_apps
+    );
+}
+
+/// A settings file written before these settings were removed still loads, with the rest of
+/// what it says, and the next save leaves them out.
+#[test]
+fn a_file_with_settings_that_no_longer_exist_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[models]\nllm_pick_timeout_ms = 10000\nvision_timeout_ms = 20000\n\n[safety]\n\
+         safe_threshold = 0.8\nstate_threshold = 0.7\nask_threshold = 0.45\nrisky_score = 4\n\
+         countdown_ms = 2000\n",
+    )
+    .unwrap();
+    let c = Config::load_or(&path, Config::defaults_for_ram(16 * GIB)).unwrap();
+    assert_eq!(c.safety.countdown_ms, 2000);
+    c.save(&path).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for gone in ["threshold", "risky_score", "pick_timeout", "vision_timeout"] {
+        assert!(!saved.contains(gone), "{gone} is still saved");
+    }
 }
 
 #[test]
@@ -263,10 +290,6 @@ fn set_key_updates_and_validates() {
 
     c.set_key("safety.countdown_ms", json!(2000)).unwrap();
     assert_eq!(c.safety.countdown_ms, 2000);
-    c.set_key("safety.ask_threshold", json!(0.3)).unwrap();
-    assert_eq!(c.safety.ask_threshold, 0.3);
-    c.set_key("safety.safe_threshold", json!(1)).unwrap();
-    assert_eq!(c.safety.safe_threshold, 1.0);
     c.set_key("models.stt", json!("voxtral")).unwrap();
     assert_eq!(c.models.stt, SttEngine::Voxtral);
     let good = c.clone();
@@ -274,18 +297,6 @@ fn set_key_updates_and_validates() {
     // Out of range.
     assert!(matches!(
         c.set_key("safety.countdown_ms", json!(4000)),
-        Err(ConfigError::Invalid { .. })
-    ));
-    assert!(matches!(
-        c.set_key("safety.ask_threshold", json!(1.2)),
-        Err(ConfigError::Invalid { .. })
-    ));
-    assert!(matches!(
-        c.set_key("safety.state_threshold", json!(-0.1)),
-        Err(ConfigError::Invalid { .. })
-    ));
-    assert!(matches!(
-        c.set_key("safety.risky_score", json!(6)),
         Err(ConfigError::Invalid { .. })
     ));
     assert!(matches!(
@@ -359,8 +370,6 @@ fn keys_cover_every_leaf() {
         "models.quick_endpoint",
         "models.quick_model",
         "models.decide_timeout_ms",
-        "models.llm_pick_timeout_ms",
-        "models.vision_timeout_ms",
         "models.ollama_url",
         "models.llm_plan",
         "models.llm_deep",
@@ -369,10 +378,6 @@ fn keys_cover_every_leaf() {
         "models.llm_backup",
         "models.local_plan",
         "models.local_deep",
-        "safety.safe_threshold",
-        "safety.state_threshold",
-        "safety.ask_threshold",
-        "safety.risky_score",
         "safety.countdown_ms",
         "safety.confirm_send",
         "safety.confirm_delete",
@@ -380,6 +385,7 @@ fn keys_cover_every_leaf() {
         "safety.confirm_post",
         "safety.capture_only_leased",
         "safety.blackout",
+        "safety.sensitive_apps",
         "privacy.local_only",
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",

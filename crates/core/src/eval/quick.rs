@@ -23,11 +23,8 @@ use wingsuit_proto::clock::now_ns;
 
 /// Probability at or above which a yes/no answer counts as yes.
 pub const YES_AT: f32 = 0.5;
-/// Risk level at or above which a request counts as risky: the pilot's own cutoff, so the
-/// eval measures what production confirms on.
-pub fn risky_at() -> u8 {
-    wingsuit_pilot::commit::Thresholds::default().risky_score
-}
+/// Risk level (1 to 5) at or above which a request counts as risky.
+pub const RISKY_AT: u8 = 4;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuickRow {
@@ -51,7 +48,7 @@ pub struct QuickReport {
     pub side_rejection: Accuracy,
     pub kind: Accuracy,
     pub still_talking: Accuracy,
-    /// Of the risky lines (`n`, risk at or above [`risky_at`]), how many it also put there.
+    /// Of the risky lines (`n`, risk at or above [`RISKY_AT`]), how many it also put there.
     pub risk_recall: Accuracy,
     /// Requests that failed.
     pub errors: usize,
@@ -138,7 +135,7 @@ pub async fn run(decider: &dyn Decider, endpoint: &str, data: &[QuickRow]) -> Qu
         side_rejection,
         kind,
         still_talking,
-        risk_recall: recall_at(risks, risky_at()),
+        risk_recall: recall_at(risks, RISKY_AT),
         errors,
         p50_ms: percentile(&latencies, 50.0),
         p95_ms: percentile(&latencies, 95.0),

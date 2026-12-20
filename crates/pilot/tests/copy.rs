@@ -55,24 +55,6 @@ fn confirm_titles() {
 }
 
 #[test]
-fn object_phrase_drops_verb_then_article() {
-    assert_eq!(object_phrase("update the Q4 totals"), "Q4 totals");
-    assert_eq!(object_phrase("open my notes"), "notes");
-    assert_eq!(object_phrase("find a receipt"), "receipt");
-    assert_eq!(object_phrase("Find an invoice"), "invoice");
-    assert_eq!(object_phrase("Q4 totals"), "Q4 totals");
-    assert_eq!(object_phrase("the Q4 totals"), "Q4 totals");
-    assert_eq!(object_phrase("  open   Mail "), "Mail");
-}
-
-#[test]
-fn thinking_text() {
-    assert_eq!(thinking("update the Q4 totals"), "Finding Q4 totals");
-    assert_eq!(thinking("open Mail"), "Finding Mail");
-    assert_eq!(thinking("send"), "Thinking");
-}
-
-#[test]
 fn step_texts() {
     assert_eq!(step_text(ActionKind::Click, "Reply"), "Clicking Reply");
     assert_eq!(step_text(ActionKind::Type, "Body"), "Typing in Body");
@@ -82,13 +64,6 @@ fn step_texts() {
     assert_eq!(step_text(ActionKind::Drag, "file"), "Dragging file");
     assert_eq!(step_text(ActionKind::Shortcut, "cmd+c"), "Pressing cmd+c");
     assert_eq!(step_text(ActionKind::Focus, "Subject"), "Going to Subject");
-}
-
-#[test]
-fn waiting_bar_text() {
-    assert_eq!(waiting_bar("Which column?", 2), "Which column? 1 or 2");
-    assert_eq!(waiting_bar("Which one?", 4), "Which one? 1–4");
-    assert_eq!(waiting_bar("Which one?", 3), "Which one? 1–3");
 }
 
 #[test]

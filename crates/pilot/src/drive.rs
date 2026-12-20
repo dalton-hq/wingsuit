@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
-use wingsuit_hands::driver::Press;
+use wingsuit_hands::driver::{App, Press};
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -45,7 +45,7 @@ use wingsuit_proto::screen::{
 use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
-use crate::commit::{self, Phase};
+use crate::commit;
 use crate::copy;
 use crate::fallback::{parse_json, system_prompt};
 use crate::gate::PauseGate;
@@ -1216,7 +1216,7 @@ fn other_text(
         .filter_map(|el| {
             let mut s = el.label.trim().to_string();
             if let Some(v) = el.value.as_deref().map(str::trim).filter(|v| !v.is_empty())
-                && !crate::plan::names_secret(&el.label)
+                && !crate::secrets::names_secret(&el.label)
                 && v != s
             {
                 if s.is_empty() {
@@ -1420,7 +1420,7 @@ async fn observe(
     } else {
         &snap
     };
-    let list = candidates::build_hiding(visible, &goal.text, None, max_elements, &typed);
+    let list = candidates::build_hiding(visible, &goal.text, max_elements, &typed);
     // A text area's fonts, run by run: bold and italic show nowhere else in the tree. Read in
     // one quick look, alongside the menus.
     let areas: Vec<(u32, &wingsuit_proto::screen::Element)> = if page || hidden {
@@ -2948,6 +2948,9 @@ struct Scratch {
     /// The windows whose document body this run already added words to, after its countdown:
     /// only the first write into a body that holds words counts down.
     added_to: std::collections::HashSet<wingsuit_proto::screen::WindowRef>,
+    /// The apps the person wants a countdown before (bundle ids, lowercase) that this run already
+    /// counted down for: it works on in them.
+    let_into: std::collections::HashSet<String>,
     /// The element (snapshot index) under the spot this batch last clicked, when that click came
     /// after any numbered field: the keyboard went there, so a `type` with no number goes there.
     spot: Option<u32>,
@@ -3004,15 +3007,6 @@ fn return_may_send(win: &WindowInfo, field: Option<&Element>) -> bool {
     !field.is_some_and(|e| is_document_body(win, e))
 }
 
-/// Apps the loop never acts in, or opens, unless the words name them (pinned).
-const SENSITIVE_APPS: [&str; 6] = [
-    "System Settings",
-    "System Preferences",
-    "Keychain Access",
-    "Passwords",
-    "Terminal",
-    "Activity Monitor",
-];
 /// The menu command `keys` stand for in this app, when its menus name one.
 fn command_of<'a>(obs: &'a Observed, keys: &str) -> Option<&'a MenuCommand> {
     let pressed = crate::risk::chord(keys);
@@ -3046,42 +3040,6 @@ async fn count_down(
                 DriveEnd::Ended(out),
             ),
         })
-}
-
-/// Whether the goal's words name `app` (its name, short name or alias), anywhere.
-fn names(goal: &Goal, app: &str) -> bool {
-    step::mentions_app(app, &goal.text)
-}
-
-fn sensitive(app: &str) -> Option<&'static str> {
-    SENSITIVE_APPS
-        .iter()
-        .find(|a| a.eq_ignore_ascii_case(app.trim()))
-        .copied()
-}
-
-/// Why an action the words did not ask for is refused: any action in a sensitive app the
-/// words do not name, opening one, or opening any app the words do not name without a why in
-/// the note.
-fn unasked(goal: &Goal, win: &WindowInfo, act: &Act, note: &str) -> Option<String> {
-    match act.verb {
-        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close => None,
-        Verb::Open => {
-            let app = act.app.as_deref().unwrap_or("").trim();
-            if app.is_empty() || names(goal, app) {
-                return None;
-            }
-            if let Some(s) = sensitive(app) {
-                return Some(copy::drive_sensitive(s));
-            }
-            note.trim()
-                .is_empty()
-                .then(|| copy::DRIVE_SAY_WHY.to_string())
-        }
-        _ => sensitive(&win.app_name)
-            .filter(|s| !names(goal, s))
-            .map(copy::drive_sensitive),
-    }
 }
 
 /// Guards outside the step pipeline have no step to display their refusal.
@@ -3744,31 +3702,66 @@ async fn windowless_menu(
     }
 }
 
-/// The apps of the built-in blackout list by name, for an app that is not running yet.
-const PRIVATE_APPS: [(&str, &str); 6] = [
-    ("1password", "com.1password.1password"),
-    ("1password 7", "com.agilebits.onepassword7"),
-    ("bitwarden", "com.bitwarden.desktop"),
-    ("keychain access", "com.apple.keychainaccess"),
-    ("keychain", "com.apple.keychainaccess"),
-    ("passwords", "com.apple.Passwords"),
-];
+/// The apps `said` may open: the running and installed ones called exactly that (in any case, or
+/// by bundle id), else the ones whose name starts with those words, or the other way round.
+/// More than one when they share a name: macOS might open any of them.
+async fn apps_called(ctx: &AgentCtx, said: &str) -> Vec<App> {
+    let words = |name: &str| -> Vec<String> {
+        name.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let said = said.trim();
+    let said = said.strip_suffix(".app").unwrap_or(said);
+    let asked = words(said);
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    let running = ctx.driver.list_windows().await.unwrap_or_default();
+    let mut apps: Vec<App> = running
+        .into_iter()
+        .map(|w| App {
+            name: w.app_name,
+            bundle_id: w.bundle_id,
+        })
+        .collect();
+    apps.extend(ctx.driver.apps().await.unwrap_or_default());
+    let exact: Vec<App> = apps
+        .iter()
+        .filter(|a| {
+            a.name.to_lowercase() == said.to_lowercase() || a.bundle_id.eq_ignore_ascii_case(said)
+        })
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    apps.retain(|a| {
+        let name = words(&a.name);
+        !name.is_empty() && (name.starts_with(&asked) || asked.starts_with(&name))
+    });
+    apps
+}
 
-/// Whether `app` is on the blackout list: by a running window's bundle id, else by the
-/// built-in list's names.
+/// Whether `app` names an app on the blackout list, running or not.
 pub(crate) async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
     let blackout = ctx.cfg.blackout_list();
-    let name = app.trim();
-    let running = ctx.driver.list_windows().await.unwrap_or_default();
-    if let Some(w) = running
+    apps_called(ctx, app)
+        .await
         .iter()
-        .find(|w| w.app_name.eq_ignore_ascii_case(name))
-    {
-        return !blackout.allows(&w.bundle_id);
-    }
-    PRIVATE_APPS
+        .any(|a| !blackout.allows(&a.bundle_id))
+}
+
+/// Whether `app` names an app the person wants a countdown before ([`PilotConfig::sensitive`]).
+///
+/// [`PilotConfig::sensitive`]: crate::config::PilotConfig::sensitive
+pub(crate) async fn asks_first(ctx: &AgentCtx, app: &str) -> bool {
+    apps_called(ctx, app)
+        .await
         .iter()
-        .any(|(n, id)| n.eq_ignore_ascii_case(name) && !blackout.allows(id))
+        .any(|a| ctx.cfg.asks_first(&a.bundle_id))
 }
 
 /// `go`: open a web address in the background, the way the web rule does, and work on that
@@ -3939,7 +3932,7 @@ struct DragEnds {
 /// A drag's two ends: element `n` onto element `to`, from centre to centre, or spot `at` to spot
 /// `to_at` in this turn's picture. Never from or onto a password field.
 fn drag_ends(obs: &Observed, act: &Act, picture: Option<Picture>) -> Result<DragEnds, Did> {
-    let secure = |el: &Element| verify::is_secure(el) || crate::plan::names_secret(&el.label);
+    let secure = |el: &Element| verify::is_secure(el) || crate::secrets::names_secret(&el.label);
     let by_n =
         |n: u32| element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")));
     match (act.n, act.to, act.at, act.to_at) {
@@ -4149,6 +4142,50 @@ async fn select_text(
     }
 }
 
+/// What `act` counts down as, and whether it is the run's first act in an app the person wants
+/// a countdown before ([`PilotConfig::sensitive`]), or opens one: then it always counts down.
+/// Reading, scrolling, waiting and switching windows change nothing there.
+///
+/// [`PilotConfig::sensitive`]: crate::config::PilotConfig::sensitive
+async fn entering(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    act: &Act,
+    marked: Option<RiskCategory>,
+    scratch: &Scratch,
+) -> (Option<RiskCategory>, bool) {
+    let first = match act.verb {
+        Verb::Click | Verb::Type | Verb::Key | Verb::Menu | Verb::Set | Verb::Drag => {
+            ctx.cfg.asks_first(&win.bundle_id)
+                && !scratch.let_into.contains(&win.bundle_id.to_lowercase())
+        }
+        // A row or tab; words marked in a text (a selection, a caret) press nothing.
+        Verb::Select => {
+            act.text.is_none()
+                && ctx.cfg.asks_first(&win.bundle_id)
+                && !scratch.let_into.contains(&win.bundle_id.to_lowercase())
+        }
+        // Going to the window of an app that is open already changes nothing in it.
+        Verb::Open => match act.app.as_deref() {
+            Some(app) => asks_first(ctx, app).await && !step::app_running(ctx, app).await,
+            None => false,
+        },
+        Verb::Scroll
+        | Verb::Wait
+        | Verb::Look
+        | Verb::Think
+        | Verb::Leave
+        | Verb::Close
+        | Verb::Go
+        | Verb::File => false,
+    };
+    if !first {
+        return (marked, false);
+    }
+    let always = marked.map_or(RiskCategory::Other, |m| m.with(RiskCategory::Other));
+    (Some(always), true)
+}
+
 /// Runs one action through the step's pipeline. `win` moves when the action opened (or
 /// switched to) another app.
 #[allow(clippy::too_many_arguments)]
@@ -4159,16 +4196,12 @@ async fn act_one(
     goal: &Goal,
     obs: &Observed,
     act: &Act,
-    note: &str,
     marked: Option<RiskCategory>,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
     page: Option<&WebRequest>,
     ticket: &observation::Ticket,
 ) -> Did {
-    if let Some(no) = unasked(goal, win, act, note) {
-        return Did::failed(no);
-    }
     // Only the action right after a click with the person's mouse (or keys after one) types in
     // front; anything else ends it.
     let front = scratch.front_keys.take();
@@ -4183,10 +4216,10 @@ async fn act_one(
     let intent = |text: String| Intent {
         utterance: goal.utterance,
         text,
-        hint: None,
+        n: act.n.unwrap_or(0),
         dictation: None,
         keys: None,
-        phase: Phase::EndOfTurn,
+        up: false,
     };
     let by_n = |n: Option<u32>| -> Result<&Element, Did> {
         let Some(n) = n else {
@@ -4481,7 +4514,7 @@ async fn act_one(
             let Some(text) = act.text.clone().filter(|t| !t.trim().is_empty()) else {
                 return Did::failed("it needs the value to set");
             };
-            if verify::is_secure(el) || crate::plan::names_secret(&el.label) {
+            if verify::is_secure(el) || crate::secrets::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
             if commit::is_text_role(&el.role) {
@@ -4549,7 +4582,7 @@ async fn act_one(
                     }
                 }
             };
-            if verify::is_secure(el) || crate::plan::names_secret(&el.label) {
+            if verify::is_secure(el) || crate::secrets::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
             // A numbered field takes the words at the end of its text: a selection left in it
@@ -4717,14 +4750,18 @@ async fn act_one(
                     None => return Did::failed("nothing here scrolls"),
                 },
             };
-            let dir = match act.dir.as_deref() {
-                Some(d) if d.eq_ignore_ascii_case("up") => "up",
-                _ => "down",
+            let up = act
+                .dir
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("up"));
+            let i = Intent {
+                up,
+                ..intent(String::new())
             };
             (
                 ActionKind::Scroll,
                 Aim::Element(Selector::within(&obs.snap, el)),
-                intent(format!("scroll {dir}")),
+                i,
             )
         }
         Verb::Open => {
@@ -4755,10 +4792,7 @@ async fn act_one(
                     blocked_end(ctx, copy::drive_blackout(app.trim())),
                 );
             }
-            let i = Intent {
-                hint: Some(ActionKind::Open),
-                ..intent(format!("open {app}"))
-            };
+            let i = intent(app.clone());
             (ActionKind::Open, Aim::App(app), i)
         }
     };
@@ -5549,7 +5583,7 @@ async fn keys_in_front(
     spot: Option<&Element>,
     keys: Vec<String>,
 ) -> Did {
-    if spot.is_some_and(|e| verify::is_secure(e) || crate::plan::names_secret(&e.label)) {
+    if spot.is_some_and(|e| verify::is_secure(e) || crate::secrets::names_secret(&e.label)) {
         return Did::failed(copy::DRIVE_NO_PASSWORDS);
     }
     scratch.refused = false;
@@ -7185,6 +7219,8 @@ async fn run(
                 _ => span,
             };
             let was = win.win;
+            let marked = risky::of_turn(&plan.risky, i, plan.actions.len());
+            let (marked, entering) = entering(ctx, win, act, marked, &scratch).await;
             let did = act_one(
                 ctx,
                 llm,
@@ -7192,14 +7228,16 @@ async fn run(
                 goal,
                 &obs,
                 act,
-                &plan.note,
-                risky::of_turn(&plan.risky, i, plan.actions.len()),
+                marked,
                 host,
                 &mut scratch,
                 page.as_ref(),
                 &ticket,
             )
             .await;
+            if did.ok && entering {
+                scratch.let_into.insert(win.bundle_id.to_lowercase());
+            }
             // A shortcut, a menu command or a button can open a window of the same app (a new
             // document, a compose window, Settings): the loop goes on in it, as a person would.
             // The last action's window is caught when the next turn looks.

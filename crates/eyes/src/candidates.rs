@@ -1,13 +1,11 @@
-//! The short, ranked, numbered list of things a decision model can pick from.
+//! The numbered list of things on screen the agent can act on, nearest the words first.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use strsim::jaro_winkler;
-use wingsuit_proto::screen::{ActionKind, Element, MenuCommand, Rect, WindowRef, WindowSnapshot};
+use wingsuit_proto::screen::{Element, Rect, WindowRef, WindowSnapshot};
 use wingsuit_proto::secret::names_secret;
 
-use crate::menu;
 use crate::roles::{ACTIONABLE_ROLES, short_role};
 use crate::text::words;
 
@@ -23,7 +21,6 @@ pub struct Candidate {
     pub n: u32,
     /// `Element::idx` in the snapshot this came from.
     pub element_idx: u32,
-    pub score: f32,
     pub line: String,
 }
 
@@ -34,35 +31,8 @@ pub struct CandidateList {
 }
 
 impl CandidateList {
-    /// Newline-joined lines, cut only at whole lines so the result is at most
-    /// `max_chars` characters.
-    pub fn render(&self, max_chars: usize) -> String {
-        let mut out = String::new();
-        let mut used = 0usize;
-        for (i, c) in self.items.iter().enumerate() {
-            let len = c.line.chars().count() + usize::from(i > 0);
-            if used + len > max_chars {
-                break;
-            }
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(&c.line);
-            used += len;
-        }
-        out
-    }
-
     pub fn by_n(&self, n: u32) -> Option<&Candidate> {
         self.items.iter().find(|c| c.n == n)
-    }
-
-    /// `"7"` → the line for candidate 7.
-    pub fn options(&self) -> BTreeMap<String, String> {
-        self.items
-            .iter()
-            .map(|c| (c.n.to_string(), c.line.clone()))
-            .collect()
     }
 }
 
@@ -91,7 +61,7 @@ fn token_match(t: &str, said: &[String]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-pub(crate) fn text_score_tokens(tokens: &[String], said: &[String]) -> f32 {
+fn text_score_tokens(tokens: &[String], said: &[String]) -> f32 {
     let m: Vec<f32> = tokens.iter().map(|t| token_match(t, said)).collect();
     let best = m.iter().copied().fold(0.0, f32::max);
     let hits = m.iter().filter(|x| **x > 0.0).count();
@@ -111,93 +81,66 @@ fn text_score(el: &Element, said: &[String]) -> f32 {
     text_score_tokens(&element_tokens(el), said)
 }
 
-fn prior(el: &Element, hint: Option<ActionKind>) -> f32 {
-    match (hint, el.role.as_str()) {
-        (Some(ActionKind::Type), "AXTextField" | "AXTextArea") => 0.3,
-        (Some(ActionKind::Click), "AXButton" | "AXMenuItem" | "AXLink") => 0.2,
-        (Some(ActionKind::Scroll), "AXScrollArea") => 0.3,
-        _ => 0.0,
-    }
-}
+/// A window's own buttons as the driver names them: macOS gives them only a subrole
+/// (`wingsuit_hands::cua::WINDOW_BUTTONS`).
+const WINDOW_BUTTONS: [&str; 4] = [
+    "close window",
+    "minimize window",
+    "full screen",
+    "zoom window",
+];
 
-/// Text match + action prior (+0.05 when focused).
-pub fn score(el: &Element, said: &[String], hint: Option<ActionKind>) -> f32 {
-    text_score(el, said) + prior(el, hint) + if el.focused { 0.05 } else { 0.0 }
+fn window_button(el: &Element) -> bool {
+    el.role == "AXButton" && WINDOW_BUTTONS.contains(&el.label.as_str())
 }
 
 fn reading_order(a: &Rect, b: &Rect) -> Ordering {
     a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
 }
 
-/// Elements the picker may choose. A scroll area is only offered when the
-/// hint says the user wants to scroll. OCR text is always offered.
-fn eligible(el: &Element, hint: Option<ActionKind>) -> bool {
-    actionable(el)
-        // Text the OCR read in a sparse window ([`crate::sparse::merge_ocr`]) is clicked too.
-        || (crate::ocr::is_ocr(el) && el.frame.area() > 0.0 && !el.label.trim().is_empty())
-        || (hint == Some(ActionKind::Scroll)
-            && el.role == "AXScrollArea"
-            && el.enabled
-            && el.frame.area() > 0.0)
-}
-
-/// Whether the words touch the label or value of anything in the window the picker could
-/// choose (the window's own buttons aside).
-pub fn any_match(snap: &WindowSnapshot, transcript: &str) -> bool {
-    let said = words(transcript);
-    snap.elements
-        .iter()
-        .filter(|e| eligible(e, None) && !menu::window_button(e))
-        .any(|e| text_score(e, &said) > 0.0)
-}
-
 /// [`build_hiding`] with no secret typed earlier in the run.
-pub fn build(
-    snap: &WindowSnapshot,
-    transcript: &str,
-    hint: Option<ActionKind>,
-    max: usize,
-) -> CandidateList {
-    build_hiding(snap, transcript, hint, max, &[])
+pub fn build(snap: &WindowSnapshot, transcript: &str, max: usize) -> CandidateList {
+    build_hiding(snap, transcript, max, &[])
 }
 
-/// The ranked, numbered list. Its lines never show a value or label that holds one of `typed`,
-/// the secrets the pilot typed earlier in this run ([`line_hiding`]).
+/// The ranked, numbered list: at most `max` elements, those the words touch first, else in
+/// reading order. The window's own buttons always follow them, on top of `max`: the model may
+/// need them, and they never take a better element's place. The lines never show a value or
+/// label that holds one of `typed`, the secrets the pilot typed earlier in this run
+/// ([`line_hiding`]).
 pub fn build_hiding(
     snap: &WindowSnapshot,
     transcript: &str,
-    hint: Option<ActionKind>,
     max: usize,
     typed: &[String],
 ) -> CandidateList {
     let said = words(transcript);
-    let mut scored: Vec<(&Element, f32, f32)> = snap
+    let (buttons, mut scored): (Vec<_>, Vec<_>) = snap
         .elements
         .iter()
-        .filter(|e| eligible(e, hint) && e.frame.intersects(&snap.info.frame))
-        // The window's own buttons only when the words name them: never a guess.
-        .filter(|e| !menu::window_button(e) || menu::names_window_button(transcript, &e.label))
-        .map(|e| (e, score(e, &said, hint), text_score(e, &said)))
-        .collect();
-    let any_text = scored.iter().any(|(_, _, t)| *t > 0.0);
-    scored.sort_by(|a, b| {
+        .filter(|e| actionable(e) && e.frame.intersects(&snap.info.frame))
+        .map(|e| (e, text_score(e, &said)))
+        .partition(|(e, _)| window_button(e));
+    let any_text = scored.iter().any(|(_, t)| *t > 0.0);
+    let score = |e: &Element, text: f32| text + if e.focused { 0.05 } else { 0.0 };
+    scored.sort_by(|(a, at), (b, bt)| {
         let by_score = if any_text {
-            b.1.total_cmp(&a.1)
+            score(b, *bt).total_cmp(&score(a, *at))
         } else {
             Ordering::Equal
         };
-        by_score.then_with(|| reading_order(&a.0.frame, &b.0.frame))
+        by_score.then_with(|| reading_order(&a.frame, &b.frame))
     });
+    scored.truncate(max);
     let items = scored
         .into_iter()
-        .take(max)
+        .chain(buttons)
         .enumerate()
-        .map(|(i, (e, s, _))| {
+        .map(|(i, (e, _))| {
             let n = i as u32 + 1;
             Candidate {
                 n,
                 element_idx: e.idx,
-                score: s,
                 line: line_hiding(n, e, typed),
             }
         })
@@ -206,74 +149,6 @@ pub fn build_hiding(
         win: snap.info.win,
         items,
     }
-}
-
-/// [`build_hiding`], with the app's menu-bar commands the words touch (at most `max_menus`,
-/// enabled only) merged in by score and numbered with the elements. Returns the list and, for
-/// each menu command in it, its number.
-pub fn build_with_menus(
-    snap: &WindowSnapshot,
-    transcript: &str,
-    hint: Option<ActionKind>,
-    max: usize,
-    typed: &[String],
-    menus: &[MenuCommand],
-    max_menus: usize,
-) -> (CandidateList, Vec<(u32, MenuCommand)>) {
-    let list = build_hiding(snap, transcript, hint, max, typed);
-    let ranked = menu::rank_hinted(menus, transcript, hint, max_menus);
-    if ranked.is_empty() {
-        return (list, Vec::new());
-    }
-    enum Item<'a> {
-        El(&'a Element),
-        Menu(&'a MenuCommand),
-    }
-    let mut merged: Vec<(Item, f32)> = list
-        .items
-        .iter()
-        .filter_map(|c| {
-            let e = snap.elements.iter().find(|e| e.idx == c.element_idx)?;
-            Some((Item::El(e), c.score))
-        })
-        .collect();
-    // Stable: on a tie the element stays ahead; menus join in their own rank order.
-    for (m, s) in ranked {
-        let at = merged
-            .iter()
-            .position(|(_, t)| s > *t)
-            .unwrap_or(merged.len());
-        merged.insert(at, (Item::Menu(m), s));
-    }
-    let mut items = Vec::new();
-    let mut menus_out = Vec::new();
-    for (i, (item, s)) in merged.into_iter().enumerate() {
-        let n = i as u32 + 1;
-        match item {
-            Item::El(e) => items.push(Candidate {
-                n,
-                element_idx: e.idx,
-                score: s,
-                line: line_hiding(n, e, typed),
-            }),
-            Item::Menu(m) => {
-                items.push(Candidate {
-                    n,
-                    element_idx: menu::MENU_IDX_BASE + menus_out.len() as u32,
-                    score: s,
-                    line: menu::line(n, m),
-                });
-                menus_out.push((n, m.clone()));
-            }
-        }
-    }
-    (
-        CandidateList {
-            win: snap.info.win,
-            items,
-        },
-        menus_out,
-    )
 }
 
 /// Collapse whitespace runs, then cut to `max` chars, ending in `…` when cut.
@@ -343,22 +218,4 @@ pub fn line_hiding(n: u32, el: &Element, typed: &[String]) -> String {
         s.push_str(" · selected");
     }
     s
-}
-
-/// Numbered app names for "open X", ranked like on-screen elements; ties keep
-/// the input order.
-pub fn app_candidates(apps: &[String], transcript: &str, max: usize) -> Vec<(u32, String)> {
-    let said = words(transcript);
-    let mut scored: Vec<(usize, f32)> = apps
-        .iter()
-        .enumerate()
-        .map(|(i, a)| (i, text_score_tokens(&words(a), &said)))
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored
-        .into_iter()
-        .take(max)
-        .enumerate()
-        .map(|(i, (idx, _))| (i as u32 + 1, apps[idx].clone()))
-        .collect()
 }

@@ -1,7 +1,7 @@
 //! `wingsuit mcp`: the pilot as an MCP server over stdio, for other agents such as Claude Code.
 //!
 //! Newline-delimited JSON-RPC 2.0, one message per line. Tasks come in as typed text and run
-//! through the same pilot, so the commit thresholds, risk rules and confirm countdowns apply
+//! through the same pilot, so the risk rules and confirm countdowns apply
 //! exactly as they do for the user's voice.
 //!
 //! **Where tasks run.** Before each `do_task` the server checks whether Wingsuit.app's core

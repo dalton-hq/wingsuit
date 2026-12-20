@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use wingsuit_eyes::blackout::Blackout;
 
-use crate::commit::Thresholds;
 use crate::risk::RiskCategory;
 
 /// How the mic is driven.
@@ -38,9 +37,6 @@ pub struct DriveLimits {
     pub local_first_ms: u32,
     /// How long one ordinary model call may take in the cloud.
     pub cloud_ms: u32,
-    /// A single read-only extraction, calculation plan or independent arithmetic check.
-    /// Interactive predictions still use `cloud_ms`.
-    pub cloud_calculation_ms: u32,
     /// How many past actions (with their outcomes) each turn shows the model.
     pub history: usize,
     /// How long one goal may take in all on the local model, turns and actions together.
@@ -60,7 +56,6 @@ impl Default for DriveLimits {
             local_ms: 20_000,
             local_first_ms: 45_000,
             cloud_ms: 10_000,
-            cloud_calculation_ms: 18_000,
             // Two full batches.
             history: 120,
             local_total_ms: 900_000,
@@ -72,7 +67,6 @@ impl Default for DriveLimits {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PilotConfig {
-    pub thresholds: Thresholds,
     /// The soft-confirm countdown (2000, 3000 or 5000 selectable).
     pub countdown_ms: u32,
     /// Risky categories that get the countdown. `Other` always does: see [`Self::needs_confirm`].
@@ -82,16 +76,7 @@ pub struct PilotConfig {
     pub cursor_speed_ms: u32,
     /// How long transient overlay marks stay up.
     pub mark_ttl_ms: u32,
-    /// The most on-screen elements offered to the picker. Kev-0.8B takes 130–300 ms for 20–40
-    /// options and 0.5–1.0 s for 100 (`systemone.md` §8 item 6).
-    pub max_pick: usize,
-    pub max_quick: usize,
     pub decide_timeout_ms: u32,
-    /// How long the Plan role's pick may take before the step moves on to the next rung (vision,
-    /// the guesses). A cold 9B model on a 16 GB Mac can take minutes.
-    pub llm_pick_timeout_ms: u32,
-    /// How long one vision call (the Deep role's point) may take before the step moves on.
-    pub vision_timeout_ms: u32,
     /// Repeats of the same action on the same screen before an agent counts as stuck.
     pub loop_limit: usize,
     /// The most agents one request runs at once; the rest queue on the last one.
@@ -100,6 +85,8 @@ pub struct PilotConfig {
     pub capture_only_leased: bool,
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
+    /// Bundle ids of the apps a run counts down before it works in, or opens.
+    pub sensitive: Vec<String>,
     pub listen_mode: ListenMode,
     /// Decide, but never show or act: the step returns `WouldDo` before the ghost cursor.
     pub dry_run: bool,
@@ -119,23 +106,33 @@ pub struct PilotConfig {
     pub drive: DriveLimits,
 }
 
+/// The apps that can change the whole Mac or hold its secrets: the setting's default
+/// (`safety.sensitive_apps`).
+pub fn default_sensitive() -> Vec<String> {
+    [
+        "com.apple.systempreferences",
+        "com.apple.keychainaccess",
+        "com.apple.Passwords",
+        "com.apple.Terminal",
+        "com.apple.ActivityMonitor",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 impl Default for PilotConfig {
     fn default() -> Self {
         Self {
-            thresholds: Thresholds::default(),
             countdown_ms: 3000,
             confirm: RiskCategory::ALL.into_iter().collect(),
             cursor_speed_ms: 180,
             mark_ttl_ms: 4000,
-            max_pick: 40,
-            max_quick: 20,
             decide_timeout_ms: 1500,
-            llm_pick_timeout_ms: 10_000,
-            vision_timeout_ms: 20_000,
             loop_limit: 3,
             max_agents: 4,
             capture_only_leased: true,
             blackout: Blackout::default_ids(),
+            sensitive: default_sensitive(),
             listen_mode: ListenMode::Hold,
             dry_run: false,
             speak_confirms: false,
@@ -152,6 +149,13 @@ impl PilotConfig {
     /// when it was removed from `confirm`.
     pub fn needs_confirm(&self, cat: RiskCategory) -> bool {
         cat == RiskCategory::Other || self.confirm.contains(&cat)
+    }
+
+    /// Whether a run counts down before it works in this app ([`Self::sensitive`], in any case).
+    pub fn asks_first(&self, bundle_id: &str) -> bool {
+        self.sensitive
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(bundle_id))
     }
 
     /// The blackout list as a matcher.

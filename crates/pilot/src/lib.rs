@@ -1,9 +1,8 @@
-//! Commit rules, spans, agents, leases, confirms, loop detection and skills.
+//! Commit rules, agents, leases, confirms, loop detection and skills.
 
 pub mod agent;
 pub mod agents;
 pub mod answer;
-pub mod calc;
 pub mod commit;
 pub mod config;
 pub mod confirm;
@@ -20,11 +19,10 @@ pub mod loopdet;
 pub mod mouse;
 pub mod notice;
 pub mod pilot;
-pub mod plan;
 pub mod risk;
+pub mod secrets;
 pub mod skills;
 mod sources;
-pub mod spans;
 pub mod status;
 pub mod step;
 pub mod sysprompt;

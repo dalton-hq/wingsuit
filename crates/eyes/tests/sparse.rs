@@ -1,8 +1,6 @@
 //! Sparse windows: when the tree says too little, and the OCR's text merged into it.
 
-use wingsuit_eyes::candidates::build;
-use wingsuit_eyes::ocr::is_ocr;
-use wingsuit_eyes::sparse::{SPARSE_BELOW, is_sparse, merge_ocr, tree_misses};
+use wingsuit_eyes::sparse::{SPARSE_BELOW, is_sparse, tree_misses};
 use wingsuit_proto::messages::TextBox;
 use wingsuit_proto::screen::{Element, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
@@ -116,43 +114,4 @@ fn the_words_a_tree_misses_are_measured_against_the_screen() {
     // Marks and single letters (an icon the OCR misread) are no words.
     let noise: Vec<TextBox> = (0..60).map(|_| text("x •", 0.0, 0.0)).collect();
     assert_eq!(tree_misses(&s, &noise), None);
-}
-
-#[test]
-fn the_ocr_text_joins_the_tree_without_repeats() {
-    let s = snap("com.spotify.client", 3);
-    let merged = merge_ocr(
-        &s,
-        &[
-            text("Daily Mix 1", 500.0, 400.0),
-            text("b1", 10.0, 40.0),
-            text("Discover", 500.0, 440.0),
-        ],
-    );
-    // The tree first, unchanged; then the new lines, numbered after it.
-    assert_eq!(&merged.elements[..3], &s.elements[..]);
-    let read: Vec<(u32, &str)> = merged.elements[3..]
-        .iter()
-        .map(|e| (e.idx, e.label.as_str()))
-        .collect();
-    assert_eq!(
-        read,
-        vec![(3, "Daily Mix 1"), (5, "Discover")],
-        "B1 is a button"
-    );
-    assert!(merged.elements[3..].iter().all(is_ocr));
-    assert!(!merged.elements[..3].iter().any(is_ocr));
-    let tokens: Vec<&str> = merged.elements.iter().map(|e| e.token.as_str()).collect();
-    let mut unique = tokens.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    assert_eq!(tokens.len(), unique.len());
-    // Both kinds are offered to the picker.
-    let list = build(&merged, "click daily mix", None, 40);
-    assert_eq!(list.items.len(), 5);
-    assert!(
-        list.items[0].line.contains("\"Daily Mix 1\""),
-        "{:?}",
-        list.items
-    );
 }
