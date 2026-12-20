@@ -55,9 +55,9 @@ private final class MemoryDefaults: BoolDefaults {
 func setupTests() {
     test("rows are in onboarding order and never include speech recognition") {
         let r = rows(SetupState())
-        expectEqual(r.map(\.item), [.microphone, .accessibility, .inputMonitoring, .screenRecording, .cuaDriver, .claude])
+        expectEqual(r.map(\.item), [.microphone, .accessibility, .inputMonitoring, .screenRecording, .cuaDriver, .cloud])
         expectEqual(r.map(\.title), ["Microphone", "Accessibility", "Input Monitoring",
-                                     "Screen & System Audio Recording", "Background control", "Claude (optional)"])
+                                     "Screen & System Audio Recording", "Background control", "Cloud models (optional)"])
         expectEqual(SetupItem.allCases, r.map(\.item))
         for row in r {
             expect(!row.title.localizedCaseInsensitiveContains("speech"), "speech row: \(row.title)")
@@ -189,28 +189,48 @@ func setupTests() {
         expectEqual(row(s, .cuaDriver).dot, .red)
     }
 
-    test("claude never blocks completion") {
+    test("the cloud row is for any provider: a Claude sign-in or a provider key") {
+        expectEqual(SetupCopy.why(.cloud), "a provider's models, used only after you agree; without them, everything runs on this Mac")
+        let keys = check("cloud_keys", ok: true, required: false)
+        let noKeys = check("cloud_keys", ok: true, required: false, fix: "Optional: add one in Settings › Models.")
+        var key = allGreen()
+        _ = reduce(&key, .doctor(cuaGood + [signedOut, keys], nowNs: 2))
+        expectEqual(key.cloudReady, true, "a provider key is enough")
+        _ = reduce(&key, .consentRequested(ConsentCopy.text))
+        expectEqual(row(key, .cloud).dot, .amber)
+        expectEqual(row(key, .cloud).button, "Use cloud")
+        var claude = allGreen()
+        _ = reduce(&claude, .doctor(cuaGood + [signedIn, noKeys], nowNs: 2))
+        expectEqual(claude.cloudReady, true, "a Claude sign-in is enough")
+        var neither = allGreen()
+        _ = reduce(&neither, .doctor(cuaGood + [signedOut, noKeys], nowNs: 2))
+        expectEqual(neither.cloudReady, false)
+        expectEqual(row(neither, .cloud).detail,
+                    "Optional. Add a provider key in Settings \u{203a} Models, or sign in to Claude with ant auth login in Terminal.")
+    }
+
+    test("the cloud row never blocks completion") {
         var s = SetupState()
         _ = reduce(&s, .polled(all, nowNs: 1))
         let effects = reduce(&s, .doctor(cuaGood + [check("anthropic", ok: false, required: false, fix: "sign in")],
                                          nowNs: 1))
         expect(allRequiredGreen(s), "required rows: \(rows(s).map(\.dot))")
         expectEqual(effects, [.persistCompleted])
-        expectEqual(row(s, .claude).dot, .gray)
+        expectEqual(row(s, .cloud).dot, .gray)
 
         var out = allGreen()
-        expectEqual(out.signedIn, false)
-        let signedOutRow = row(out, .claude)
+        expectEqual(out.cloudReady, false)
+        let signedOutRow = row(out, .cloud)
         expectEqual(signedOutRow.dot, .gray)
-        expectEqual(signedOutRow.detail, "Optional. Run ant auth login in Terminal; private mode works without it.")
+        expectEqual(signedOutRow.detail, SetupCopy.signedOut)
         expectEqual(signedOutRow.button, "Check again")
         expectEqual(reduce(&out, .checkAgainTapped), [.sendDoctorRequest])
 
         var inn = allGreen()
         _ = reduce(&inn, .doctor(cuaGood + [signedIn], nowNs: 2))
         _ = reduce(&inn, .consentRequested(ConsentCopy.text))
-        expectEqual(inn.signedIn, true)
-        let ask = row(inn, .claude)
+        expectEqual(inn.cloudReady, true)
+        let ask = row(inn, .cloud)
         expectEqual(ask.dot, .amber)
         expectEqual(ask.detail, ConsentCopy.text)
         expectEqual(ask.button, "Use cloud")
@@ -219,19 +239,19 @@ func setupTests() {
 
         var yes = inn
         _ = reduce(&yes, .consentTapped(cloud: true))
-        expectEqual(row(yes, .claude).dot, .green)
-        expectEqual(row(yes, .claude).detail, "Using Claude for hard steps")
+        expectEqual(row(yes, .cloud).dot, .green)
+        expectEqual(row(yes, .cloud).detail, "Using cloud models")
         var fromSettings = inn
         _ = reduce(&fromSettings, .settings(cloudConsent: true))
-        expectEqual(row(fromSettings, .claude).detail, "Using Claude for hard steps")
+        expectEqual(row(fromSettings, .cloud).detail, "Using cloud models")
 
         var no = inn
         _ = reduce(&no, .consentTapped(cloud: false))
-        expectEqual(row(no, .claude).dot, .green)
-        expectEqual(row(no, .claude).detail, "Staying local")
+        expectEqual(row(no, .cloud).dot, .green)
+        expectEqual(row(no, .cloud).detail, "Staying local")
         // The user can change their mind from the row.
-        expectEqual(row(no, .claude).button, "Use cloud")
-        expectEqual(row(no, .claude).altButton, nil)
+        expectEqual(row(no, .cloud).button, "Use cloud")
+        expectEqual(row(no, .cloud).altButton, nil)
     }
 
     test("stay local is remembered across a relaunch") {
@@ -246,17 +266,17 @@ func setupTests() {
         var s = allGreen()
         _ = reduce(&s, .doctor(cuaGood + [signedIn], nowNs: 2))
         if let event { _ = reduce(&s, event) }
-        expectEqual(row(s, .claude).dot, .green)
-        expectEqual(row(s, .claude).detail, "Staying local")
-        expectEqual(row(s, .claude).button, "Use cloud")
+        expectEqual(row(s, .cloud).dot, .green)
+        expectEqual(row(s, .cloud).detail, "Staying local")
+        expectEqual(row(s, .cloud).button, "Use cloud")
         expectEqual(reduce(&s, .consentTapped(cloud: true)), [.sendConsent(true)])
-        expectEqual(row(s, .claude).detail, "Using Claude for hard steps")
+        expectEqual(row(s, .cloud).detail, "Using cloud models")
 
         // Never asked: the row still asks.
         var fresh = allGreen()
         _ = reduce(&fresh, .doctor(cuaGood + [signedIn], nowNs: 2))
         _ = reduce(&fresh, .settings(cloudConsent: false, asked: false))
-        expectEqual(row(fresh, .claude).dot, .amber)
+        expectEqual(row(fresh, .cloud).dot, .amber)
         expectEqual(SetupActions.settingsEvent([:]), nil)
     }
 
@@ -271,7 +291,7 @@ func setupTests() {
         expectEqual(reduce(&s, .consentTapped(cloud: true)), [])
         expectEqual(reduce(&s, .consentTapped(cloud: false)), [])
         _ = reduce(&s, .consentRequested("Use Claude for hard steps? Again."))
-        expectEqual(row(s, .claude).dot, .amber)
+        expectEqual(row(s, .cloud).dot, .amber)
         expectEqual(reduce(&s, .consentTapped(cloud: true)), [.sendConsent(true)])
         expectEqual(reduce(&s, .consentTapped(cloud: true)), [])
     }
@@ -364,8 +384,8 @@ func setupTests() {
         expectEqual(SetupActions.event(row(s, .cuaDriver), alt: false), nil)  // Checking…: no button
         _ = reduce(&s, .doctor([check("cua_driver", ok: false, fix: "f"), signedIn], nowNs: 1))
         expectEqual(SetupActions.event(row(s, .cuaDriver), alt: false), .checkAgainTapped)
-        expectEqual(SetupActions.event(row(s, .claude), alt: false), .consentTapped(cloud: true))
-        expectEqual(SetupActions.event(row(s, .claude), alt: true), .consentTapped(cloud: false))
+        expectEqual(SetupActions.event(row(s, .cloud), alt: false), .consentTapped(cloud: true))
+        expectEqual(SetupActions.event(row(s, .cloud), alt: true), .consentTapped(cloud: false))
         _ = reduce(&s, .polled(all, nowNs: 2))
         expectEqual(SetupActions.event(row(s, .microphone), alt: false), nil)
     }
@@ -469,9 +489,9 @@ func setupTests() {
         let effects = r.setupOpened(settings: stale)
         expectEqual(effects, [.feedSetup(stale), .feedSetup(.consentAnswered(true))])
         for case let .feedSetup(e) in effects { _ = reduce(&window, e) }
-        let claude = row(window, .claude)
+        let claude = row(window, .cloud)
         expectEqual(claude.dot, .green)
-        expectEqual(claude.detail, "Using Claude for hard steps")
+        expectEqual(claude.detail, "Using cloud models")
         expectEqual(claude.button, nil)
         expectEqual(claude.altButton, nil)
         expectEqual(reduce(&window, .consentTapped(cloud: false)), [], "no way to withdraw it")
@@ -484,9 +504,9 @@ func setupTests() {
         _ = r2.requested("Q")
         _ = r2.answered(cloud: false)
         for case let .feedSetup(e) in r2.setupOpened(settings: stale) { _ = reduce(&local, e) }
-        expectEqual(row(local, .claude).detail, "Staying local")
-        expectEqual(row(local, .claude).button, "Use cloud")
-        expectEqual(row(local, .claude).altButton, nil)
+        expectEqual(row(local, .cloud).detail, "Staying local")
+        expectEqual(row(local, .cloud).button, "Use cloud")
+        expectEqual(row(local, .cloud).altButton, nil)
 
         // Once the core's snapshot carries the answer, the snapshot alone says it.
         let carried = SetupEvent.settings(cloudConsent: true, asked: true)
@@ -503,14 +523,14 @@ func setupTests() {
         _ = reduce(&s, .consentRequested("Q"))
         _ = reduce(&s, .consentTapped(cloud: true))
         _ = reduce(&s, .settings(cloudConsent: false, asked: true))
-        expectEqual(row(s, .claude).detail, "Staying local")
+        expectEqual(row(s, .cloud).detail, "Staying local")
         // A stale snapshot (from before the answer reached the core) doesn't undo it.
         var t = allGreen()
         _ = reduce(&t, .doctor(cuaGood + [signedIn], nowNs: 2))
         _ = reduce(&t, .consentRequested("Q"))
         _ = reduce(&t, .consentTapped(cloud: true))
         _ = reduce(&t, .settings(cloudConsent: false, asked: false))
-        expectEqual(row(t, .claude).detail, "Using Claude for hard steps")
+        expectEqual(row(t, .cloud).detail, "Using cloud models")
     }
 
     test("relaunch waits for the old copy to exit, with the pid and path quoted") {

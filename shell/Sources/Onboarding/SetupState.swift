@@ -5,12 +5,12 @@ import Foundation
 // asks; SetupWindow draws and feeds events. Speech Recognition is never a row: Apple's on-device
 // transcriber works without it (docs/reference/apple-shell-apis.md, finding 2).
 
-/// One row, in onboarding order (step 5's grants, then cua-driver and Claude).
+/// One row, in onboarding order (step 5's grants, then cua-driver and cloud models).
 enum SetupItem: CaseIterable, Hashable {
-    case microphone, accessibility, inputMonitoring, screenRecording, cuaDriver, claude
+    case microphone, accessibility, inputMonitoring, screenRecording, cuaDriver, cloud
 
-    /// Every row but Claude must be green for setup to be done.
-    var required: Bool { self != .claude }
+    /// Every row but the cloud must be green for setup to be done.
+    var required: Bool { self != .cloud }
 }
 
 enum MicStatus: Equatable {
@@ -36,8 +36,9 @@ struct SetupState: Equatable {
     var doctor: [DoctorCheckMsg]?
     /// When the doctor was last asked or last answered.
     var lastDoctorNs: UInt64 = 0
-    /// Claude credentials found, from the doctor's `anthropic` check. nil until the first report.
-    var signedIn: Bool?
+    /// Some cloud provider can be used: a Claude sign-in (the doctor's `anthropic` check) or a
+    /// provider key (`cloud_keys`). nil until a report has either.
+    var cloudReady: Bool?
     /// `privacy.cloud_consent` from the latest `settings.snapshot`.
     var cloudConsent: Bool?
     /// `privacy.cloud_consent_asked`: the user answered, in this process or an earlier one. With no
@@ -119,8 +120,9 @@ enum SetupCopy {
     static let checkAgain = "Check again"
     static let relaunchHint = "Turned it on? Relaunch to finish."
     static let checking = "Checking…"
-    static let signedOut = "Optional. Run ant auth login in Terminal; private mode works without it."
-    static let usingClaude = "Using Claude for hard steps"
+    static let signedOut =
+        "Optional. Add a provider key in Settings \u{203a} Models, or sign in to Claude with ant auth login in Terminal."
+    static let usingCloud = "Using cloud models"
     static let stayingLocal = "Staying local"
     static let relaunch = "Relaunch Wingsuit"
     static let coreDown = "Wingsuit isn't working right now. Quit it from its menu bar icon, then open it again."
@@ -147,7 +149,7 @@ enum SetupCopy {
         case .inputMonitoring: return "Input Monitoring"
         case .screenRecording: return "Screen & System Audio Recording"
         case .cuaDriver: return "Background control"
-        case .claude: return "Claude (optional)"
+        case .cloud: return "Cloud models (optional)"
         }
     }
 
@@ -163,8 +165,8 @@ enum SetupCopy {
             return "to capture the window an agent works in, for cua-driver and text recognition; never apps on the \"Never look at\" list"
         case .cuaDriver:
             return "how agents click and type in other apps without taking your cursor or focus; nothing to grant"
-        case .claude:
-            return "helps with hard steps, only after you sign in and agree"
+        case .cloud:
+            return "a provider's models, used only after you agree; without them, everything runs on this Mac"
         }
     }
 }
@@ -217,8 +219,9 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         s.doctor = checks
         s.doctorOverdue = false
         s.lastDoctorNs = max(s.lastDoctorNs, now)
-        // A warning (`ok` with a fix) is the doctor's "no credentials": not signed in.
-        s.signedIn = checks.first { $0.id == "anthropic" }.map { $0.ok && $0.fix == nil }
+        // A warning (`ok` with a fix) is the doctor's "none": no sign-in, no key.
+        let ready = checks.filter { $0.id == "anthropic" || $0.id == "cloud_keys" }.map { $0.ok && $0.fix == nil }
+        s.cloudReady = ready.isEmpty ? nil : ready.contains(true)
     case let .settings(cloudConsent, asked):
         s.cloudConsent = cloudConsent
         s.consentAsked = asked
@@ -288,7 +291,7 @@ private func grant(_ s: inout SetupState, _ item: SetupItem) -> [SetupEffect] {
     case .screenRecording:
         effect = s.perms.screenRecording ? nil
             : first ? .requestScreenRecording : .openPane(SetupPanes.screenRecording)
-    case .cuaDriver, .claude:
+    case .cuaDriver, .cloud:
         effect = nil  // these rows have Check again and the consent buttons instead
     }
     guard let effect else { return [] }
@@ -336,8 +339,8 @@ private func row(_ item: SetupItem, _ s: SetupState) -> SetupRow {
             r.detail = cua.compactMap { $0 }.first { !$0.ok }?.fix ?? SetupCopy.cuaFallback
             r.button = SetupCopy.checkAgain
         }
-    case .claude:
-        claude(&r, s)
+    case .cloud:
+        cloud(&r, s)
     }
     return r
 }
@@ -355,12 +358,12 @@ private func permission(_ r: inout SetupRow, granted: Bool, requested: Bool, rel
     }
 }
 
-private func claude(_ r: inout SetupRow, _ s: SetupState) {
+private func cloud(_ r: inout SetupRow, _ s: SetupState) {
     guard s.doctor != nil else {
         r.detail = SetupCopy.checking
         return
     }
-    guard s.signedIn == true else {
+    guard s.cloudReady == true else {
         r.dot = .gray
         r.detail = SetupCopy.signedOut
         r.button = SetupCopy.checkAgain
@@ -368,7 +371,7 @@ private func claude(_ r: inout SetupRow, _ s: SetupState) {
     }
     if s.cloudConsent == true || s.consentAnswer == true {
         r.dot = .green
-        r.detail = SetupCopy.usingClaude
+        r.detail = SetupCopy.usingCloud
     } else if stayingLocal(s) {
         r.dot = .green
         r.detail = SetupCopy.stayingLocal
