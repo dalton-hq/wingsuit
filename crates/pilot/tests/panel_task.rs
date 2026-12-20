@@ -55,8 +55,8 @@ async fn panel(p: &P, request: &str) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dismiss_clears_an_idle_file_question_without_answering_it() {
-    let (p, brain) = harness(studio(), &[FILES_TURN]);
+async fn dismiss_clears_an_idle_question_without_answering_it() {
+    let (p, brain) = harness(studio(), &ASKS);
     panel(
         &p,
         "Make a new text file named Example.txt in my Projects folder",
@@ -71,13 +71,13 @@ async fn dismiss_clears_an_idle_file_question_without_answering_it() {
     send(&p, PilotEvent::UserDismiss).await;
     until(|| p.ui.rec.bars().len() > bars.len()).await;
     assert!(!p.ui.rec.bars().last().unwrap().text.contains('?'));
-    // Only the task loop's turn that handed the request to the new-file tool.
-    only_the_handoff(&brain);
+    // Only the turns that asked: dismissing sends nothing back to the agent.
+    assert_eq!(brain.requests().len(), ASKS.len());
     no_effect(&p);
 }
 
-/// The agent decides: a request one of Wingsuit's file tools could take is still the agent's,
-/// and a tool runs only when the agent hands it over. Here it asks its own question instead.
+/// The agent decides: a request about a file is the agent's like any other. Here it asks
+/// its own question, and nothing touches a file.
 #[tokio::test(start_paused = true)]
 async fn a_file_request_the_agent_keeps_runs_no_file_tool() {
     let (p, brain) = harness(studio(), &ASKS);

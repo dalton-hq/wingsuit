@@ -43,7 +43,6 @@ impl Controller {
         }) else {
             return;
         };
-        *lock(&self.shared.file_ask) = None;
         *lock(&self.shared.drive_ask) = None;
         // Closing a receipt retires the words, never the outcome of a failed action.
         self.shared.retire_question(&prompt);

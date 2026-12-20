@@ -29,7 +29,7 @@ pub enum TextFailure {
     Interrupted,
     #[error("That name is already in use. Choose another filename.")]
     Conflict,
-    #[error("Choose one regular home folder and a plain .txt filename.")]
+    #[error("Choose one regular home folder and a plain .txt, .md or .csv filename.")]
     Invalid,
     #[error("I couldn't find that folder under your home folder.")]
     Missing,
@@ -52,30 +52,6 @@ pub struct PreparedText {
     requested: String,
     name: String,
     bound: Bound,
-}
-
-/// Retain the open file across the reveal preview, so a replacement can't
-/// reuse its identity even if its name and bytes are identical.
-pub(crate) struct SavedText {
-    target: PreparedText,
-    file: File,
-    contents: String,
-}
-
-impl SavedText {
-    pub(crate) async fn revalidate(self) -> Option<Self> {
-        let check = spawn_blocking(move || {
-            self.target.recheck().ok()?;
-            let mut bytes = vec![0; self.contents.len()];
-            self.file.read_exact_at(&mut bytes, 0).ok()?;
-            (bytes == self.contents.as_bytes()
-                && self
-                    .target
-                    .matches(&self.file, &self.target.name, bytes.len()))
-            .then_some(self)
-        });
-        tokio::time::timeout(LIST_TIMEOUT, check).await.ok()?.ok()?
-    }
 }
 
 impl std::fmt::Debug for PreparedText {
@@ -174,13 +150,16 @@ pub(super) fn bind(home: &Path, requested: &str) -> Result<Bound, TextFailure> {
     open_child(root, folder)
 }
 
-fn open_child(root: OwnedFd, folder: String) -> Result<Bound, TextFailure> {
+pub(super) fn open_child(root: OwnedFd, folder: String) -> Result<Bound, TextFailure> {
     if !folder_allowed(&folder) {
         return Err(Invalid);
     }
     let root_info = fs::fstat(&root).map_err(|_| Unverified)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir = fs::openat(&root, &folder, flags, Mode::empty()).map_err(|_| Invalid)?;
+    let dir = fs::openat(&root, &folder, flags, Mode::empty()).map_err(|e| match e {
+        Errno::NOENT => Missing,
+        _ => Invalid,
+    })?;
     let info = fs::fstat(&dir).map_err(|_| Unverified)?;
     if info.st_uid != root_info.st_uid
         || info.st_dev != root_info.st_dev
@@ -214,6 +193,9 @@ pub(super) fn available(dir: &OwnedFd, name: &str) -> Result<(), TextFailure> {
     }
 }
 
+/// The kinds of new file a text write may make: plain text, never anything that runs or opens.
+const PLAIN_TEXT: [&str; 3] = ["txt", "md", "csv"];
+
 pub(super) async fn prepare(
     home: PathBuf,
     folder: &str,
@@ -225,9 +207,9 @@ pub(super) async fn prepare(
     if !home.is_absolute()
         || home.file_name().is_none()
         || !folder_allowed(folder)
-        || !name
-            .rsplit_once('.')
-            .is_some_and(|(stem, ext)| component(stem) && ext.eq_ignore_ascii_case("txt"))
+        || !name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            component(stem) && PLAIN_TEXT.contains(&ext.to_ascii_lowercase().as_str())
+        })
     {
         return Err(Invalid);
     }
@@ -259,7 +241,7 @@ impl PreparedText {
 
     #[cfg(test)]
     async fn create(self, content: &str) -> Result<(), TextFailure> {
-        self.create_guarded(content, || true).await.map(drop)
+        self.create_guarded(content, || true).await
     }
 
     /// A queued blocking job can outlive the countdown. Poll the original
@@ -269,7 +251,7 @@ impl PreparedText {
         self,
         content: &str,
         allowed: impl Fn() -> bool + Send + 'static,
-    ) -> Result<SavedText, TextFailure> {
+    ) -> Result<(), TextFailure> {
         if content.len() > 16 * 1024
             || content
                 .chars()
@@ -278,16 +260,9 @@ impl PreparedText {
             return Err(Invalid);
         }
         let contents = content.to_owned();
-        spawn_blocking(move || {
-            let file = self.commit(contents.as_bytes(), allowed)?;
-            Ok(SavedText {
-                target: self,
-                file,
-                contents,
-            })
-        })
-        .await
-        .map_err(|_| Unverified)?
+        spawn_blocking(move || self.commit(contents.as_bytes(), allowed).map(drop))
+            .await
+            .map_err(|_| Unverified)?
     }
 
     fn recheck(&self) -> Result<(), TextFailure> {

@@ -14,8 +14,7 @@ use wingsuit_proto::secret;
 
 use crate::web;
 
-pub(crate) mod invoice;
-pub use invoice::InvoiceFolder;
+pub mod home;
 mod new_text;
 mod search;
 mod subset;
@@ -398,10 +397,16 @@ pub trait Files: Send + Sync {
         (entry.dir && found.next().is_none()).then(|| SearchRoot::listed(entry.path))
     }
 
-    /// Claim a verified on-screen folder without reading any entries.
-    /// A listing-only provider cannot grant filesystem access.
-    async fn invoice_folder(&self, _path: &Path) -> Option<InvoiceFolder> {
-        None
+    /// What is in one folder under Home, bound without following a link ([`home::list`]).
+    /// Listing access alone does not vouch for that, so only a provider with file binding
+    /// opts in.
+    async fn list_home(&self, _path: &home::HomePath) -> Result<home::Listing, &'static str> {
+        Err(home::NO_ACCESS)
+    }
+
+    /// The words of one plain text file under Home ([`home::read_text`]).
+    async fn read_text(&self, _path: &home::HomePath) -> Result<String, &'static str> {
+        Err(home::NO_ACCESS)
     }
 
     /// Bind a proposed destination without creating anything. Existing file providers
@@ -430,13 +435,6 @@ pub trait Files: Send + Sync {
         _folder: Option<&str>,
     ) -> Result<image_export::PreparedImage, &'static str> {
         Err(image_export::CHANGED)
-    }
-
-    /// Inspect exactly one named image. Listing access does not authorize
-    /// reading an image, so only a provider with file binding opts in.
-    #[cfg(target_os = "macos")]
-    async fn inspect_image(&self, _folder: &str, _name: &str) -> Option<image_export::Inspection> {
-        None
     }
 }
 
@@ -722,10 +720,6 @@ impl Files for MacFiles {
         SearchRoot::local(self.home(), name.to_owned()).await
     }
 
-    async fn invoice_folder(&self, path: &Path) -> Option<InvoiceFolder> {
-        InvoiceFolder::pin(self.home(), path.to_owned()).await
-    }
-
     async fn list(&self, dir: &Path) -> Vec<Entry> {
         if self.guarded(dir) {
             return Vec::new();
@@ -736,6 +730,14 @@ impl Files for MacFiles {
             Ok(Ok(found)) => found,
             _ => Vec::new(),
         }
+    }
+
+    async fn list_home(&self, path: &home::HomePath) -> Result<home::Listing, &'static str> {
+        home::list(self.home(), path.clone()).await
+    }
+
+    async fn read_text(&self, path: &home::HomePath) -> Result<String, &'static str> {
+        home::read_text(self.home(), path.clone()).await
     }
 
     async fn prepare_text(&self, folder: &str, name: &str) -> Result<PreparedText, TextFailure> {
@@ -765,11 +767,6 @@ impl Files for MacFiles {
             folder.map(str::to_owned),
         )
         .await
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn inspect_image(&self, folder: &str, name: &str) -> Option<image_export::Inspection> {
-        image_export::Inspection::read(self.home(), folder.to_owned(), name.to_owned()).await
     }
 }
 

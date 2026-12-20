@@ -75,16 +75,6 @@ use crate::verify::CaptureGate;
 use crate::vision::Ocr;
 use crate::web::{self, OpenMode, Opener};
 
-mod documents;
-mod file_tools;
-#[cfg(target_os = "macos")]
-mod image_export;
-#[cfg(target_os = "macos")]
-mod image_selection;
-mod invoice_folder;
-mod new_document;
-#[cfg(target_os = "macos")]
-mod subset;
 mod task_input;
 
 /// The agent every request starts on. A request the agent shares adds B, C, … (`crew`).
@@ -113,9 +103,6 @@ const RESUME_WORDS: [&str; 6] = [
 ];
 /// Typed requests get utterance numbers from here up, clear of the shell's.
 const TYPED_UTTERANCES: u64 = 1 << 48;
-/// How long a step waits for the window of an app an earlier step opened. A cold launch
-/// returns before the app's first window exists (`cua-driver-mcp.md` §6, `launch_app` cold).
-const OPEN_WAIT: Duration = Duration::from_secs(5);
 /// How often `idle` looks again.
 const IDLE_TICK: Duration = Duration::from_millis(1);
 /// A wait that never ends in practice.
@@ -244,7 +231,6 @@ impl Pilot {
             capture: Mutex::default(),
             drive_ask: Mutex::new(None),
             worked: Mutex::default(),
-            file_ask: Mutex::new(None),
             steering: Mutex::default(),
             internal: internal_tx.clone(),
             mouse: Mutex::default(),
@@ -328,7 +314,7 @@ struct Shared {
     facts: Option<Arc<dyn MacFacts>>,
     /// Opens web pages by rule (`web`); without it there is no such rule.
     opener: Option<Arc<dyn Opener>>,
-    /// The user's folders, for "open that X file" (`files`); it opens through `opener`.
+    /// The person's folders, for the agent's file tool.
     files: Option<Arc<dyn Files>>,
     /// The numbered asks open now: a number said or typed answers the most recent one.
     asks: Arc<Asks>,
@@ -339,8 +325,6 @@ struct Shared {
     drive_ask: Mutex<Option<DriveAsk>>,
     /// The tabs Wingsuit opened lately, by the page asked for: asked again, it works that tab.
     worked: Mutex<web::Worked>,
-    /// One interactive file destination. Tagged tasks neither read nor set it.
-    file_ask: Mutex<Option<FileAsk>>,
     /// The task loops of the user's own requests that run now, by seat (see `Steering`).
     steering: Mutex<HashMap<u64, Steer>>,
     /// To the controller: words a loop took but never read go back as a request.
@@ -350,12 +334,6 @@ struct Shared {
     /// Held while one agent asks for the mouse: another agent's ask waits, and takes that answer
     /// when it is about the same window.
     mouse_ask: tokio::sync::Mutex<()>,
-}
-
-struct FileAsk {
-    pending: crate::sources::new_document::Pending,
-    until: Instant,
-    shell: watch::Receiver<bool>,
 }
 
 /// A question the task loop asked.
@@ -1297,7 +1275,6 @@ impl Controller {
                 .as_ref()
                 .map_or_else(|| Instant::now() + FAR, |p| p.deadline);
             let has_deadline = self.pending.is_some();
-            let file_deadline = lock(&self.shared.file_ask).as_ref().map(|a| a.until);
             tokio::select! {
                 biased;
                 Some(msg) = self.internal_rx.recv() => self.internal(msg),
@@ -1306,26 +1283,10 @@ impl Controller {
                     Some(ev) => self.event(ev),
                 },
                 () = sleep_until(deadline), if has_deadline => self.finish_turn(),
-                () = sleep_until(file_deadline.unwrap_or(deadline)), if file_deadline.is_some() => self.expire_file_ask(),
             }
             self.publish_busy();
         }
         self.shutdown().await;
-    }
-
-    fn expire_file_ask(&self) {
-        let expired = lock(&self.shared.file_ask).take_if(|a| Instant::now() >= a.until);
-        let Some(ask) = expired else { return };
-        if self.user_turn_open() || !lock(&self.shared.board).status.interactive {
-            return;
-        }
-        let prompt = bar_waiting(AGENT, ask.pending.question());
-        let shown = lock(&self.shared.last_bar)
-            .take_if(|b| b.text == prompt.text && b.detail == prompt.detail);
-        if shown.is_some() {
-            self.shared.agent_state(AGENT, AgentState::Done);
-            self.shared.bar(rest_bar(&self.cfg));
-        }
     }
 
     fn publish_busy(&mut self) {
@@ -1455,9 +1416,6 @@ impl Controller {
             }
             PilotEvent::Shell { attached } => {
                 let was = self.shared.shell.send_replace(attached);
-                if !attached {
-                    *lock(&self.shared.file_ask) = None;
-                }
                 // A shell that was there leaves: an agent's running task can no longer show a
                 // countdown or take a Stop, so it stops. Queued ones read the flag when they
                 // start. The user's own work runs on. A second "no shell" (a refused shell
@@ -1608,14 +1566,9 @@ impl Controller {
             Some(utt) if p.utterance == Some(utt.id) => {
                 utt.state = TurnState::Done;
                 // A timeout can close an utterance with just a hypothesis: words still being
-                // recognized are never acted on, whatever they say. A file tool's question
-                // stays up; anything else is asked for again.
+                // recognized are never acted on, whatever they say. They are asked for again.
                 if utt.final_text.is_none() {
-                    let file_ask = lock(&self.shared.file_ask)
-                        .as_ref()
-                        .map(|a| a.pending.question().to_string());
-                    let again = file_ask.as_deref().unwrap_or(copy::SAY_AGAIN);
-                    self.shared.bar(bar_waiting(AGENT, again));
+                    self.shared.bar(bar_waiting(AGENT, copy::SAY_AGAIN));
                     return;
                 }
                 (Some(utt.id), utt.text().to_string())
@@ -1771,9 +1724,6 @@ impl Controller {
             self.stop(t_ns, utterance);
             return false;
         }
-        if is_resume(&text) {
-            *lock(&self.shared.file_ask) = None;
-        }
         if text.is_empty() || is_resume(&text) {
             // A yes to the ask to borrow the screen on the bar now. A resume word meant for a
             // pause is never one: an agent that is paused has no ask up.
@@ -1863,7 +1813,6 @@ impl Controller {
         // The mouse is the person's again: the next need asks afresh.
         lock(&self.shared.mouse).clear();
         *lock(&self.shared.drive_ask) = None;
-        *lock(&self.shared.file_ask) = None;
         *lock(&self.shared.last_bar) = None;
         self.shared.ui.send(CoreMsg::OverlayClear { id: None });
         self.shared.bar(BarState {
@@ -1893,9 +1842,6 @@ impl Controller {
     /// Its windows are free for the others once they have, never while a driver call it already
     /// sent is still landing. Its card and dot say it did not finish (Failed), never Done.
     fn stop_one(&mut self, agent: &str, t_ns: u64) {
-        if agent == AGENT {
-            *lock(&self.shared.file_ask) = None;
-        }
         let tracer = self.shared.tracer.clone();
         tracer.mark_at(
             names::STOP_ALL_REQUESTED,
@@ -2166,7 +2112,6 @@ impl Controller {
             open_mode: OpenMode::Background,
             cant_tell: Mutex::new(None),
             seat: seat_id,
-            files: Mutex::new(file_tools::FileTools::Off),
             split: Mutex::new(Split::Off),
         };
         self.launch(cancel, move |after| async move {
@@ -2214,8 +2159,6 @@ struct Turn {
     cant_tell: Mutex<Option<BarState>>,
     /// This agent context's registration with the agent manager.
     seat: u64,
-    /// Wingsuit's own file tools, as the task loop this request runs may pick them.
-    files: Mutex<file_tools::FileTools>,
     /// Whether the loop's first turn may share the request among agents, and the shares it
     /// gave ([`drive::DriveEnd::Split`]).
     split: Mutex<Split>,
@@ -2316,13 +2259,6 @@ impl Turn {
         {
             self.open_mode = OpenMode::Visible;
         }
-        let file_ask = if self.task.is_none() {
-            lock(&self.shared.file_ask)
-                .take()
-                .filter(|a| Instant::now() < a.until)
-        } else {
-            None
-        };
         // Words that hold a password, or a private value while the model is in the cloud,
         // never go to a model: not even to the one that asks whether they were for us.
         if let Some(note) = self.private_words().await {
@@ -2334,13 +2270,6 @@ impl Turn {
             self.text = copy::PRIVATE_REQUEST.into();
             let out = self.drive_blocked(note.into());
             self.finish(Some(&out));
-            return;
-        }
-        // A file tool asked a question (a new file's name or folder): these words answer it
-        // while it is still up.
-        if let Some(ask) = file_ask
-            && self.answer_file_ask(ask).await
-        {
             return;
         }
         // The agent asked a question: the next words answer it, and it goes on, while the
@@ -2486,49 +2415,6 @@ impl Turn {
             })
     }
 
-    /// These words answer the question a file tool asked (a new file's name or folder): the
-    /// tool goes on with them. False when they are no answer to it.
-    async fn answer_file_ask(&self, ask: FileAsk) -> bool {
-        use crate::sources::new_document::Intent;
-        let Some(request) = ask.pending.answer(&self.text) else {
-            return false;
-        };
-        let shell = ask.shell;
-        if self.gated && !self.for_me().await {
-            return true;
-        }
-        if self.task.is_none() {
-            *lock(&self.shared.drive_ask) = None;
-        }
-        let attached = || {
-            let shown = shell.borrow();
-            *shown && !shown.has_changed() && !self.cancel().is_cancelled()
-        };
-        if !attached() {
-            return true;
-        }
-        let request = match request {
-            Ok(Intent::Ask(pending)) => {
-                let question = pending.question();
-                if self.task.is_none() && !self.cfg.headless && !self.cfg.dry_run {
-                    let mut slot = lock(&self.shared.file_ask);
-                    if attached() {
-                        *slot = Some(FileAsk {
-                            pending,
-                            until: Instant::now() + DRIVE_ASK_TTL,
-                            shell,
-                        });
-                    }
-                }
-                Err(question)
-            }
-            Ok(Intent::Save(req)) => Ok(req),
-            Err(note) => Err(note),
-        };
-        self.new_document(request).await;
-        true
-    }
-
     /// Always mode: were these words for us? Ignored, uncertain or stopped is no. A picker
     /// that does not answer says so on the bar.
     async fn for_me(&self) -> bool {
@@ -2585,8 +2471,7 @@ impl Turn {
     /// The bar and the card once the request is over. Alongside other agents, the bar is the
     /// group's until every agent is through (`side_by_side`).
     fn finish(&self, last: Option<&StepOutcome>) {
-        // A file tool the loop handed the request to already finished it.
-        if self.cancel().is_cancelled() || *lock(&self.files) == file_tools::FileTools::Ran {
+        if self.cancel().is_cancelled() {
             return;
         }
         if let Some(g) = self.ui.group() {
@@ -3133,8 +3018,8 @@ impl Turn {
                 self.drive_in_on(&goal, &win, Vec::new(), page).await
             }
         };
-        // The loop handed the request to a file tool, or to agents: their own lines stand for it.
-        if self.tool_ran() || matches!(*lock(&self.split), Split::Handed(_)) {
+        // The loop handed the request to agents: their own lines stand for it.
+        if matches!(*lock(&self.split), Split::Handed(_)) {
             self.shared.drop_line(&line);
             return out;
         }
@@ -3175,14 +3060,7 @@ impl Turn {
         seed: Vec<String>,
         page: Option<web::WebRequest>,
     ) -> StepOutcome {
-        self.offer_file_tools(&goal.text);
         let (driven, added) = self.run_loop(goal, win, seed, page).await;
-        if std::mem::take(&mut *lock(&self.files)) == file_tools::FileTools::Handed {
-            self.ui.set_line(None);
-            self.run_file_tool().await;
-            *lock(&self.files) = file_tools::FileTools::Ran;
-            return driven.outcome(goal);
-        }
         if let drive::DriveEnd::Asked(q) = &driven.end
             && self.task.is_none()
         {
@@ -3216,7 +3094,6 @@ impl Turn {
             turn: self,
             lines: Mutex::new(Vec::new()),
             added: Mutex::new(Vec::new()),
-            files: page.is_none() && *lock(&self.files) == file_tools::FileTools::Offered,
             splits: page.is_none() && *lock(&self.split) == Split::Offered,
         };
         let steering = self
@@ -3228,9 +3105,6 @@ impl Turn {
             None => drive::drive_seeded(&self.ctx, win, goal, &host, seed).await,
         };
         drop(steering);
-        if driven.end == drive::DriveEnd::Handoff {
-            *lock(&self.files) = file_tools::FileTools::Handed;
-        }
         // Only the request's first loop may share it.
         *lock(&self.split) = match &driven.end {
             drive::DriveEnd::Split(shares) => Split::Handed(shares.clone()),
@@ -3475,7 +3349,6 @@ impl Turn {
             open_mode: OpenMode::Background,
             cant_tell: Mutex::new(None),
             seat: seat_id,
-            files: Mutex::new(file_tools::FileTools::Off),
             split: Mutex::new(Split::Off),
         })
     }
@@ -3635,52 +3508,6 @@ impl Turn {
             ));
         }
     }
-
-    /// What a rule that opens something does before it: the request is the rule's from here,
-    /// traced under `rule`, on a panel line and the bar.
-    async fn begin_open(&self, rule: &str) -> LineRef {
-        self.ctx.undo.lock().await.begin_task();
-        lock(&self.shared.last_agents).clear();
-        self.ctx.tracer.mark(
-            names::DECIDE_RULE,
-            Some(self.utterance),
-            Some(self.name()),
-            json!({"rule": rule}),
-        );
-        let text = match rule {
-            files::RULE => "Checking the file",
-            web::RULE => "Checking the browser",
-            _ => "Checking the destination",
-        };
-        self.shared.push_line(self.name(), text, StepStatus::Active)
-    }
-
-    /// A tagged automation may contain a sensitive file or host. Keep the
-    /// destination on the user's own interactive turn only.
-    async fn preview_launch(&self, label: &str, background: impl FnOnce() -> String) -> bool {
-        if self.task.is_some() {
-            step::preview_open(&self.ctx, self.utterance, &background()).await
-        } else {
-            step::preview_open(&self.ctx, self.utterance, label).await
-        }
-    }
-
-    /// How an opening came out: its line, its outcome and the request's end.
-    fn end_open(&self, line: LineRef, out: StepOutcome) {
-        let (status, text) = match &out {
-            StepOutcome::Done { action, label, .. }
-            | StepOutcome::WouldDo { action, label, .. } => {
-                (StepStatus::Done, Some(copy::step_text(*action, label)))
-            }
-            StepOutcome::Answered { text } => (StepStatus::Done, Some(text.clone())),
-            StepOutcome::Question(_) => (StepStatus::Question, None),
-            _ => (StepStatus::Failed, None),
-        };
-        self.shared.set_line(&line, status, text, None);
-        self.shared
-            .push_outcome(self.task.as_deref(), &self.text, &out);
-        self.finish(Some(&out));
-    }
 }
 
 /// A task loop of the user's own request, while it runs (see `Steering`).
@@ -3769,8 +3596,6 @@ struct PanelHost<'a> {
     lines: Mutex<Vec<LineRef>>,
     /// What the user added to the goal while the loop worked, oldest first.
     added: Mutex<Vec<Said>>,
-    /// Whether one of Wingsuit's own file tools takes the request ([`file_tools`]).
-    files: bool,
     /// Whether the first turn may share the request among agents ([`Split::Offered`]).
     splits: bool,
 }
@@ -3781,8 +3606,8 @@ impl drive::DriveHost for PanelHost<'_> {
         true
     }
 
-    fn file_tools(&self) -> bool {
-        self.files
+    fn files(&self) -> Option<Arc<dyn Files>> {
+        self.turn.shared.files.clone()
     }
 
     fn splits(&self) -> bool {

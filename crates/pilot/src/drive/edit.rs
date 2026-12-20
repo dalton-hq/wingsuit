@@ -12,8 +12,6 @@ use wingsuit_hands::DriverError;
 use wingsuit_proto::screen::{ActionKind, Element, WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::names;
 
-pub(crate) mod save;
-
 pub(crate) const BODY: &str = "document text";
 pub(crate) const CHANGED: &str = "The document changed. I stopped before the next step.";
 
@@ -45,90 +43,18 @@ fn body(snap: &WindowSnapshot) -> Option<&Element> {
 }
 
 pub(crate) async fn read(ctx: &AgentCtx, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
-    checked_read(ctx, win, None).await
-}
-
-/// Read a named source in the background without relaxing the main-window
-/// requirement on edit, revalidation, rollback or save.
-pub(crate) async fn read_source(
-    ctx: &AgentCtx,
-    expected: &WindowInfo,
-) -> Result<WindowSnapshot, DriverError> {
-    checked_read(ctx, expected.win, Some(expected)).await
-}
-
-/// A Save receipt or verified disk bytes still need the exact leased editor.
-/// Its main window can change. Never accept a different same-named file or
-/// authorize more input. Only a transient refusal gets one more read.
-pub(crate) async fn saved(
-    ctx: &AgentCtx,
-    before: &WindowSnapshot,
-    original_url: Option<&str>,
-) -> Option<WindowSnapshot> {
-    use std::time::Duration;
-    let expected = body(before)?.value.as_deref()?;
-    let held = save::guard(ctx, before.info.win)?;
-    let read = async {
-        for attempt in 0..2 {
-            if !held() {
-                return None;
-            }
-            match read_source(ctx, &before.info).await {
-                Ok(after) => {
-                    let text = body(&after)?.value.as_deref()?;
-                    if text != expected || !held() {
-                        return None;
-                    }
-                    // A transient metadata refusal can only lead to another
-                    // complete editor read. A conflicting URL ends the proof.
-                    match original_url {
-                        None => return held().then_some(after),
-                        Some(url) => match ctx.driver.document_url(&after.info).await {
-                            Some(current) if current == url => return held().then_some(after),
-                            None if attempt == 0 => {}
-                            _ => return None,
-                        },
-                    }
-                }
-                Err(DriverError::NotFound(_) | DriverError::Timeout) if attempt == 0 => {}
-                Err(_) => return None,
-            }
-            tokio::time::sleep(Duration::from_millis(75)).await;
-        }
-        None
-    };
-    tokio::select! {
-        biased;
-        () = ctx.cancel.cancelled() => None,
-        result = tokio::time::timeout(Duration::from_millis(650), read) => result.ok().flatten(),
-    }
-}
-
-async fn checked_read(
-    ctx: &AgentCtx,
-    win: WindowRef,
-    source: Option<&WindowInfo>,
-) -> Result<WindowSnapshot, DriverError> {
     let mut snap = ctx.driver.snapshot(&ctx.session, win).await?;
     let unavailable = || DriverError::NotFound("complete document".into());
-    // A different or unsafe source must not be mistaken for a transient AX refusal.
-    let lost = || match source {
-        Some(_) => DriverError::StaleElement(BODY.into()),
-        None => unavailable(),
-    };
+    let lost = unavailable;
     if snap.info.win != win || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id) {
         return Err(lost());
     }
     let el = body(&snap).ok_or_else(lost)?;
-    let exact = if let Some(source) = source {
-        if source.title != snap.info.title || source.bundle_id != snap.info.bundle_id {
-            return Err(lost());
-        }
-        ctx.driver.read_only_document(&snap.info).await
-    } else {
-        ctx.driver.document_text(&snap.info).await
-    }
-    .ok_or_else(unavailable)?;
+    let exact = ctx
+        .driver
+        .document_text(&snap.info)
+        .await
+        .ok_or_else(unavailable)?;
     if exact.trim().is_empty()
         || exact.encode_utf16().count() > 4096
         || plan::names_secret(&exact)
@@ -150,35 +76,6 @@ async fn checked_read(
     el.label = BODY.into();
     el.value = Some(exact);
     Ok(snap)
-}
-
-pub(crate) struct Document {
-    pub title: String,
-    pub expected: String,
-    pub(crate) handoff: Option<std::sync::Arc<super::append::Handoff>>,
-}
-
-impl Document {
-    pub(crate) fn field<'a>(&self, snap: &'a WindowSnapshot) -> Option<&'a Element> {
-        let el = body(snap)?;
-        (self.title == snap.info.title
-            && el.label == BODY
-            && el.value.as_ref() == Some(&self.expected))
-        .then_some(el)
-    }
-}
-
-pub(super) fn append_line(before: &str, item: &str) -> String {
-    let end = if before.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    if before.ends_with('\n') {
-        format!("{before}{item}{end}")
-    } else {
-        format!("{before}{end}{item}")
-    }
 }
 
 pub(crate) fn leased(ctx: &AgentCtx, win: WindowRef) -> bool {
@@ -241,21 +138,7 @@ pub(super) async fn execute(
         let intent = Intent {
             utterance: goal.utterance,
             phase: Phase::EndOfTurn,
-            text: if keys.is_none()
-                && let Aim::Document(doc) = &aim
-                && let Some(transfer) = &doc.handoff
-            {
-                transfer.preview.clone()
-            } else if count == 0
-                && risk == Some(RiskCategory::Delete)
-                && let (Aim::Document(doc), Some(new)) = (&aim, &text)
-            {
-                format!(
-                    "{} lines with {} selected rows",
-                    doc.expected.lines().count(),
-                    new.lines().count()
-                )
-            } else if count > 1 {
+            text: if count > 1 {
                 format!("{count} matches")
             } else {
                 title.into()

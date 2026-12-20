@@ -1257,17 +1257,6 @@ pub fn llm_router(
     Arc::new(LlmRouter::new(config, Some(cloud), local, use_cloud))
 }
 
-/// The task loop's first turn on a request one of Wingsuit's own file tools takes: it hands
-/// the request to them, before it changes anything.
-pub const FILES_TURN: &str = r#"{"note":"Handing this to the file tools","actions":[{"do":"files"}],"answer":null,"ask":null,"done":false,"checklist":null}"#;
-
-/// The only thing a model was asked: the task loop's one turn, which handed the request to
-/// Wingsuit's own file tools ([`FILES_TURN`]).
-pub fn only_the_handoff(model: &wingsuit_llm::fake::FakeLlm) {
-    let asked = model.requests();
-    assert_eq!(asked.len(), 1, "only the handoff turn: {asked:?}");
-}
-
 pub fn end_turn(text: &str) -> Result<LlmResponse, LlmError> {
     Ok(LlmResponse {
         text: text.into(),
@@ -1368,83 +1357,4 @@ pub fn script(deltas: &[&'static str]) -> Script {
         gap: Duration::ZERO,
         end: Ok(StopReason::EndTurn),
     }
-}
-
-/// A model that hands a request to Wingsuit's own file tools on its first task-loop turn
-/// ([`FILES_TURN`]); when none took it, it says it can't, and the done audit agrees. Tests of
-/// the file tools use it: nothing reaches them before the model.
-#[derive(Default)]
-pub struct Handoff {
-    requests: Mutex<Vec<(String, LlmRequest)>>,
-    goals: Mutex<Vec<String>>,
-}
-
-/// What a request's first message says between `<goal>` and `</goal>`.
-fn goal_in(req: &LlmRequest) -> Option<String> {
-    let text: String = req
-        .messages
-        .first()?
-        .parts
-        .iter()
-        .filter_map(|p| match p {
-            wingsuit_llm::Part::Text(t) => Some(t.as_str()),
-            _ => None,
-        })
-        .collect();
-    let start = text.find("<goal>")? + "<goal>".len();
-    let end = text[start..].find("</goal>")? + start;
-    Some(text[start..end].to_string())
-}
-
-impl Handoff {
-    pub fn requests(&self) -> Vec<(String, LlmRequest)> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl LlmClient for Handoff {
-    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.requests
-            .lock()
-            .unwrap()
-            .push((model.to_string(), req.clone()));
-        if req.system.starts_with("You are the hands of Wingsuit")
-            || req.system.starts_with("You operate a Mac")
-        {
-            let goal = goal_in(req).unwrap_or_default();
-            let mut goals = self.goals.lock().unwrap();
-            if goals.contains(&goal) {
-                end_turn(
-                    r#"{"note":"Can't","actions":[],"answer":"I can't do that here.","ask":null,"done":true,"show":null}"#,
-                )
-            } else {
-                goals.push(goal);
-                end_turn(FILES_TURN)
-            }
-        } else if req.system.starts_with("You audit") {
-            end_turn(r#"{"verdict":"achieved","reason":"it says so"}"#)
-        } else {
-            Err(LlmError::Http("Handoff: not a task-loop turn".into()))
-        }
-    }
-
-    async fn stream(
-        &self,
-        model: &str,
-        req: &LlmRequest,
-        _tx: mpsc::Sender<LlmEvent>,
-    ) -> Result<LlmResponse, LlmError> {
-        self.complete(model, req).await
-    }
-
-    fn provider(&self) -> &'static str {
-        "handoff"
-    }
-}
-
-/// A router whose every model is [`Handoff`], on this Mac only: nothing leaves loopback.
-pub fn handoff_router() -> Arc<LlmRouter> {
-    let model = Arc::new(Handoff::default());
-    llm_router(model.clone(), model, false)
 }

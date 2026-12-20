@@ -4,6 +4,8 @@
 //! wrapped with menu commands, a scripted picker that is never asked, and paused time.
 
 mod common;
+#[path = "drive/files.rs"]
+mod file_tool;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -521,8 +523,8 @@ struct RecHost {
     loads: Mutex<Option<(WindowInfo, String)>>,
     /// Every progress phase the loop reported, in order.
     phases: Mutex<Vec<wingsuit_pilot::status::Progress>>,
-    /// Whether Wingsuit's file tools take this request.
-    file_tools: std::sync::atomic::AtomicBool,
+    /// The files the loop's file tool works in: none unless a test lends a Home.
+    files: Mutex<Option<Arc<dyn wingsuit_pilot::files::Files>>>,
     /// The person's mouse: when set, every ask for it is a yes, and a click with it goes to this
     /// driver with the foreground allowed for that one click.
     mouse: Mutex<Option<Arc<FakeDriver>>>,
@@ -563,8 +565,8 @@ impl DriveHost for RecHost {
         self.phases.lock().unwrap().push(phase);
         false
     }
-    fn file_tools(&self) -> bool {
-        self.file_tools.load(std::sync::atomic::Ordering::SeqCst)
+    fn files(&self) -> Option<Arc<dyn wingsuit_pilot::files::Files>> {
+        self.files.lock().unwrap().clone()
     }
     fn pointer_lent(&self, _win: &WindowInfo) -> bool {
         self.lent_before.load(std::sync::atomic::Ordering::SeqCst)
@@ -5952,7 +5954,7 @@ async fn planner_speed_local_actions_have_only_applicable_fields() {
         ("wait", vec!["do"]),
         ("look", vec!["do"]),
         ("go", vec!["do", "front", "url"]),
-        ("files", vec!["do"]),
+        ("file", vec!["do", "into", "name", "op", "text"]),
     ] {
         let variant = kinds
             .iter()
@@ -6596,80 +6598,6 @@ async fn the_checklist_a_turn_keeps_is_shown_on_later_turns_and_to_the_audit() {
     assert!(!three.contains("[>] write hello"), "{three}");
     let audit = text_of(&llm.audits()[0], 0);
     assert!(audit.contains("[x] write hello"), "{audit}");
-}
-
-/// Wingsuit's own file tools are the agent's to pick: a "files" turn hands the request over and
-/// the loop ends, for the tool that takes it to finish the job.
-#[tokio::test(start_paused = true)]
-async fn a_files_turn_hands_the_request_to_the_file_tools() {
-    let llm = ScriptLlm::new(vec![says(turn(
-        "Handing it to the file tools",
-        vec![act(json!({"do": "files"}))],
-        false,
-    ))]);
-    let h = cloud_harness(llm.clone());
-    h.host
-        .file_tools
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let out = drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("total the invoices in my Invoices folder"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert_eq!(out.end, DriveEnd::Handoff);
-    assert_eq!(out.turns, 1);
-}
-
-/// With no file tool that takes the request, "files" is a failed step that says so, and the
-/// agent does the job itself.
-#[tokio::test(start_paused = true)]
-async fn files_with_no_tool_for_the_request_says_so_and_the_loop_goes_on() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Handing it to the file tools",
-            vec![act(json!({"do": "files"}))],
-            false,
-        )),
-        Box::new(|seen: &str| {
-            assert!(seen.contains("no file tool takes this request"), "{seen}");
-            turn(
-                "Typing",
-                vec![act(
-                    json!({"do": "type", "n": n_of(seen, "Note"), "text": "hello"}),
-                )],
-                false,
-            )
-            .to_string()
-        }),
-        says(turn("Done", vec![], true)),
-    ]);
-    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"the note says hello"}"#]);
-    let h = cloud_harness(llm.clone());
-    let out = drive(
-        &h.s.ctx,
-        &notes_win(),
-        &goal("put hello in the note"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert_eq!(out.end, DriveEnd::Done { answer: None });
-}
-
-/// The cloud planner is offered the file tools, as a kind with no fields.
-#[test]
-fn the_cloud_schema_offers_the_file_tools() {
-    let schema = wingsuit_pilot::drive::drive_schema();
-    let kinds = schema["properties"]["actions"]["items"]["anyOf"]
-        .as_array()
-        .unwrap();
-    assert!(kinds.iter().any(|k| {
-        k["properties"]["do"]["enum"]
-            .as_array()
-            .is_some_and(|verbs| verbs.contains(&json!("files")))
-    }));
-    assert!(wingsuit_pilot::drive::DRIVE_PROMPT.contains("{\"do\": \"files\"}"));
 }
 
 /// The cloud schema asks every turn for its checklist, null for a goal with one part.
@@ -8541,8 +8469,25 @@ fn each_kind_of_action_carries_only_its_fields() {
     assert_eq!(
         verbs,
         [
-            "caret", "click", "close", "drag", "files", "go", "key", "leave", "look", "menu",
-            "open", "scroll", "select", "set", "size", "think", "type", "wait"
+            "caret",
+            "click",
+            "close",
+            "drag",
+            "file",
+            "go",
+            "key",
+            "leave",
+            "look",
+            "menu",
+            "open",
+            "scroll",
+            "select",
+            "set",
+            "size",
+            "think",
+            "type",
+            "wait",
+            "wait_gone"
         ]
     );
     let spot = kinds
@@ -9808,7 +9753,7 @@ async fn a_wait_for_words_to_go_returns_once_they_are_gone() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Waiting",
-            vec![act(json!({"do": "wait", "gone": "loading"}))],
+            vec![act(json!({"do": "wait_gone", "text": "loading"}))],
             false,
         )),
         says(turn("Done", vec![], true)),
@@ -9845,7 +9790,7 @@ async fn a_wait_for_words_to_go_from_a_still_window_ends_early() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Waiting",
-            vec![act(json!({"do": "wait", "gone": "linkedin"}))],
+            vec![act(json!({"do": "wait_gone", "text": "linkedin"}))],
             false,
         )),
         says(turn("Done", vec![], true)),
@@ -9886,7 +9831,7 @@ async fn a_wait_for_words_to_go_keeps_waiting_while_the_window_changes() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Waiting",
-            vec![act(json!({"do": "wait", "gone": "uploading"}))],
+            vec![act(json!({"do": "wait_gone", "text": "uploading"}))],
             false,
         )),
         says(turn("Done", vec![], true)),

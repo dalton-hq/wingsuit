@@ -2,8 +2,6 @@
 mod common;
 #[path = "team_read/comparisons.rs"]
 mod comparisons;
-#[path = "team_read/replacement.rs"]
-mod replacement;
 use common::*;
 use std::{sync::Arc, time::Duration};
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
@@ -11,7 +9,6 @@ use wingsuit_llm::fake::FakeLlm;
 use wingsuit_pilot::{config::PilotConfig, events::PilotEvent, step::StepOutcome};
 use wingsuit_proto::{
     clock::now_ns,
-    messages::{BarFeedback, BarKind},
     screen::{WindowRef, WindowSnapshot},
 };
 

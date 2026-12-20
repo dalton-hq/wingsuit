@@ -280,8 +280,6 @@ pub(crate) enum Aim {
     Link(link::Request),
     /// A dialog glyph bound to one verified page, caption and position.
     Dismiss(Box<crate::drive::dismiss::Target>),
-    /// A change to a complete document, or Save after that exact change.
-    Document(edit::Document),
     /// A native command on an existing, named main document.
     Format(FormatCommand),
     /// An element of the window, found again by (role, label, path).
@@ -421,7 +419,6 @@ async fn attempt(
     }
 
     // 3. Snapshot and list (or the app list, for an app the loop opens).
-    let document = matches!(forced.aim, Aim::Document(_));
     let formatting = match forced.aim {
         Aim::Format(command) => Some(command),
         _ => None,
@@ -442,11 +439,6 @@ async fn attempt(
     }
     let mut revision = viewport::revision(ctx, win);
     let observed = match forced.aim.target() {
-        Aim::Document(_) => edit::read(ctx, win.win).await.map(|snap| Seen::Window {
-            list: build_list(ctx, &snap, intent),
-            snap,
-            menus: Menus::default(),
-        }),
         Aim::Link(_) | Aim::Dismiss(_) => {
             read_snapshot(ctx, win.win, intent, true)
                 .await
@@ -462,14 +454,6 @@ async fn attempt(
     };
     let mut seen = match observed {
         Ok(seen) => seen,
-        Err(DriverError::NotFound(_)) if document => {
-            let note = if intent.keys.as_deref() == Some("cmd+s") {
-                "I couldn't verify the document for Save. Bring it to the front and check your changes."
-            } else {
-                "I couldn't verify the whole document. Bring it to the front and try again."
-            };
-            return StepOutcome::Failed(note.into());
-        }
         Err(DriverError::ScreenLocked) => {
             show_problem(ctx, copy::SCREEN_LOCKED);
             return StepOutcome::Blocked(copy::SCREEN_LOCKED.into());
@@ -529,7 +513,7 @@ async fn attempt(
         &target,
         keys,
         risk_score,
-        !document && intent.dictation.is_some(),
+        intent.dictation.is_some(),
         &t,
     );
     // A point only pixels located, with no text under it: nothing says it is safe. Nor
@@ -657,7 +641,6 @@ async fn attempt(
         .filter(|cat| ctx.cfg.needs_confirm(*cat));
     let mut confirm_id = None;
     let mut font_sizes = None;
-    let mut save_url = None;
     // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
     let mut held = false;
     loop {
@@ -713,7 +696,6 @@ async fn attempt(
             // mandatory readbacks below. Other UI targets need a fresh
             // identity and preview when the user has moved the viewport.
             if !page_link
-                && !document
                 && formatting.is_none()
                 && (target.element.is_some() || target.point.is_some())
                 && action != ActionKind::Scroll
@@ -768,49 +750,23 @@ async fn attempt(
                 }
             }
         }
-        // Recheck the document or browser origin after the glide, pause or
+        // Recheck the format target or browser origin after the glide, pause or
         // countdown. Use the new element token only while the proof still holds.
-        if document || page_link || formatting.is_some() || reviewed {
+        if page_link || formatting.is_some() || reviewed {
             let f = forced;
             let snap = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
                 snap = async {
-                    if let Aim::Document(doc) = &f.aim {
-                        if let Some(transfer) = &doc.handoff
-                            && !transfer.current(ctx, win).await
-                        {
+                    if let Some(command) = formatting {
+                        if !ctx.driver.format_target(win, command.needs_selection()).await {
                             return Err(DriverError::NotFound(edit::CHANGED.into()));
                         }
-                        if action == ActionKind::Shortcut && intent.keys.as_deref() == Some("cmd+s") {
-                            save_url = tokio::time::timeout(
-                                Duration::from_millis(250),
-                                ctx.driver.document_url(win),
-                            ).await.ok().flatten();
-                            if let Some(transfer) = &doc.handoff
-                                && !transfer.same_url(save_url.as_deref())
-                            {
-                                return Err(DriverError::NotFound(edit::CHANGED.into()));
-                            }
+                        if command.needs_selection() {
+                            font_sizes = ctx.driver.font_sizes(win).await;
                         }
-                        let snapshot = edit::read(ctx, win.win).await?;
-                        if let Some(transfer) = &doc.handoff
-                            && !transfer.destination_current(ctx, win).await
-                        {
-                            return Err(DriverError::NotFound(edit::CHANGED.into()));
-                        }
-                        Ok(snapshot)
-                    } else {
-                        if let Some(command) = formatting {
-                            if !ctx.driver.format_target(win, command.needs_selection()).await {
-                                return Err(DriverError::NotFound(edit::CHANGED.into()));
-                            }
-                            if command.needs_selection() {
-                                font_sizes = ctx.driver.font_sizes(win).await;
-                            }
-                        }
-                        read_snapshot(ctx, win.win, intent, page_link).await
                     }
+                    read_snapshot(ctx, win.win, intent, page_link).await
                 } => snap,
             };
             let fresh = snap
@@ -908,13 +864,6 @@ async fn attempt(
             landed.halt = Some(Halt::Lost);
             return StepOutcome::Deferred;
         }
-        if let Aim::Document(doc) = &forced.aim
-            && let Some(transfer) = &doc.handoff
-            && !transfer.intact(ctx, win)
-        {
-            clear(ctx, &[cursor]);
-            return StepOutcome::Failed(changed.into());
-        }
         match act(
             ctx,
             win,
@@ -943,7 +892,7 @@ async fn attempt(
             {
                 return uncertain_scroll(ctx, cursor, intent);
             }
-            Err(DriverError::StaleElement(_)) if document || page_link => {
+            Err(DriverError::StaleElement(_)) if page_link => {
                 clear(ctx, &[cursor]);
                 return StepOutcome::Failed(changed.into());
             }
@@ -1007,9 +956,7 @@ async fn attempt(
                 check,
                 Acted {
                     action,
-                    document,
                     value,
-                    save_url,
                     page: page_link,
                     formatting,
                     font_sizes,
@@ -1038,29 +985,23 @@ async fn attempt(
             // A whole value written again replaces it again: never a doubled write.
             let uncertain_write = action == ActionKind::Type
                 && intent.dictation.is_some()
-                && !document
                 && !value
                 && current.menu.is_none()
                 && passed != Some(true)
                 && (changed
                     || after.is_none()
                     || matches!(effect, Effect::Unconfirmed | Effect::Confirmed));
-            // Only a verified document edit is ours to undo. Its Save must not hide
-            // the edit behind a separate shortcut entry when asked to "undo that".
-            if !document || (action == ActionKind::Type && passed == Some(true)) {
-                record_undo(
-                    ctx,
-                    win,
-                    intent,
-                    seen.snapshot(),
-                    after.as_ref().filter(|_| !uncertain_write),
-                    class,
-                    action,
-                    &current,
-                    document,
-                )
-                .await;
-            }
+            record_undo(
+                ctx,
+                win,
+                intent,
+                seen.snapshot(),
+                after.as_ref().filter(|_| !uncertain_write),
+                class,
+                action,
+                &current,
+            )
+            .await;
             if page_link {
                 landed.page_after = after;
             }
@@ -1999,7 +1940,7 @@ fn dictation_fields(snap: &WindowSnapshot, max: usize) -> CandidateList {
 // ---------------------------------------------------------------- ask
 
 /// Nobody can answer a question or a card: headless, or the shell has already left.
-fn nobody_there(ctx: &AgentCtx) -> bool {
+pub(crate) fn nobody_there(ctx: &AgentCtx) -> bool {
     ctx.cfg.headless || ctx.shell.as_ref().is_some_and(|rx| !*rx.borrow())
 }
 
@@ -2431,7 +2372,7 @@ async fn act(
             }
             // With no words to type, typing means "put the caret there": the user dictates next.
             (ActionKind::Type, Some(el)) => match intent.dictation.as_deref() {
-                Some(text) if matches!(aim, Some(Aim::Document(_) | Aim::Value(_))) => {
+                Some(text) if matches!(aim, Some(Aim::Value(_))) => {
                     d.set_value(s, el, text).await.map(Some)
                 }
                 Some(text) => d.type_text(s, el, text).await.map(Some),
@@ -2487,10 +2428,8 @@ enum Check<'a> {
 /// What landed, for the check.
 struct Acted<'a> {
     action: ActionKind,
-    document: bool,
     /// A whole value written with `set_value` (`set`): the check reads the value back.
     value: bool,
-    save_url: Option<String>,
     page: bool,
     formatting: Option<FormatCommand>,
     font_sizes: Option<Vec<f64>>,
@@ -2730,33 +2669,6 @@ async fn check_action(
             };
             (passed == Some(true), passed)
         }
-        Check::Window(before) if acted.document && acted.action == ActionKind::Shortcut => {
-            // A verified receipt or independent persisted bytes, plus an
-            // exact read of the editor. The text area alone proves no Save.
-            if intent.keys.as_deref() == Some("cmd+s") {
-                seen_after = match (acted.effect, acted.save_url.as_deref()) {
-                    (Effect::Confirmed, url) => edit::saved(ctx, before, url).await,
-                    (Effect::Unverifiable, Some(url)) => {
-                        edit::save::persisted(ctx, before, url).await
-                    }
-                    _ => None,
-                };
-            }
-            (false, Some(seen_after.is_some()))
-        }
-        Check::Window(before) if acted.document => {
-            let after = edit::read(ctx, win.win).await.ok();
-            let (was, now) = field_values(before, after.as_ref(), acted.target);
-            let expected = intent.dictation.as_deref().or(was);
-            let ok = after
-                .as_ref()
-                .is_some_and(|s| s.info.title == before.info.title)
-                && expected.is_some()
-                && now == expected;
-            let changed = ok && now != was;
-            seen_after = after;
-            (changed, Some(ok))
-        }
         Check::Window(before)
             if acted.value
                 && let Some(text) = intent.dictation.as_deref() =>
@@ -2898,7 +2810,6 @@ async fn record_undo(
     class: ActionClass,
     action: ActionKind,
     target: &Target,
-    document: bool,
 ) {
     let kind = match (action, &target.element, target.selector()) {
         // A password field reads back bullets: its value is never read for undo, and never
@@ -2908,11 +2819,6 @@ async fn record_undo(
         }
         (ActionKind::Type, Some(el), Some(sel)) if intent.dictation.is_some() => {
             match before.map(|b| field_values(b, after, target)) {
-                Some((Some(was), Some(now))) if document => UndoKind::DocumentChange {
-                    title: win.title.clone(),
-                    before: was.to_owned(),
-                    after: now.to_owned(),
-                },
                 Some((Some(was), Some(now))) => UndoKind::ValueChange {
                     target: el.clone(),
                     sel,
@@ -3020,11 +2926,6 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
             let el = request.target(seen.snapshot()?, win)?;
             Some(Target::element(0, win.win, el))
         }
-        Aim::Document(doc) => {
-            let snap = seen.snapshot()?;
-            let el = doc.field(snap)?;
-            Some(Target::element(0, snap.info.win, el))
-        }
         Aim::Element(sel) => {
             let Seen::Window { snap, list, .. } = seen else {
                 return None;
@@ -3087,7 +2988,7 @@ fn forced_target(seen: &Seen, win: &WindowInfo, intent: &Intent, f: &Forced) -> 
 
 // ---------------------------------------------------------------- ui helpers
 
-fn show_problem(ctx: &AgentCtx, text: &str) {
+pub(crate) fn show_problem(ctx: &AgentCtx, text: &str) {
     ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, text)));
 }
 

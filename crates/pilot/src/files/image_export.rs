@@ -157,85 +157,6 @@ struct Probe {
     size: (u32, u32),
 }
 
-/// A read-only image selection keeps the image and both parent descriptors
-/// across the preview. A replaced directory or file invalidates the result.
-pub struct Inspection {
-    home: PathBuf,
-    requested: String,
-    bound: Bound,
-    source: Source,
-    pub(crate) path: PathBuf,
-    pub(crate) size: (u32, u32),
-}
-
-impl Inspection {
-    pub(crate) async fn read(home: PathBuf, requested: String, name: String) -> Option<Self> {
-        if !home.is_absolute() || home.file_name().is_none() || !folder_allowed(&requested) {
-            return None;
-        }
-        let format = Format::of(&name)?;
-        let task = spawn_blocking(move || {
-            let bound = bind(&home, &requested).ok()?;
-            let path = home.join(&bound.folder).join(&name);
-            let source = Source::open(&bound.dir, name, format).ok()?;
-            Some(Self {
-                home,
-                requested,
-                bound,
-                source,
-                path,
-                size: (0, 0),
-            })
-        });
-        let mut image = tokio::time::timeout(LIST_TIMEOUT, task)
-            .await
-            .ok()?
-            .ok()??;
-        image.size = image.source.probe(false).await.ok()?.size;
-        Some(image)
-    }
-
-    pub(crate) async fn revalidate(self) -> Option<Self> {
-        let task = spawn_blocking(move || {
-            let fresh = bind(&self.home, &self.requested).ok()?;
-            (self.bound.unchanged(&fresh) && self.source.check(&fresh.dir)).then_some(self)
-        });
-        tokio::time::timeout(LIST_TIMEOUT, task).await.ok()?.ok()?
-    }
-
-    /// Preview may set last-used metadata, advancing ctime. Only after the
-    /// open, prove the pathname still resolves to the pinned inode, repeat
-    /// all file safety checks, and compare the actual bytes and mtime. A
-    /// write or a replacement before the open still invalidates the review.
-    pub(crate) async fn verify_opened(self) -> Option<Self> {
-        let task = spawn_blocking(move || {
-            let fresh = bind(&self.home, &self.requested).ok()?;
-            if !self.bound.unchanged(&fresh) {
-                return None;
-            }
-            let source = &self.source;
-            let current = Source::open(&fresh.dir, source.name.clone(), source.format).ok()?;
-            let before = &source.stat;
-            let after = &current.stat;
-            (same(before, after)
-                && before.st_mtime == after.st_mtime
-                && before.st_mtime_nsec == after.st_mtime_nsec
-                && before.st_mode == after.st_mode
-                && before.st_gid == after.st_gid
-                && before.st_flags == after.st_flags
-                && source.bytes == current.bytes
-                && unchanged(after, &fs::fstat(&source.file).ok()?)
-                && current.check(&fresh.dir))
-            .then_some(self)
-        });
-        tokio::time::timeout(LIST_TIMEOUT, task).await.ok()?.ok()?
-    }
-
-    pub(crate) fn file_size(&self) -> usize {
-        self.source.bytes.len()
-    }
-}
-
 impl PreparedImage {
     pub(crate) async fn prepare(
         home: PathBuf,
@@ -276,10 +197,6 @@ impl PreparedImage {
             .await
             .map_err(|_| CHANGED)?
             .map_err(|_| CHANGED)?
-    }
-
-    pub(crate) fn label(&self) -> String {
-        format!("{}/{}", self.target.folder(), self.target.display_name())
     }
 
     pub(crate) async fn convert(mut self) -> Result<Converted, &'static str> {

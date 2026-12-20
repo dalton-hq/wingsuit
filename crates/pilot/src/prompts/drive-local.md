@@ -25,7 +25,7 @@ When work remains, 1 to 12 actions in order:
 {"do":"look"}
 {"do":"close"}
 {"do":"leave","text":"only a demo"}
-{"do":"files"} first, alone: invoice totals, a brief's files or picture, image export, text to a new file
+{"do":"file","op":"list","name":"Work"} also read, write (new file), copy, convert; Home folders only
 
 - Type appends; set replaces a whole value (text, pop-up, slider, stepper, date). To reorder lines, set the whole text. Preserve dictation exactly. Compose short text only when asked. Type n null types at the caret; to reach a spot, use caret beside its words, not arrows. Scroll for content off-screen (n null: the window), never click a scroll area.
 - Read history. Batch independent actions, page controls and keys. Prefer exact menus, shortcuts. End the batch at an app change, dialog, a click opening a page, or needed observation. Open another app only if the goal needs it (if unnamed, say why in note). Never sign in, create accounts or accept terms unless asked. If a cover note says the page is covered, close first. If the page can't do the request (wrong variant, demo only, account or payment needed), leave, saying why.

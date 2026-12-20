@@ -58,10 +58,9 @@ use crate::ui::{bar_answer, bar_driving, bar_problem, bar_waiting};
 use crate::verify;
 use crate::web::{self, WebRequest};
 
-pub(crate) mod append;
-pub(crate) mod destination;
 pub(crate) mod dismiss;
 pub(crate) mod edit;
+mod file_tool;
 pub(crate) mod format;
 mod layout;
 pub(crate) mod link;
@@ -250,11 +249,10 @@ pub trait DriveHost: Send + Sync {
         false
     }
 
-    /// Whether one of Wingsuit's own file tools takes this request as the person said it (a
-    /// folder of invoices to total, a brief's files to copy, a picture a brief describes, a
-    /// document to replace, text to save as a new file). The agent picks them with "files".
-    fn file_tools(&self) -> bool {
-        false
+    /// The person's files, for the agent's file tool ([`Verb::File`]): none where the host
+    /// lends no files.
+    fn files(&self) -> Option<std::sync::Arc<dyn crate::files::Files>> {
+        None
     }
 
     /// Whether the loop's first turn may share the request among agents, each running its own
@@ -356,9 +354,6 @@ pub enum DriveEnd {
     /// The model found the page cannot do the goal at all (the wrong variant, only a demo, an
     /// account needed); the text says why. A caller that chose the page can try another.
     Unsuitable(String),
-    /// The model handed the request to Wingsuit's own file tools ([`DriveHost::file_tools`]):
-    /// the caller runs the one that takes it.
-    Handoff,
     /// The model shared the request among agents on its first turn ([`DriveHost::splits`]):
     /// the caller starts one agent per share.
     Split(Vec<crate::crew::Share>),
@@ -400,8 +395,8 @@ impl Driven {
             }
             DriveEnd::Cancelled => StepOutcome::Cancelled,
             DriveEnd::Ended(out) => out.clone(),
-            // The file tool, or the agents, the caller runs next say how it went.
-            DriveEnd::Handoff | DriveEnd::Split(_) => StepOutcome::Deferred,
+            // The agents the caller runs next say how it went.
+            DriveEnd::Split(_) => StepOutcome::Deferred,
         }
     }
 }
@@ -442,9 +437,19 @@ pub struct Act {
     /// acts exactly there. A `select` never carries one ([`one_caret_verb`]).
     #[serde(default)]
     pub caret: Option<String>,
-    /// For `wait`: words to wait to go from the window (`text` waits for words to show).
+    /// For `wait`: words to wait to go from the window (`text` waits for words to show). Written
+    /// as its own verb, `wait_gone`, with `text` ([`one_caret_verb`]).
     #[serde(default)]
     pub gone: Option<String>,
+    /// For `file`: what the file tool does (list, read, write, copy or convert).
+    #[serde(default)]
+    pub op: Option<String>,
+    /// For `file`: the folder or file, relative to Home ("Work", "Work/plan.txt").
+    #[serde(default)]
+    pub name: Option<String>,
+    /// For `file`: the new folder a copy goes into, or the new file a conversion makes.
+    #[serde(default)]
+    pub into: Option<String>,
     /// For `click`: "double" opens the element (a double-click), "right" shows its context menu
     /// (a right-click), "cmd" adds it to a selection and "shift" extends a selection to it. Each
     /// is the driver's own press by the element.
@@ -487,8 +492,10 @@ pub enum Verb {
     /// Press element `n` (or the spot `at`), move it onto element `to` (or the spot `to_at`) and
     /// let go: one drag in the background. A drop on the Trash is a delete, and counts down.
     Drag,
-    /// Hand the request to Wingsuit's own file tools, which finish it: ends the run.
-    Files,
+    /// Wingsuit's file tool, for folders directly under Home: `op` lists a folder, reads a
+    /// text file (shown next turn), writes a new text file, copies files into a new folder or
+    /// converts an image. It never replaces or deletes, and what it creates counts down.
+    File,
 }
 
 impl Verb {
@@ -510,7 +517,7 @@ impl Verb {
             Verb::Close => "close",
             Verb::Go => "go",
             Verb::Drag => "drag",
-            Verb::Files => "files",
+            Verb::File => "file",
         }
     }
 }
@@ -611,6 +618,13 @@ fn one_caret_verb(turn: &mut Value) {
             Some("select") => {
                 a.remove("caret");
             }
+            // One kind of action with `text` in the schema: `wait_gone` is a wait for its words
+            // to go.
+            Some("wait_gone") => {
+                a.insert("do".into(), json!("wait"));
+                let words = a.remove("text").unwrap_or(Value::Null);
+                a.insert("gone".into(), words);
+            }
             _ => {}
         }
     }
@@ -665,9 +679,15 @@ pub fn drive_schema() -> Value {
                     kind(&["open"], json!({"app": string, "front": boolean})),
                     kind(&["go"], json!({"url": string, "app": str_or_null, "front": boolean})),
                     // A union holds at most 16 variants: kinds with the same fields share one.
-                    kind(&["leave", "wait"], json!({"text": string})),
-                    kind(&["wait"], json!({"gone": string})),
-                    kind(&["wait", "look", "think", "close", "files"], json!({})),
+                    kind(&["leave", "wait", "wait_gone"], json!({"text": string})),
+                    kind(&["wait", "look", "think", "close"], json!({})),
+                    // Fields no other kind has: a flat object keeps the first type it meets.
+                    kind(&["file"], json!({
+                        "op": {"type": "string", "enum": ["list", "read", "write", "copy", "convert"]},
+                        "name": string,
+                        "into": str_or_null,
+                        "text": str_or_null,
+                    })),
                 ]}
             },
             "done": {"type": "boolean"},
@@ -2854,6 +2874,8 @@ struct Scratch {
     unsent: bool,
     /// What a `look` saw, for the next observation.
     looked: Option<String>,
+    /// What the file tool listed or read, shown with the next observation only.
+    file_view: Option<String>,
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
     /// picture, so it never spends a turn only to look again.
     pictures: bool,
@@ -3366,9 +3388,13 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
             (Some(from), Some(to)) => format!("{from} onto {to}"),
             (from, _) => from.unwrap_or_default(),
         },
-        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close | Verb::Files => {
-            String::new()
-        }
+        Verb::Wait | Verb::Look | Verb::Think | Verb::Leave | Verb::Close => String::new(),
+        Verb::File => [act.op.as_deref(), act.name.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|w| clip(w.trim(), 60))
+            .collect::<Vec<_>>()
+            .join(" "),
         // The site, not the whole address: the line is shown, and paths can be private.
         Verb::Go => act
             .url
@@ -4210,8 +4236,8 @@ async fn act_one(
     // Only the action right after a click with the person's mouse (or keys after one) types in
     // front; anything else ends it.
     let front = scratch.front_keys.take();
-    // Looking, waiting and thinking move no focus.
-    if matches!(act.verb, Verb::Look | Verb::Wait | Verb::Think) {
+    // Looking, waiting, thinking and the file tool move no focus.
+    if matches!(act.verb, Verb::Look | Verb::Wait | Verb::Think | Verb::File) {
         scratch.front_keys = front;
     }
     let after_mouse = front
@@ -4250,8 +4276,8 @@ async fn act_one(
         Verb::Size => return Did::failed("the size tool runs from the batch"),
         // The batch loop ends the run on a leave before it reaches the app.
         Verb::Leave => return Did::failed("leaving ends the run from the batch"),
-        // The batch loop hands the request to the file tools before it reaches the app.
-        Verb::Files => return Did::failed("the file tools run from the batch"),
+        // Files under Home, never the window.
+        Verb::File => return file_tool::run(ctx, llm, goal, act, host, scratch).await,
         Verb::Close => {
             let Some(page) = page else {
                 return Did::failed(
@@ -6162,7 +6188,6 @@ fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
         DriveEnd::Done { answer: None }
         | DriveEnd::Cancelled
         | DriveEnd::Ended(_)
-        | DriveEnd::Handoff
         | DriveEnd::Split(_) => {}
     }
 }
@@ -6575,6 +6600,10 @@ async fn run(
         }
         let before = read_before.turn(win.win, &obs.text);
         obs.text.push_str(&before);
+        // What the file tool listed or read last batch: this turn only.
+        if let Some(view) = scratch.file_view.take() {
+            obs.text.push_str(&view);
+        }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
         let text = turn_text(
@@ -7061,17 +7090,6 @@ async fn run(
         for (i, act) in plan.actions.iter().enumerate() {
             looked_elsewhere |= matches!(act.verb, Verb::Open | Verb::Go);
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
-            // Wingsuit's own file tools take the request from here, when one takes it at all.
-            if act.verb == Verb::Files {
-                if host.file_tools() {
-                    return DriveEnd::Handoff;
-                }
-                history.push(
-                    "files → failed: no file tool takes this request. Do it yourself in the apps"
-                        .into(),
-                );
-                break;
-            }
             if act.verb == Verb::Leave {
                 // The activity names the gap: the page lacks the controls the goal needs.
                 if page.is_some() {

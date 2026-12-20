@@ -339,8 +339,7 @@
                 "enum": [
                   "wait",
                   "look",
-                  "close",
-                  "files"
+                  "close"
                 ],
                 "type": "string"
               }
@@ -365,6 +364,58 @@
             },
             "required": [
               "do",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "do": {
+                "enum": [
+                  "file"
+                ],
+                "type": "string"
+              },
+              "into": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "list",
+                  "read",
+                  "write",
+                  "copy",
+                  "convert"
+                ],
+                "type": "string"
+              },
+              "text": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "do",
+              "into",
+              "name",
+              "op",
               "text"
             ],
             "type": "object"

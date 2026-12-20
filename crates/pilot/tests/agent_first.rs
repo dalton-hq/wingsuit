@@ -524,22 +524,6 @@ fn the_cloud_planner_is_offered_the_size_tool() {
     assert!(!include_str!("../src/prompts/drive-local.json").contains("\"size\""));
 }
 
-/// Nothing reaches Wingsuit's own file tools before the model: both planners are offered the
-/// handoff, so a request for them works on this Mac's model too.
-#[test]
-fn both_planners_are_offered_the_file_tools() {
-    use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
-    let cloud = drive_schema().to_string();
-    let local = include_str!("../src/prompts/drive-local.json");
-    assert!(cloud.contains("\"files\""), "{cloud}");
-    assert!(local.contains("\"files\""), "{local}");
-    assert!(DRIVE_PROMPT.contains(r#"{"do": "files"}"#));
-    assert!(
-        LOCAL_DRIVE_PROMPT.contains(r#"{"do":"files"}"#),
-        "{LOCAL_DRIVE_PROMPT}"
-    );
-}
-
 /// Both planners can close what covers a page and leave a page that cannot do the request:
 /// the deterministic dismissal and the site fallback are tools the model chooses.
 #[test]
