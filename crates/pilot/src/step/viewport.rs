@@ -28,7 +28,6 @@ pub(super) async fn refresh(
         || next.info.bundle_id != before.info.bundle_id
         || next.info.title != before.info.title
         || !next.info.on_screen
-        || sysprompt::asks_to_allow(&next)
         || !edit::leased(ctx, win.win)
         || el.token.is_empty()
         || !el.enabled

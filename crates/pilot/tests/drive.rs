@@ -3688,7 +3688,7 @@ async fn progress_between_actions_is_local_and_never_inflates_action_history() {
         assert_eq!(active.text, expected);
         assert_eq!(active.status, StepStatus::Active);
         if calls == 3 {
-            assert_eq!(steps[0].text, "Choosing a menu item");
+            assert_eq!(steps[0].text, "Chose a menu item");
             assert_eq!(steps[0].status, StepStatus::Done);
         }
         let shown = format!("{panel:?}");
@@ -4327,8 +4327,8 @@ fn acted(fake: &FakeDriver) -> Vec<&'static str> {
         .collect()
 }
 
-/// A macOS prompt is never the loop's window: by its app, nothing is read or asked; by what
-/// it asks, it is read once and never clicked or listed to the model.
+/// A macOS prompt is never the loop's window: it is known by its app, and nothing in it is read,
+/// listed to the model or clicked.
 #[tokio::test(start_paused = true)]
 async fn the_loop_never_starts_in_or_clicks_a_macos_prompt() {
     let llm = ScriptLlm::new(vec![says(turn(
@@ -4356,22 +4356,76 @@ async fn the_loop_never_starts_in_or_clicks_a_macos_prompt() {
     );
     assert!(llm.requests().is_empty());
     assert_eq!(snapshots_of(&h.s.fake, ALERT), 0);
+    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+}
 
-    let sheet = alert_in(SHEET, "Safari", "com.apple.Safari");
+/// An app's own window that asks to allow something is a window like any other: no words in it
+/// make it a macOS prompt, in any language. The press the model marks counts down first.
+#[tokio::test(start_paused = true)]
+async fn an_apps_own_question_about_access_is_worked_like_any_window() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let mut allow = turn(
+                "Allowing the plug-in",
+                vec![act(json!({"do": "click", "n": n_of(seen, "Allow")}))],
+                false,
+            );
+            allow["risky"] = json!([{"action": 1, "kind": "other"}]);
+            allow.to_string()
+        }),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let sheet = alert_in(SHEET, "Editor", "com.example.editor");
     h.s.fake.add_window(sheet.clone());
     let out = drive(
         &h.s.ctx,
         &sheet.info,
-        &goal("which macos am i on"),
+        &goal("let the plug-in use my files"),
         h.host.as_ref(),
     )
     .await;
-    assert_eq!(
-        out.end,
-        DriveEnd::Ended(StepOutcome::Blocked(copy::MACOS_PROMPT.into()))
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert_eq!(clicks(&h.s.fake), vec![sheet.elements[1].token.clone()]);
+    assert!(
+        bars(&h.s.ui).iter().any(|b| b.countdown_ms.is_some()),
+        "the press counted down"
     );
-    assert!(llm.requests().is_empty(), "never listed to a model");
-    assert!(acted(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
+}
+
+/// A save most often changes nothing the window shows. That is a fact for the next turn, never
+/// the end of a goal with more to do.
+#[tokio::test(start_paused = true)]
+async fn a_save_that_shows_nothing_is_not_the_end_of_the_goal() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Saving",
+            vec![act(json!({"do": "key", "keys": "cmd+s"}))],
+            false,
+        )),
+        says(turn(
+            "Opening Notes",
+            vec![act(json!({"do": "open", "app": "Notes"}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Save this document and then open Notes"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
+    assert_eq!(out.win.win, NOTES);
+    assert!(
+        llm.seen(1)
+            .contains("⌘S → done, but nothing visibly changed"),
+        "{}",
+        llm.seen(1)
+    );
 }
 
 /// Working in Mail with the alert up: the model hears of "a macOS prompt", never its app.

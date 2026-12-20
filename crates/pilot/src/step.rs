@@ -379,11 +379,6 @@ async fn attempt(
             Err(e) => return StepOutcome::Failed(e.to_string()),
         },
     };
-    // A window that asks to Allow access is a macOS prompt too, whatever app shows it.
-    if seen.as_ref().is_some_and(sysprompt::asks_to_allow) {
-        show_problem(ctx, copy::MACOS_PROMPT);
-        return StepOutcome::Blocked(copy::MACOS_PROMPT.to_string());
-    }
     if let Some(ticket) = &landed.ticket
         && !matches!(ticket.current(ctx), Ok(true))
     {
@@ -1432,7 +1427,6 @@ fn review_lost(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
 /// churn, but reject a new recipient, field, button, focus or permission.
 fn same_review(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
     before.info == after.info
-        && !sysprompt::asks_to_allow(after)
         && before.elements.len() == after.elements.len()
         && before.elements.iter().zip(&after.elements).all(|(a, b)| {
             a.role == b.role
@@ -1772,7 +1766,6 @@ async fn link_destination(
             if next.info.win != win.win
                 || next.info.bundle_id != win.bundle_id
                 || !sysprompt::usable(&next.info)
-                || sysprompt::asks_to_allow(&next)
                 || ctx.gate.is_paused()
                 || !edit::leased(ctx, win.win)
             {
@@ -1817,7 +1810,6 @@ async fn changed_in_place(
         && after.info.win == win.win
         && after.info.bundle_id == win.bundle_id
         && sysprompt::usable(&after.info)
-        && !sysprompt::asks_to_allow(&after)
         && crate::web::https_address(&after, &after.info) == Some(old)
         && verify::check(before, &after, None).ok)
         .then_some(after)
@@ -1856,7 +1848,6 @@ async fn check_action(
                         && after.info.win == before.info.win
                         && after.info.bundle_id == before.info.bundle_id
                         && sysprompt::usable(&after.info)
-                        && !sysprompt::asks_to_allow(&after)
                         && (!acted.page
                             || crate::web::https_address(before, win).is_some_and(|url| {
                                 crate::web::https_address(&after, win) == Some(url)

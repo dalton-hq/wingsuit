@@ -5,20 +5,22 @@
 //! window for the task loop, never listed to a model by its title, never clicked. It can still
 //! be mentioned as "a macOS prompt".
 
-use wingsuit_proto::screen::{WindowInfo, WindowSnapshot};
+use wingsuit_proto::screen::WindowInfo;
 
 /// Apps whose windows are macOS prompts: permission alerts, password sheets, Touch ID (pinned,
 /// compared in any case).
-pub const PROMPT_APPS: [&str; 5] = [
+pub const PROMPT_APPS: [&str; 6] = [
     "UserNotificationCenter",
+    "CoreLocationAgent",
     "SecurityAgent",
     "universalAccessAuthWarn",
     "CoreServicesUIAgent",
     "coreautha",
 ];
 /// The same apps by bundle id, for a window whose name the driver left empty (pinned).
-pub const PROMPT_BUNDLES: [&str; 5] = [
+pub const PROMPT_BUNDLES: [&str; 6] = [
     "com.apple.UserNotificationCenter",
+    "com.apple.CoreLocationAgent",
     "com.apple.SecurityAgent",
     "com.apple.accessibility.universalAccessAuthWarn",
     "com.apple.coreservices.uiagent",
@@ -37,16 +39,19 @@ pub const CHROME_APPS: [&str; 9] = [
     "TextInputMenuAgent",
     "WindowManager",
 ];
+/// The system's chrome by bundle id: macOS shows these names in the person's language.
+pub const CHROME_BUNDLES: [&str; 8] = [
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.systemuiserver",
+    "com.apple.Spotlight",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.WindowManager",
+    "com.apple.wallpaper.agent",
+];
 /// Wingsuit's own bundle id.
 pub const OWN_BUNDLE: &str = "dev.wingsuit.app";
-/// Buttons a prompt asking for access shows (pinned, any case).
-const ALLOW_BUTTONS: [&str; 5] = [
-    "allow",
-    "don't allow",
-    "always allow",
-    "allow once",
-    "allow while using app",
-];
 /// How a window refers to a macOS prompt when another window is listed to a model.
 pub const PROMPT_MENTION: &str = "a macOS prompt";
 
@@ -60,30 +65,12 @@ pub fn is_prompt(w: &WindowInfo) -> bool {
             .any(|b| b.eq_ignore_ascii_case(&w.bundle_id))
 }
 
-/// Whether the window's text asks to "Allow" access: an Allow button and words about access.
-/// Any app's window can be such a prompt (a browser's camera sheet), so it is read from what
-/// the window shows, not who owns it.
-pub fn asks_to_allow(snap: &WindowSnapshot) -> bool {
-    let norm = |s: &str| s.trim().replace('’', "'").to_lowercase();
-    let button = snap.elements.iter().any(|e| {
-        e.role.to_lowercase().contains("button") && ALLOW_BUTTONS.contains(&norm(&e.label).as_str())
-    });
-    let about_access = std::iter::once(snap.info.title.as_str())
-        .chain(
-            snap.elements
-                .iter()
-                .flat_map(|e| std::iter::once(e.label.as_str()).chain(e.value.as_deref())),
-        )
-        .any(|t| {
-            let t = norm(t);
-            t.contains("access") || t.contains("would like to") || t.contains("requesting")
-        });
-    button && about_access
-}
-
 /// Whether `w` is the system's chrome or Wingsuit's own.
 pub fn is_chrome(w: &WindowInfo) -> bool {
     w.bundle_id.eq_ignore_ascii_case(OWN_BUNDLE)
+        || CHROME_BUNDLES
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&w.bundle_id))
         || CHROME_APPS
             .iter()
             .any(|a| a.eq_ignore_ascii_case(&w.app_name))
@@ -107,7 +94,7 @@ pub fn mention(w: &WindowInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wingsuit_proto::screen::{Element, Rect, WindowRef};
+    use wingsuit_proto::screen::{Rect, WindowRef};
 
     fn win(app: &str, bundle: &str) -> WindowInfo {
         WindowInfo {
@@ -126,27 +113,6 @@ mod tests {
             },
             on_screen: true,
             focused: true,
-        }
-    }
-
-    fn el(role: &str, label: &str) -> Element {
-        Element {
-            selected: false,
-            idx: 0,
-            token: label.into(),
-            role: role.into(),
-            label: label.into(),
-            value: None,
-            frame: Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 10.0,
-                h: 10.0,
-            },
-            enabled: true,
-            focused: false,
-            path: String::new(),
-            secure: false,
         }
     }
 
@@ -175,33 +141,17 @@ mod tests {
         assert!(!usable(&off));
     }
 
-    /// The alert on screen during QA (2026-12-16): five elements, "Allow" and "Open System
-    /// Settings", text about access to the screen.
+    /// The system's own parts are named in the person's language, so their bundle ids count too.
     #[test]
-    fn a_window_asking_to_allow_access_is_a_prompt() {
-        let mut snap = WindowSnapshot {
-            info: win("Safari", "com.apple.Safari"),
-            elements: vec![
-                el(
-                    "AXStaticText",
-                    "“Wingsuit” is requesting to bypass the system private window picker and directly access your screen and audio.",
-                ),
-                el("AXButton", "Allow"),
-                el("AXButton", "Open System Settings"),
-            ],
-            t_ns: 0,
-        };
-        assert!(asks_to_allow(&snap));
-        // An "Allow" button alone (a settings toggle row) is not a prompt.
-        snap.elements.remove(0);
-        assert!(!asks_to_allow(&snap));
-        // Words about access with no Allow button are not either.
-        let doc = WindowSnapshot {
-            info: win("TextEdit", "com.apple.TextEdit"),
-            elements: vec![el("AXStaticText", "Grant access to the shared folder")],
-            t_ns: 0,
-        };
-        assert!(!asks_to_allow(&doc));
+    fn chrome_is_known_by_bundle_id_in_any_language() {
+        for (name, bundle) in [
+            ("Kontrollzentrum", "com.apple.controlcenter"),
+            ("Mitteilungszentrale", "com.apple.notificationcenterui"),
+            ("Dock", "com.apple.dock"),
+        ] {
+            assert!(is_chrome(&win(name, bundle)), "{name}");
+        }
+        assert!(!is_chrome(&win("Finder", "com.apple.finder")));
     }
 
     #[test]

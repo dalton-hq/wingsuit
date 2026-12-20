@@ -59,23 +59,10 @@ pub struct AgentStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
     ReadWindow,
-    ReadPage,
     CheckPageControls,
-    CheckPageKeys,
-    CheckPageLocation,
-    CheckPageInput,
     Plan,
     RetryPlan,
     CheckResult,
-    CheckDestination,
-    ReadDocument,
-    CheckSources,
-    WaitForSources,
-    CheckCalculation,
-    CheckSelection,
-    CompareFields,
-    WriteFile,
-    FileSaved,
     /// No work remains for this agent, but the question was closed
     /// without an answer. This is not a completed user task.
     QuestionDismissed,
@@ -85,23 +72,10 @@ impl Progress {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ReadWindow => "Reading the window",
-            Self::ReadPage => "Reading the page",
             Self::CheckPageControls => "Checking the page controls",
-            Self::CheckPageKeys => "Checking the on-screen keys",
-            Self::CheckPageLocation => "Rechecking the page",
-            Self::CheckPageInput => "Checking the input on the page",
             Self::Plan => "Planning the next step",
             Self::RetryPlan => "Trying another approach",
             Self::CheckResult => "Checking the result",
-            Self::CheckDestination => "Checking the destination",
-            Self::ReadDocument => "Reading the document",
-            Self::CheckSources => "Rechecking the documents",
-            Self::WaitForSources => "Waiting for the original windows to reappear",
-            Self::CheckCalculation => "Checking the calculation",
-            Self::CheckSelection => "Checking the selected text",
-            Self::CompareFields => "Comparing fields",
-            Self::WriteFile => "Writing the new file",
-            Self::FileSaved => "File saved",
             Self::QuestionDismissed => "Question dismissed",
         }
     }
@@ -109,22 +83,9 @@ impl Progress {
     fn failure(self) -> &'static str {
         match self {
             Self::ReadWindow => "Couldn’t read the window",
-            Self::ReadPage => "Couldn’t read the page controls",
             Self::CheckPageControls => "Couldn’t verify the controls needed to continue",
-            Self::CheckPageKeys => "Couldn’t verify all the required on-screen keys",
-            Self::CheckPageLocation => "Couldn’t verify the page after navigation",
-            Self::CheckPageInput => "Couldn’t verify the input, so I didn’t repeat it",
             Self::Plan | Self::RetryPlan => "Couldn’t plan the next step",
             Self::CheckResult => "Couldn’t verify the result",
-            Self::CheckDestination => "Couldn’t verify the destination",
-            Self::ReadDocument => "Couldn’t read the document",
-            Self::CheckSources => "Couldn’t recheck the documents",
-            Self::WaitForSources => "Couldn’t see the original windows. File not saved.",
-            Self::CheckCalculation => "Couldn’t verify the calculation",
-            Self::CheckSelection => "Couldn’t verify the selection",
-            Self::CompareFields => "Couldn’t compare the fields",
-            Self::WriteFile => "Couldn’t verify the save",
-            Self::FileSaved => "File saved",
             Self::QuestionDismissed => "Question dismissed",
         }
     }
@@ -186,9 +147,6 @@ fn progress_steps(agent: &AgentStatus, progress: Option<Progress>) -> Vec<StepLi
         (AgentState::Paused, _) => Some(("Paused while you’re in control", StepStatus::Question)),
         (AgentState::Confirm, _) => Some(("Confirming", StepStatus::Countdown)),
         (AgentState::Waiting, _) => Some(("Waiting for you", StepStatus::Question)),
-        (AgentState::Working | AgentState::Done, Some(Progress::FileSaved)) => {
-            Some((Progress::FileSaved.label(), StepStatus::Done))
-        }
         (AgentState::Working, Some(phase)) => Some((phase.label(), StepStatus::Active)),
         (AgentState::Failed, Some(phase)) => Some((phase.failure(), StepStatus::Failed)),
         (AgentState::Failed, None) if last.is_some_and(|line| line.status == StepStatus::Done) => {
@@ -243,120 +201,62 @@ fn progress_step(line: &StepLine, status: StepStatus) -> StepLine {
     }
 }
 
-/// The same bounded vocabulary is used by the pill and the history panel.
-/// Treat even action labels from the planner as untrusted free text.
+/// The same bounded vocabulary is used by the pill and the history panel: what kind of step it
+/// is, never what it was on. Treat even action labels from the planner as untrusted free text.
 pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
-    // Web actions come from the selected action and role. A delivered click
-    // says nothing about whether the page ultimately reached the user's goal.
-    if status == StepStatus::Done {
-        match line {
-            "Check the web page" => return "Verified the page",
-            "Click a link" => return "Clicked a link",
-            "Click a page control" => return "Clicked a page control",
-            "Type into the page" => return "Entered text on the page",
-            "Press on-screen keys" => return "Pressed on-screen keys",
-            "Scroll the page" => return "Scrolled the page",
-            "Wait for the page" => return "Waited for the page",
-            _ => {}
-        }
-    }
-    let verb = line
-        .split_whitespace()
-        .next()
-        .filter(|v| v.len() <= 12)
-        .unwrap_or_default();
     match status {
-        StepStatus::Question => "Waiting for you",
-        StepStatus::Countdown => "Confirming",
-        StepStatus::Failed if line == "Checking the browser" => {
-            "Couldn’t verify the requested page"
+        StepStatus::Question => return "Waiting for you",
+        StepStatus::Countdown => return "Confirming",
+        StepStatus::Active | StepStatus::Done | StepStatus::Failed => {}
+    }
+    let verb = line.split_whitespace().next().unwrap_or_default();
+    // One row per kind of step: while it runs, once it is done, and when it failed.
+    let (active, done, failed) = match verb.to_ascii_lowercase().as_str() {
+        "click" | "double-click" | "right-click" | "cmd-click" | "shift-click" => {
+            ("Clicking", "Clicked", "Couldn’t click that")
         }
-        StepStatus::Failed if line == "Press on-screen keys" => {
-            "Couldn’t verify the on-screen keys"
-        }
-        StepStatus::Failed
-            if line == "Scroll the page" =>
-        {
-            "Couldn’t verify the scroll"
-        }
-        StepStatus::Failed => match verb.to_ascii_lowercase().as_str() {
-            "open" | "opening" => "Couldn’t open the destination",
-            "read" | "reading" => "Couldn’t read the document",
-            "compare" | "comparing" => "Couldn’t compare the documents",
-            "check" | "checking" | "verify" => "Couldn’t verify the result",
-            "save" | "saving" => "Couldn’t verify the save",
-            "close" | "closing" => "Couldn’t verify the close",
-            "write" | "writing" | "edit" | "replace" | "update" | "append" => {
-                "Couldn’t verify the edit"
-            }
-            "click" | "clicking" | "double-click" | "right-click" | "cmd-click" | "shift-click" => {
-                "Couldn’t verify the click"
-            }
-            "drag" | "dragging" => "Couldn’t verify the drag",
-            "type" | "typing" => "Couldn’t verify the text",
-            "set" | "setting" => "Couldn’t verify the value",
-            "find" | "finding" | "search" | "searching" => "Couldn’t find a match",
-            _ => "Couldn’t finish this step",
-        },
-        _ if line == "Add the expense total" => "Adding the total",
-        _ if line == "Add a line" => "Adding a line",
-        _ if line == "Append the result" => "Appending the result",
-        _ if line == "Replace the draft" => "Replacing the draft",
-        _ if line == "Select all text" => "Selecting all text",
-        _ if line == "Increase font size" => "Increasing font size",
-        _ if line == "Decrease font size" => "Decreasing font size",
-        _ if line == "Rotate left" => "Rotating left",
-        _ if line == "Rotate right" => "Rotating right",
-        _ if line == "Filter the list" => "Filtering the list",
-        _ if line == "Update the text" => "Editing the document",
-        _ if line == "Checking the file" => "Checking the file",
-        _ if line == "Checking the browser" => "Checking the browser",
-        _ if line == "Click a link" => "Clicking a link",
-        _ if line == "Click a page control" => "Clicking a page control",
-        _ if line == "Press on-screen keys" => "Pressing on-screen keys",
-        _ if line == "Checking the destination" => "Checking the destination",
-        _ if line == "Checking the document" => "Checking the document",
-        _ if line == "Checking the calculation" => "Checking the calculation",
-        _ if line == "Checking the revised order and values" => "Checking order and values",
-        _ if line == "Adding the verified amounts" => "Adding the amounts",
-        _ if line == "Preparing a new text file" => "Preparing a new file",
-        _ if line == "Open the app" => "Opening an app",
-        _ if line == "Close the window" => "Closing the window",
-        _ if line == "Close the document" => "Closing the document",
-        _ if line == "Close the tab" => "Closing the tab",
-        _ if line == "Would save" || line.starts_with("Would save ") => "Save preview",
-        _ => match verb.to_ascii_lowercase().as_str() {
-            "open" | "opening" => "Opening the destination",
-            "read" | "reading" => "Reading the document",
-            "compare" | "comparing" => "Comparing the documents",
-            "write" | "writing" => "Writing the text",
-            "close" | "closing" => "Closing the window",
-            "quit" | "quitting" => "Quitting the app",
-            "undo" | "undoing" => "Undoing the change",
-            "plan" | "planning" => "Planning the next step",
-            "retry" | "retrying" => "Trying another approach",
-            "add" | "adding" => "Adding",
-            "look" | "looking" => "Reading the window",
-            "check" | "checking" | "verify" | "verifying" => "Checking the result",
-            "choose" => "Choosing a menu item",
-            "save" | "saving" => "Saving",
-            "update" | "correct" | "edit" | "replace" | "append" => "Editing the document",
-            "wait" | "waiting" => "Waiting",
-            "click" | "clicking" | "double-click" | "right-click" | "cmd-click" | "shift-click" => {
-                "Clicking"
-            }
-            "type" | "typing" => "Typing",
-            "set" | "setting" => "Setting a value",
-            "scroll" | "scrolling" => "Scrolling",
-            "select" | "selecting" => "Selecting",
-            "drag" | "dragging" => "Dragging",
-            "press" | "pressing" => "Pressing keys",
-            "search" | "searching" | "find" | "finding" => "Searching",
-            _ => match status {
-                StepStatus::Done => "Step complete",
-                _ => "Preparing the next step",
-            },
-        },
+        "type" => ("Typing", "Typed", "Couldn’t type there"),
+        "press" => ("Pressing keys", "Pressed keys", "Couldn’t press those keys"),
+        "choose" => (
+            "Choosing a menu item",
+            "Chose a menu item",
+            "Couldn’t use that menu item",
+        ),
+        "select" => ("Selecting", "Selected", "Couldn’t select that"),
+        "set" => ("Setting a value", "Set a value", "Couldn’t set that value"),
+        "scroll" => ("Scrolling", "Scrolled", "Couldn’t scroll there"),
+        "drag" => ("Dragging", "Dragged", "Couldn’t drag that"),
+        "open" => ("Opening", "Opened", "Couldn’t open that"),
+        "save" => ("Saving", "Saved", "Couldn’t save"),
+        "close" => ("Closing", "Closed", "Couldn’t close that"),
+        "quit" => ("Quitting the app", "Quit the app", "Couldn’t quit the app"),
+        "file" => (
+            "Working with your files",
+            "Worked with your files",
+            "Couldn’t finish with your files",
+        ),
+        "wait" => ("Waiting", "Waited", "It didn’t show up in time"),
+        "look" => (
+            "Looking at the window",
+            "Looked at the window",
+            "Couldn’t see the window",
+        ),
+        "think" => (
+            "Thinking it through",
+            "Thought it through",
+            "Couldn’t think it through",
+        ),
+        "leave" => (
+            "Leaving the page",
+            "Left the page",
+            "Couldn’t leave the page",
+        ),
+        _ => ("Working", "Step done", "Couldn’t finish this step"),
+    };
+    match status {
+        StepStatus::Done => done,
+        StepStatus::Failed => failed,
+        _ => active,
     }
 }
 
@@ -394,14 +294,12 @@ mod tests {
         for phase in [
             None,
             Some(Progress::CheckPageControls),
-            Some(Progress::CheckPageLocation),
-            Some(Progress::CheckPageKeys),
-            Some(Progress::CheckPageInput),
-            Some(Progress::ReadPage),
+            Some(Progress::ReadWindow),
+            Some(Progress::CheckResult),
         ] {
             let steps = progress_steps(&state.agents[0], phase);
             assert_eq!(steps.len(), 2);
-            assert_eq!(steps[0].text, "Clicked a link");
+            assert_eq!(steps[0].text, "Clicked");
             assert_eq!(steps[0].status, StepStatus::Done);
             assert_eq!(steps[1].status, StepStatus::Failed);
             assert_eq!(
@@ -437,7 +335,7 @@ mod tests {
             state.agents[0].state = agent;
             let panel = state.progress_panel();
             let steps = &panel.agents[0].steps;
-            assert_eq!(steps[0].text, "Typing");
+            assert_eq!(steps[0].text, "Typed");
             assert_eq!(steps[0].status, StepStatus::Done);
             assert_eq!(steps[1].text, text);
             assert_eq!(steps[1].status, status);
@@ -453,41 +351,20 @@ mod tests {
     }
 
     #[test]
-    fn progress_distinguishes_writing_from_an_actual_publication() {
-        let mut state = board();
-        state.agents[0].steps[0].text = "Saved confidential-name.txt".into();
-        for status in [StepStatus::Active, StepStatus::Done, StepStatus::Failed] {
-            state.agents[0].steps[0].status = status;
-            let panel = state.progress_panel();
-            assert_ne!(panel.agents[0].steps[0].text, "File saved");
-            assert!(!format!("{panel:?}").contains("confidential-name"));
-        }
-        state.agents[0].steps[0].status = StepStatus::Active;
-        state.progress.insert("A".into(), Progress::WriteFile);
-        let panel = state.progress_panel();
-        assert_eq!(panel.agents[0].steps[0].text, "Writing the new file");
-        assert_eq!(panel.agents[0].steps[0].status, StepStatus::Active);
-        state.progress.insert("A".into(), Progress::FileSaved);
-        state.agents[0].steps[0].status = StepStatus::Done;
-        let panel = state.progress_panel();
-        assert_eq!(panel.agents[0].steps[0].text, "File saved");
-        assert_eq!(panel.agents[0].steps[0].status, StepStatus::Done);
-    }
-
-    #[test]
     fn progress_never_includes_an_operand_or_unknown_verb() {
         for (line, expected) in [
-            ("Close the document", "Closing the document"),
-            ("Close the tab", "Closing the tab"),
-            ("Open the app", "Opening an app"),
-            ("Reading private-name.txt", "Reading the document"),
-            ("Write private words", "Writing the text"),
+            ("Close the window", "Closing"),
+            ("Open private-name.example", "Opening"),
+            ("File read private-name.txt", "Working with your files"),
             ("Press private shortcut", "Pressing keys"),
-            ("private-verb credentials", "Preparing the next step"),
-            ("✓ private-name.txt", "Preparing the next step"),
+            ("Choose Private › Menu", "Choosing a menu item"),
+            ("private-verb credentials", "Working"),
+            ("✓ private-name.txt", "Working"),
         ] {
             assert_eq!(progress_label(line, StepStatus::Active), expected);
-            assert!(!progress_label(line, StepStatus::Failed).contains("private"));
+            for status in [StepStatus::Done, StepStatus::Failed] {
+                assert!(!progress_label(line, status).contains("private"), "{line}");
+            }
         }
     }
     /// A `set` line ("Set Sort by to \"Date\"") shows only that a value is being set: never
@@ -498,7 +375,7 @@ mod tests {
         assert_eq!(progress_label(line, StepStatus::Active), "Setting a value");
         assert_eq!(
             progress_label(line, StepStatus::Failed),
-            "Couldn’t verify the value"
+            "Couldn’t set that value"
         );
     }
 
@@ -513,7 +390,7 @@ mod tests {
             assert_eq!(progress_label(line, StepStatus::Active), "Clicking");
             assert_eq!(
                 progress_label(line, StepStatus::Failed),
-                "Couldn’t verify the click"
+                "Couldn’t click that"
             );
         }
     }
@@ -525,7 +402,7 @@ mod tests {
         assert_eq!(progress_label(line, StepStatus::Active), "Dragging");
         assert_eq!(
             progress_label(line, StepStatus::Failed),
-            "Couldn’t verify the drag"
+            "Couldn’t drag that"
         );
     }
 }

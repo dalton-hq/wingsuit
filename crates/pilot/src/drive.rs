@@ -768,8 +768,6 @@ struct Observed {
     text_frames: Vec<(u32, Rect)>,
     /// Read as a page: `show` reads it again the same way.
     page: bool,
-    /// The window's app opens web links (`Driver::opens_web`): a browser.
-    web: bool,
     /// Where the documents sit that the page's tree puts over the whole page.
     fronts: Vec<Rect>,
     /// Those of them the window's pixels showed nobody sees.
@@ -1638,7 +1636,6 @@ async fn observe(
         unlisted,
         text_frames,
         page,
-        web: ctx.driver.opens_web(&win.bundle_id),
         fronts,
         hidden: unseen,
         styles,
@@ -2885,22 +2882,6 @@ impl ActionLog {
     }
 }
 
-fn saves(act: &Act, label: &str) -> bool {
-    match act.verb {
-        Verb::Key => act
-            .keys
-            .as_deref()
-            .is_some_and(|k| k.eq_ignore_ascii_case("cmd+s")),
-        Verb::Menu => act
-            .path
-            .as_ref()
-            .and_then(|p| p.last())
-            .is_some_and(|label| label.eq_ignore_ascii_case("save")),
-        Verb::Click => press_of(act).is_none() && label.eq_ignore_ascii_case("save"),
-        _ => false,
-    }
-}
-
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
@@ -3204,60 +3185,30 @@ async fn show_turn(
     show::draw(ctx, win, &frames, show.text.as_deref(), utterance).await;
 }
 
-/// Recognize the intended operation at its source. Only fixed labels cross
-/// into shared progress. The actual keys and menu paths stay in history.
-fn progress_action(
-    act: &Act,
-    obs: &Observed,
-    win: &WindowInfo,
-    on_page: bool,
-) -> Option<&'static str> {
-    let target = act.n.and_then(|n| element(obs, n));
-    let label = target.map_or("", |e| e.label.as_str());
-    if saves(act, label) {
-        return Some("Save the document");
-    }
-    // A web page's words are untrusted: its actions get the web vocabulary, never its labels.
-    if on_page {
-        match act.verb {
-            Verb::Click | Verb::Select if target.is_some_and(|e| e.role == "AXLink") => {
-                return Some("Click a link");
-            }
-            Verb::Click | Verb::Select => return Some("Click a page control"),
-            Verb::Type => return Some("Type into the page"),
-            Verb::Scroll => return Some("Scroll the page"),
-            Verb::Wait => return Some("Wait for the page"),
+/// A fixed line for an action whose own words stay out of the panel: a web page's labels are
+/// untrusted, and a chord says little. `None` for the line [`describe`] gives.
+fn progress_action(act: &Act, obs: &Observed, on_page: bool) -> Option<&'static str> {
+    if act.verb == Verb::Key {
+        match act.keys.as_deref()?.to_ascii_lowercase().as_str() {
+            "cmd+s" | "command+s" | "⌘s" => return Some("Save"),
+            "cmd+w" | "command+w" | "⌘w" => return Some("Close the window"),
+            "cmd+q" | "command+q" | "⌘q" => return Some("Quit the app"),
             _ => {}
         }
     }
-    let document = obs.snap.elements.iter().any(|e| is_document_body(win, e));
-    let browser = obs.web;
-    let close = || {
-        if browser {
-            "Close the tab"
-        } else if document {
-            "Close the document"
-        } else {
-            "Close the window"
-        }
-    };
-    let item = match act.verb {
-        Verb::Open => return Some("Open the app"),
-        Verb::Go => return Some("Open the page"),
-        Verb::Key => match act.keys.as_deref()?.to_ascii_lowercase().as_str() {
-            "cmd+w" | "command+w" | "⌘w" => return Some(close()),
-            "cmd+q" | "command+q" | "⌘q" => return Some("Quit the app"),
-            _ => return None,
-        },
-        Verb::Menu => act.path.as_ref()?.last()?.as_str(),
-        Verb::Click => label,
-        _ => return None,
-    };
-    match item.trim().to_ascii_lowercase().as_str() {
-        "close" if act.verb == Verb::Menu => Some(close()),
-        "close document" => Some("Close the document"),
-        "close window" => Some("Close the window"),
-        "close tab" => Some("Close the tab"),
+    if !on_page {
+        return None;
+    }
+    let link = act
+        .n
+        .and_then(|n| element(obs, n))
+        .is_some_and(|e| e.role == "AXLink");
+    match act.verb {
+        Verb::Click | Verb::Select if link => Some("Click a link"),
+        Verb::Click | Verb::Select => Some("Click a page control"),
+        Verb::Type => Some("Type into the page"),
+        Verb::Scroll => Some("Scroll the page"),
+        Verb::Wait => Some("Wait for the page"),
         _ => None,
     }
 }
@@ -4867,16 +4818,6 @@ async fn act_one(
         scratch.cant_tell = Some(t.clone());
         return Did::end(false, "stopped: uncertain delivery", DriveEnd::Stopped(t));
     }
-    if let StepOutcome::Done { label, .. } = &acted.stepped.out
-        && !acted.stepped.verified
-        && saves(act, label)
-    {
-        return Did::end(
-            false,
-            "stopped: uncertain save",
-            DriveEnd::Stopped("I couldn't verify the save. Please check the document.".into()),
-        );
-    }
     // A web page can show a press a moment after the check. That is a fact
     // for the next turn, which reads the page again, not the end of the goal.
     // The same press on an identical page is still refused (`unchanged_click`).
@@ -6393,11 +6334,6 @@ async fn run(
             continue;
         }
         scratch.widen = false;
-        // A window that asks to Allow access is a macOS prompt, whatever app shows it: never
-        // listed to the model, never clicked.
-        if sysprompt::asks_to_allow(&obs.snap) {
-            return blocked_end(ctx, copy::MACOS_PROMPT);
-        }
         // The user can start an activity in a page that was already open.
         // Pin it exactly as we do a page opened in this turn, before any
         // observation is sent or a model-provided action can be attempted.
@@ -7053,7 +6989,7 @@ async fn run(
             actions.attempts += 1;
             let (line_text, hist) = describe(act, &obs);
             let line = if local_progress {
-                host.line(progress_action(act, &obs, win, page.is_some()).unwrap_or(&line_text))
+                host.line(progress_action(act, &obs, page.is_some()).unwrap_or(&line_text))
             } else {
                 host.line(&line_text)
             };

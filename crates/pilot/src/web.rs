@@ -227,9 +227,6 @@ pub(crate) fn checked_address<'a>(
     if snap.info.title != win.title {
         return Err("title_changed");
     }
-    if crate::sysprompt::asks_to_allow(snap) {
-        return Err("permission_prompt");
-    }
     let fields = wingsuit_hands::driver::address_fields(&snap.elements);
     if fields.len() > 1 {
         return Err("toolbar_ambiguous");

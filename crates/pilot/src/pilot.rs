@@ -2719,9 +2719,6 @@ impl Turn {
                     () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
                     s = self.ctx.driver.page_snapshot(&self.ctx.session,win.win) => s,
                 };
-                if fresh && snap.as_ref().is_ok_and(sysprompt::asks_to_allow) {
-                    return Err(StepOutcome::Waiting(copy::MACOS_PROMPT.into()));
-                }
                 if rechecking_title == Some(win.win) {
                     if self.cancel().is_cancelled() || presentation.borrow().has_changed() {
                         return Err(StepOutcome::Cancelled);
