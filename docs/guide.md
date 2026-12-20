@@ -169,7 +169,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 ## Privacy
 
 - **Local-only by default** (`privacy.local_only = true`). In this mode the core only contacts loopback addresses, in the HTTP layer and in every model client, and a test checks it. The cloud LLM roles are off. The cua-driver that Wingsuit runs has its telemetry and its update check turned off. Local only covers what Wingsuit sends; a page you ask it to open is your browser's request.
-- **Cloud is opt-in, twice.** You connect a provider (sign in to Claude with `ant auth login`, or paste a key), and then you agree to Wingsuit's one-time question: *Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.* Only after both does Wingsuit send anything. You can switch back in Settings.
+- **Cloud is opt-in, twice.** You connect a provider (sign in to Claude with `ant auth login`, or paste a key under Settings › Models › Providers), then pick Cloud under **Runs on** and agree to Wingsuit's question: *Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.* Only after both does Wingsuit send anything. Runs on is the only cloud control: switching back to On this Mac withdraws your yes, so Cloud asks again next time.
 - **What is sent when you agree:** the text of the window an agent works in, your request, and, for the Sees the screen slot only, a picture of that one window. The picker and the quick questions stay local unless you choose a hosted picker yourself.
 - **Blackout list.** Apps on the "Never look at" list are never captured, read or sent anywhere. The defaults are 1Password (both versions), Bitwarden, Keychain Access and Passwords. You can add more in Settings.
 - **Leased windows only.** By default Wingsuit captures only the window an agent has been given, never the whole desktop.
@@ -188,15 +188,16 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 
 **Providers.** Claude (sign in with `ant auth login`, or an API key), plus OpenRouter, OpenAI, Google Gemini, xAI Grok, Groq, Cerebras, Mistral, DeepSeek, Together AI, Fireworks AI, DeepInfra, SambaNova, Moonshot Kimi, Z.ai GLM and Hyperbolic with an API key, and Ollama on your Mac. Keys are stored in `~/Library/Application Support/Wingsuit/keys.toml` (mode 0600) and never written to traces or logs.
 
-**Speech and the picker:**
+**Speech, and Always listening's check:**
 
 | Role | Default | Where it runs | Notes |
 |---|---|---|---|
 | Speech-to-text | Apple `DictationTranscriber` | on device, in the app | Voxtral Realtime is opt-in on any Mac (a 9 GB download) |
 | Voice activity | Silero VAD (ONNX) | the core | about 2 MB |
 | End of turn | Smart Turn v3 (ONNX) | the core | decides when you are done, on every pause |
-| Picker | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone` |
-| Quick questions ("is this for me?", "still talking?", "risky?") | the picker; Laya if it scores better on `make eval` | Laya through `docker compose` on `:8081`, when used | optional |
+| "Is this for me?" (Always listening only) | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone`; Laya through `docker compose` on `:8081` if it scores better on `make eval`. Hold and Tap never ask it |
+
+In Settings, speech to text and end of turn are on the Voice page. The servers behind "is this for me?" (Quick questions, Picker server) and the Ollama address sit under Models › Advanced, folded until you open it.
 
 Changing a model leaves the privacy settings alone. Acting goes through [cua-driver](https://cua.ai/driver/) (MIT), which Wingsuit runs embedded so that it uses Wingsuit.app's permissions.
 

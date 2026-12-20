@@ -13,7 +13,7 @@ If a prompt ever repeats, it's a bug. See [If something asks again](#if-somethin
 | 3 | Claude sign-in | Terminal and browser | a browser sign-in page | optional |
 | 4 | Mail test address | Terminal | nothing | only for `make e2e` and `make eval` |
 | 5 | Grant Wingsuit.app four permissions | Wingsuit's Setup window | four system prompts, then one relaunch | yes |
-| 6 | Claude consent | Wingsuit | Wingsuit's own question, once | only if you did step 3 |
+| 6 | Cloud consent | Wingsuit | Wingsuit's own question, once | only if you want cloud models |
 | 7 | Check | Terminal | nothing | yes |
 | 8 | Old cleanup | Terminal | your login password, at most once | optional |
 
@@ -113,16 +113,16 @@ Only these **Allow…** buttons ask macOS. Pressing ⌥Space (or the panel's mic
 
 Relaunch once at the end, even if macOS didn't offer to, because the embedded cua-driver reads its grants only at start. The Setup window offers **Relaunch Wingsuit** when Input Monitoring or Screen Recording is still off after you asked, and when Accessibility turned on while the window was open. The new copy starts only after the old one has quit. If the old core is still shutting down, the new copy's core waits up to 3 seconds for it to finish, and the app uses whichever core answers. After the relaunch, every row in the Setup window is green, and the window doesn't open on its own again. It stays available as **Setup…** in the menu-bar menu.
 
-## 6. Claude consent (once, only if you signed in)
+## 6. Cloud consent (once, only if you want cloud models)
 
-When Wingsuit first finds your Claude sign-in, it asks once:
+Cloud models need a provider: a Claude sign-in (`ant auth login`) or a key pasted under Settings › Models › Providers. Before anything leaves this Mac, Wingsuit asks:
 
-> Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.
+> Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.
 
-It asks in the Setup window's Claude row while that window is open, and otherwise in a card above the bar. If you close Setup without answering, the card comes back.
+When Wingsuit finds your Claude sign-in, it asks in the Setup window's **Cloud models** row while that window is open, and otherwise in a card above the bar. If you close Setup without answering, the card comes back. With only a provider key, pick **Cloud** under Settings › Models › Runs on, and the question opens there.
 
-- **Use Claude** turns on the cloud roles.
-- **Stay local** keeps everything on this Mac. You can change this later in Settings › Models.
+- **Use cloud** turns on the cloud models.
+- **Stay local** keeps everything on this Mac. Runs on is the one place to change it later: switching back to **On this Mac** withdraws your yes.
 
 ## 7. Check
 

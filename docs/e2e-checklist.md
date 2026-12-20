@@ -15,7 +15,7 @@ code named in each item. Each item says what to do and what must happen.
 ## Overlay
 
 - [ ] **Interactive cards take clicks on the card only** (`OverlayLayout.panelFrame`, `CardShadow`).
-  The confirm and stuck panels are now exactly the card's size, and the click-through layer draws the
+  The confirm panels are now exactly the card's size, and the click-through layer draws the
   shadow under them. With a confirm toast up, click just outside the card (in its shadow, 2–10 pt
   away): the app underneath gets the click. Click Stop: it stops the agent. Check the shadow sits
   under the card with no gap or double edge, and the card's rounded corners show no square edges.
@@ -44,9 +44,9 @@ Run these on a fresh grant state (`tccutil reset All dev.wingsuit.app`) with the
   button, press ⌥Space and click the panel's mic. No macOS dialog appears; the bar says "Microphone is
   off / Open Setup… in the Wingsuit menu". The Microphone dialog appears only from Setup's Grant.
 - [ ] **The consent card survives Setup closing** (`ConsentRoute`). Signed in to Claude, first launch:
-  the question shows in Setup's Claude row. Press Done (or close the window) without answering: the card
-  comes back above the bar. Answer Use Claude on the card, then open Setup… again: the row says "Using
-  Claude for hard steps" with no Stay local button.
+  the question shows in Setup's Cloud models row. Press Done (or close the window) without answering: the
+  card comes back above the bar. Answer Use cloud on the card, then open Setup… again: the row says "Using
+  cloud models" with no Stay local button.
 - [ ] **Relaunch leaves one working copy with a core** (`RelaunchCommand`, `CoreLauncher`). Press
   Relaunch Wingsuit. The old copy quits first, then one new copy opens; within a few seconds the bar
   works, ⌥Space registers (no "taken" note), and `pgrep -fl wingsuit-core` shows exactly one core.

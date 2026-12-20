@@ -161,7 +161,7 @@ crates/trace    every stage on one clock, into SQLite, as p50/p95
 ## Privacy
 
 - **Local-only by default.** In this mode the core only talks to loopback, in the HTTP layer and in every model client, and a test checks it.
-- **Cloud is opt-in, twice.** Connect a provider, then answer one question: *Use cloud models for hard steps? Text and, for deep think, screenshots of the window an agent is working in will be sent to Claude or the provider you pick.*
+- **Cloud is opt-in, twice.** Connect a provider, then pick Cloud under Settings › Models › Runs on and answer one question: *Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.* Switching back to On this Mac withdraws your yes.
 - **One window, never the desktop.** An agent only sees the window it was given.
 - **"Never look at."** 1Password, Bitwarden, Keychain Access and Passwords are never captured, read or sent anywhere. Add your own apps in Settings.
 - **Traces stay on your Mac.** Timings and short text, no audio and no screenshots.
@@ -175,7 +175,7 @@ crates/trace    every stage on one clock, into SQLite, as p50/p95
 | **Sees the screen** | Reads a picture when words aren't enough | Holo-3.1-9B through Ollama | Claude Haiku 5.5 |
 | **Backup** | Takes over when a model fails | — | Claude Haiku 5.5 |
 
-Speech-to-text is Apple's on-device transcriber, with Voxtral Realtime as an option. Voice activity is Silero VAD, end of turn is Smart Turn v3, and the picker is [Kev](https://github.com/jaredpalmer/kev). All of them run on your Mac. See the [models section of the guide](docs/guide.md#models).
+Speech-to-text is Apple's on-device transcriber, with Voxtral Realtime as an option. Voice activity is Silero VAD, end of turn is Smart Turn v3, and in Always listening [Kev](https://github.com/jaredpalmer/kev) decides whether words are for Wingsuit. All of them run on your Mac. See the [models section of the guide](docs/guide.md#models).
 
 ## FAQ
 
