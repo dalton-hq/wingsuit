@@ -450,6 +450,11 @@ async fn an_approval_must_connect_a_named_destination_to_the_observed_label() {
         ("ask Launch planning for news", PROCEED, false),
         ("ask Design reviewer for news", PROCEED, false),
         (
+            "Ask the “Design review” conversation in the app about delays",
+            r#"{"requested":"Design review","evidence":"The heading is Design review and the editor is Message Design review.","reason":"Both identify the requested room.","decision":"proceed"}"#,
+            true,
+        ),
+        (
             "ask design review for news",
             r#"{"requested":"design review","evidence":"Message Design review","reason":"The editor matches.","decision":"proceed"}"#,
             true,
