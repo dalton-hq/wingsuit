@@ -160,18 +160,22 @@ impl<'a> Literal<'a> {
         write["properties"]["actions"]["items"]["properties"]["text"]["enum"] = json!([self.value]);
         if four_b {
             // Keep 4B's app decision ahead of the action, after intent.
-            write["properties"].as_object_mut().unwrap().shift_insert(
-                1,
-                "action_app".into(),
-                json!({"type":"string"}),
-            );
-            write["required"]
-                .as_array_mut()
-                .unwrap()
-                .insert(1, json!("action_app"));
+            require_app(write);
         }
         schema
     }
+}
+
+fn require_app(choice: &mut serde_json::Value) {
+    choice["properties"].as_object_mut().unwrap().shift_insert(
+        1,
+        "action_app".into(),
+        json!({"type":"string"}),
+    );
+    choice["required"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!("action_app"));
 }
 
 /// Only one background open or one exact write to a known blank field can
@@ -198,6 +202,7 @@ impl<'a> AppProbe<'a> {
         obs: &'a Observed,
         instructions: &str,
         model: &str,
+        new_request: bool,
         full_prompt: &mut String,
     ) -> Option<Self> {
         static SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
@@ -235,6 +240,34 @@ impl<'a> AppProbe<'a> {
                 ),
                 ProbeKind::Write(field),
             )
+        } else if four_b
+            && new_request
+            && !goal.contains(['"', '“', '”'])
+            && (earlier.is_some() || (latest.contains('?') && !latest.trim_end().ends_with('?')))
+        {
+            // Resolve one update or a question followed by a qualification
+            // before similar controls can distract from a requested launch.
+            // Longer conversations need the entire window plan and history.
+            let (prompt, text) = if let Some(prior) = earlier {
+                if goal.matches(super::ADDITION).count() != 1 {
+                    return None;
+                }
+                (
+                    include_str!("../prompts/drive-4b-switch-update.md"),
+                    format!("Original: {prior}\nUpdate: {latest}"),
+                )
+            } else {
+                (
+                    include_str!("../prompts/drive-4b-switch.md"),
+                    format!("Current app: {current}\nUser request: {latest}"),
+                )
+            };
+            (
+                SCHEMA.clone(),
+                prompt.trim().to_owned(),
+                text,
+                ProbeKind::App,
+            )
         } else if four_b {
             // A question mark can also end a polite request to act. Ask the
             // model to distinguish the two before it sees tempting controls.
@@ -263,20 +296,27 @@ impl<'a> AppProbe<'a> {
                 ProbeKind::App,
             )
         };
-        if earlier.is_some() {
-            prompt.push_str("\n\n");
-            prompt.push_str(include_str!("../prompts/drive-2b-update.md").trim());
+        if matches!(kind, ProbeKind::App) && (earlier.is_some() || four_b) {
             let switch = schema["anyOf"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
                 .find(|v| v["properties"]["intent"]["enum"] == json!(["switch_app"]))
                 .expect("app probe offers a switch");
-            switch["properties"]["source"] = json!({"type":"string","enum":["original","latest"]});
-            switch["required"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!("source"));
+            if four_b {
+                require_app(switch);
+            } else {
+                prompt.push_str("\n\n");
+                prompt.push_str(include_str!("../prompts/drive-2b-update.md").trim());
+            }
+            if earlier.is_some() {
+                switch["properties"]["source"] =
+                    json!({"type":"string","enum":["original","latest"]});
+                switch["required"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("source"));
+            }
         }
         let request = LlmRequest {
             system: system_prompt(&prompt, instructions),
@@ -365,11 +405,7 @@ impl<'a> AppProbe<'a> {
             }
             AppDecision::Here => {
                 // Don't reopen the current app or launch words in a draft.
-                // Only narrow the plan for this observation.
-                actions["items"]["anyOf"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|kind| kind["properties"]["do"]["enum"] != json!(["open"]));
+                without_open(schema);
                 include_str!("../prompts/drive-2b-here.md")
             }
         };
@@ -383,7 +419,11 @@ impl<'a> AppProbe<'a> {
         let mut choice = parse_json(text)?;
         if choice.as_object()?.len() == 1 {
             return match choice["intent"].as_str()? {
-                "use_controls" | "type_text" if !self.four_b => Some(AppDecision::Here),
+                "use_controls" | "type_text"
+                    if !self.four_b || matches!(self.kind, ProbeKind::App) =>
+                {
+                    Some(AppDecision::Here)
+                }
                 "explain" => Some(AppDecision::Explain),
                 _ => None,
             };
@@ -408,12 +448,12 @@ impl<'a> AppProbe<'a> {
             };
         }
         // A question check cannot authorize an action, even on servers
-        // that ignore the schema. 4B names the app in the window plan.
+        // that ignore the schema.
         if !matches!(self.kind, ProbeKind::App) {
             return None;
         }
         let updated_switch = self.earlier.is_some() && choice["intent"] == "switch_app";
-        if choice.as_object()?.len() != 2 + usize::from(updated_switch)
+        if choice.as_object()?.len() != 2 + usize::from(updated_switch) + usize::from(self.four_b)
             || (updated_switch && !matches!(choice["source"].as_str(), Some("original" | "latest")))
         {
             return None;
@@ -428,6 +468,21 @@ impl<'a> AppProbe<'a> {
                     && action["front"] == false =>
             {
                 let app = action["app"].as_str()?.trim().to_lowercase();
+                if self.four_b {
+                    let source = if choice["source"] == "original" {
+                        self.earlier?
+                    } else {
+                        self.latest
+                    };
+                    if !same_app(choice["action_app"].as_str()?, &app) || !mentions(source, &app) {
+                        return None;
+                    }
+                    return Some(if same_app(&app, self.current) {
+                        AppDecision::Here
+                    } else {
+                        AppDecision::Ready
+                    });
+                }
                 if !app.is_empty() && app == self.current.to_lowercase() {
                     Some(AppDecision::Here)
                 } else {
@@ -443,6 +498,13 @@ impl<'a> AppProbe<'a> {
     }
 }
 
+pub(super) fn without_open(schema: &mut serde_json::Value) {
+    schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|kind| kind["properties"]["do"]["enum"] != json!(["open"]));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AppDecision {
     Ready,
@@ -451,7 +513,26 @@ pub(super) enum AppDecision {
     Observe,
 }
 
+/// What to check on the next observation if the action succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Check {
+    Field(u32),
+    ReplacementClick,
+    NamedMenu,
+}
+
 impl AppDecision {
+    pub(super) fn check_after(self, goal: &str, action: &Act) -> Option<Check> {
+        match (self, action.verb) {
+            (Self::Ready, Verb::Type) => Some(Check::Field(action.n?)),
+            (Self::Here, Verb::Click) if goal.contains(super::ADDITION) => {
+                Some(Check::ReplacementClick)
+            }
+            (_, Verb::Menu) if names_path(goal, action.path.as_deref()?) => Some(Check::NamedMenu),
+            _ => None,
+        }
+    }
+
     /// Check the reply even if a server ignores the narrowed schema.
     pub(super) fn allows(self, turn: &TurnAnswer) -> bool {
         match self {
@@ -473,10 +554,28 @@ fn mentions(words: &str, name: &str) -> bool {
             .any(|(i, _)| !words[..i].ends_with(word) && !words[i + name.len()..].starts_with(word))
 }
 
+/// A menu name is evidence for the planner, never permission to press a command.
+pub(super) fn named_menu(goal: &str, obs: &Observed) -> bool {
+    obs.menus.iter().any(|menu| names_path(goal, &menu.path))
+}
+
+fn names_path(goal: &str, path: &[String]) -> bool {
+    !goal.contains(super::ADDITION)
+        && !goal.contains(['"', '“', '”'])
+        && path
+            .first()
+            .is_some_and(|name| mentions(goal, &name.to_lowercase()))
+}
+
 /// Ollama generates keys in schema order. Naming the intended app before
 /// choosing a control helps distinguish a real switch from a similarly named
 /// button, tab or piece of text. Only the usual open action can switch apps.
-pub(super) fn name_app(schema: &mut serde_json::Value, text: &mut String, goal: &str) {
+pub(super) fn name_app(
+    schema: &mut serde_json::Value,
+    text: &mut String,
+    goal: &str,
+    obs: &Observed,
+) {
     let reminder = include_str!("../prompts/drive-action-app.md").trim();
     // The full goal stays above the observation. Avoid repeating a superseded
     // app request next to the action when the user has since changed course.
@@ -487,6 +586,9 @@ pub(super) fn name_app(schema: &mut serde_json::Value, text: &mut String, goal: 
     {
         text.push(' ');
         text.push_str(include_str!("../prompts/drive-4b-update.md").trim());
+    } else if named_menu(goal, obs) {
+        text.push(' ');
+        text.push_str(include_str!("../prompts/drive-4b-menu.md").trim());
     }
     text.push_str(&format!("\n<goal>{latest}</goal>"));
     schema["properties"]["action_app"] = json!({"type":"string"});
@@ -538,8 +640,15 @@ pub(super) fn follow_up(
     action: Verb,
     verified_document: bool,
     two_b: bool,
+    check: Option<Check>,
 ) -> Option<&'static str> {
     match action {
+        Verb::Click if check == Some(Check::ReplacementClick) => Some(
+            " The requested control was used successfully. If the last instruction was to use this control, answer exactly {\"actions\":[],\"answer\":null,\"ask\":null,\"done\":true,\"note\":\"Done\",\"risky\":[],\"show\":null}. Do not repeat the action or open an app.",
+        ),
+        Verb::Menu if check == Some(Check::NamedMenu) => Some(
+            " The menu command succeeded. Check its result in the current window. If this was the last requested step, finish with no actions. Do not run the command again.",
+        ),
         Verb::Open => Some(
             " The app switch succeeded. Read the new window. If it shows the answer, give it now. If complete, finish with no actions. Do not reopen this app.",
         ),

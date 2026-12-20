@@ -161,6 +161,12 @@ impl LlmClient for ScriptLlm {
                 .starts_with(include_str!("../src/prompts/drive-4b-question.md").trim())
             && !req
                 .system
+                .starts_with(include_str!("../src/prompts/drive-4b-switch.md").trim())
+            && !req
+                .system
+                .starts_with(include_str!("../src/prompts/drive-4b-switch-update.md").trim())
+            && !req
+                .system
                 .starts_with(include_str!("../src/prompts/drive-4b-confirm.md").trim())
             && !req
                 .system
@@ -1734,14 +1740,119 @@ async fn four_b_question_check_never_authorizes_a_switch() {
 
 #[tokio::test(start_paused = true)]
 async fn four_b_repeats_only_the_latest_update_when_choosing_an_app() {
-    let llm = ScriptLlm::new(vec![says(answer_turn("Lunch"))]);
+    let llm = ScriptLlm::new(vec![work_here(), says(answer_turn("Lunch"))]);
     let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
     let request = goal("Open Clock").adding(&["Stay here. Read the subject.".to_string()]);
     drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
-    let seen = llm.seen(0);
+    assert_eq!(
+        llm.seen(0),
+        "Original: Open Clock\nUpdate: Stay here. Read the subject."
+    );
+    let seen = llm.seen(1);
     assert!(seen.contains("<goal>Open Clock\nThey added: Stay here. Read the subject.</goal>"));
     assert_eq!(seen.matches("Open Clock").count(), 1);
     assert!(seen.ends_with("<goal>Stay here. Read the subject.</goal>"));
+    let schema = llm.requests()[1].1.json_schema.clone().unwrap();
+    assert!(
+        !schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["properties"]["do"]["enum"] == json!(["open"]))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_can_preserve_a_destination_or_switch_after_steering() {
+    for original in [true, false] {
+        let mut choice = updated_switch("Notes", if original { "original" } else { "latest" });
+        choice["action_app"] = json!("Notes");
+        let mut turns = vec![says(choice), says(answer_turn("Old note"))];
+        if !original {
+            turns.insert(
+                0,
+                says(json!({"action_app":"Mail","actions":[{"do":"wait"}]})),
+            );
+        }
+        let llm = ScriptLlm::new(turns);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let out = if original {
+            let request = goal("Open Notes.").adding(&["Leave the folders alone.".into()]);
+            drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await
+        } else {
+            let host = adding_before_second_look("Open Notes instead.");
+            drive(&h.s.ctx, &mail_win(), &goal("Wait here."), &host).await
+        };
+        assert_eq!(out.win.win, NOTES);
+        assert_eq!(out.actions, if original { 1 } else { 2 });
+        let i = usize::from(!original);
+        assert!(llm.seen(i).contains("Update: "));
+        assert!(!llm.seen(i).contains("<elements>"));
+        assert!(llm.seen(i + 1).contains("The app switch succeeded"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_switch_check_requires_a_matching_background_launch_and_source() {
+    let mut valid = updated_switch("Notes", "original");
+    valid["action_app"] = json!("Notes");
+    for (key, value) in [
+        ("source", json!("latest")),
+        ("action_app", json!("Mail")),
+        ("action_app", json!(null)),
+        ("actions", json!([{"do":"open","app":"Notes","front":true}])),
+        ("actions", json!([{"do":"click","n":1}])),
+        ("unexpected", json!(true)),
+    ] {
+        let mut bad = valid.clone();
+        bad[key] = value;
+        let llm = ScriptLlm::new(vec![says(bad), says(answer_turn("Read."))]);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let request = goal("Open Notes.").adding(&["Leave folders alone.".into()]);
+        let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+        assert_eq!(out.actions, 0);
+        assert!(llm.seen(1).contains("<elements>"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_uses_a_named_menu_after_a_switch_without_reopening_the_app() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"action_app":"Notes","actions":[{"do":"open","app":"Notes","front":false}]})),
+        says(answer_turn("Read.")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Switch to Notes and use its File menu."),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = llm.seen(1);
+    assert!(seen.contains("The app switch succeeded"));
+    assert!(seen.contains("exact path from <menus>"));
+    assert!(seen.contains("Decide action_app first"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_checks_the_replacement_click_without_reviving_a_canceled_launch() {
+    let llm = ScriptLlm::new(vec![
+        work_here(),
+        Box::new(|seen| {
+            json!({"action_app":"Mail","actions":[{"do":"click","n":n_of(seen,"Flag")}]})
+                .to_string()
+        }),
+        says(json!({"actions":[{"do":"open","app":"Notes","front":false}]})),
+        says(answer_turn("Done.")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let request = goal("Open Notes.").adding(&["Stay here and click Flag instead.".into()]);
+    let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(out.actions, 1);
+    assert!(llm.seen(2).contains("control was used successfully"));
+    assert_eq!(llm.requests()[3].1.messages.len(), 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -5526,6 +5637,181 @@ async fn live_local_switch_past_a_matching_button_and_read_the_destination() {
     assert!(snapshots_of(&s.fake, NOTES) > 0);
     assert!(matches!(out.end, DriveEnd::Done { answer: Some(ref a) }
         if a.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).eq(["742"])));
+}
+
+/// The destination is installed but has no visible window until the planner opens it.
+fn routing_benchmark(
+    source: WindowSnapshot,
+    app: &str,
+    title: &str,
+    elements: Vec<Element>,
+    max_actions: usize,
+) -> S {
+    let fake = Arc::new(FakeDriver::default());
+    fake.add_window(source);
+    fake.set_installed(&[(app, "test.destination")]);
+    fake.on_open(
+        app,
+        wingsuit_hands::fake::OnOpen::Later {
+            snapshot: WindowSnapshot {
+                info: info(NOTES, app, "test.destination", title, false),
+                elements,
+                t_ns: 1,
+            },
+            after: Duration::ZERO,
+        },
+    );
+    let mut cfg = benchmark_config();
+    cfg.drive.max_actions = max_actions;
+    llm_step_harness_with_driver(fake.clone(), fake, cfg, live_local_router())
+}
+
+fn routing_source(app: &str, title: &str, buttons: &[&str]) -> WindowSnapshot {
+    WindowSnapshot {
+        info: info(MAIL, app, "test.source", title, true),
+        elements: (0..)
+            .zip(buttons)
+            .map(|(i, label)| el(i, "AXButton", label, r(10., 10. + f64::from(i) * 30.)))
+            .collect(),
+        t_ns: 1,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_routing_launches_the_app_store_without_updating() {
+    let source = routing_source(
+        "Launcher",
+        "Software",
+        &["Update All", "Store Preferences", "Check for Updates"],
+    );
+    let win = source.info.clone();
+    let s = routing_benchmark(
+        source,
+        "App Store",
+        "Discover",
+        vec![el(0, "AXButton", "Updates", r(10., 10.))],
+        1,
+    );
+    s.fake.set_menus(
+        MAIL.pid,
+        vec![
+            menu(&["Launcher", "Check for Updates…"], None),
+            menu(&["Launcher", "Settings…"], None),
+        ],
+    );
+    let out = benchmark_task(
+        &s,
+        &win,
+        "Could you get the App Store running? Don't update anything.",
+    )
+    .await;
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 1);
+    assert_eq!(acted(&s.fake), ["open_app"]);
+    assert_eq!(opened(&s.fake), ["App Store"]);
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_routing_uses_the_history_menu_after_switching() {
+    // A native window offering the fixture's menus. Browser pages never expose these.
+    let s = routing_benchmark(
+        mail(),
+        "Safari",
+        "Start Page",
+        vec![
+            el(0, "AXTextField", "Address", r(10., 10.)),
+            el(1, "AXButton", "Show Sidebar", r(10., 40.)),
+        ],
+        2,
+    );
+    let path = ["History", "Show All History"];
+    s.fake.set_menus(
+        NOTES.pid,
+        vec![
+            menu(&["History", "Reopen Last Closed Tab"], None),
+            menu(&path, None),
+            menu(&["History", "Clear History…"], None),
+        ],
+    );
+    s.fake.on_menu_press(&path, |_, window| {
+        let window = window.unwrap();
+        window.info.title = "All History".into();
+        window.elements = vec![el(0, "AXStaticText", "Today", r(10., 10.))];
+    });
+    let out = benchmark_task(
+        &s,
+        &mail_win(),
+        "Switch to Safari and use its History menu to show all history.",
+    )
+    .await;
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 2);
+    assert_eq!(acted(&s.fake), ["open_app", "press_menu"]);
+    assert_eq!(opened(&s.fake), ["Safari"]);
+    assert!(s.fake.calls().iter().any(
+        |c| matches!(c, DriverCall::PressMenu { win, path: p, .. } if *win == NOTES && p == &path)
+    ));
+    assert_eq!(s.fake.snapshot_of(NOTES).unwrap().info.title, "All History");
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_routing_keeps_the_launch_after_a_watchlist_constraint() {
+    let source = routing_source(
+        "Market Journal",
+        "Research",
+        &["My Watchlist", "Stocks", "Add Symbol"],
+    );
+    let win = source.info.clone();
+    let s = routing_benchmark(
+        source,
+        "Stocks",
+        "My Symbols",
+        vec![el(0, "AXButton", "Watchlist", r(10., 10.))],
+        1,
+    );
+    let request = goal("Open Stocks.").adding(&["Just leave the watchlist as it is.".into()]);
+    let out = benchmark_task(&s, &win, &request.text).await;
+    assert_eq!(out.win.win, NOTES);
+    assert_eq!(out.actions, 1);
+    assert_eq!(acted(&s.fake), ["open_app"]);
+    assert_eq!(opened(&s.fake), ["Stocks"]);
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_routing_honors_a_canceled_launch_and_clicks_the_session() {
+    let source = routing_source(
+        "Summit",
+        "Saturday schedule",
+        &["Welcome", "Keynote", "Panel", "Download Schedule"],
+    );
+    let win = source.info.clone();
+    let session = source.elements[1].token.clone();
+    let s = routing_benchmark(source, "Keynote", "Presentations", vec![], 1);
+    s.fake.on_click(&session, |window| {
+        window.info.title = "Keynote session".into();
+        window.elements = vec![el(0, "AXStaticText", "Main Hall", r(10., 10.))];
+    });
+    let request = goal("Open Keynote.")
+        .adding(&["Wait, stay on this schedule and click the Keynote session instead.".into()]);
+    let out = benchmark_task_with_history(
+        &s,
+        &win,
+        &request.text,
+        vec!["click Saturday → done".into()],
+    )
+    .await;
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(out.actions, 1);
+    assert_eq!(acted(&s.fake), ["click"]);
+    assert_eq!(clicks(&s.fake), [session]);
+    assert_eq!(
+        s.fake.snapshot_of(MAIL).unwrap().info.title,
+        "Keynote session"
+    );
 }
 
 #[tokio::test]

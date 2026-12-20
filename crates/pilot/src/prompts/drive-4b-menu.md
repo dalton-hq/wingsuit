@@ -1,0 +1,1 @@
+First identify the operation. A request to start or bring up an application needs open with its full name. A menu command in the current app needs {"do":"menu","path":["File","Print…"]} with the exact path from <menus>. No click is needed to access a menu.
