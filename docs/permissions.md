@@ -26,11 +26,13 @@ All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded insi
 
 **Why.** To capture the one window an agent is working in, for cua-driver and for text recognition on windows whose controls Accessibility cannot read (canvas apps, some web content).
 
-**What it does not do.** It does not record your desktop or keep video. By default it captures only windows an agent holds a lease on, never apps on the blackout list, and nothing it captures leaves your Mac in local-only mode. Screenshots go to Claude only for the deep-think role, only after you signed in and agreed, and only the window an agent is working in.
+**What it does not do.** It does not record your desktop or keep video. By default it captures only windows an agent holds a lease on, never apps on the blackout list, and nothing it captures leaves your Mac in local-only mode. A picture goes to a cloud model only after you connected a provider and agreed to Cloud, only to a model you picked in Settings › Models, and only the window an agent is working in.
 
-## Named documents and files
+## Files and folders
 
-If you enable a cloud planner, requests involving multiple named notes can send the request and relevant text of those notes to your configured provider. Choosing copies from a local folder can send the open brief and the eligible filenames. The selection model gets no copy of the underlying file contents. Choosing a picture from a note uses the note and checks the image properties locally. New files and folders go through an on-screen review. Keep local-only mode on if these inputs should stay on your Mac.
+Wingsuit asks for no file permission. The agent's file action reaches folders directly under your Home folder and one folder inside them. It skips Desktop, Documents, Downloads and Library, which macOS guards, and hidden folders. It can list a folder, read a plain-text file, write a new text file, copy `.txt` files into a new folder and turn a PNG into a JPEG. Anything that writes counts down on screen first, and nothing is ever replaced or deleted.
+
+With Cloud on, the folder listings and file text an agent asks for go to the provider you picked, like the text of a window. A file that looks like it holds a password, key or token is read only by a model on your Mac. Keep Runs on set to On this Mac if file contents should never leave it.
 
 ## What Wingsuit does not need
 

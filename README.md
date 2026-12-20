@@ -162,8 +162,10 @@ crates/trace    every stage on one clock, into SQLite, as p50/p95
 
 - **Local-only by default.** In this mode the core only talks to loopback, in the HTTP layer and in every model client, and a test checks it.
 - **Cloud is opt-in, twice.** Connect a provider, then pick Cloud under Settings › Models › Runs on and answer one question: *Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.* Switching back to On this Mac withdraws your yes.
-- **One window, never the desktop.** An agent only sees the window it was given.
+- **One window, never the desktop.** An agent reads the window it is working in. Of your other windows it sees only the app's name and title, so it can move to one when the job needs it.
 - **"Never look at."** 1Password, Bitwarden, Keychain Access and Passwords are never captured, read or sent anywhere. Add your own apps in Settings.
+- **"Confirm before using."** Opening an app like System Settings, Terminal or Activity Monitor counts down first. The list is yours to change.
+- **Sites you name.** With every model on your Mac, agents open only sites you name by address. Pick Cloud to let them search the web on their own.
 - **Traces stay on your Mac.** Timings and short text, no audio and no screenshots.
 
 ## Models

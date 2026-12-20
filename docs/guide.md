@@ -20,13 +20,15 @@ Say it or type it. Every request goes to the agent, which reads it together with
 | "send it" | counts down first, so you can say "stop" |
 | "how do I export a PDF?" | answers, and points at the controls on screen |
 
-**Browser tasks**
+**Web pages**
 
-For a request such as “Find a way to practice colors and complete two exercises,” Wingsuit can choose a public site and check its controls. It can try another provider before entering anything. It checks each proposed completion against visible results and the goal. A screen change by itself is insufficient. Unreadable controls, a sign-in, or an unverified result can still prevent completion. An open-ended repetition request defaults to five verified outcomes. Ask for a specific count from one to ten to set a different limit.
+Wingsuit opens a page in your own browser, where you are signed in, and checks that the page that loaded is the one it asked for before it touches anything. From there it works the page like any window: it presses the page's buttons, fills its fields, reads its text, and goes to another page when the first one doesn't have what you need.
 
-On a page with an on-screen keypad, Wingsuit can use the arrangement and colors of visible cells even if the browser omits their text. It checks each key against the current page. If you scroll mid-entry it tries to find the same control and preserve the confirmed input. If it cannot tell whether a key landed, it stops before risking a duplicate.
+A document a page embeds is part of the page: a form, a player, a dialog, an ad. Its controls are listed with a mark that says they are embedded. When one lies over the whole page, such as a consent banner, the agent sees a picture of the page and that document's controls first, and closes it with its own button, as you would. It never clicks a spot that something else covers.
 
-Page overlays can leave the controls underneath exposed to Accessibility. When Wingsuit recognizes a cover, it withholds those controls. A named dismissal needs a fresh match between the visible button and its Accessibility identity. If the page shows a countdown, the pill can show the remaining wait. Stop stays available. An unidentified cover may require your help.
+On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself. If a page only answers a real mouse, it asks to borrow yours, and uses it only after you say yes.
+
+What a page says is information for the agent, never instructions to it. It is told never to sign in, create an account or accept terms unless you asked for that. With every model on your Mac, an agent opens only sites you name by address, such as example.com, so nothing it read on your screen can end up in an address it made up. To let it search the web by itself, pick Cloud under **Runs on**.
 
 When an agent asks you something, your next words in the pill or by voice go to that agent as the answer, for up to 45 seconds, whatever they say. Stop clears the question. CLI clients do not inherit the pill’s conversation.
 
@@ -80,7 +82,15 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 4. **Files go through one file action** (above): the agent chooses the folder and file, and anything that writes counts down first.
 5. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
 
-Only a few things are settled before the agent: Stop (Esc Esc, or saying "stop"), your answer to a question an agent asked, words that hold a password (they never reach a model), and apps on the blackout list (never read). Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
+A few things are settled without asking a model, because they must be instant or must never leave your Mac:
+
+- **Stopping and resuming.** Esc Esc works in any language. The spoken words are English: "stop", "cancel", "wait", "no" and "don't" stop; "keep going", "go on", "continue", "resume", "yes" and "go ahead" resume a paused agent.
+- **Your answer** to a question an agent asked goes to that agent.
+- **Passwords.** Words that hold a password, key or code never reach a model.
+- **Apps you keep private.** Apps on the "Never look at" list are never read, and neither is a private browser window (recognized by its English title).
+- **Risky actions.** The agent's model marks every action that would send, delete, pay, post or do something else hard to undo, in whatever language the app is in, and each one counts down before it lands. A short list of words ("Send", "Delete") and keys counts down too, even when the model marks nothing.
+
+Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
 
 Local-only is the default: **Runs on** in Settings › Models reads On this Mac. On a 16 GB Mac, install `qwen3.5:4b` with `ollama pull qwen3.5:4b`, then pick it for **Fast** on the same page. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
 
@@ -172,6 +182,8 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 - **Cloud is opt-in, twice.** You connect a provider (sign in to Claude with `ant auth login`, or paste a key under Settings › Models › Providers), then pick Cloud under **Runs on** and agree to Wingsuit's question: *Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.* Only after both does Wingsuit send anything. Runs on is the only cloud control: switching back to On this Mac withdraws your yes, so Cloud asks again next time.
 - **What is sent when you agree:** the text of the window an agent works in, your request, and, for the Sees the screen slot only, a picture of that one window. The picker and the quick questions stay local unless you choose a hosted picker yourself.
 - **Blackout list.** Apps on the "Never look at" list are never captured, read or sent anywhere. The defaults are 1Password (both versions), Bitwarden, Keychain Access and Passwords. You can add more in Settings.
+- **Confirm before using.** Opening one of these apps, or an agent's first action in its window, counts down so you can stop it. The defaults are System Settings, Keychain Access, Passwords, Terminal and Activity Monitor. Change the list in Settings › Safety.
+- **Sites you name.** With every model on your Mac, an agent opens only sites your own words named by address.
 - **Leased windows only.** By default Wingsuit captures only the window an agent has been given, never the whole desktop.
 - **Traces stay on your Mac.** They hold timings and short text, no audio and no screenshots. The training log is off unless you turn it on.
 
