@@ -8,6 +8,8 @@ mod apps;
 mod common;
 #[path = "drive/desktops.rs"]
 mod desktops;
+#[path = "drive/destination_review.rs"]
+mod destination_review;
 #[path = "drive/files.rs"]
 mod file_tool;
 #[path = "drive/pages.rs"]
@@ -53,6 +55,8 @@ type Turn = Box<dyn Fn(&str) -> String + Send + Sync>;
 struct ScriptLlm {
     turns: Mutex<VecDeque<(Duration, Turn)>>,
     requests: Mutex<Vec<(String, LlmRequest)>>,
+    reviews: Mutex<VecDeque<&'static str>>,
+    reviewed: Mutex<Vec<String>>,
     /// Calls of other roles, answered with `{}`.
     others: Mutex<Vec<LlmRequest>>,
     /// The audit calls (a model asked whether "done" is true), answered in order, then `{}`.
@@ -72,6 +76,8 @@ impl ScriptLlm {
     fn slow(turns: Vec<(Duration, Turn)>) -> Arc<Self> {
         Arc::new(Self {
             turns: Mutex::new(turns.into()),
+            reviews: Mutex::default(),
+            reviewed: Mutex::default(),
             requests: Mutex::new(Vec::new()),
             others: Mutex::new(Vec::new()),
             verdicts: Mutex::new(VecDeque::new()),
@@ -126,6 +132,21 @@ fn text_of(req: &LlmRequest, msg: usize) -> String {
 #[async_trait]
 impl LlmClient for ScriptLlm {
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        if req
+            .json_schema
+            .as_ref()
+            .is_some_and(|s| !s["properties"]["decision"].is_null())
+        {
+            self.reviewed.lock().unwrap().push(text_of(req, 0));
+            let text = self.reviews.lock().unwrap().pop_front().unwrap_or("{}");
+            return Ok(LlmResponse {
+                text: text.into(),
+                stop: StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+                answered_by: None,
+            });
+        }
         if req.system.starts_with(wingsuit_pilot::drive::VERIFY_PROMPT) {
             self.audits.lock().unwrap().push(req.clone());
             self.audit_models.lock().unwrap().push(model.to_string());

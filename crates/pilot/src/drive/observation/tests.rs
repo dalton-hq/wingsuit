@@ -473,3 +473,23 @@ async fn a_goal_in_the_window_the_person_works_in_waits_for_them() {
     assert!(said(1).contains("Contours"), "{}", said(1));
     assert_eq!(w.clicks(), ["z0"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_destination_change_during_review_discards_the_proposed_send() {
+    let proceed = r#"{"decision":"proceed","reason":"The intended conversation is open."}"#;
+    let w = Window::new(&[CLICK, proceed, ASK, ASK]);
+    w.update(|s| {
+        s.elements[0].label = "Send".into();
+        s.elements[3].label = "Message Sam".into();
+        s.elements.push(element(4, "AXHeading", "Sam"));
+    });
+    let (end, ()) = tokio::join!(w.run("Send the draft to Sam"), async {
+        until(|| w.calls() == 2).await;
+        w.update(|s| {
+            s.elements[3].label = "Message Alex".into();
+            s.elements[4].label = "Alex".into();
+        });
+    });
+    assert!(matches!(end, DriveEnd::Asked(_)), "{end:?}");
+    assert!(w.clicks().is_empty());
+}

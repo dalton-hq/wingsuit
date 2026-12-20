@@ -1,0 +1,238 @@
+use super::*;
+
+// Two accessible destinations in the same window. Keyboard focus alone
+// gives no evidence about which destination the user meant.
+fn rooms() -> WindowSnapshot {
+    let mut s = chat();
+    s.elements[1].label = "Message Design review".into();
+    s.elements.extend([
+        el(2, "AXButton", "Launch planning", r(2., 30.)),
+        el(3, "AXButton", "Design review", r(2., 65.)),
+        el(4, "AXHeading", "Design review", r(300., 30.)),
+    ]);
+    s
+}
+
+const PROCEED: &str = r#"{"decision":"proceed","reason":"The open room matches."}"#;
+const REPLAN: &str = r#"{"decision":"replan","reason":"The editor belongs to Design review. Launch planning is only a navigation choice."}"#;
+
+fn write(text: &str) -> Turn {
+    says(turn(
+        "Drafting",
+        vec![act(json!({"do":"type","text":text}))],
+        false,
+    ))
+}
+
+fn submit() -> Turn {
+    says(turn(
+        "Sending",
+        vec![act(json!({"do":"key","keys":"return"}))],
+        false,
+    ))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conflicting_editor_gets_a_new_plan_before_any_write() {
+    let llm = ScriptLlm::new(vec![
+        write("wrong draft"),
+        Box::new(|seen| {
+            turn(
+                "Choosing",
+                vec![act(json!({"do":"click","n":n_of(seen,"Launch planning")}))],
+                false,
+            )
+            .to_string()
+        }),
+        write("Which date works?"),
+        submit(),
+        says(turn("Checked", vec![], true)),
+    ]);
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([REPLAN, PROCEED, PROCEED]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(rooms());
+    h.menus.on_action_late("m:2", |s| {
+        s.elements[1].label = "Message Launch planning".into();
+        s.elements[4].label = "Launch planning".into();
+    });
+    h.menus
+        .on_action_late("return", |s| s.elements[1].value = None);
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("ask Launch planning about the date"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        typed(&h.s.fake),
+        [("m:1".into(), "Which date works?".into())]
+    );
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert!(llm.seen(1).contains("only a navigation choice"));
+    let checks = llm.reviewed.lock().unwrap();
+    assert!(checks[0].contains("Message Design review") && checks[0].contains("wrong draft"));
+    assert!(checks[1].contains("Message Launch planning"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleared_editor_and_a_wait_do_not_justify_a_second_submission() {
+    for click in [false, true] {
+        let send: Turn = if click {
+            Box::new(|seen| {
+                turn(
+                    "Sending",
+                    vec![act(json!({"do":"click","n":n_of(seen,"Send")}))],
+                    false,
+                )
+                .to_string()
+            })
+        } else {
+            submit()
+        };
+        let llm = ScriptLlm::new(vec![
+            write("Any news?"),
+            send,
+            says(turn("Reading", vec![act(json!({"do":"wait"}))], false)),
+            write("Are there any updates?"),
+            says(answer_turn("Waiting for a reply.")),
+        ]);
+        llm.reviews.lock().unwrap().extend([
+            PROCEED,
+            PROCEED,
+            r#"{"decision":"replan","reason":"That question was already submitted."}"#,
+        ]);
+        let mut cfg = PilotConfig::default();
+        cfg.drive.history = 1;
+        let h = harness(cfg, llm.clone(), vec![]);
+        h.s.fake.add_window(rooms());
+        h.menus
+            .on_action_late(if click { "m:0" } else { "return" }, |s| {
+                s.elements[1].value = None
+            });
+        drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("ask Design review for news and get their reply"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(typed(&h.s.fake).len(), 1);
+        assert_eq!(pressed(&h.s.fake).len() + clicks(&h.s.fake).len(), 1);
+        let checks = llm.reviewed.lock().unwrap();
+        assert_eq!(checks.len(), 3);
+        assert!(checks[2].contains("<submissions>") && checks[2].contains("Message Design review"));
+        assert!(checks[2].contains("Any news?"));
+        assert!(llm.seen(4).contains("already submitted"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_review_cannot_approve_a_draft_or_send() {
+    for action in [
+        write("no confirmation"),
+        submit(),
+        Box::new(|seen| {
+            turn(
+                "Editing",
+                vec![act(
+                    json!({"do":"set","n":n_of(seen,"Message Design review"),"text":"new"}),
+                )],
+                false,
+            )
+            .to_string()
+        }),
+    ] {
+        let llm = ScriptLlm::new(vec![action]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        h.s.fake.add_window(rooms());
+        let out = drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("send the update to Launch planning"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(llm.reviewed.lock().unwrap().len(), 1);
+        assert!(matches!(out.end, DriveEnd::Stopped(_)));
+        assert!(typed(&h.s.fake).is_empty() && pressed(&h.s.fake).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn distinct_requested_messages_are_allowed_after_review() {
+    let llm = ScriptLlm::new(vec![
+        write("Any news?"),
+        submit(),
+        write("What is the budget?"),
+        submit(),
+        says(answer_turn("Sent both questions.")),
+    ]);
+    llm.reviews.lock().unwrap().extend([PROCEED; 4]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(rooms());
+    h.menus
+        .on_action_late("return", |s| s.elements[1].value = None);
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("ask Design review for news, then send a separate question about the budget"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(pressed(&h.s.fake), ["return", "return"]);
+    assert_eq!(typed(&h.s.fake).len(), 2);
+    assert_eq!(llm.reviewed.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_by_position_gets_the_same_destination_check() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        says(turn(
+            "Submitting",
+            vec![act(json!({"do":"click","at":[715,512]}))],
+            false,
+        )),
+        says(answer_turn("It is a different room.")),
+    ]);
+    llm.reviews.lock().unwrap().push_back(REPLAN);
+    let h = cloud_harness(llm.clone());
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, CHAT)
+        .unwrap();
+    h.s.fake.add_window(rooms());
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("send the draft to Launch planning"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        !h.s.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DriverCall::ClickPoint { .. }))
+    );
+    assert_eq!(llm.reviewed.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_agent_can_choose_an_input_method_when_the_goal_leaves_it_open() {
+    for prompt in [
+        wingsuit_pilot::drive::DRIVE_PROMPT,
+        wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT,
+    ] {
+        assert!(prompt.contains("requested input method"));
+        assert!(prompt.contains("background") && prompt.contains("empty field"));
+        assert!(!prompt.contains("Use type on the numbered field"));
+    }
+}

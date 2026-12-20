@@ -61,6 +61,7 @@ use crate::vision::{PressMark, press_mark};
 use crate::web::{self, WebRequest};
 use observation::Standing;
 
+mod destination;
 pub(crate) mod edit;
 mod embedded;
 mod file_tool;
@@ -852,6 +853,8 @@ fn without_spots(mut schema: Value) -> Value {
 
 /// What the loop saw this turn.
 struct Observed {
+    /// The offered scope contains a heading or a navigable selection.
+    has_context: bool,
     /// Digest of the offered scope, excluding other tabs and browser chrome.
     state: u64,
     snap: WindowSnapshot,
@@ -887,6 +890,15 @@ struct Observed {
 }
 
 impl Observed {
+    /// What the spot is on, innermost first, for both review and dispatch.
+    fn at(&self, x: f64, y: f64) -> Option<&Element> {
+        self.snap
+            .elements
+            .iter()
+            .rev()
+            .find(|e| e.frame.contains(x, y))
+    }
+
     /// What an action could have changed of the window, as one number: for a page, with the
     /// embedded documents the run `worked` in.
     fn screen(&self, worked: &[Rect]) -> u64 {
@@ -1731,6 +1743,18 @@ async fn observe(
             candidates::hide(&clip(&f.label, 60), &typed)
         ));
     }
+    for heading in visible
+        .elements
+        .iter()
+        .filter(|e| e.role == "AXHeading" && e.frame.shows_in(&info.frame))
+        .filter_map(reading::said_by)
+        .take(4)
+    {
+        text.push_str(&format!(
+            "\nHeading: {}",
+            clip(&candidates::hide(&heading, &typed), MAX_LINE_CHARS)
+        ));
+    }
     text.push_str("</window>\n");
     // What the window says first: a small model answers from what it reads first.
     let room = if cloud { MAX_TEXT_CHARS } else { 0 };
@@ -1823,7 +1847,12 @@ async fn observe(
     if let Some(look) = look {
         text.push_str(&format!("<look>\n{look}\n</look>\n"));
     }
+    let has_context = visible
+        .elements
+        .iter()
+        .any(|e| e.selected || matches!(e.role.as_str(), "AXHeading" | "AXRow" | "AXTab"));
     Ok(Observed {
+        has_context,
         state: steady(visible),
         snap,
         list,
@@ -3662,6 +3691,12 @@ fn describe(act: &Act, obs: &Observed) -> (String, String) {
         Verb::Click | Verb::Select | Verb::Scroll => {
             if let Some(l) = label(act.n) {
                 hist.push_str(&format!(" \"{l}\""));
+            }
+        }
+        Verb::Type => {
+            hist.push_str(&format!(" {what}"));
+            if let Some(l) = label(act.n) {
+                hist.push_str(&format!(" in \"{l}\""));
             }
         }
         Verb::Set => {
@@ -5675,13 +5710,7 @@ async fn click_at(
             picture.size.0, picture.size.1
         ));
     };
-    // What the spot is on, innermost first.
-    let under = obs
-        .snap
-        .elements
-        .iter()
-        .rev()
-        .find(|e| e.frame.contains(x, y));
+    let under = obs.at(x, y);
     let label = under
         .map(|e| e.label.trim())
         .filter(|label| !label.is_empty());
@@ -6855,6 +6884,8 @@ async fn run(
         .map(|w| w.win)
         .chain([win.win])
         .collect();
+    let mut submissions: Vec<String> = Vec::new();
+    let mut objections = 0;
     let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
     // What the agent's own steps can have done to the browser tab it works in.
@@ -7207,6 +7238,11 @@ async fn run(
             obs.text.push_str(&format!(
                 "<verified>Field {} contains exactly what you typed. Text entry is complete. If that fulfills the goal, finish now with done true and no actions.</verified>\n",
                 field.n
+            ));
+        }
+        if !submissions.is_empty() {
+            obs.text.push_str(&format!(
+                "<submissions>Possible submissions this run. Verify the result before doing anything similar.\n{}\n</submissions>\n",submissions.join("\n")
             ));
         }
         let keep = limits.history.max(1);
@@ -7682,6 +7718,71 @@ async fn run(
             ));
             continue;
         }
+        if !ctx.cfg.dry_run
+            && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
+        {
+            let state = turn_text(
+                goal,
+                checklist.as_deref(),
+                recent,
+                &obs,
+                actions.made,
+                turn,
+                limits.max_turns,
+            );
+            let check = destination::review(ctx, llm, state, &plan, seen);
+            let span = ctx
+                .tracer
+                .start(names::DRIVE_REVIEW)
+                .utterance(goal.utterance)
+                .agent(&ctx.name);
+            let review = tokio::select! {
+                result = ticket.read_only(ctx,check) => result,
+                () = ends.wait() => return too_long(),
+            };
+            match review {
+                Err(end) => return end,
+                Ok(None) => {
+                    spoiled = true;
+                    continue;
+                }
+                Ok(Some(destination::Decision::Proceed)) => {
+                    span.attr("decision", json!("proceed")).end();
+                    match ticket
+                        .read_only(ctx, destination::still_current(ctx, &obs))
+                        .await
+                    {
+                        Err(end) => return end,
+                        Ok(None) => {
+                            spoiled = true;
+                            continue;
+                        }
+                        Ok(Some(false)) => {
+                            retry_plan = true;
+                            history.push(CHANGED_SINCE_READ.into());
+                            continue;
+                        }
+                        Ok(Some(true)) => objections = 0,
+                    }
+                }
+                Ok(Some(destination::Decision::Replan(reason))) => {
+                    span.attr("decision", json!("replan")).end();
+                    if objections >= MAX_REJECTIONS {
+                        return DriveEnd::Stopped(format!("I paused before acting. {reason}"));
+                    }
+                    objections += 1;
+                    history.push(format!("Nothing in the proposed batch ran. Check the current view and earlier attempts. {reason}"));
+                    harder = true;
+                    scratch.widen = true;
+                    retry_plan = true;
+                    continue;
+                }
+                Ok(Some(destination::Decision::Unavailable)) => {
+                    span.attr("decision", json!("unavailable")).end();
+                    return DriveEnd::Stopped("I couldn't verify the destination or check for a repeat, so I paused before this step.".into());
+                }
+            }
+        }
         // The batch that just ran, again, on a screen it ran on before: the window came back
         // where it was, so the batch does not reach the goal (a toggle pressed on and off). It
         // never runs again: the next turn thinks harder with a picture, and the same cycle
@@ -7836,7 +7937,7 @@ async fn run(
             scratch.more_spots = plan.actions[i + 1..]
                 .iter()
                 .any(|next| next.verb == Verb::Click && next.at.is_some());
-            let did = act_one(
+            let mut did = act_one(
                 ctx,
                 llm,
                 win,
@@ -7850,6 +7951,16 @@ async fn run(
                 &ticket,
             )
             .await;
+            if did.ok
+                && !ctx.cfg.dry_run
+                && let Some(receipt) =
+                    destination::receipt(&obs, &scratch, act, marked, &ctx.typed_secrets())
+            {
+                submissions.push(format!("Turn {turn}: {receipt}"));
+                if matches!(did.flow, Flow::Next) && i + 1 < plan.actions.len() {
+                    did.flow = Flow::Look;
+                }
+            }
             if did.ok && entering {
                 scratch.let_into.insert(win.bundle_id.to_lowercase());
             }

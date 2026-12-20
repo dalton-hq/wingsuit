@@ -45,6 +45,10 @@ impl Entry {
             .then_some(field.idx)
     }
 
+    pub(super) fn draft(&self, snap: &WindowSnapshot, field: &Element) -> Option<&str> {
+        (self.present(snap) == Some(field.idx)).then_some(self.text.as_str())
+    }
+
     pub(super) fn repeated(&self, snap: &WindowSnapshot, field: &Element, text: &str) -> bool {
         self.text == text && self.present(snap) == Some(field.idx)
     }
