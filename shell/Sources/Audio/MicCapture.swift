@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import Foundation
 
 // Mic → 16 kHz mono Int16 → 512-sample chunks (32 ms), each stamped with the capture time of its
@@ -235,6 +236,7 @@ final class MicPipeline {
 
 enum MicError: Error {
     case noInputDevice
+    case selectDevice(OSStatus)
 }
 
 /// The microphone. `start()` never asks for permission itself: the caller checks `permission` (a
@@ -242,39 +244,47 @@ enum MicError: Error {
 /// 512 samples of 16 kHz mono PCM16; `tNs` is the capture time of the first sample.
 final class MicCapture {
     var onChunk: (UInt64, [Int16]) -> Void = { _, _ in }
+    var onConfigurationChange: () -> Void = {}
 
     private let log = Log("mic")
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private let lock = NSLock()
     private var pipeline: MicPipeline?
     private var observer: NSObjectProtocol?
-    private(set) var isRunning = false
+    private(set) var deviceID: AudioDeviceID?
+    var isRunning: Bool { deviceID != nil }
 
     /// The silent microphone permission check. Never prompts.
     static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
-
-    init() {
-        // A device change (headset plugged in) stops the engine and may change the input format.
-        observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-        ) { [weak self] _ in self?.restartAfterConfigurationChange() }
-    }
 
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
     /// Opens the mic. Call only when `permission == .authorized`, or it prompts.
-    func start() throws {
+    func start(route: MicRoute) throws {
         guard !isRunning else { return }
+        deviceID = try route.open(openEngine)
+    }
+
+    private func openEngine(_ id: AudioDeviceID?) throws {
+        // A fresh engine for each route, so System Default cannot inherit a previous binding.
+        let engine = AVAudioEngine()
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
+        if var id {
+            guard let unit = input.audioUnit else { throw MicError.noInputDevice }
+            let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+                                              kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+            guard status == noErr else { throw MicError.selectDevice(status) }
+        }
+        // The selected hardware determines the tap's channel count and sample rate.
+        let format = input.inputFormat(forBus: 0)
         guard let p = MicPipeline(inputFormat: format) else { throw MicError.noInputDevice }
         lock.lock()
         pipeline = p
         lock.unlock()
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
-            self?.handle(buffer, when)
+            self?.handle(buffer, when, from: p)
         }
         engine.prepare()
         do {
@@ -286,17 +296,30 @@ final class MicCapture {
             lock.unlock()
             throw error
         }
-        isRunning = true
+        self.engine = engine
+        // Never tear down an engine inside its notification callback. Ignore stale notifications
+        // from an earlier route, including when the user has since stopped listening.
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self, weak engine] _ in
+            DispatchQueue.main.async {
+                guard let self, let engine, self.engine === engine, !engine.isRunning else { return }
+                self.onConfigurationChange()
+            }
+        }
         log.info("mic open: \(format.sampleRate) Hz, \(format.channelCount) ch")
     }
 
     /// Closes the mic. The converter's tail and the last (padded) chunk go out through `onChunk`
     /// before this returns, so a finalize after it covers every word.
     func stop() {
-        guard isRunning else { return }
+        guard let engine else { return }
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        isRunning = false
+        self.engine = nil
+        deviceID = nil
         lock.lock()
         let p = pipeline
         pipeline = nil
@@ -311,22 +334,15 @@ final class MicCapture {
         log.info("mic closed")
     }
 
-    private func handle(_ buffer: AVAudioPCMBuffer, _ when: AVAudioTime) {
+    private func handle(_ buffer: AVAudioPCMBuffer, _ when: AVAudioTime, from p: MicPipeline) {
         let t = captureTimeNs(of: when, fallbackNs: nowNs())
         lock.lock()
         defer { lock.unlock() }
-        guard let p = pipeline else { return }
+        guard pipeline === p else { return }
         do {
             for c in try p.process(buffer, captureNs: t) { onChunk(c.tNs, c.samples) }
         } catch {
             log.error("conversion failed: \(error)")
         }
-    }
-
-    private func restartAfterConfigurationChange() {
-        guard isRunning else { return }
-        log.notice("audio configuration changed; reopening the mic")
-        stop()
-        do { try start() } catch { log.error("could not reopen the mic: \(error)") }
     }
 }

@@ -165,6 +165,17 @@ If Wingsuit can't use cua-driver (it is missing, or another version), the bar sa
 
 About once a month macOS asks whether Wingsuit may keep capturing windows (its alert says Wingsuit wants to bypass the private window picker). Choose **Allow**. Wingsuit only captures the window it is working in, and in local-only mode the pixels never leave your Mac. Until you answer, Wingsuit carries on without pixels.
 
+## Choose a microphone
+
+Open **Settings › Voice › Microphone**. **System Default** follows your Mac’s current input. Choose a specific microphone to use it in Wingsuit without changing the input for other apps. You can switch while listening.
+
+If that microphone disconnects, Wingsuit remembers it and uses the system default until it reconnects. The Voice page shows which microphone is in use. If no input is available, connect a microphone or type in the panel.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/settings-voice-external-dark.jpg">
+  <img src="media/settings-voice-light.jpg" alt="The Microphone menu at the top of Voice settings" width="720">
+</picture>
+
 ## Permissions
 
 Wingsuit.app asks for four macOS permissions, once, in its Setup window:

@@ -5,6 +5,7 @@ import Foundation
 /// Task 28's `wingsuit_core::config::KEYS`, copied by hand: the settings window must offer exactly these.
 private let coreConfigKeys = [
     "general.listen_mode",
+    "general.microphone_uid",
     "general.speak_confirms",
     "general.training_log",
     "models.stt",
@@ -307,8 +308,29 @@ func settingsTests() {
 
     test("Voice holds how you talk and how Wingsuit hears you") {
         expectEqual(SettingsSection.voice.rows.map(\.title),
-                    ["Talk with ⌥ Space", "Say confirms out loud", "Speech to text", "End of turn"])
-        expectEqual(SettingsSection.voice.rows.flatMap(\.controls), [.listenMode, .speakConfirms, .stt, .endOfTurn])
+                    ["Microphone", "Talk with ⌥ Space", "Say confirms out loud", "Speech to text", "End of turn"])
+        expectEqual(SettingsSection.voice.rows.flatMap(\.controls), [.microphone, .listenMode, .speakConfirms, .stt, .endOfTurn])
+    }
+
+    test("microphone menu distinguishes matching names and saves only the stable UID") {
+        var sent: [ShellMsg] = []
+        let model = SettingsModel(values: SettingsSamples.values) { sent.append($0) }
+        model.inputs = MicInputs(devices: [
+            MicDevice(id: 4, uid: "usb-A", name: "Desk Mic"),
+            MicDevice(id: 9, uid: "usb-B", name: "Desk Mic"),
+        ], defaultID: 4)
+        let menu = model.microphone
+        expectEqual(menu.options.map(\.value), [.string(""), .string("usb-A"), .string("usb-B")])
+        expect(menu.label.contains("System Default") && menu.label.contains("Desk Mic"), menu.label)
+        expect(menu.options[1].label != menu.options[2].label, "two identical mics must be distinguishable")
+        model.set(.microphone, menu.options[2].value)
+        expectEqual(model.microphone.label, menu.options[2].label)
+        model.inputs = MicInputs()
+        expect(model.microphone.hint != nil, "explain when no input is available")
+        expect(!model.microphone.label.contains("usb-B"), "never show raw UIDs")
+        model.set(.microphone, menu.options[0].value)
+        expectEqual(sent, [.settingsSet(key: "general.microphone_uid", value: .string("usb-B")),
+                           .settingsSet(key: "general.microphone_uid", value: .string(""))])
     }
 
     test("what Settings shows unfolded names no internal servers or protocols") {

@@ -17,6 +17,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
     json!({
         "general": {
             "listen_mode": "hold",
+            "microphone_uid": "",
             "speak_confirms": false,
             "training_log": false,
         },
@@ -179,6 +180,8 @@ fn save_load_roundtrip() {
 
     let mut c = Config::defaults_for_ram(16 * GIB);
     c.set_key("general.listen_mode", json!("tap")).unwrap();
+    c.set_key("general.microphone_uid", json!("USB:headset:42"))
+        .unwrap();
     c.set_key("safety.countdown_ms", json!(5000)).unwrap();
     c.set_key("safety.blackout", json!(["com.example.vault"]))
         .unwrap();
@@ -361,6 +364,7 @@ fn set_key_updates_and_validates() {
 fn keys_cover_every_leaf() {
     let expected_order = [
         "general.listen_mode",
+        "general.microphone_uid",
         "general.speak_confirms",
         "general.training_log",
         "models.stt",

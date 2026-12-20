@@ -39,6 +39,38 @@ private func tone(count: Int, freq: Double, rate: Double, amp: Float = 0.5) -> [
 }
 
 func audioTests() {
+    test("microphone follows the saved UID across disconnect and a new hardware ID") {
+        let builtIn = MicDevice(id: 1, uid: "local", name: "Built-in")
+        let headset = MicDevice(id: 2, uid: "usb", name: "Headset")
+        var inputs = MicInputs(devices: [builtIn, headset], defaultID: 1)
+        var opened: [UInt32?] = []
+        func open(_ uid: String) throws {
+            try inputs.route(uid).open { opened.append($0) }
+        }
+        try open("usb")
+        try open("")
+        inputs.devices = [builtIn]
+        try open("usb")
+        inputs.devices.append(MicDevice(id: 7, uid: "usb", name: "New name"))
+        try open("usb")
+        expectEqual(opened, [2, nil, nil, 7], "nil lets the engine follow System Default")
+    }
+
+    test("microphone falls back once if the preferred input fails to start") {
+        let inputs = MicInputs(devices: [MicDevice(id: 2, uid: "usb", name: "Headset")], defaultID: 1)
+        var attempts: [UInt32?] = []
+        let actual = try inputs.route("usb").open { id in
+            attempts.append(id)
+            if id != nil { throw MicError.noInputDevice }
+        }
+        expectEqual(attempts, [2, nil])
+        expectEqual(actual, 1)
+        do {
+            try MicInputs().route("usb").open { _ in expect(false, "no hardware to open") }
+            expect(false, "no input should fail cleanly")
+        } catch MicError.noInputDevice {}
+    }
+
     // MARK: Local mic meter
 
     test("mic meter rests on silence, ignores low noise and handles full-scale negative PCM") {
