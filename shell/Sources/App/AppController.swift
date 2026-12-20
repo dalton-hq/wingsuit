@@ -53,7 +53,8 @@ struct ListenSession {
         self.mode = mode
     }
 
-    var micOpen: Bool { mode == .always || handsFree || holding || pressPending }
+    var inUse: Bool { handsFree || holding || pressPending }
+    var micOpen: Bool { mode == .always || inUse }
 
     /// When the hands-free session ends unless something is heard first.
     var quietDeadlineNs: UInt64? { handsFree ? lastHeardNs + Self.quietNs : nil }
@@ -253,6 +254,8 @@ final class AppController: NSObject {
     private var state = UIState()
 
     private var statusItem: NSStatusItem?
+    private let updateItem = NSMenuItem(title: AppUpdater.Phase.idle.menuTitle, action: nil, keyEquivalent: "")
+    private var hasDraft = false
     /// The one always-present surface: the three buttons when idle, the bar's states otherwise. The
     /// user drags it anywhere; the panel, toasts and cards with no target open from it.
     private var pill: PillWindow!
@@ -343,6 +346,7 @@ final class AppController: NSObject {
             }
         })
 
+        configureUpdater()
         connection.onState = { [weak self] in self?.connectionChanged($0) }
         connection.onMessage = { [weak self] in self?.handle($0) }
 
@@ -406,6 +410,7 @@ final class AppController: NSObject {
     }
 
     func stop() {
+        settingsModel.updater.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         pill.model.micMeter.setEnabled(false)
         switchStt(stt.set(nil))
@@ -448,6 +453,7 @@ final class AppController: NSObject {
 
     /// Use Claude / Stay local, from the card or the setup window.
     private func answerConsent(_ cloud: Bool) {
+        if !cloud { settingsModel.updater.configure(settings: [:]) }
         state.consent = nil
         route(consentRoute.answered(cloud: cloud))
         send(ConsentActions.answer(useClaude: cloud))
@@ -547,6 +553,7 @@ final class AppController: NSObject {
         self.link.changed(link, nowNs: nowNs())
         let up = link == .connected
         if !up {
+            settingsModel.updater.configure(settings: [:])
             switchStt(stt.set(nil))
             inputTap.driverPid = nil
             state.note = PillNote()
@@ -585,6 +592,7 @@ final class AppController: NSObject {
         case let .sttEngine(engine):
             switchStt(stt.set(engine))
         case .settings:
+            settingsModel.updater.configure(settings: state.settings)
             // The socket may connect before the driver starts. The initial settings
             // snapshot arrives after startup, including on a core restart.
             inputTap.driverPid = ActivityFilter.driverPid(home: Paths.home(), corePid: connection.peerPid)
@@ -812,6 +820,36 @@ final class AppController: NSObject {
         }
     }
 
+    private func configureUpdater() {
+        let updater = settingsModel.updater
+        updater.savePreference = { UserDefaults.standard.set($0, forKey: "checkForUpdatesAutomatically") }
+        updater.onChange = { [weak self] title, busy in
+            self?.updateItem.title = title
+            self?.updateItem.action = busy ? nil : #selector(AppController.updateFromMenu)
+        }
+        updater.prepare = { [weak self] release in
+            let stage = try await UpdateInstaller.prepare(release)
+            return { [weak self] in
+                try stage.install(core: self?.launcher.ownedPID)
+                NSApp.terminate(nil)
+            }
+        }
+        panel.model.draftChanged = { [weak self] hasText in
+            self?.hasDraft = hasText
+            self?.updateRestartAvailability()
+        }
+    }
+
+    private func updateRestartAvailability() {
+        let reason = AppUpdater.restartBlocker(state, session: session, hasDraft: hasDraft)
+        if settingsModel.updater.blocker != reason { settingsModel.updater.blocker = reason }
+    }
+
+    @objc private func updateFromMenu() {
+        showSettings(section: .general)
+        settingsModel.updater.perform()
+    }
+
     private func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = MenuBarIcon.image()  // a template: macOS tints it
@@ -828,6 +866,9 @@ final class AppController: NSObject {
         let setup = NSMenuItem(title: "Setup…", action: #selector(showSetup), keyEquivalent: "")
         setup.target = self
         menu.addItem(setup)
+        updateItem.target = self
+        updateItem.action = #selector(updateFromMenu)
+        menu.addItem(updateItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Wingsuit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
@@ -835,6 +876,7 @@ final class AppController: NSObject {
     }
 
     private func updateStatusTitle() {
+        updateRestartAvailability()
         let title = StatusTitle.text(activeAgents: StatusTitle.activeAgents(state.panel), micOpen: mic.isRunning)
         if statusItem?.button?.title != title { statusItem?.button?.title = title }
         pill?.setMicOpen(mic.isRunning)

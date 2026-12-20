@@ -1,0 +1,106 @@
+import Foundation
+
+/// Deliberately omit Content-Length. The body has to enforce its own cap.
+private final class FeedStub: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let status = url.lastPathComponent == "latest" ? 404 : 200
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("body".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+func releaseFeedTests() {
+    let path = "https://github.com/dalton-hq/wingsuit/releases/download/"
+    func fixture(_ tag: String = "v1.10.0") -> String {
+        let zip = "Wingsuit-1.10.0-macOS-arm64.zip"
+        let url = "\(path)\(tag)/\(zip)"
+        return """
+        {"tag_name":"\(tag)","draft":false,"prerelease":false,"assets":[
+          {"name":"\(zip)","state":"uploaded","browser_download_url":"\(url)"},
+          {"name":"\(zip).sig","state":"uploaded","browser_download_url":"\(url).sig"}
+        ]}
+        """
+    }
+
+    test("releaseFeed compares stable versions numerically and never downgrades") {
+        for tag in ["v1.10.0", "1.10.0"] {
+            let data = Data(fixture(tag).utf8)
+            let release = try ReleaseFeed.parse(data, installed: "1.9.99")
+            expectEqual(release, AppRelease(version: "1.10.0", tag: tag))
+            for current in ["1.10.0", "1.10.1", "2.0.0"] {
+                expectEqual(try ReleaseFeed.parse(data, installed: current), nil)
+            }
+        }
+    }
+
+    func expectInvalid(_ json: String, installed: String = "1.0.0") {
+        do {
+            _ = try ReleaseFeed.parse(Data(json.utf8), installed: installed)
+            expect(false, "invalid release was treated as an update or up to date: \(json), \(installed)")
+        } catch {}
+    }
+
+    test("releaseFeed rejects previews, drafts and malformed versions, including the installed version") {
+        let json = fixture()
+        for bad in ["v1.10", "v1.10.0-rc1", "v1.10.0+build", "v01.10.0", "v1.10.0/", "v1.10.0\n", "v1.-1.0"] {
+            expectInvalid(json, installed: String(bad.dropFirst()))
+        }
+        for bad in [json.replacingOccurrences(of: "draft\":false", with: "draft\":true"),
+                    json.replacingOccurrences(of: "prerelease\":false", with: "prerelease\":true"),
+                    fixture("v1.10.0-rc1"), fixture("vv1.10.0"), "{}"] {
+            expectInvalid(bad)
+        }
+    }
+
+    test("releaseFeed requires both uploaded assets for this exact release and repository") {
+        for (from, to) in [(".zip.sig", ".zip.sha256"), ("arm64", "x86_64"), ("uploaded", "new"),
+                           ("dalton-hq", "some-fork"), ("/v1.10.0/", "/v1.11.0/"), ("https:", "http:")] {
+            expectInvalid(fixture().replacingOccurrences(of: from, with: to))
+        }
+    }
+
+    test("releaseFeed accepts only GitHub HTTPS asset redirects without credentials") {
+        for url in ["https://release-assets.githubusercontent.com/asset?token=x", path + "v1.10.0/archive"] {
+            expect(ReleaseFeed.allowsRedirect(to: URL(string: url)!), url)
+        }
+        for url in ["http://github.com", "https://github.com.example.org", "https://example.org@github.com",
+                    "https://github.com:4430", "https://github.com@elsewhere.org", "file:///tmp/example"] {
+            expect(!ReleaseFeed.allowsRedirect(to: URL(string: url)!), url)
+        }
+    }
+
+    test("releaseFeed checks the signature format before downloading an archive") {
+        let raw = Data(repeating: 1, count: 64)
+        expectEqual(try ReleaseFeed.signature(Data((raw.base64EncodedString() + "\n").utf8)), raw)
+        for bad in ["garbage", "", raw.dropFirst().base64EncodedString(), raw.base64EncodedString() + "extra"] {
+            expect((try? ReleaseFeed.signature(Data(bad.utf8))) == nil, bad)
+        }
+    }
+
+    test("releaseFeed distinguishes missing releases from current installs and caps streamed bodies") {
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            defer { done.signal() }
+            let api = URL(string: "https://api.github.com/repos/dalton-hq/wingsuit/releases/latest")!
+            let asset = URL(string: path + "v1.10.0/archive")!
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [FeedStub.self]
+            for (url, limit, result) in [(api, 4, "No public release"), (asset, 3, "The download was larger"),
+                                         (asset, 4, "body")] {
+                do {
+                    let bytes = try await ReleaseFeed.fetch(url, limit: limit, config: config)
+                    expectEqual(String(decoding: bytes, as: UTF8.self), result)
+                } catch {
+                    expect(error.localizedDescription.hasPrefix(result), error.localizedDescription)
+                }
+            }
+        }
+        expect(done.wait(timeout: .now() + 5) == .success, "stub timed out")
+    }
+}

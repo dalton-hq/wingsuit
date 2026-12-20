@@ -292,7 +292,7 @@ enum SettingsSection: String, CaseIterable {
         case .models:
             return [
                 SettingsGroup(heading: "Model", rows: [
-                    row("Runs on", "On this Mac, nothing leaves it. Cloud asks you first", .localOnly),
+                    row("Runs on", "On this Mac keeps requests local. Cloud asks you first", .localOnly),
                 ] + ModelSlot.allCases.map(slotRow), kind: .model),
                 SettingsGroup(heading: "Providers", rows: [], kind: .providers),
                 SettingsGroup(heading: "Advanced", rows: [
@@ -490,6 +490,8 @@ struct MicrophoneMenu {
 /// What the window shows: the core's settings, flattened to dotted keys, and the latency rows.
 /// A change shows at once and goes to the core as `settings.set`.
 final class SettingsModel: ObservableObject {
+    let updater = AppUpdater(version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Development build",
+                             automatic: UserDefaults.standard.bool(forKey: "checkForUpdatesAutomatically"))
     @Published var inputs = MicInputs()
     @Published var failedInputUID: String?
     var microphone: MicrophoneMenu {
@@ -922,6 +924,10 @@ struct SettingsView: View {
                             }
                         }
                     }
+                }
+                if section == .general {
+                    Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24)
+                    UpdateControls(updater: model.updater)
                 }
             }
         }

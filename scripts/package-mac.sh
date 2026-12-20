@@ -1,8 +1,14 @@
 #!/bin/bash
 # Build the Apple silicon download with a fresh ad-hoc signature. Does not install or publish.
 # Requires the source-build tools, Python 3.9+ and the pinned rust-docs component.
+# Maintainers sign the ZIP for in-app updates. Use --unsigned for a local packaging test.
 set -euo pipefail
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --unsigned ) ]]; then
+  echo 'Usage: scripts/package-mac.sh [--unsigned]' >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
+root="$PWD"
 [[ "$(uname -sm)" == "Darwin arm64" ]] || { echo 'Build on an Apple silicon Mac.' >&2; exit 1; }
 unset WINGSUIT_REPO
 version="$(plutil -extract CFBundleShortVersionString raw shell/Resources/Info.plist)"
@@ -45,6 +51,7 @@ ditto -x -k "$stage/$name.zip" "$check"
 cd "$check/Wingsuit"
 [[ -x 'Install Wingsuit.command' && -x install.sh ]]
 codesign --verify --strict --deep Wingsuit.app
+cmp "$root/shell/Resources/UpdateKey.pub" Wingsuit.app/Contents/Resources/UpdateKey.pub
 for exe in Wingsuit.app/Contents/MacOS/{Wingsuit,wingsuit-core}; do
   lipo "$exe" -verify_arch arm64
   if LC_ALL=C grep -aFq "$HOME/" "$exe"; then echo "Build path in $exe" >&2; exit 1; fi
@@ -57,7 +64,14 @@ ln -s "$PWD/Wingsuit.app/Contents/MacOS/wingsuit-core" "$check/bin/wingsuit"
 grep -q 'dry run' "$stage/model-plan.txt"
 ./install.sh --prebuilt --local --dry-run > "$stage/setup-plan.txt"
 grep -q 'dry run: nothing was changed' "$stage/setup-plan.txt"
-mv "$stage/$name.zip" "$out/"
-cd "$out"
+cd "$stage"
 shasum -a 256 "$name.zip" > "$name.zip.sha256"
+if [[ ${1:-} == --unsigned ]]; then
+  rm -f "$out/$name.zip.sig"
+  echo "Local build only. No update signature." >&2
+else
+  "$root/scripts/sign-update.sh" "$name.zip"
+  mv "$name.zip.sig" "$out/"
+fi
+mv "$name.zip" "$name.zip.sha256" "$out/"
 echo "Verified $out/$name.zip"

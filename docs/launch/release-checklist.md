@@ -96,6 +96,20 @@ Runner: `macos-26` (arm64, GA since February 2026; `macos-26-xlarge` if builds a
 
 ## 7. Release artifacts
 
+### In-app updates for Apple silicon
+
+1. Set the same increasing `X.Y.Z` in `CFBundleShortVersionString` in [Info.plist](../../shell/Resources/Info.plist) and the workspace [Cargo.toml](../../Cargo.toml). Update the Cargo lockfile. Keep the version and download links in the README in sync.
+2. Run `scripts/test-sign-update.sh` and `make test`. The signing test uses disposable keys. Use `scripts/package-mac.sh --unsigned` to test packaging without the publisher key.
+3. On a trusted release machine, run `scripts/package-mac.sh` from the reviewed release source. It checks the app, CLI and installer and signs the final ZIP with OpenSSL 3 (`brew install openssl@3`). It does not publish.
+4. Attach **all three** files in `build/download` for that version to the same GitHub Release at `dalton-hq/wingsuit`. Keep the names `Wingsuit-X.Y.Z-macOS-arm64.zip`, `.zip.sha256` and `.zip.sig`. Use the tag `vX.Y.Z`, mark it as the latest stable release and publish only when the assets are ready. The updater skips drafts and prereleases and refuses unsigned updates.
+5. On a test Mac with the previous updater-enabled version, check the menu, update and verify the version and CLI after relaunch. Check the four permissions in Setup. The original 0.1.0 download requires a manual upgrade.
+
+**Key custody.** The app ships [UpdateKey.pub](../../shell/Resources/UpdateKey.pub). Keep the matching Ed25519 private key in a secure backup outside Git. The signer defaults to `~/Library/Application Support/Wingsuit Release/update-key.pem`. On another release machine, set `WINGSUIT_UPDATE_PRIVATE_KEY` to an absolute path outside the checkout, owned by the signing user with mode 600 or 400. Never put the private key in a release, repository, build log or app. Users need no keys or signing tools.
+
+For a new distribution only, `scripts/sign-update.sh --init` creates a key pair and refuses to overwrite either file. Retain the existing key across releases. Losing it requires a manual bootstrap. This ZIP signature authenticates the update before extraction. Apple notarization is a separate step.
+
+### Developer ID and notarization
+
 Today's `./install.sh` builds from source and signs with a local self-signed "Wingsuit Dev" identity. That is fine for developers, but a download for everyone needs a Developer ID.
 
 - [ ] **Signing:** `codesign --force --options runtime --timestamp --entitlements shell/Resources/Wingsuit.entitlements -s "Developer ID Application: <NAME> (<TEAMID>)"`. Sign the nested code first: `Contents/Frameworks/libonnxruntime.dylib`, the bundled `wingsuit` core binary, and then the app.

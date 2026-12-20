@@ -175,6 +175,16 @@ If Wingsuit can't use cua-driver (it is missing, or another version), the bar sa
 
 About once a month macOS asks whether Wingsuit may keep capturing windows (its alert says Wingsuit wants to bypass the private window picker). Choose **Allow**. Wingsuit only captures the window it is working in, and in local-only mode the pixels never leave your Mac. Until you answer, Wingsuit carries on without pixels.
 
+## Update Wingsuit
+
+Open the Wingsuit menu and choose **Check GitHub for Updates…**. If a newer stable version is available, click **Update and Restart**. When the menu already shows a version to install, you can update directly from there. Version 0.1.0 predates the updater. Install a newer build manually once to get these controls.
+
+Wingsuit checks the publisher’s signature before unpacking the download. It replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
+
+Finish any active tasks and send or clear your panel draft before updating. If work starts during the download, Wingsuit stays open. Click **Update and Restart** again when you’re ready.
+
+Under **Settings → General → Software updates**, **Check automatically** checks GitHub at launch and daily while Wingsuit is running. It’s off by default and pauses in **On this Mac** mode. Only an explicit click checks GitHub or downloads an update in that mode. These requests contain no voice, screen content, prompts or credentials. A background check never installs anything.
+
 ## Choose a microphone
 
 Open **Settings › Voice › Microphone**. **System Default** follows your Mac’s current input. Choose a specific microphone to use it in Wingsuit without changing the input for other apps. You can switch while listening.
