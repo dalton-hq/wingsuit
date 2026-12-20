@@ -68,13 +68,15 @@ enum UpdateInstaller {
         return nil
     }
 
-    /// Keep network, verification and disk work off the main actor.
-    static func prepare(_ release: AppRelease) async throws -> StagedUpdate {
+    /// Report fractions for known download sizes, then nil when verification starts.
+    static func prepare(_ release: AppRelease,
+                        progress: @escaping @Sendable (Double?) -> Void = { _ in }) async throws -> StagedUpdate {
         let stage = try StagedUpdate(app: Bundle.main.bundleURL,
                                      runningBuild: Bundle.main.infoDictionary?["WingsuitBuildID"] as? String,
                                      version: release.version)
-        let signature = try await ReleaseFeed.download(release, to: stage.archive)
+        let signature = try await ReleaseFeed.download(release, to: stage.archive) { progress($0) }
         try Task.checkCancellation()
+        progress(nil)
         try unpack(stage, signature: signature)
         return stage
     }

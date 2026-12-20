@@ -5,12 +5,13 @@ struct UpdateControls: View {
 
     private var status: String {
         switch updater.phase {
-        case .idle: return "Get stable releases from GitHub."
-        case .checking: return "Checking GitHub for updates…"
+        case .idle: return ""
+        case .checking: return "Checking for updates…"
         case .current: return "You’re up to date."
         case let .available(release):
             return ["Version \(release.version) is available.", updater.blocker].compactMap { $0 }.joined(separator: " ")
-        case .installing: return "Downloading and verifying the update…"
+        case .downloading: return "Downloading update…"
+        case .installing: return "Installing update…"
         case let .failed(message): return message
         }
     }
@@ -26,7 +27,7 @@ struct UpdateControls: View {
             HStack(spacing: 16) {
                 label("Wingsuit \(updater.version)", status)
                 if updater.phase.inProgress {
-                    Spinner(ink: Theme.accentInk).frame(width: 14, height: 14)
+                    UpdateProgress(phase: updater.phase).frame(maxWidth: 160, alignment: .leading)
                     Button("Cancel", action: updater.cancel).buttonStyle(.plain)
                 } else {
                     Button(action: updater.perform) {
@@ -48,7 +49,7 @@ struct UpdateControls: View {
             }
             HStack(spacing: 16) {
                 label("Check automatically", updater.backgroundAllowed
-                      ? "Check GitHub at launch and once a day. You choose when to install."
+                      ? "Check once a day. You choose when to install."
                       : "Local mode only checks when you ask.")
                 SwitchToggle(label: "Check for updates automatically", isOn: updater.automatic,
                              enabled: updater.backgroundAllowed || updater.automatic) {
@@ -61,8 +62,10 @@ struct UpdateControls: View {
     private func label(_ title: String, _ detail: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
-            Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if !detail.isEmpty {
+                Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(width: SettingsView.titleColumn, alignment: .leading)
     }

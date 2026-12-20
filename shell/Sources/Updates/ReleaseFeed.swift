@@ -19,12 +19,12 @@ enum ReleaseFeed {
 
         var errorDescription: String? {
             switch self {
-            case .unavailable: return "No public release is available on GitHub yet."
-            case .invalid: return "Couldn’t read the Wingsuit release version."
-            case .incomplete: return "This release is missing the Mac download or its signature."
+            case .unavailable: return "Updates aren’t available yet. Try again later."
+            case .invalid: return "Couldn’t read the update details. Try again later."
+            case .incomplete: return "The update isn’t ready yet. Try again later."
             case .tooLarge: return "The download was larger than expected."
-            case .request: return "Couldn’t get the update from GitHub. Try again later."
-            case .signature: return "The update signature is invalid."
+            case .request: return "Couldn’t get the update. Try again later."
+            case .signature: return "Couldn’t verify this update. Try again later."
             }
         }
     }
@@ -36,9 +36,9 @@ enum ReleaseFeed {
     // Leave room for releases that include the local runtimes in the app.
     static let archiveLimit = 512 * 1_048_576
 
-    static func download(_ release: AppRelease, to file: URL) async throws -> Data {
+    static func download(_ release: AppRelease, to file: URL, progress: (Double) -> Void = { _ in }) async throws -> Data {
         let sig = try signature(await fetch(release.signatureURL, limit: 256))
-        try await fetchArchive(release.archiveURL, to: file, limit: archiveLimit)
+        try await fetchArchive(release.archiveURL, to: file, limit: archiveLimit, progress: progress)
         return sig
     }
 
@@ -114,12 +114,13 @@ enum ReleaseFeed {
     }
 
     static func fetchArchive(_ url: URL, to file: URL, limit: Int,
-                             config: URLSessionConfiguration = .ephemeral) async throws {
+                             config: URLSessionConfiguration = .ephemeral,
+                             progress: (Double) -> Void = { _ in }) async throws {
         try Data().write(to: file, options: .withoutOverwriting)
         do {
             let output = try FileHandle(forWritingTo: file)
             defer { try? output.close() }
-            try await stream(url, limit: limit, config: config, timeout: 30 * 60) {
+            try await stream(url, limit: limit, config: config, timeout: 30 * 60, progress: progress) {
                 try output.write(contentsOf: $0)
             }
         } catch {
@@ -129,6 +130,7 @@ enum ReleaseFeed {
     }
 
     private static func stream(_ url: URL, limit: Int, config: URLSessionConfiguration, timeout: TimeInterval,
+                               progress: (Double) -> Void = { _ in },
                                receive: (Data) throws -> Void) async throws {
         try Task.checkCancellation()
         guard url == endpoint || (url.host == "github.com" && allowsRedirect(to: url)) else { throw Problem.request }
@@ -145,7 +147,11 @@ enum ReleaseFeed {
         let status = (response as? HTTPURLResponse)?.statusCode
         if status == 404, url == endpoint { throw Problem.unavailable }
         guard status == 200 else { throw Problem.request }
-        guard response.expectedContentLength <= limit else { throw Problem.tooLarge }
+        let total = response.expectedContentLength
+        guard total <= limit else { throw Problem.tooLarge }
+        // Show at most one update per percentage point, reserving 100% for a finished stream.
+        var percent = 0
+        if total > 0 { progress(0) }
         // Content-Length can be absent or refer to compressed bytes. Enforce the limit while reading.
         let chunkSize = 64 * 1024
         var chunk = [UInt8]()
@@ -159,9 +165,17 @@ enum ReleaseFeed {
                 try Task.checkCancellation()
                 try receive(Data(chunk))
                 chunk.removeAll(keepingCapacity: true)
+                if total > 0 {
+                    let next = min(count * 100 / Int(total), 99)
+                    if next > percent {
+                        percent = next
+                        progress(Double(percent) / 100)
+                    }
+                }
             }
         }
         try Task.checkCancellation()
         if !chunk.isEmpty { try receive(Data(chunk)) }
+        if total > 0 { progress(1) }
     }
 }

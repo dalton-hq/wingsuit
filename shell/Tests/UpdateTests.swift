@@ -153,6 +153,12 @@ func updateTests() {
 }
 
 func updaterFlowTests() {
+    test("update menu offers a simple check without naming the download service") {
+        for phase in [AppUpdater.Phase.idle, .current, .failed("Offline")] {
+            expectEqual(phase.menuTitle, "Check for Updates…")
+        }
+    }
+
     test("update blocks a restart during a task, decision, draft or voice turn") {
         var state = UIState()
         var session = ListenSession(mode: .always)
@@ -225,7 +231,7 @@ func updaterFlowTests() {
         let release = AppRelease(version: "0.2.0", tag: "v0.2.0")
         model.lookup = { _ in checks += 1; return release }
         model.blocker = nil
-        model.prepare = { _ in
+        model.prepare = { _, _ in
             downloads += 1
             model.blocker = "Busy"
             return { restarts += 1 }
@@ -254,13 +260,54 @@ func updaterFlowTests() {
         expectEqual(downloads, 1)
         expectEqual(restarts, 0)
         model.blocker = nil
-        model.prepare = { _ in { restarts += 1 } }
         model.perform()
         let start = nowNs()
         while restarts == 0, nowNs() - start < 2_000_000_000 {
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
         }
         expectEqual(restarts, 1)
+        expectEqual(downloads, 1, "a task that started during the download should not force another download")
         model.stop()
+    }
+
+    test("update shows download progress, cancels cleanly and retries without another check") {
+        let model = AppUpdater(version: "1.0.0", automatic: false)
+        let release = AppRelease(version: "1.0.1", tag: "v1.0.1")
+        var checks = 0, restarts = 0
+        model.lookup = { _ in checks += 1; return release }
+        model.blocker = nil
+        func wait(for check: () -> Bool) {
+            let start = nowNs()
+            while !check(), nowNs() - start < 2_000_000_000 {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            expect(check(), "timed out in \(model.phase)")
+        }
+        var lateProgress: AppUpdater.Progress?
+        model.prepare = { _, report in
+            lateProgress = report
+            report(0.42)
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            return { restarts += 1 }
+        }
+        model.perform()
+        wait { model.phase == .available(release) }
+        model.perform()
+        wait { model.phase == .downloading(release, 0.42) }
+        model.cancel()
+        expectEqual(model.phase, .available(release))
+        model.prepare = { _, report in
+            lateProgress?(0.91)
+            expectEqual(model.phase, .downloading(release, nil), "ignore the previous download")
+            report(nil)
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            return { restarts += 1 }
+        }
+        model.perform()
+        wait { model.phase == .installing(release) }
+        model.cancel()
+        expectEqual(checks, 1)
+        expectEqual(restarts, 0)
+        expectEqual(model.phase, .available(release))
     }
 }

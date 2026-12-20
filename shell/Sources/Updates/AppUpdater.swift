@@ -5,23 +5,31 @@ import Combine
 /// A background check can change the menu title, never open a window or interrupt a task.
 final class AppUpdater: ObservableObject {
     enum Phase: Equatable {
-        case idle, checking, current, available(AppRelease), installing, failed(String)
+        case idle, checking, current, available(AppRelease), failed(String)
+        case downloading(AppRelease, Double?), installing(AppRelease)
 
         var menuTitle: String {
             switch self {
             case .checking: return "Checking for Updates…"
-            case .installing: return "Updating Wingsuit…"
+            case .downloading, .installing: return "Updating Wingsuit…"
             case let .available(release): return "Update to \(release.version) and Restart"
-            default: return "Check GitHub for Updates…"
+            default: return "Check for Updates…"
             }
         }
 
-        var inProgress: Bool { self == .checking || self == .installing }
+        var inProgress: Bool {
+            switch self {
+            case .checking, .downloading, .installing: return true
+            default: return false
+            }
+        }
     }
 
     let version: String
     @Published private(set) var phase: Phase = .idle {
-        didSet { onChange(menuTitle, phase.inProgress) }
+        didSet {
+            if oldValue.menuTitle != phase.menuTitle { onChange(menuTitle, phase.inProgress) }
+        }
     }
     @Published var blocker: String? = "Waiting for Wingsuit to connect." {
         didSet { if case .available = phase { onChange(menuTitle, false) } }
@@ -40,10 +48,17 @@ final class AppUpdater: ObservableObject {
     var onChange: (String, Bool) -> Void = { _, _ in }
     var savePreference: (Bool) -> Void = { _ in }
     var lookup: @MainActor (String) async throws -> AppRelease? = ReleaseFeed.latest
-    var prepare: @MainActor (AppRelease) async throws -> @MainActor () throws -> Void = { _ in throw UpdateInstaller.Problem.location }
+    typealias Progress = @MainActor @Sendable (Double?) -> Void
+    typealias Restart = @MainActor () throws -> Void
+    var prepare: @MainActor (AppRelease, @escaping Progress) async throws -> Restart = { _, _ in
+        throw UpdateInstaller.Problem.location
+    }
 
     private var timer: Timer?
     private var operation: Task<Void, Never>?
+    private var downloadID: UUID?
+    /// Owned only while the same offer is visible. A fresh click is required after a busy task.
+    private var preparedRestart: Restart?
     private var background = false
     private var lastCheckNs: UInt64?
 
@@ -94,13 +109,19 @@ final class AppUpdater: ObservableObject {
     func cancel() {
         operation?.cancel()
         operation = nil
+        downloadID = nil
+        preparedRestart = nil
         background = false
-        if phase.inProgress { phase = .idle }
+        switch phase {
+        case .checking: phase = .idle
+        case let .downloading(release, _), let .installing(release): phase = .available(release)
+        default: break
+        }
     }
 
     func perform() {
         switch phase {
-        case .checking, .installing: break
+        case .checking, .downloading, .installing: break
         case let .available(release): install(release)
         default: check(automatically: false)
         }
@@ -108,6 +129,7 @@ final class AppUpdater: ObservableObject {
 
     private func check(automatically: Bool) {
         guard !phase.inProgress else { return }
+        preparedRestart = nil
         background = automatically
         phase = .checking
         operation = Task { @MainActor in
@@ -128,17 +150,35 @@ final class AppUpdater: ObservableObject {
 
     private func install(_ release: AppRelease) {
         guard blocker == nil else { return }
-        phase = .installing
+        let id = UUID()
+        downloadID = id
+        phase = preparedRestart == nil ? .downloading(release, nil) : .installing(release)
         operation = Task { @MainActor in
             do {
-                let restart = try await prepare(release)
+                try Task.checkCancellation()
+                let restart: Restart
+                if let preparedRestart {
+                    restart = preparedRestart
+                } else {
+                    restart = try await prepare(release) { [weak self] fraction in
+                        // A queued callback may arrive during a retry of the same version.
+                        guard let self, self.downloadID == id, case .downloading = self.phase else { return }
+                        self.phase = fraction.map { .downloading(release, $0) } ?? .installing(release)
+                    }
+                }
                 guard !Task.isCancelled else { return }
+                downloadID = nil
                 operation = nil
-                // Never schedule a surprise restart for later. A fresh click is required.
-                guard blocker == nil else { phase = .available(release); return }
+                guard blocker == nil else {
+                    preparedRestart = restart
+                    phase = .available(release)
+                    return
+                }
+                preparedRestart = nil
                 try restart()
             } catch {
                 guard !Task.isCancelled else { return }
+                downloadID = nil
                 operation = nil
                 phase = .failed(error.localizedDescription)
             }

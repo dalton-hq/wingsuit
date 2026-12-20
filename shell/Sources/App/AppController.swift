@@ -265,6 +265,7 @@ final class AppController: NSObject {
     private var consent: ConsentWindow!
     private var settingsModel: SettingsModel!
     private var settingsWindow: SettingsWindow?
+    private var updateWindow: UpdateWindow?
     private let setupStore = SetupStore()
     private var setupWindow: SetupWindow?
     /// ⌥Space could not be registered: the setup window says so too.
@@ -395,7 +396,7 @@ final class AppController: NSObject {
         inputTap.onActivity = { [weak self] in self?.send($0) }
         inputTap.ownPanelIsKey = { [weak self] in
             guard let self else { return false }
-            return panel.isKeyWindow || (settingsWindow?.isKeyWindow ?? false)
+            return panel.isKeyWindow || settingsWindow?.isKeyWindow == true || updateWindow?.isKeyWindow == true
         }
         inputTap.start()
 
@@ -834,8 +835,10 @@ final class AppController: NSObject {
             self?.updateItem.title = title
             self?.updateItem.action = busy ? nil : #selector(AppController.updateFromMenu)
         }
-        updater.prepare = { [weak self] release in
-            let stage = try await UpdateInstaller.prepare(release)
+        updater.prepare = { [weak self] release, progress in
+            let stage = try await UpdateInstaller.prepare(release) { fraction in
+                DispatchQueue.main.async { progress(fraction) }
+            }
             return { [weak self] in
                 try stage.install(core: self?.launcher.ownedPID)
                 NSApp.terminate(nil)
@@ -855,8 +858,10 @@ final class AppController: NSObject {
     }
 
     @objc private func updateFromMenu() {
-        showSettings(section: .general)
-        settingsModel.updater.perform()
+        let updater = settingsModel.updater
+        updater.perform()
+        if updateWindow == nil { updateWindow = UpdateWindow(updater: updater) }
+        updateWindow?.show()
     }
 
     private func buildStatusItem() {

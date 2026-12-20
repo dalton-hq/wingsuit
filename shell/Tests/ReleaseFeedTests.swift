@@ -1,15 +1,21 @@
 import Foundation
 
-/// Omit Content-Length except for an oversized header. The body must enforce its own cap.
+/// Omit Content-Length by default. The body must enforce its own cap.
 private final class FeedStub: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!
         let status = ["latest", "missing"].contains(url.lastPathComponent) ? 404 : 200
-        let headers = url.lastPathComponent == "oversized" ? ["Content-Length": "536870913"] : nil
+        let size = ["sized": 8 * 1_048_576, "oversized": 536_870_913][url.lastPathComponent]
+        let headers = size.map { ["Content-Length": String($0)] }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if url.lastPathComponent == "sized", let size {
+            client?.urlProtocol(self, didLoad: Data(repeating: 42, count: size))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         if url.lastPathComponent == "partial" {
             client?.urlProtocol(self, didLoad: Data(repeating: 42, count: 65_536))
         }
@@ -96,7 +102,7 @@ func releaseFeedTests() {
             let asset = URL(string: path + "v1.10.0/archive")!
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [FeedStub.self]
-            for (url, limit, result) in [(api, 4, "No public release"), (asset, 3, "The download was larger"),
+            for (url, limit, result) in [(api, 4, "Updates aren’t available"), (asset, 3, "The download was larger"),
                                          (asset, 4, "body")] {
                 do {
                     let bytes = try await ReleaseFeed.fetch(url, limit: limit, config: config)
@@ -120,7 +126,7 @@ func releaseFeedTests() {
             for (name, limit, expected) in [("archive", 4, "body"), ("archive", 3, "larger"),
                                              ("partial", 65_539, "larger"),
                                              ("oversized", ReleaseFeed.archiveLimit, "larger"),
-                                             ("missing", 4, "GitHub")] {
+                                             ("missing", 4, "Try again")] {
                 let url = URL(string: path + "v1.10.0/" + name)!
                 let zip = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 defer { try? fs.removeItem(at: zip) }
@@ -129,10 +135,60 @@ func releaseFeedTests() {
                     expectEqual(try String(contentsOf: zip, encoding: .utf8), expected)
                 } catch {
                     expect(error.localizedDescription.contains(expected), error.localizedDescription)
+                    expect(!error.localizedDescription.contains("GitHub"), "hide the download service")
                     expect(!fs.fileExists(atPath: zip.path), "no partial archive after rejection")
                 }
             }
         }
         expect(done.wait(timeout: .now() + 5) == .success, "download timed out")
+    }
+
+    func withDownload(_ name: String, _ body: @escaping (URL, URL, URLSessionConfiguration) async throws -> Void) {
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            defer { done.signal() }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [FeedStub.self]
+            let fs = FileManager.default
+            let url = URL(string: path + "v1.10.0/" + name)!
+            let file = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? fs.removeItem(at: file) }
+            do { try await body(url, file, config) } catch { expect(false, error.localizedDescription) }
+        }
+        expect(done.wait(timeout: .now() + 5) == .success, "download timed out")
+    }
+
+    test("update download reports bounded progress only when the size is known") {
+        withDownload("archive") { url, file, config in
+            try await ReleaseFeed.fetchArchive(url, to: file, limit: ReleaseFeed.archiveLimit, config: config) { _ in
+                expect(false, "no invented percentages for unknown sizes")
+            }
+        }
+        withDownload("sized") { url, file, config in
+            var values = [Double]()
+            try await ReleaseFeed.fetchArchive(url, to: file, limit: ReleaseFeed.archiveLimit, config: config) {
+                values.append($0)
+            }
+            expectEqual(values.first, 0)
+            expectEqual(values.last, 1)
+            expect(values.contains(0.5), "the midpoint is visible")
+            expect(values.count <= 101, "coalesce fast chunks")
+            expect(zip(values, values.dropFirst()).allSatisfy { $0 < $1 }, "progress always advances")
+        }
+    }
+
+    test("cancelling a download after the first progress report removes the partial update") {
+        withDownload("sized") { url, file, config in
+            do {
+                try await ReleaseFeed.fetchArchive(url, to: file, limit: ReleaseFeed.archiveLimit, config: config) {
+                    if $0 > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+                    expect($0 < 1, "never report completion after cancellation")
+                }
+                expect(false, "cancelled download completed")
+            } catch {
+                expect(Task.isCancelled, "cancelled from the progress callback")
+                expect(!FileManager.default.fileExists(atPath: file.path), "no leftover archive")
+            }
+        }
     }
 }
