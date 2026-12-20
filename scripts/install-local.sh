@@ -14,13 +14,13 @@
 #   scripts/install-local.sh --with-kev      also Kev on a Mac under 16 GB (skipped there by default)
 #   scripts/install-local.sh --any-size      also pull models too big for this Mac's memory
 #
-# What you get depends on this Mac's memory. 32 GB or more: qwen3.5:9b for writing and plans
+# What you get depends on this Mac's memory. 32 GB or more: qwen3.5:9b for the agents' steps
 # and Kev 4B (about 19 GB of downloads). Less: qwen3.5:4b and Kev 0.8B (about 8 GB). The 9B
 # vision model for deep think comes from 24 GB. Speech-to-text is Apple's own on every Mac:
 # Voxtral Realtime is fetched only with --voxtral, or when your config already picks it.
 # A model this Mac cannot load is not pulled (Wingsuit would refuse it anyway, so the Mac doesn't
 # swap itself to a halt): the same memory rule as wingsuit_llm::ollama::model_fits.
-# The models named in your config (wingsuit config get models.local_compose, ...) are the ones
+# The models named in your config (wingsuit config get models.local_plan, ...) are the ones
 # installed, and a model you picked yourself is never replaced.
 set -euo pipefail
 
@@ -82,7 +82,7 @@ fits() {
   awk -v p="$p" -v m="$mem_gib" 'BEGIN { b = m * 0.35; if (b < 3.5) b = 3.5; exit !(p * 0.6 + 1 <= b) }'
 }
 
-STOCK_WRITER="qwen3.5:9b"   # the stock models.local_compose and models.local_plan
+STOCK_WRITER="qwen3.5:9b"   # the stock models.local_plan
 STOCK_DEEP="hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"
 
 # The wingsuit that called this (WINGSUIT_CLI), else the one on PATH, else a release build here.
@@ -100,18 +100,14 @@ setting() {
 
 # The models to install are the ones the config names. On a Mac that cannot carry the stock 9B
 # writer, the stock value (and only the stock value) is moved to the 4B model.
-compose="$(setting models.local_compose)"; compose="${compose:-$writer}"
 plan="$(setting models.local_plan)"; plan="${plan:-$writer}"
 deep="$(setting models.local_deep)"; deep="${deep:-$STOCK_DEEP}"
-set_compose=0; set_plan=0
-if [[ $big == 0 ]]; then
-  if [[ "$compose" == "$STOCK_WRITER" ]]; then compose="$writer"; set_compose=1; fi
-  if [[ "$plan" == "$STOCK_WRITER" ]]; then plan="$writer"; set_plan=1; fi
-fi
+set_plan=0
+if [[ $big == 0 && "$plan" == "$STOCK_WRITER" ]]; then plan="$writer"; set_plan=1; fi
 kev_model="${KEV_MODEL:-$(setting models.picker_model)}"; kev_model="${kev_model:-$kev_default}"
 stt="$(setting models.stt)"
 
-echo "Local Wingsuit install for a Mac with $mem_gib GB of memory: $compose for writing and plans, Kev $kev_model."
+echo "Local Wingsuit install for a Mac with $mem_gib GB of memory: $plan for the agents' steps, Kev $kev_model."
 
 # --- 1. Ollama ---------------------------------------------------------------
 step 1 "Ollama (runs the language models on this Mac)"
@@ -169,9 +165,8 @@ fi
 # --- 2. language models ------------------------------------------------------
 step 2 "Language models (about 4 GB for a 4B writer, 6.5 GB for the vision model)"
 # Writing and plans often share one model: pull each name once.
-wanted=("$compose")
-if [[ "$plan" != "$compose" ]]; then wanted+=("$plan"); fi
-if [[ "$deep" != "$compose" && "$deep" != "$plan" ]]; then wanted+=("$deep"); fi
+wanted=("$plan")
+if [[ "$deep" != "$plan" ]]; then wanted+=("$deep"); fi
 models=()
 for m in "${wanted[@]}"; do
   if [[ $any_size == 1 ]] || fits "$m"; then
@@ -202,19 +197,17 @@ else
   say skipped "no running Ollama, so no models were pulled"
 fi
 
-# Point writing and plans at the model that fits, but never over a choice the user made.
-for key in compose plan; do
-  flag="set_$key"
-  [[ "${!flag}" == 1 ]] || continue
+# Point the agents' steps at the model that fits, but never over a choice the user made.
+if [[ $set_plan == 1 ]]; then
   if [[ $dry == 1 ]]; then
-    say would "wingsuit config set models.local_$key $writer"
+    say would "wingsuit config set models.local_plan $writer"
   elif [[ -n "$cli" ]]; then
-    say run "wingsuit config set models.local_$key $writer"
-    "$cli" config set "models.local_$key" "$writer" >/dev/null || warned+=("config models.local_$key")
+    say run "wingsuit config set models.local_plan $writer"
+    "$cli" config set models.local_plan "$writer" >/dev/null || warned+=("config models.local_plan")
   fi
-done
+fi
 if [[ $big == 0 && -z "$cli" ]]; then
-  say note "wingsuit is not built yet. Once it is: wingsuit config set models.local_compose $writer (and models.local_plan)"
+  say note "wingsuit is not built yet. Once it is: wingsuit config set models.local_plan $writer"
 fi
 
 # --- 3. Kev ------------------------------------------------------------------

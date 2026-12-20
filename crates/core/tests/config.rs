@@ -31,13 +31,11 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "llm_pick_timeout_ms": 10000,
             "vision_timeout_ms": 20000,
             "ollama_url": "http://127.0.0.1:11434",
-            "llm_compose": "claude-haiku-5-5",
             "llm_plan": "claude-haiku-5-5",
             "llm_deep": "claude-haiku-5-5",
             "llm_reason": "claude-opus-5-5",
             "llm_reason_sees": true,
             "llm_backup": "claude-haiku-5-5",
-            "local_compose": writer,
             "local_plan": writer,
             "local_deep": "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M",
         },
@@ -117,7 +115,6 @@ fn defaults_16gb_pick_kev_08b_and_apple() {
     assert_eq!(under.models.picker_model, "jaredpalmer/kev-0.8b");
     assert_eq!(under.models.stt, SttEngine::Apple);
     // A small Mac writes and plans with the 4B model: a 9B one does not fit beside the rest.
-    assert_eq!(under.models.local_compose, "qwen3.5:4b");
     assert_eq!(under.models.local_plan, "qwen3.5:4b");
 
     // `Default` is the small-Mac set: safe on any machine.
@@ -365,13 +362,11 @@ fn keys_cover_every_leaf() {
         "models.llm_pick_timeout_ms",
         "models.vision_timeout_ms",
         "models.ollama_url",
-        "models.llm_compose",
         "models.llm_plan",
         "models.llm_deep",
         "models.llm_reason",
         "models.llm_reason_sees",
         "models.llm_backup",
-        "models.local_compose",
         "models.local_plan",
         "models.local_deep",
         "safety.safe_threshold",
@@ -753,15 +748,43 @@ fn a_local_model_in_a_cloud_slot_is_replaced_on_load() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "[models]\nllm_plan = \"qwen3.5:9b\"\nllm_compose = \"claude-sonnet-5-5\"\n",
+        "[models]\nllm_plan = \"qwen3.5:9b\"\nllm_deep = \"claude-sonnet-5-5\"\n",
     )
     .unwrap();
     let cfg = Config::load_or(&path, Config::default()).unwrap();
     assert_eq!(cfg.models.llm_plan, Config::default().models.llm_plan);
     assert_eq!(
-        cfg.models.llm_compose, "claude-sonnet-5-5",
+        cfg.models.llm_deep, "claude-sonnet-5-5",
         "a Claude id is kept"
     );
+}
+
+/// Breaks if a config saved before the writing model was dropped stops loading, or keeps the
+/// old keys: `llm_compose` and `local_compose` are ignored, the other models stay, and saving
+/// writes neither.
+#[test]
+fn a_config_with_the_old_writing_model_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[models]\nllm_compose = \"claude-opus-5-5\"\nllm_plan = \"claude-sonnet-5-5\"\n\
+         local_compose = \"llama3.1\"\nlocal_plan = \"qwen3.5:9b\"\n",
+    )
+    .unwrap();
+    let mut cfg = Config::load_or(&path, Config::default()).unwrap();
+    assert_eq!(cfg.models.llm_plan, "claude-sonnet-5-5");
+    assert_eq!(cfg.models.local_plan, "qwen3.5:9b");
+    let json = cfg.to_json();
+    assert!(json["models"].get("llm_compose").is_none(), "{json}");
+    assert!(json["models"].get("local_compose").is_none(), "{json}");
+    assert!(
+        cfg.set_key("models.llm_compose", serde_json::json!("claude-opus-5-5"))
+            .is_err()
+    );
+    cfg.save(&path).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("compose"), "{saved}");
 }
 
 #[test]

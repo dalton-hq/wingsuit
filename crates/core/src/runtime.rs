@@ -822,13 +822,7 @@ fn with_providers(
     }
     let m = &cfg.models;
     let mut added = std::collections::HashSet::new();
-    for id in [
-        &m.llm_compose,
-        &m.llm_plan,
-        &m.llm_deep,
-        &m.llm_reason,
-        &m.llm_backup,
-    ] {
+    for id in [&m.llm_plan, &m.llm_deep, &m.llm_reason, &m.llm_backup] {
         let Some((p, _)) = wingsuit_llm::compat::compat_model(id) else {
             continue;
         };

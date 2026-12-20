@@ -48,13 +48,11 @@ pub const KEYS: &[&str] = &[
     "models.llm_pick_timeout_ms",
     "models.vision_timeout_ms",
     "models.ollama_url",
-    "models.llm_compose",
     "models.llm_plan",
     "models.llm_deep",
     "models.llm_reason",
     "models.llm_reason_sees",
     "models.llm_backup",
-    "models.local_compose",
     "models.local_plan",
     "models.local_deep",
     "safety.safe_threshold",
@@ -189,7 +187,6 @@ pub struct Models {
     /// How long an unsure step waits for one vision call before it moves on.
     pub vision_timeout_ms: u32,
     pub ollama_url: String,
-    pub llm_compose: String,
     pub llm_plan: String,
     pub llm_deep: String,
     /// The model a task loop turn escalates to when it needs harder thinking: after a
@@ -201,7 +198,6 @@ pub struct Models {
     /// The cloud model a turn goes to when its own model fails before it writes, or doesn't
     /// answer. Empty for none. Claude's Haiku by default: unused without a Claude sign-in.
     pub llm_backup: String,
-    pub local_compose: String,
     pub local_plan: String,
     pub local_deep: String,
 }
@@ -220,13 +216,11 @@ impl Default for Models {
             llm_pick_timeout_ms: 10_000,
             vision_timeout_ms: 20_000,
             ollama_url: "http://127.0.0.1:11434".into(),
-            llm_compose: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_plan: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
             llm_reason_sees: true,
             llm_backup: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
-            local_compose: LOCAL_WRITER_SMALL.into(),
             local_plan: LOCAL_WRITER_SMALL.into(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
         }
@@ -380,7 +374,6 @@ impl Config {
         if bytes >= BIG_MAC_RAM {
             c.models.picker_model = KEV_LARGE.into();
             c.models.quick_model = KEV_LARGE.into();
-            c.models.local_compose = LOCAL_WRITER_LARGE.into();
             c.models.local_plan = LOCAL_WRITER_LARGE.into();
         }
         c
@@ -417,12 +410,11 @@ impl Config {
         Ok(config)
     }
 
-    /// The cloud slots and their keys: `models.llm_compose`, `models.llm_plan`,
-    /// `models.llm_deep`, `models.llm_reason`.
-    fn cloud_models(&self) -> [(&'static str, &str); 4] {
+    /// The cloud slots and their keys: `models.llm_plan`, `models.llm_deep`,
+    /// `models.llm_reason`.
+    fn cloud_models(&self) -> [(&'static str, &str); 3] {
         let m = &self.models;
         [
-            ("models.llm_compose", m.llm_compose.as_str()),
             ("models.llm_plan", m.llm_plan.as_str()),
             ("models.llm_deep", m.llm_deep.as_str()),
             ("models.llm_reason", m.llm_reason.as_str()),
@@ -436,7 +428,6 @@ impl Config {
         let m = &mut self.models;
         let d = &defaults.models;
         for (key, slot, default) in [
-            ("models.llm_compose", &mut m.llm_compose, &d.llm_compose),
             ("models.llm_plan", &mut m.llm_plan, &d.llm_plan),
             ("models.llm_deep", &mut m.llm_deep, &d.llm_deep),
             ("models.llm_reason", &mut m.llm_reason, &d.llm_reason),

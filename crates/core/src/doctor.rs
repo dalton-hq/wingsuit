@@ -688,7 +688,7 @@ pub async fn quick_check(cfg: &Config, picker_ok: bool) -> Check {
 fn local_models(cfg: &Config) -> Vec<String> {
     let m = &cfg.models;
     let mut out: Vec<String> = Vec::new();
-    for model in [&m.local_compose, &m.local_plan, &m.local_deep] {
+    for model in [&m.local_plan, &m.local_deep] {
         if !out.contains(model) {
             out.push(model.clone());
         }
@@ -1349,7 +1349,6 @@ mod tests {
             .mount(&server)
             .await;
         let mut cfg = ollama_at(&server.uri());
-        cfg.models.local_compose = "qwen3.5:9b".into();
         cfg.models.local_plan = "qwen3.5:9b".into();
         cfg.models.local_deep = "qwen3.5:9b".into();
         let check = ollama_check(&cfg).await;

@@ -1,4 +1,4 @@
-//! Role router: picks the client and model for compose, plan and deep-think calls.
+//! Role router: picks the client and model for plan, deep-think and reason calls.
 
 use crate::{Effort, LlmClient};
 use serde::{Deserialize, Serialize};
@@ -15,14 +15,12 @@ pub const DEFAULT_REASON_MODEL: &str = "claude-opus-5-5";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LlmRole {
-    /// Text typed into a field.
-    Compose,
-    /// Splitting a request into subtasks, and pickers that are unsure.
+    /// The task loop's usual turn: Settings' Fast model.
     Plan,
-    /// Recovery with a screenshot ("where do I click").
+    /// A turn with a picture of the window: Settings' Sees the screen model.
     Deep,
     /// A task loop turn that needs harder thinking: after a failure, before
-    /// asking the person, or when the planner asks for it.
+    /// asking the person, or when the planner asks for it. Settings' Think model.
     Reason,
 }
 
@@ -70,7 +68,6 @@ impl ModelRef {
 /// Each role is a `(cloud, local)` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmConfig {
-    pub compose: (ModelRef, ModelRef),
     pub plan: (ModelRef, ModelRef),
     pub deep: (ModelRef, ModelRef),
     /// Older saved configs have no reason role: they get the default.
@@ -100,10 +97,6 @@ fn default_reason() -> (ModelRef, ModelRef) {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            compose: (
-                ModelRef::anthropic(DEFAULT_CLOUD_MODEL),
-                ModelRef::ollama("qwen3.5:9b"),
-            ),
             plan: (
                 ModelRef::anthropic(DEFAULT_CLOUD_MODEL),
                 ModelRef::ollama("qwen3.5:9b"),
@@ -185,7 +178,6 @@ impl LlmRouter {
 
     fn choices(&self, role: LlmRole) -> &(ModelRef, ModelRef) {
         match role {
-            LlmRole::Compose => &self.cfg.compose,
             LlmRole::Plan => &self.cfg.plan,
             LlmRole::Deep => &self.cfg.deep,
             LlmRole::Reason => &self.cfg.reason,

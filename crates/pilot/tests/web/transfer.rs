@@ -119,7 +119,7 @@ async fn cloud_haiku_replans_after_a_transit_practice_disruption() {
         local.clone(),
         true,
     ));
-    for role in [LlmRole::Plan, LlmRole::Compose, LlmRole::Deep] {
+    for role in [LlmRole::Plan, LlmRole::Deep] {
         assert!(router.uses_cloud_for(role));
         assert!(router.pick(role).1.starts_with("claude-haiku-"));
     }

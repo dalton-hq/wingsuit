@@ -80,7 +80,6 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
         )
     };
     LlmConfig {
-        compose: pair(&m.llm_compose, &m.local_compose),
         plan: pair(&m.llm_plan, &m.local_plan),
         deep: pair(&m.llm_deep, &m.local_deep),
         reason: pair(&m.llm_reason, &m.local_plan),
@@ -377,11 +376,9 @@ mod tests {
     #[test]
     fn llm_config_pairs_cloud_and_local() {
         let mut cfg = Config::default();
-        // The stock Config is the small-Mac set: the 4B writer and planner.
+        // The stock Config is the small-Mac set: the 4B planner.
         let l = llm_config(&cfg);
-        assert_eq!(l.compose.1.model, "qwen3.5:4b");
         assert_eq!(l.plan.1.model, "qwen3.5:4b");
-        cfg.models.local_compose = "qwen3.5:9b".into();
         cfg.models.local_plan = "qwen3.5:9b".into();
         // The config's backup is Haiku; the router's bare default has none.
         assert_eq!(

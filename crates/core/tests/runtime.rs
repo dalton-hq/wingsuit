@@ -430,7 +430,7 @@ async fn an_injected_llm_router_survives_a_settings_change() {
 
     shell
         .send(ShellMsg::SettingsSet {
-            key: "models.local_compose".into(),
+            key: "models.local_plan".into(),
             value: serde_json::json!("qwen3:4b"),
         })
         .await

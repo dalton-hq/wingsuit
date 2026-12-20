@@ -28,7 +28,7 @@ source "$ROOT/scripts/install-lib.sh"
 CUA_VERSION="0.76.3"
 CUA_INSTALL_URL="https://cua.ai/driver/install.sh"
 RUSTUP_URL="https://sh.rustup.rs"
-# Defaults of models.local_compose, models.local_plan and models.local_deep (crates/core/src/config.rs).
+# Defaults of models.local_plan and models.local_deep (crates/core/src/config.rs).
 DEFAULT_LOCAL_MODELS=("qwen3.5:9b" "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M")
 
 dry=0
@@ -291,7 +291,7 @@ fi
 
 if [[ $pull_models == 1 ]]; then
   if [[ $dry == 1 ]]; then
-    say would "run: ollama pull <each of models.local_compose, models.local_plan, models.local_deep>"
+    say would "run: ollama pull <each of models.local_plan, models.local_deep>"
     say "" "defaults: ${DEFAULT_LOCAL_MODELS[*]}"
   elif ! command -v ollama >/dev/null 2>&1; then
     say error "ollama is missing. Install it from https://ollama.com/download, then run ./install.sh --pull-models again."
@@ -303,7 +303,7 @@ if [[ $pull_models == 1 ]]; then
     # Use the configured models when the built CLI can say what they are, else the defaults.
     models=()
     ws="$ROOT/target/release/wingsuit"
-    for key in models.local_compose models.local_plan models.local_deep; do
+    for key in models.local_plan models.local_deep; do
       value=""
       if [[ -x "$ws" ]]; then value="$("$ws" config get "$key" 2>/dev/null | head -1 || true)"; fi
       [[ "$value" =~ ^[A-Za-z0-9._:/-]+$ ]] && models+=("$value")

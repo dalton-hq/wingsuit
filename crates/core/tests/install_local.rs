@@ -326,7 +326,6 @@ fn a_model_named_without_a_tag_matches_its_latest_pull() {
     let rig = Rig::new();
     rig.server_running();
     rig.config(&[
-        ("models.local_compose", "llama3.1"),
         ("models.local_plan", "llama3.1"),
         ("models.local_deep", DEEP),
     ]);
@@ -384,11 +383,10 @@ fn a_laya_that_answers_is_left_alone() {
 }
 
 #[test]
-fn a_small_mac_points_the_writer_at_the_4b_model_once() {
+fn a_small_mac_points_the_planner_at_the_4b_model_once() {
     let rig = Rig::new();
     rig.server_running();
     rig.config(&[
-        ("models.local_compose", "qwen3.5:9b"),
         ("models.local_plan", "qwen3.5:9b"),
         ("models.local_deep", DEEP),
         ("models.picker_model", "jaredpalmer/kev-0.8b"),
@@ -398,17 +396,17 @@ fn a_small_mac_points_the_writer_at_the_4b_model_once() {
     assert!(out.status.success(), "{all}");
     let calls = rig.calls();
     assert!(
-        calls.contains("wingsuit config set models.local_compose qwen3.5:4b"),
+        calls.contains("wingsuit config set models.local_plan qwen3.5:4b"),
         "{calls}"
     );
     assert!(
-        calls.contains("wingsuit config set models.local_plan qwen3.5:4b"),
-        "{calls}"
+        !calls.contains("local_compose"),
+        "the writing model is gone:\n{calls}"
     );
     assert_eq!(
         calls.matches("ollama pull qwen3.5:4b").count(),
         1,
-        "writing and plans share one pull:\n{calls}"
+        "{calls}"
     );
     assert!(!calls.contains("ollama pull qwen3.5:9b"), "{calls}");
 }
@@ -418,7 +416,6 @@ fn the_models_in_config_are_the_ones_pulled_and_never_replaced() {
     let rig = Rig::new();
     rig.server_running();
     rig.config(&[
-        ("models.local_compose", "gpt-oss:20b"),
         ("models.local_plan", "gpt-oss:20b"),
         ("models.local_deep", "llava:7b"),
         ("models.picker_model", "jaredpalmer/kev-0.8b"),
@@ -447,13 +444,12 @@ fn the_cli_that_called_it_is_the_one_asked() {
     let mut rig = Rig::new();
     rig.server_running();
     // A different wingsuit on PATH that would pick other models.
-    rig.config(&[("models.local_compose", "path-model:1b")]);
+    rig.config(&[("models.local_plan", "path-model:1b")]);
     let other = tempfile::tempdir().unwrap();
     rig.fake_cli(
         other.path(),
         "wingsuit-core",
         &[
-            ("models.local_compose", "caller-model:1b"),
             ("models.local_plan", "caller-model:1b"),
             ("models.local_deep", "caller-model:1b"),
         ],
@@ -531,7 +527,6 @@ fn a_dry_run_reads_config_but_sets_nothing() {
     let rig = Rig::new();
     rig.server_running();
     rig.config(&[
-        ("models.local_compose", "qwen3.5:9b"),
         ("models.local_plan", "qwen3.5:9b"),
         ("models.local_deep", DEEP),
     ]);
@@ -539,9 +534,10 @@ fn a_dry_run_reads_config_but_sets_nothing() {
     let all = text(&out);
     assert!(out.status.success(), "{all}");
     assert!(
-        all.contains("wingsuit config set models.local_compose qwen3.5:4b"),
+        all.contains("wingsuit config set models.local_plan qwen3.5:4b"),
         "{all}"
     );
+    assert!(!all.contains("local_compose"), "{all}");
     assert!(all.contains("ollama pull qwen3.5:4b"), "{all}");
     let calls = rig.calls();
     assert!(!calls.contains("config set"), "{calls}");
@@ -560,7 +556,6 @@ fn a_model_this_mac_cannot_load_is_not_pulled_unless_asked() {
     let rig = Rig::new();
     rig.server_running();
     rig.config(&[
-        ("models.local_compose", "gpt-oss:20b"),
         ("models.local_plan", "gpt-oss:20b"),
         ("models.local_deep", DEEP),
     ]);

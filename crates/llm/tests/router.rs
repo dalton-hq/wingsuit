@@ -7,7 +7,7 @@ use wingsuit_llm::{
     StopReason,
 };
 
-const ROLES: [LlmRole; 3] = [LlmRole::Compose, LlmRole::Plan, LlmRole::Deep];
+const ROLES: [LlmRole; 3] = [LlmRole::Plan, LlmRole::Deep, LlmRole::Reason];
 
 fn fake() -> Arc<dyn LlmClient> {
     Arc::new(FakeLlm::new(vec![]))
@@ -47,9 +47,9 @@ fn cloud_when_consented_and_client() {
         true,
     );
     let expect = [
-        (LlmRole::Compose, "claude-haiku-5-5"),
         (LlmRole::Plan, "claude-haiku-5-5"),
         (LlmRole::Deep, "claude-haiku-5-5"),
+        (LlmRole::Reason, "claude-opus-5-5"),
     ];
     for (role, model) in expect {
         let (client, m) = r.pick(role);
@@ -81,10 +81,6 @@ fn defaults_match_constraints() {
         model: m.into(),
     };
     assert_eq!(
-        c.compose,
-        (anthropic("claude-haiku-5-5"), ollama("qwen3.5:9b"))
-    );
-    assert_eq!(
         c.plan,
         (anthropic("claude-haiku-5-5"), ollama("qwen3.5:9b"))
     );
@@ -102,13 +98,13 @@ fn local_pair_never_routes_to_the_cloud_client() {
     // Even a config that names Anthropic as the "local" provider must not reach the cloud client
     // while consent is off.
     let mut cfg = LlmConfig::default();
-    cfg.compose.1 = ModelRef {
+    cfg.plan.1 = ModelRef {
         provider: Provider::Anthropic,
         model: "claude-haiku-5-5".into(),
     };
     let (cloud, local) = (fake(), fake());
     let r = LlmRouter::new(cfg, Some(cloud.clone()), local.clone(), false);
-    assert!(same(&r.pick(LlmRole::Compose).0, &local));
+    assert!(same(&r.pick(LlmRole::Plan).0, &local));
 }
 
 #[test]
@@ -230,7 +226,7 @@ async fn fake_mimics_real_clients_on_refusal() {
 async fn fake_is_usable_as_a_trait_object_through_the_router() {
     let f = Arc::new(FakeLlm::new(vec![ok("hi")]));
     let r = LlmRouter::new(LlmConfig::default(), None, f.clone(), false);
-    let (client, model) = r.pick(LlmRole::Compose);
+    let (client, model) = r.pick(LlmRole::Plan);
     client.complete(&model, &request("x")).await.unwrap();
     assert_eq!(f.requests()[0].0, "qwen3.5:9b");
 }
@@ -330,22 +326,12 @@ fn a_prefixed_cloud_model_without_its_client_or_consent_runs_locally() {
 fn another_provider_alone_is_the_cloud() {
     let (grok, local) = (fake(), fake());
     let mut cfg = LlmConfig::default();
-    for slot in [
-        &mut cfg.compose,
-        &mut cfg.plan,
-        &mut cfg.deep,
-        &mut cfg.reason,
-    ] {
+    for slot in [&mut cfg.plan, &mut cfg.deep, &mut cfg.reason] {
         slot.0 = ModelRef::cloud("xai:grok-fast");
     }
     let r = LlmRouter::new(cfg, None, local, true).with_compat("xai", grok.clone());
     assert!(r.uses_cloud());
-    for role in [
-        LlmRole::Compose,
-        LlmRole::Plan,
-        LlmRole::Deep,
-        LlmRole::Reason,
-    ] {
+    for role in [LlmRole::Plan, LlmRole::Deep, LlmRole::Reason] {
         assert!(same(&r.pick(role).0, &grok), "{role:?}");
     }
 }
