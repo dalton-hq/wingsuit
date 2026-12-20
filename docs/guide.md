@@ -67,10 +67,14 @@ Documents open in apps, such as a note in TextEdit, are the agent's to read and 
 
 **Two apps at once**
 
-| You say | Wingsuit |
-|---|---|
-| "reply to Dana in Mail, then update totals in Numbers" | sends one agent to each app, side by side |
-| "Scroll down in TextEdit and open Calculator" | one agent verifies that the document moved while another opens Calculator |
+Give each agent enough information to start on its own. Try the [two recorded examples](demo/) with the sample files open in Chromium and TextEdit.
+
+| Situation | In Chromium | In TextEdit |
+|---|---|---|
+| The event moved | Save the new venue, address and time | Draft a note to the 64 guests |
+| Bugs on launch morning | Flag the tickets that block customers | Turn engineering notes into a status update |
+
+If one step depends on another, ask for them in order. For example, “Find the three overdue invoices in this table, then list their numbers and amounts in a new TextEdit document.”
 
 Each agent keeps its letter and color on the pointer, label, pill and progress panel. A is sky blue, B is purple, C is mint and D is pink. Settings supports up to eight agents. Click an agent's window button to see its work, or Stop on its row to cancel that agent. The amber countdown includes the agent's letter.
 
@@ -101,19 +105,19 @@ Local-only is the default: **Runs on** in Settings › Models reads On this Mac.
 You need macOS 26 or later on Apple silicon, the Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
 
 ```sh
-git clone <this repository>
+git clone https://github.com/dalton-hq/wingsuit.git
 cd wingsuit
-./install.sh
+./install.sh --local
 ```
 
-**The picker.** Wingsuit uses a small local model, called the picker, for its quick questions, such as whether words heard in Always mode were meant for it. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. Requests themselves go to the agent's model (see Models). `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker.
+**The picker.** With `--local`, the installer sets up Kev automatically on Macs with at least 16 GB of memory. Wingsuit uses a small local model, called the picker, for its quick questions, such as whether words heard in Always mode were meant for it. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. Requests themselves go to the agent's model (see Models). `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker.
 
 **Everything local, in one command.** To set up all the models a local-only Wingsuit uses, run `./install.sh --local` the first time, or `wingsuit models install` on a Mac that already has Wingsuit. It installs Ollama with Homebrew if it is missing, starts it in the background, pulls the language models, sets up Kev and downloads the speech models. It uses the models named in your config, picks smaller ones on a Mac with less than 32 GB of memory, skips a model too big for this Mac's memory and never replaces a model you chose. It needs no Docker, no `sudo` and no window; Laya, the only part that uses Docker, is opt-in with `--with-laya`. It downloads about 8 GB on a Mac with less than 32 GB of memory and about 19 GB on one with more: the 9B vision model comes only from 24 GB, and under 16 GB Kev is skipped. Every step is skipped when it is already done. To see the plan first: `scripts/install-local.sh --dry-run`. Speech-to-text is Apple's own on every Mac; `scripts/install-local.sh --voxtral` adds Voxtral, the 9 GB speech model, which Wingsuit uses once you choose it in Settings. `--with-kev` sets up Kev under 16 GB anyway, and `--any-size` pulls a model even when it is too big. Check the result any time with `wingsuit models status`.
 
 `./install.sh` builds from source, so the app is signed on your Mac and keeps its permission grants. Keep the folder you cloned: `wingsuit models up` runs its scripts. The script prints each of its nine steps before it runs it, and it skips what is already done, so you can rerun it. To see the plan without changing anything:
 
 ```sh
-./install.sh --dry-run
+./install.sh --local --dry-run
 ```
 
 The steps:
@@ -123,7 +127,7 @@ The steps:
 4. `make`: build the core and `Wingsuit.app`, signed as "Wingsuit Dev" (the identity is created first, in its own keychain, with no prompts).
 5. Copy `Wingsuit.app` to `/Applications`, or to `~/Applications` if `/Applications` is not writable, and link the `wingsuit` command into `~/.local/bin`. It replaces only a link Wingsuit made, never another file.
 6. Install cua-driver 0.76.3 with its official installer.
-7. Set up Kev, the picker, with `uv` and start it on `127.0.0.1:8080`. Laya and the Ollama models are optional (below).
+7. With `--local`, set up Ollama and the models that fit. Start Kev on `127.0.0.1:8080` when installed. Laya is optional.
 8. Download the speech models (about 10 MB).
 9. Run `wingsuit doctor`.
 
@@ -133,6 +137,7 @@ Options:
 
 | Option | What it does |
 |---|---|
+| `--local` | Set up Ollama, local models, speech models and Kev where memory allows |
 | `--no-kev` | Skip the picker. Add it later with `./install.sh --with-kev` |
 | `--with-kev` | Set up the picker without asking |
 | `--with-laya` | Also start Laya, the quick-question model, through `docker compose` on `127.0.0.1:8081` |
