@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'">
+<title>Alpine Rail</title>
+<style>
+  :root {
+    --ink: #102d4c;
+    --orange: #ff612c;
+    --cream: #fffbef;
+    --gap: clamp(13px, 3.1vh, 24px);
+    font: 500 clamp(16px, 1.85vw, 21px)/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
+    color: var(--ink);
+  }
+  * { box-sizing: border-box }
+  body, h1, h2, p, dl, dd, fieldset, legend { margin: 0; padding: 0 }
+  body { background: var(--ink) }
+  main { display: grid; grid-template-columns: 49% 51%; min-height: 100svh }
+  aside { color: var(--cream); display: grid; grid-template-rows: 1fr auto }
+  .art { position: relative; overflow: hidden; min-height: 26vw; background: #ffefcd }
+  .scene { position: absolute; width: 100%; height: 100% }
+  .brand { display: flex; align-items: center; gap: .32em; font-size: clamp(25px, 3.4vw, 46px);
+    letter-spacing: -.06em; font-weight: 800; line-height: 1; }
+  .art .brand { color: var(--ink); position: absolute; top: 9%; left: 8% }
+  .brand svg { width: 1.32em; height: 1em; fill: var(--orange) }
+  .pass { padding: 1.1em 8% 1.8em }
+  .route { display: flex; align-items: center; gap: .36em; font-size: 2.15em; letter-spacing: -.055em;
+    font-weight: 700; line-height: 1.05 }
+  .arrow { width: 1.08em; height: .8em; flex: none; color: var(--orange) }
+  dl { display: grid; grid-template-columns: 1fr auto; gap: .82em 1em; margin-top: 1em;
+    padding-top: 1em; border-top: 1px dashed #ffffff66 }
+  dl div:last-child { grid-column: 1 / -1 }
+  dt { font-size: .69em; letter-spacing: .12em; font-weight: 700; text-transform: uppercase;
+    color: #acccdf; margin-bottom: .18em }
+  dd { font-weight: 600; font-size: 1.16em; letter-spacing: -.025em; overflow-wrap: anywhere }
+  .workspace { display: grid; align-items: center; background: #fffcf6; padding: 4vh 10% }
+  form, #review { width: 100%; max-width: 510px; margin: auto }
+  h1 { font-size: 1.95em; font-weight: 700; letter-spacing: -.052em; margin-bottom: .62em }
+  label, legend { display: block; font-size: .88em; font-weight: 600; letter-spacing: -.012em }
+  .field, fieldset { margin-bottom: var(--gap); position: relative; border: none }
+  input, button { font: inherit; color: inherit; margin: 0 }
+  input:not([type=radio]), .choices label, button {
+    border: 1.5px solid #bac3c9; border-radius: 8px; background: white;
+    min-height: clamp(42px, 8.5vh, 58px); transition: border-color .2s, background-color .25s, color .25s;
+  }
+  input:not([type=radio]) { margin-top: .35em; padding: 0 2.25em 0 .73em; width: 100%; font-weight: 500 }
+  input:not([type=radio]):valid { background: #eaf3f8; border-color: #799cb3 }
+  .field:has(:valid)::after { content: ""; position: absolute; right: 1em; bottom: 25%;
+    width: .58em; height: .29em; border: solid var(--ink); border-width: 0 0 2.5px 2.5px;
+    transform: rotate(-45deg); animation: check .28s ease-out }
+  .choices { display: flex; gap: .5em; margin-top: .35em }
+  .choices label { display: flex; flex: 1; justify-content: center; align-items: center;
+    position: relative; font-size: 1em; cursor: pointer; font-variant-numeric: tabular-nums }
+  .choices label:hover { border-color: var(--ink) }
+  input[type=radio] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer }
+  .choices label:has(:checked) { background: var(--ink); color: white; border-color: var(--ink) }
+  button { border: none; background: var(--orange); display: flex; align-items: center;
+    justify-content: center; width: 100%; gap: .75em; font-weight: 700; cursor: pointer;
+    min-height: clamp(48px, 9.5vh, 62px); margin-top: calc(1.4 * var(--gap)) }
+  button .arrow { color: inherit; transition: transform .2s }
+  button:hover .arrow { transform: translateX(.25em) }
+  form:invalid button { background: #dce4e7; color: #486075 }
+  button:focus-visible, input:not([type=radio]):focus, .choices label:has(:focus-visible) {
+    outline: 3px solid var(--orange); outline-offset: 2px }
+  .ticket { position: relative; overflow: hidden; border-radius: 13px; color: var(--cream);
+    background: var(--ink); box-shadow: 0 12px 30px #102d4c22; animation: reveal .38s ease-out }
+  .ticket .brand { padding: .7em 1em; font-size: 1.35em; background: #ffefcd; color: var(--ink) }
+  .ticket .route { font-size: 1.62em; overflow-wrap: anywhere }
+  .ticket .pass { padding: 1.5em 7% }
+  .ticket dd { font-size: 1.02em }
+  .ticket::after { content: ""; display: block; margin: 0 7% 1em; height: 1.5em;
+    background: repeating-linear-gradient(90deg,currentColor 0 2px,transparent 2px 5px,currentColor 5px 6px,transparent 6px 8px,currentColor 8px 13px,transparent 13px 18px,currentColor 18px 21px,transparent 21px 23px) }
+  @keyframes reveal { from { opacity: 0; transform: translateY(14px) } }
+  @keyframes check { from { opacity: 0; transform: rotate(-45deg) scale(.45) } }
+  @media (max-width: 760px) {
+    main { grid-template-columns: 1fr }
+    .art { min-height: 59vw }
+    .brand { font-size: 6vw }
+    .route { font-size: clamp(26px, 7.8vw, 38px) }
+    .pass, .workspace { padding: 1.45em 7% }
+    .pass { padding-top: .75em }
+    .workspace { padding-bottom: 2em }
+    h1 { font-size: 1.8em }
+    .ticket .route { font-size: 1.42em }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::after { animation: none !important; transition: none !important }
+  }
+</style>
+</head>
+<body>
+<main>
+  <aside aria-label="Rail pass">
+    <div class="art">
+      <svg class="scene" viewBox="0 0 520 355" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <path id="mark" d="M0 28 16 0h10L10 28zm15 0L28 5l13 23H30l-2-5-3 5Z"/>
+          <path id="arrow" fill="none" stroke="currentColor" stroke-width="2.5" d="M0 10H27M18 1l9 9-9 9"/>
+          <path id="fir" d="M0 0-7 18h3l-6 12h5l-8 16h26L5 30h5L4 18h3Z"/>
+          <g id="wood">
+            <use href="#fir" transform="translate(0 5) scale(.8)"/><use href="#fir" x="14"/>
+            <use href="#fir" transform="translate(27 9) scale(.7)"/><use href="#fir" x="40" y="-6"/>
+          </g>
+          <g id="car">
+            <path fill="#fffcdf" d="M0 0h82v22H0z"/>
+            <path fill="#ff612c" d="M0 1h82v3H0zm0 13h82v8H0z"/>
+            <path fill="#102d4c" d="M0 5h82v8H0zm4 15h12v5H4zm63 0h12v5H67z"/>
+            <path stroke="#ffeec9" stroke-width="2" d="M10 5v8m12-8v8m12-8v8m12-8v8m12-8v8m12-8v8"/>
+          </g>
+        </defs>
+        <circle cx="148" cy="162" r="74" fill="#ff612c"/>
+        <path fill="#b1d2d9" d="M0 140 45 114l31 31 19-8 37 36 43-25 43-46 17 10 33-46 8 28 24 22 53 106H0Z"/>
+        <path fill="#fff9e9" d="m135 173 40-25 43-46 17 10 33-46-21 47-15 8-12-8-7 25-11-5-24 20Z"/>
+        <path fill="#5f94b0" d="M0 161 48 142l26 28 16-4 55 35 44-40 45-29 18-29 18 24 10-4 55 62 185-97v224H0Z"/>
+        <path fill="#fff9e9" d="m190 161 44-29 18-29-11 34-11 4-11 15 3-11Z"/>
+        <path fill="#fffbef" d="m118 236 110-69 48-41 33-18 45-57 40-34 31 64 37 34 16-9 42 63v127Z"/>
+        <path fill="#34668a" d="m138 229 92-62 44-20 34-28-34 43 25-8-28 29 36-18 31-56 14-11-22 53 35-36-10 28 42-33 58 54 65-16v134Z"/>
+        <path fill="#183e60" d="m394 17 31 64 37 34 16-9 42 52v101l-210-16-39-31 45-29 30-24-5 15 49-64-12 7 16-62-20 20Z"/>
+        <path fill="#81a9bc" d="m394 17 31 64 37 34 16-9 42 52v28l-47-54 9 21-38-29-38-66 3 26Z"/>
+        <path fill="#fffbef" d="m350 149 21-58 14-35-10 45-8 8zm56-77 18 31 11 39-25-34 25 60-27-38-11-36Z"/>
+        <path fill="#245478" d="m0 129 38 27 16 4 53 39 74 26 75 49 77 20H0Z"/>
+        <path fill="#7faabc" d="m0 184 91 38 46 9 79 34 109-46 78-17 117-53v206H0Z"/>
+        <path fill="#467d9d" d="M0 199q84 17 192 67l87 30 241-81v140H0Z"/>
+        <g fill="#183e60">
+          <path d="m520 176-82 28-83 28-74 34-58 35-85 54h382Z"/>
+          <use href="#wood" transform="translate(390 195) rotate(-18) scale(.6)"/>
+          <use href="#wood" transform="translate(435 176) scale(.8)"/>
+          <use href="#wood" transform="translate(489 157)"/>
+        </g>
+        <g fill="#102d4c">
+          <path d="M0 194q89 10 181 94l59 67H0Zm520 19q-93 20-205 142h205Z"/>
+          <use href="#wood" transform="translate(-4 134) scale(1.7)"/>
+          <use href="#wood" transform="translate(49 180) scale(1.35)"/>
+          <use href="#wood" transform="translate(101 220)"/>
+          <use href="#wood" transform="translate(440 205) scale(1.4)"/>
+          <use href="#wood" transform="translate(481 155) scale(2)"/>
+        </g>
+        <g transform="translate(-12 262) rotate(2)">
+          <path fill="#102d4c" d="M0 0h560v102H440V60a36 36 0 0 0-72 0v42h-17V60a36 36 0 0 0-72 0v42h-17V60a36 36 0 0 0-72 0v42h-17V60a36 36 0 0 0-72 0v42H0Z"/>
+          <path stroke="#ffefcd" stroke-width="2" d="M0 0h560"/>
+          <g transform="translate(55 -26)">
+            <use href="#car"/><use href="#car" x="85"/><use href="#car" x="170"/>
+            <path fill="#ff612c" d="M255 0h43q12 1 32 14l8 6q2 3-4 3h-79Z"/>
+            <path fill="#fffbef" d="M255 3h55l20 11h-75Z"/>
+            <path fill="#102d4c" d="M255 5h35v8h-35zm39 0h17l15 8h-24zm-32 15h17v5h-17zm45 0h15v5h-15Z"/>
+            <path stroke="#fffbef" stroke-width="2" d="M265 5v8m12-8v8"/>
+          </g>
+        </g>
+        <path fill="#102d4c" d="M0 313q152 18 248 25 85 7 272-38v55H0Z"/>
+      </svg>
+      <p class="brand"><svg viewBox="0 0 41 28" aria-hidden="true"><use href="#mark"/></svg>Alpine Rail</p>
+    </div>
+    <section class="pass">
+      <h2 class="route">Zürich <svg class="arrow" viewBox="0 0 30 20" aria-label="to"><use href="#arrow"/></svg> <span>Lugano</span></h2>
+      <dl>
+        <div><dt>Full name</dt><dd>Mara Keller</dd></div>
+        <div><dt>Departure time</dt><dd>10:15</dd></div>
+        <div><dt>Email</dt><dd>mara@example.com</dd></div>
+      </dl>
+    </section>
+  </aside>
+  <div class="workspace">
+    <form id="passenger-form" method="dialog" autocomplete="off">
+      <h1>Passenger details</h1>
+      <div class="field"><label for="name">Full name</label><input id="name" name="passenger" required></div>
+      <div class="field"><label for="email">Email</label><input id="email" name="email" type="email" required></div>
+      <div class="field"><label for="destination">Destination</label><input id="destination" name="destination" required></div>
+      <fieldset>
+        <legend>Departure time</legend>
+        <div class="choices">
+          <label><input type="radio" name="time" value="08:15" required>08:15</label>
+          <label><input type="radio" name="time" value="10:15">10:15</label>
+          <label><input type="radio" name="time" value="12:15">12:15</label>
+        </div>
+      </fieldset>
+      <button>Review ticket <svg class="arrow" viewBox="0 0 30 20" aria-hidden="true"><use href="#arrow"/></svg></button>
+    </form>
+    <section id="review" hidden>
+      <h1 tabindex="-1">Ticket preview</h1>
+      <div class="ticket"></div>
+      <button type="reset" form="passenger-form">Reset</button>
+    </section>
+  </div>
+</main>
+<script>
+  const form = document.querySelector('form')
+  const review = document.querySelector('#review')
+  const ticket = review.querySelector('.ticket')
+  form.addEventListener('submit', event => {
+    event.preventDefault()
+    const data = new FormData(form)
+    const pass = document.querySelector('aside .pass').cloneNode(true)
+    pass.querySelector('span').textContent = data.get('destination')
+    const fields = pass.querySelectorAll('dd')
+    fields[0].textContent = data.get('passenger')
+    fields[1].textContent = data.get('time')
+    fields[2].textContent = data.get('email')
+    ticket.replaceChildren(document.querySelector('.brand').cloneNode(true), pass)
+    form.hidden = true
+    review.hidden = false
+    review.querySelector('h1').focus()
+  })
+  form.addEventListener('reset', () => {
+    review.hidden = true
+    ticket.replaceChildren()
+    form.hidden = false
+    form.querySelector('input').focus()
+  })
+</script>
+</body>
+</html>
