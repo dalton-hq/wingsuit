@@ -2863,8 +2863,8 @@ struct PlanInput<'a> {
     check_goal: Option<&'a str>,
     /// New instructions that have not been seen by the planner yet.
     steered: bool,
-    /// The only step so far was a successful click in this window.
-    after_click: bool,
+    /// A click or an independently verified edit in another field.
+    after_form_step: bool,
     /// A verified plan for a blank field ran on the preceding turn.
     confirm_field: Option<(&'a str, u32)>,
 }
@@ -2902,28 +2902,12 @@ async fn decide(
         untouched,
         check_goal,
         steered,
-        after_click,
+        after_form_step,
         confirm_field,
     } = input;
     let check_goal =
         check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
-    // Both presets can plan a quoted write to a named blank field here.
-    // Only 2B needs a separate app decision for other requests or updates.
-    let mut app_probe = if let Some((goal, n)) = confirm_field
-        && single_step
-        && !steered
-        && !obs.theirs
-        && !obs.unread
-    {
-        compact::AppProbe::confirm(goal, obs, &ctx.cfg.instructions, n)
-    } else {
-        check_goal
-            .filter(|_| {
-                first || (model == COMPACT_MODEL && steered) || (single_step && after_click)
-            })
-            .and_then(|goal| compact::AppProbe::new(goal, obs, &ctx.cfg.instructions, &model))
-    };
-    let check_goal = check_goal.filter(|_| single_step);
+    let app_goal = check_goal.filter(|_| single_step);
     let occupied = if compact && untouched {
         compact::document(obs, &mut text)
     } else {
@@ -2936,10 +2920,28 @@ async fn decide(
         if single_step {
             schema["properties"]["actions"]["maxItems"] = json!(1);
         }
-        if let Some(goal) = check_goal {
+        if let Some(goal) = app_goal {
             compact::name_app(&mut schema, &mut text, goal);
         }
         schema
+    };
+    // Both presets can plan a quoted write to a named blank field here.
+    // Only 2B needs a separate app decision for other requests or updates.
+    let mut app_probe = if let Some((goal, n)) = confirm_field
+        && single_step
+        && !steered
+        && !obs.theirs
+        && !obs.unread
+    {
+        compact::AppProbe::confirm(goal, obs, &ctx.cfg.instructions, n)
+    } else {
+        check_goal
+            .filter(|_| {
+                first || (model == COMPACT_MODEL && steered) || (single_step && after_form_step)
+            })
+            .and_then(|goal| {
+                compact::AppProbe::prepare(goal, obs, &ctx.cfg.instructions, &model, &mut text)
+            })
     };
     let (effort, max_tokens) = match mind {
         Mind::Quick => (Effort::Low, TURN_MAX_TOKENS),
@@ -3037,7 +3039,7 @@ async fn decide(
                     Err("follow the current app decision and use only the allowed actions".into())
                 } else if single_step && turn.actions.len() > 1 {
                     Err("choose only the next action, then observe its result".into())
-                } else if check_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
+                } else if app_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
                     Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
                 } else {
                     if single_step && app_decision == compact::AppDecision::Ready {
@@ -6889,6 +6891,7 @@ async fn run(
     // Bind a result hint to the step that produced it. Steering or changing
     // windows must not attach the hint to a different history entry.
     let mut last_success = None;
+    let mut prior_entry: Option<compact::PriorEntry> = None;
     let mut scratch = Scratch::default();
     // What the agent's own steps can have done to the browser tab it works in.
     let mut moves = tab::Moves::default();
@@ -7278,6 +7281,7 @@ async fn run(
         }
         let mut planner_history = std::borrow::Cow::Borrowed(recent);
         let mut confirm_field = None;
+        let mut after_form_step = false;
         let follow_up = match last_success {
             Some((n, window, verb, field))
                 if n == history.len()
@@ -7286,6 +7290,14 @@ async fn run(
             {
                 if let Some(number) = field {
                     confirm_field = Some((goal.text.as_str(), number));
+                }
+                if n == 1 && local.as_deref() == Some(SMALL_MODEL) && field.is_none() {
+                    after_form_step = verb == Verb::Click
+                        || (verb == Verb::Type
+                            && goal.text.len() <= 512
+                            && prior_entry
+                                .take()
+                                .is_some_and(|prior| prior.can_continue(&goal.text, &obs)));
                 }
                 compact::follow_up(
                     verb,
@@ -7340,10 +7352,9 @@ async fn run(
                     text,
                     obs: &obs,
                     untouched: !scratch.added_to.contains(&win.win),
-                    check_goal: (follow_up.is_none() && goal.text.len() <= 512).then_some(&goal.text),
+                    check_goal: ((follow_up.is_none() || after_form_step) && goal.text.len() <= 512).then_some(&goal.text),
                     steered: !unheard.words.is_empty(),
-                    after_click: history.len() == 1
-                        && matches!(last_success, Some((1, window, Verb::Click, _)) if window == win.win),
+                    after_form_step,
                     confirm_field,
                 }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
@@ -8043,6 +8054,15 @@ async fn run(
                 rejected = None;
             }
             history.push(format!("{hist} → {}", did.said));
+            if history.len() == 1
+                && did.ok
+                && act.verb == Verb::Type
+                && plan.literal_field.is_none()
+                && was == win.win
+                && local.as_deref() == Some(SMALL_MODEL)
+            {
+                prior_entry = compact::PriorEntry::record(&obs, act);
+            }
             last_success = did
                 .ok
                 .then_some((history.len(), win.win, act.verb, plan.literal_field));

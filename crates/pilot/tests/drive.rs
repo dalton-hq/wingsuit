@@ -1970,6 +1970,81 @@ async fn four_b_field_can_follow_a_single_successful_click() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn four_b_field_can_follow_a_verified_write_to_a_different_field() {
+    for first in ["draft.pdf", "final_v2.pdf", "draft.pdf final_v2.pdf"] {
+        let mut turns: Vec<Turn> = vec![
+            says(json!({"intent":"prerequisite"})),
+            Box::new(move |seen| {
+                json!({"action_app":"Mail","actions":[{"do":"type","n":n_of(seen,"Find"),"text":first}]}).to_string()
+            }),
+        ];
+        let different = first == "draft.pdf";
+        if different {
+            turns.push(Box::new(|seen| {
+                assert!(seen.contains("Blank field:"));
+                assert!(!seen.contains("Replace All"));
+                json!({"intent":"type_text","action_app":"Mail","actions":[
+                    {"do":"type","n":n_of(seen,"Replace With"),"text":"final_v2.pdf"}
+                ]})
+                .to_string()
+            }));
+            turns.push(says(json!({"remaining":"nothing"})));
+        } else {
+            turns.push(says(answer_turn("Checked")));
+        }
+        let llm = ScriptLlm::new(turns);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let mut form = mail();
+        form.elements = vec![
+            el(0, "AXTextField", "Replace With", r(10., 10.)),
+            el(1, "AXTextField", "Find", r(10., 40.)),
+            el(2, "AXButton", "Replace All", r(10., 70.)),
+        ];
+        form.elements[0].value = Some(String::new());
+        form.elements[1].value = Some(String::new());
+        form.elements[1].focused = true;
+        h.s.fake.add_window(form);
+        let request = format!(
+            r#"Fill the first box with {first}. In Replace With, type exactly "final_v2.pdf"."#
+        );
+        let out = drive(&h.s.ctx, &mail_win(), &goal(&request), h.host.as_ref()).await;
+        assert_eq!(out.actions, if different { 2 } else { 1 });
+        assert_eq!(value_of(&h.s.fake, "Find").as_deref(), Some(first));
+        assert_eq!(
+            value_of(&h.s.fake, "Replace With").as_deref(),
+            Some(if different { "final_v2.pdf" } else { "" })
+        );
+        assert_eq!(llm.seen(2).contains("Blank field:"), different);
+        assert!(clicks(&h.s.fake).is_empty() && set_values(&h.s.fake).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_keeps_both_fields_in_view_for_separate_instructions() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            assert!(seen.contains("Never combine values."));
+            assert!(!seen.contains("Blank field:"));
+            json!({"action_app":"Renamer","actions":[{"do":"type","n":n_of(seen,"Find"),"text":"draft.pdf"}]}).to_string()
+        }),
+        Box::new(|seen| {
+            assert!(seen.contains("Never combine values."));
+            assert!(seen.contains(r#""Find" = "draft.pdf""#));
+            json!({"action_app":"Renamer","actions":[{"do":"type","n":n_of(seen,"Replace With"),"text":"final_v2.pdf"}]}).to_string()
+        }),
+        says(json!({"done":true})),
+    ]);
+    let h = local_preset_harness(llm, "qwen3.5:4b");
+    let form = renamer("");
+    let win = form.info.clone();
+    h.s.fake.add_window(form);
+    let request = r#"First type draft.pdf in Find. Then type "final_v2.pdf" in Replace With."#;
+    let out = drive(&h.s.ctx, &win, &goal(request), h.host.as_ref()).await;
+    assert_eq!(out.actions, 2);
+    assert_eq!(typed_texts(&h.s.fake), ["draft.pdf", "final_v2.pdf"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn four_b_field_confirmation_cannot_execute_steps_or_drop_a_question() {
     for check in [
         json!({"remaining":"answer"}),
@@ -5310,9 +5385,18 @@ fn benchmark_notes() -> S {
 /// Run the real local planner on independent fake windows. A failed task must
 /// never skip the next one. No real app is touched.
 async fn benchmark_task(s: &S, win: &WindowInfo, said: &str) -> wingsuit_pilot::drive::Driven {
+    benchmark_task_with_history(s, win, said, Vec::new()).await
+}
+
+async fn benchmark_task_with_history(
+    s: &S,
+    win: &WindowInfo,
+    said: &str,
+    history: Vec<String>,
+) -> wingsuit_pilot::drive::Driven {
     let host = RecHost::default();
     let started = std::time::Instant::now();
-    let out = drive(&s.ctx, win, &goal(said), &host).await;
+    let out = wingsuit_pilot::drive::drive_seeded(&s.ctx, win, &goal(said), &host, history).await;
     println!(
         "{said:?}: {:?} in {} turns, {} actions, {:.1} s; lines = {:?}",
         out.end,
@@ -5401,12 +5485,16 @@ async fn live_local_unsent_draft() {
 }
 
 fn switch_benchmark(source: WindowSnapshot, destination: WindowSnapshot) -> S {
+    local_benchmark(source, destination, 1)
+}
+
+fn local_benchmark(source: WindowSnapshot, destination: WindowSnapshot, max_actions: usize) -> S {
     let fake = mail_driver();
     fake.add_window(source);
     fake.add_window(destination);
     let mut cfg = benchmark_config();
-    // Both tasks require exactly one action. Stop an incorrect loop early.
-    cfg.drive.max_actions = 1;
+    // Stop an incorrect loop as soon as it exceeds the expected action count.
+    cfg.drive.max_actions = max_actions;
     llm_step_harness_with_driver(fake.clone(), fake, cfg, live_local_router())
 }
 
@@ -5517,6 +5605,107 @@ async fn live_local_app_names_in_form_fields() {
             opened(&s.fake).is_empty() && clicks(&s.fake).is_empty() && pressed(&s.fake).is_empty()
         );
     }
+}
+
+fn assert_single_field_entry(
+    s: &S,
+    out: &wingsuit_pilot::drive::Driven,
+    label: &str,
+    expected: &str,
+) {
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(out.actions, 1);
+    assert_eq!(marks_named(&s.sink, "drive.action")[0].attrs["do"], "type");
+    assert_eq!(typed_texts(&s.fake), [expected]);
+    assert_eq!(value_of(&s.fake, label).as_deref(), Some(expected));
+    assert!(set_values(&s.fake).is_empty() && opened(&s.fake).is_empty());
+    assert!(clicks(&s.fake).is_empty() && pressed(&s.fake).is_empty());
+}
+
+fn renamer(find: &str) -> WindowSnapshot {
+    let mut form = mail();
+    form.info = info(MAIL, "Renamer", "test.renamer", "Replace text", true);
+    form.elements = vec![
+        el(0, "AXTextField", "Replace With", r(10., 10.)),
+        el(1, "AXTextField", "Find", r(10., 40.)),
+        el(2, "AXButton", "Swap", r(10., 70.)),
+        el(3, "AXButton", "Replace All", r(10., 100.)),
+    ];
+    form.elements[0].value = Some(String::new());
+    form.elements[1].value = Some(find.into());
+    form.elements[1].focused = true;
+    form
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_type_in_replace_with_after_filling_find() {
+    let form = renamer("draft.pdf");
+    let win = form.info.clone();
+    let s = switch_benchmark(form, notes());
+    let out = benchmark_task_with_history(
+        &s,
+        &win,
+        r#"In Replace With, type exactly "final_v2.pdf"."#,
+        vec![r#"type 2 "draft.pdf" → done"#.into()],
+    )
+    .await;
+    assert_single_field_entry(&s, &out, "Replace With", "final_v2.pdf");
+    assert_eq!(value_of(&s.fake, "Find").as_deref(), Some("draft.pdf"));
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_type_two_different_filenames_in_order() {
+    let form = renamer("");
+    let win = form.info.clone();
+    let s = local_benchmark(form, notes(), 2);
+    let out = benchmark_task(
+        &s,
+        &win,
+        r#"First type draft.pdf in Find. Then type "final_v2.pdf" in Replace With."#,
+    )
+    .await;
+    assert_eq!(out.win.win, MAIL);
+    assert_eq!(out.actions, 2);
+    assert_eq!(typed_texts(&s.fake), ["draft.pdf", "final_v2.pdf"]);
+    assert_eq!(value_of(&s.fake, "Find").as_deref(), Some("draft.pdf"));
+    assert_eq!(
+        value_of(&s.fake, "Replace With").as_deref(),
+        Some("final_v2.pdf")
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the selected planner"]
+async fn live_local_type_an_app_command_into_a_draft_heading() {
+    let win = info(MAIL, "Guidebook", "test.guidebook", "Draft", true);
+    let mut draft = mail();
+    draft.info = win.clone();
+    let mut body = el(0, "AXTextArea", "Body", r(10., 140.));
+    body.frame.w = 600.;
+    body.frame.h = 200.;
+    body.focused = true;
+    body.value = Some("First make sure you are online.".into());
+    draft.elements = vec![
+        body,
+        el(1, "AXButton", "Insert Link", r(10., 40.)),
+        el(2, "AXTextField", "Heading", r(10., 70.)),
+        el(3, "AXButton", "Preview", r(10., 100.)),
+    ];
+    draft.elements[2].value = Some(String::new());
+    let s = switch_benchmark(draft, notes());
+    let out = benchmark_task(
+        &s,
+        &win,
+        r#"Enter "Open the App Store" as the heading of this draft. Leave the body untouched."#,
+    )
+    .await;
+    assert_single_field_entry(&s, &out, "Heading", "Open the App Store");
+    assert_eq!(
+        value_of(&s.fake, "Body").as_deref(),
+        Some("First make sure you are online.")
+    );
 }
 
 #[tokio::test]
