@@ -1050,6 +1050,96 @@ async fn the_request_s_words_never_decide_what_the_loop_checks() {
     }
 }
 
+const LIST_TEXT: &str = "eggs\nmilk\noat stuff";
+
+fn append_list(label: Option<&'static str>) -> Turn {
+    Box::new(move |seen| {
+        let n = label.map(|label| n_of(seen, label));
+        let write = act(json!({"do":"type", "n":n, "text":LIST_TEXT}));
+        turn("Writing", vec![write], false).to_string()
+    })
+}
+
+/// The local planner appended the same list for 40 turns. Every write changed the screen,
+/// so the usual check for a repeated action on an unchanged screen never fired.
+#[tokio::test(start_paused = true)]
+async fn a_local_document_append_stops_before_typing_the_same_list_again() {
+    for second in [Some("Note"), None] {
+        let llm = ScriptLlm::new(vec![
+            append_list(Some("Note")),
+            append_list(second),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("add the list"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(typed_texts(&h.s.fake), [LIST_TEXT]);
+        assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_LOOPED.into()));
+        assert_eq!(out.turns, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_document_append_can_be_repeated_by_request_or_in_another_field() {
+    for another_field in [false, true] {
+        let second = if another_field { "Other" } else { "Note" };
+        let llm = ScriptLlm::new(vec![
+            append_list(Some("Note")),
+            append_list(Some(second)),
+            says(turn("Done", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let added = adding_before_second_look("add the same list again");
+        let host: &dyn DriveHost = if another_field {
+            let mut snap = notes();
+            let mut other = el(2, "AXTextArea", "Other", snap.elements[1].frame);
+            other.value = Some(format!("Old note{LIST_TEXT}"));
+            snap.elements.push(other);
+            h.s.fake.add_window(snap);
+            h.host.as_ref()
+        } else {
+            &added
+        };
+        let out = drive(&h.s.ctx, &notes_win(), &goal("add the list"), host).await;
+        assert_eq!(typed_texts(&h.s.fake), [LIST_TEXT, LIST_TEXT]);
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_local_document_append_check_leaves_a_planned_pair_and_cloud_turns_alone() {
+    let write = act(json!({"do":"type", "text":LIST_TEXT}));
+    let pair = ScriptLlm::new(vec![
+        says(turn("Writing twice", vec![write.clone(), write], false)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let cloud = ScriptLlm::new(vec![
+        append_list(Some("Note")),
+        append_list(Some("Note")),
+        says(turn("Done", vec![], true)),
+    ]);
+    cloud.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    for h in [
+        harness(PilotConfig::default(), pair, vec![]),
+        cloud_harness(cloud),
+    ] {
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("add the list twice"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(typed_texts(&h.s.fake), [LIST_TEXT, LIST_TEXT]);
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+    }
+}
+
 /// A command that swaps the document in place (a new note in the same window) needs no rule of
 /// its own app: the planned words are aimed at the body again, found by its place, and land in
 /// the new empty one. Writing into the old one would have been marked risky.
@@ -4001,12 +4091,14 @@ async fn a_dry_run_plans_one_batch_and_acts_on_nothing() {
 
 // ---------------------------------------------------------------- live: the real local model
 
-// Share the production router between the two opt-in tests. A candidate planner can
-// be tested on the same fake windows without changing the user's saved settings.
+// Test a packaged preset on fake windows without changing the user's saved settings.
+// Match core::convert::llm_config so recovery and vision don't need extra models.
 fn live_local_router() -> Arc<wingsuit_llm::router::LlmRouter> {
     use wingsuit_llm::router::{LlmConfig, LlmRouter};
     let mut cfg = LlmConfig::default();
     if let Ok(model) = std::env::var("WINGSUIT_EVAL_LOCAL_PLAN") {
+        cfg.deep.1.model.clone_from(&model);
+        cfg.reason.1.model.clone_from(&model);
         cfg.plan.1.model = model;
     }
     println!("Local planner {}", cfg.plan.1.model);

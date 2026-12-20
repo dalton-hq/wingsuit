@@ -3267,6 +3267,9 @@ struct Scratch {
     cant_tell: Option<String>,
     /// The text field this batch last clicked or typed into: where a `type` with no number goes.
     field: Option<u32>,
+    /// Last verified local document write. A digest binds it to the window, goal, prior
+    /// contents and exact input without keeping a copy of the document.
+    last_append: Option<(Selector, u64)>,
     /// Windows already written to. Only the first write into existing text adds risk.
     added_to: std::collections::HashSet<wingsuit_proto::screen::WindowRef>,
     /// Sensitive apps (lowercase bundle ids) already approved in this run.
@@ -4407,6 +4410,9 @@ async fn act_one(
     page: Option<&WebRequest>,
     ticket: &observation::Ticket,
 ) -> Did {
+    // Only consecutive actions qualify. A selection, edit or new document starts afresh.
+    let last_append = scratch.last_append.take();
+    let mut append = None;
     // Only the action right after a click with the person's mouse (or keys after one) types in
     // front; anything else ends it.
     let front = scratch.front_keys.take();
@@ -4820,6 +4826,37 @@ async fn act_one(
             if verify::is_secure(el) || crate::secrets::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
+            let selector = Selector::within(&obs.snap, el);
+            // Each successful append changes the screen, defeating the unchanged-screen
+            // loop check. Require a fresh turn showing exactly the previous text plus
+            // the proposed input. Repetitions planned together still run as requested.
+            if !scratch.wrote
+                && !obs.page
+                && is_document_body(win, el)
+                && !llm.uses_cloud_for(LlmRole::Plan)
+                && let Some(value) = el.value.as_deref()
+            {
+                let key = |before: &str| {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    (win.win, &goal.text, before, &text).hash(&mut h);
+                    h.finish()
+                };
+                if let Some((field, prior)) = last_append
+                    && let Some(before) = value.strip_suffix(&text)
+                    && prior == key(before)
+                    && field
+                        .find_unique(&obs.snap)
+                        .is_some_and(|e| e.idx == el.idx)
+                {
+                    return Did::end(
+                        false,
+                        "stopped: the same text was just added to this document",
+                        DriveEnd::Stopped(copy::DRIVE_LOOPED.into()),
+                    );
+                }
+                append = Some((selector.clone(), key(value)));
+            }
             // A numbered field takes the words at the end of its text: a selection left in it
             // (an earlier run's, or the person's) is never typed over. With no number, they go
             // where the caret is.
@@ -4859,11 +4896,7 @@ async fn act_one(
             first_write = is_document_body(win, el) && !scratch.added_to.contains(&win.win);
             let mut i = intent(el.label.clone());
             i.dictation = Some(text);
-            (
-                ActionKind::Type,
-                Aim::Element(Selector::within(&obs.snap, el)),
-                i,
-            )
+            (ActionKind::Type, Aim::Element(selector), i)
         }
         Verb::Key => {
             // It changes the text: what the turn read of it is out of date, and the caret moves.
@@ -5075,6 +5108,9 @@ async fn act_one(
     }
     if first_write && matches!(acted.stepped.out, StepOutcome::Done { .. }) {
         scratch.added_to.insert(win.win);
+    }
+    if acted.stepped.verified {
+        scratch.last_append = append;
     }
     // The same action met the same screen once too often. Keys that move a selection or the
     // caret change nothing the window's text shows, so the first time is a failed action: the

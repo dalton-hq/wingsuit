@@ -11,6 +11,33 @@ else:
 
 
 class BenchTests(unittest.TestCase):
+    def test_local_scroll_uses_the_same_direction_and_target_as_the_pilot(self):
+        for verb, target, expected in [("scroll_down", {}, True), ("scroll_down", {"n": 1}, True),
+                                       ("scroll_up", {}, False), ("scroll_down", {"n": 2}, False)]:
+            plan = {"actions": [{"do": verb, **target}], "done": False}
+            self.assertEqual(bench.correct(plan, bench.PLANS[3][-1]), expected)
+
+    def test_vision_reads_only_the_fixture_and_scores_the_label(self):
+        model = "qwen3.5:2b-q4_K_M"
+        for answer, expected in [(" Stop\n", True), ("Allow", False), ("Stop or Allow", False)]:
+            with patch.object(bench, "request", return_value={"message": {"content": answer}}) as send:
+                row = bench.measure("vision", bench.VISION[0], model, 1)
+            self.assertEqual(row["correct"], expected)
+            port, path, body, _ = send.call_args.args
+            self.assertEqual((port, path, body["model"]), (11434, "/api/chat", model))
+            self.assertTrue(body["messages"][0]["images"][0].startswith("iVBOR"))
+            self.assertNotIn("images", row)
+
+    def test_planner_accepts_the_compact_tag_and_keeps_the_default(self):
+        compact = "qwen3.5:2b-q4_K_M"
+        reply = {"message": {"content": '{"done":true,"actions":[]}'}}
+        for args, expected in [([], "qwen3.5:9b"), (["--model", compact], compact)]:
+            with self.subTest(model=expected), patch.object(bench, "request", return_value=reply) as send:
+                with patch("builtins.print") as report:
+                    bench.main(["--live", "--modes", "local", *args])
+                self.assertEqual([c.args[2]["model"] for c in send.call_args_list], [expected] * len(bench.PLANS))
+                self.assertEqual(json.loads(report.call_args.args[0])["model"], expected)
+
     def test_explicit_opt_in_and_loopback(self):
         with patch.object(bench, "request") as send:
             with self.assertRaises(SystemExit), patch("sys.stderr"):

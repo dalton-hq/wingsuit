@@ -3,11 +3,13 @@
 
 python3 scripts/bench_local_models.py --live --modes quick quick+action pick10 pick20
 python3 scripts/bench_local_models.py --live --modes baseline local --model qwen3.5:9b
+python3 scripts/bench_local_models.py --live --modes local vision --model qwen3.5:2b-q4_K_M
 python3 -m unittest scripts.test_bench_local_models
 
 One JSON object per variant. Each planner trial is a single decision on an independent
-screen, never a full task. Accuracy scores speech kind, exact target plus action, or
-the requested next move or answer, depending on the variant. The pick variants use
+screen, never a full task. Vision reads two bundled UI examples and scores exact
+one-word answers. Other variants score speech kind, exact target plus action, or
+the requested next move or answer. The pick variants use
 the synthetic unranked Mail fixture. Models must be installed and already served.
 
 No explicit prewarm, unloading, configuration changes, downloads or writes. The
@@ -16,6 +18,7 @@ wrong answers but exclude errors. Errors count against accuracy. Two consecutive
 errors end a variant early. Each output row records elapsed time including failures.
 """
 import argparse
+import base64
 import http.client
 import json
 import math
@@ -64,8 +67,14 @@ PLANS = [
      '<window>App: Mail — window "Inbox"</window>\n<elements>\n1. button "New Message"\n'
      '2. button "Reply"\n</elements>', {"do": "open", "app": "Notes"}),
 ]
+VISION = [
+    ("What is the label of the button on the right?", "pill-confirm-dark.png", "Stop"),
+    ("Who is the recipient?", "pill-confirm-dark.png", "Dana"),
+    ("Which app needs the screen?", "pill-allow-light.png", "Mail"),
+    ("What is the label of the blue button?", "pill-allow-light.png", "Allow"),
+]
 MODES = {"quick": QUICK, "quick+action": QUICK, "pick10": PICKS, "pick20": PICKS,
-         "baseline": PLANS, "local": PLANS}
+         "baseline": PLANS, "local": PLANS, "vision": VISION}
 
 
 def request(port, path, body, timeout):
@@ -159,9 +168,14 @@ def correct(plan, want):
     actions = plan["actions"]
     if plan.get("done") is not False or len(actions) != 1:
         return False
-    if want["do"] == "scroll" and actions[0].get("n") not in (1, None):
-        return False
-    return all(actions[0].get(key) == value for key, value in want.items())
+    action = actions[0]
+    if want["do"] == "scroll":
+        if action.get("n") not in (1, None):
+            return False
+        # The compact prompt combines the verb and direction, as in drive.rs.
+        if action["do"] in ("scroll_up", "scroll_down"):
+            return action["do"] == "scroll_" + want["dir"]
+    return all(action.get(key) == value for key, value in want.items())
 
 
 def measure(mode, case, model, timeout):
@@ -179,6 +193,15 @@ def measure(mode, case, model, timeout):
             row["answered"] = bool(plan.get("answer"))
             row["actions"] = [{key: act[key] for key in ("do", "n", "dir") if key in act}
                               for act in plan["actions"]]
+        elif mode == "vision":
+            question, filename, expected = case
+            png = (ROOT / "docs/media" / filename).read_bytes()
+            message = dict(role="user", content=question + " Answer with one word.",
+                           images=[base64.b64encode(png).decode("ascii")])
+            body = dict(model=model, messages=[message], stream=False, think=False,
+                        options=dict(temperature=0, num_ctx=8192, num_predict=32))
+            reply = request(11434, "/api/chat", body, timeout)
+            row["correct"] = reply["message"]["content"].strip().casefold() == expected.casefold()
         elif mode.startswith("pick"):
             msg = pick_body(case[0], int(mode[4:]))
             row["target_offered"] = case[1] in msg["questions"]["element"]["criteria"]
@@ -212,15 +235,16 @@ def summary(rows):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", required=True, action="store_true", help="Call the loopback-only model servers")
-    parser.add_argument("--model", default="qwen3.5:9b", choices=["qwen3.5:9b", "qwen3.5:4b"])
+    parser.add_argument("--model", default="qwen3.5:9b",
+                        choices=["qwen3.5:9b", "qwen3.5:4b", "qwen3.5:2b-q4_K_M"])
     parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
     args = parser.parse_args(argv)
     for mode in args.modes:
-        planner = MODES[mode] is PLANS
-        model = args.model if planner else KEV
+        ollama = mode in ("baseline", "local", "vision")
+        model = args.model if ollama else KEV
         rows = []
         for i, case in enumerate(MODES[mode]):
-            rows.append(measure(mode, case, model, (45 if i == 0 else 20) if planner else 9))
+            rows.append(measure(mode, case, model, (45 if i == 0 else 20) if ollama else 9))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
         print(json.dumps(dict(mode=mode, model=model, scheduled=len(MODES[mode]),
