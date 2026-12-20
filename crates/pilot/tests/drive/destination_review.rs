@@ -251,7 +251,18 @@ async fn a_rejected_edit_returns_to_the_agent_before_interrupting_the_user() {
             says(answer_turn("Sent.")),
         ]);
         llm.reviews.lock().unwrap().extend([PROCEED; 3]);
-        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        if !choose_keyboard {
+            Arc::get_mut(&mut h.s.ctx).unwrap().llm =
+                Some(llm_router(llm.clone(), llm.clone(), true));
+            h.s.ctx
+                .leases
+                .lock()
+                .unwrap()
+                .acquire(&h.s.ctx.name, CHAT)
+                .unwrap();
+            *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
+        }
         h.s.fake.add_window(rooms());
         h.s.fake.needs_foreground("type_text");
         h.menus
@@ -270,6 +281,10 @@ async fn a_rejected_edit_returns_to_the_agent_before_interrupting_the_user() {
             assert!(sets(&h.s.fake).is_empty());
             assert!(pressed(&h.s.fake).is_empty());
         } else {
+            let requests = llm.requests();
+            assert_eq!(requests[1].0, REASON_MODEL);
+            assert!(!images(&requests[1].1).is_empty());
+            assert!(llm.seen(1).contains("set") && llm.seen(1).contains("keyboard access"));
             assert_eq!(sets(&h.s.fake), [("m:1".into(), "Any news?".into())]);
             assert_eq!(pressed(&h.s.fake), ["return"]);
         }

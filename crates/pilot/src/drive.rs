@@ -5622,8 +5622,10 @@ async fn act_one(
                     .blocked_return
                     .entry(win.win)
                     .or_insert(copy::BACKGROUND_TYPING);
-                return Did::guided(
-                    "the app refused background typing. Nothing was entered. The keyboard is not lent. Decide whether a background edit can meet the goal. Choosing typing again will ask the person for keyboard access. Verify the draft before submitting",
+                // This is a planning setback. The agent needs a fresh view
+                // and the tradeoff between the available input methods.
+                return Did::failed(
+                    "the app refused background typing. Nothing was entered. This field was empty. On a numbered field, set can replace the whole value in the background with readback. Another type here requires asking for keyboard access. Choose based on the requested input method and the current field contents",
                 );
             }
             keyboard::input_in_front(ctx, obs, field, &intent, page, host, scratch, ticket, goal)
