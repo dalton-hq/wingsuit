@@ -32,7 +32,7 @@ struct LinkWatch: Equatable {
 
     /// The pill's words for a core that isn't there: what the person loses, and the fix they can do.
     static let downBar = BarState(kind: .waiting, text: "Wingsuit isn't working right now.",
-                                  detail: "Quit it from its menu bar icon, then open it again", feedback: .problem)
+                                  detail: "Quit and open it again", feedback: .problem)
 
     private(set) var status: LinkStatus = .starting
     /// When `status` last changed.

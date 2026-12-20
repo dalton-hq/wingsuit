@@ -71,7 +71,7 @@ func linkStatusTests() {
     test("the core-down words are short, plain and point at the one fix") {
         expectEqual(LinkWatch.downBar.kind, .waiting)
         expectEqual(LinkWatch.downBar.text, "Wingsuit isn't working right now.")
-        expectEqual(LinkWatch.downBar.detail, "Quit it from its menu bar icon, then open it again")
+        expectEqual(LinkWatch.downBar.detail, "Quit and open it again")
         expectEqual(LinkWatch.downBar.feedback, .problem)
         expect(PillTone.of(LinkWatch.downBar, failedAgents: []) == .problem, "drawn as a problem, not a question")
     }
