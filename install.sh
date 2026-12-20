@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Build Wingsuit from source on this Mac and install it. Safe to rerun: each step checks first
+# Install Wingsuit from source or an extracted release. Safe to rerun: each step checks first
 # and skips what is already done. Never uses admin rights: when a step would need them, it falls
-# back to a user folder or prints what you can run yourself. Opens no windows and raises no
-# macOS prompts. The one-time permission grants happen later, in Wingsuit.app's Setup window
-# (docs/onboarding.md, docs/permissions.md).
+# back to a user folder or prints what you can run yourself. Wingsuit asks for permissions
+# in its Setup window the first time you open it.
 #
-#   ./install.sh                 do it (asks once about Kev, the picker; Enter means yes)
+#   ./install.sh                 build from source and install (asks once about Kev)
+#   ./install.sh --prebuilt      verify and install Wingsuit.app next to this script, no build
+#   ./install.sh --prebuilt --local   install the release and its local models (several GB)
 #   ./install.sh --dry-run       print every step and what it would do; change nothing
 #   ./install.sh --no-kev        skip Kev, the local model for Always listening
 #   ./install.sh --with-kev      set up Kev without asking
@@ -14,14 +15,9 @@
 #                                Ollama (installed and started), its models, Kev, the speech
 #                                models. Same as `wingsuit models install` (scripts/install-local.sh)
 #   ./install.sh --pull-models   also `ollama pull` the configured local models (about 13 GB)
-#
-# Steps: 1 check macOS 26+ on Apple silicon; 2 Rust toolchain; 3 ONNX Runtime; 4 build and sign
-# (make); 5 install Wingsuit.app and link the CLI into ~/.local/bin; 6 cua-driver 0.76.3;
-# 7 model servers (Kev, the picker; Laya and Ollama models are optional); 8 speech models;
-# 9 wingsuit doctor.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 # shellcheck source=scripts/install-lib.sh
 source "$ROOT/scripts/install-lib.sh"
 
@@ -32,6 +28,7 @@ RUSTUP_URL="https://sh.rustup.rs"
 DEFAULT_LOCAL_MODELS=("qwen3.5:9b" "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M")
 
 dry=0
+prebuilt=0
 kev=ask
 with_laya=0
 pull_models=0
@@ -39,12 +36,13 @@ local=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry=1 ;;
+    --prebuilt) prebuilt=1 ;;
     --with-kev) kev=yes ;;
     --no-kev) kev=no ;;
     --with-laya) with_laya=1 ;;
     --pull-models) pull_models=1 ;;
     --local) local=1; kev=yes ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '/^set -euo pipefail/q;2,$p' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -62,11 +60,19 @@ trap cleanup EXIT
 need_work() { if [[ -z "$WORK" ]]; then WORK="$(mktemp -d "${TMPDIR:-/tmp}/wingsuit-install.XXXXXX")"; fi; }
 
 warned=()
-step() { printf '\n==> [%s/9] %s\n' "$1" "$2"; }
+step_number=0
+step() {
+  step_number=$((step_number + 1))
+  printf '\n==> [%s/%s] %s\n' "$step_number" "$((9 - prebuilt))" "$1"
+}
 die() { say error "$1" >&2; exit 1; }
 
-# --- 1. platform -------------------------------------------------------------
-step 1 "macOS 26+ on Apple silicon"
+installer="./install.sh"
+if [[ $prebuilt == 1 ]]; then installer+=" --prebuilt"; fi
+retry="./install.sh${*:+ $*}"
+
+# --- platform -------------------------------------------------------------
+step "macOS 26+ on Apple silicon"
 os_version="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
 arch="$(uname -m)"
 os_major="${os_version%%.*}"
@@ -93,82 +99,97 @@ if [[ $kev == ask ]]; then
   fi
 fi
 
-# --- 2. Rust -----------------------------------------------------------------
-step 2 "Rust toolchain (the core builds with the version pinned in rust-toolchain.toml)"
-pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")"
-# Never run `cargo` here before the pinned toolchain is known to be installed: through the
-# rustup shim, even `cargo --version` downloads and installs it, which a dry run must not do.
-# awk reads the whole list (no early exit), so pipefail never sees a SIGPIPE.
-has_pinned() {
-  rustup toolchain list 2>/dev/null | awk -v p="$pinned-" 'index($0, p) == 1 { f = 1 } END { exit !f }'
-}
-if command -v rustup >/dev/null 2>&1 && [[ -n "$pinned" ]] && has_pinned; then
-  say ok "Rust $pinned (pinned in rust-toolchain.toml)"
-elif ! command -v rustup >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
-  # A cargo without rustup (Homebrew, for example) is not a shim, so asking it is safe.
-  say ok "$(cargo --version) (no rustup, so the pinned $pinned is not enforced)"
-elif command -v rustup >/dev/null 2>&1; then
-  if [[ $dry == 1 ]]; then
-    say would "run: rustup toolchain install   (the pinned toolchain from rust-toolchain.toml)"
-  else
-    say run "rustup toolchain install"
-    (cd "$ROOT" && rustup toolchain install) || die "rustup could not install the pinned toolchain."
-  fi
+# Verify the release before installing any dependencies, even in a dry run.
+if [[ $prebuilt == 1 ]]; then
+  step "Verify the prebuilt Wingsuit.app"
+  app_src="$ROOT/Wingsuit.app"
+  for exe in Wingsuit wingsuit-core; do
+    path="$app_src/Contents/MacOS/$exe"
+    [[ -f "$path" && -x "$path" ]] \
+      || die "Wingsuit.app is missing or incomplete. Extract the entire release ZIP and try again."
+  done
+  /usr/bin/codesign --verify --deep --strict "$app_src" \
+    || die "Wingsuit.app failed its integrity check. Download a fresh release ZIP and extract it again."
+  say ok "Verified the integrity of $app_src"
 else
-  if [[ $dry == 1 ]]; then
-    say would "download $RUSTUP_URL and run it with: -y --no-modify-path --profile minimal --default-toolchain none"
-    say would "run: rustup toolchain install   (the pinned toolchain from rust-toolchain.toml)"
+  app_src="$ROOT/shell/build/Wingsuit.app"
+  step "Rust toolchain (the core builds with the version pinned in rust-toolchain.toml)"
+  pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")"
+  # Never run `cargo` here before the pinned toolchain is known to be installed: through the
+  # rustup shim, even `cargo --version` downloads and installs it, which a dry run must not do.
+  # awk reads the whole list (no early exit), so pipefail never sees a SIGPIPE.
+  has_pinned() {
+    rustup toolchain list 2>/dev/null | awk -v p="$pinned-" 'index($0, p) == 1 { f = 1 } END { exit !f }'
+  }
+  if command -v rustup >/dev/null 2>&1 && [[ -n "$pinned" ]] && has_pinned; then
+    say ok "Rust $pinned (pinned in rust-toolchain.toml)"
+  elif ! command -v rustup >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+    # A cargo without rustup (Homebrew, for example) is not a shim, so asking it is safe.
+    say ok "$(cargo --version) (no rustup, so the pinned $pinned is not enforced)"
+  elif command -v rustup >/dev/null 2>&1; then
+    if [[ $dry == 1 ]]; then
+      say would "run: rustup toolchain install   (the pinned toolchain from rust-toolchain.toml)"
+    else
+      say run "rustup toolchain install"
+      (cd "$ROOT" && rustup toolchain install) || die "rustup could not install the pinned toolchain."
+    fi
   else
-    need_work
-    say run "download $RUSTUP_URL, then install rustup into ~/.cargo (your shell profile is not edited)"
-    curl --proto '=https' --tlsv1.2 -fsSL "$RUSTUP_URL" -o "$WORK/rustup-init.sh" || die "could not download rustup."
-    sh "$WORK/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain none \
-      || die "the rustup installer failed."
-    say run "rustup toolchain install"
-    (cd "$ROOT" && "$HOME/.cargo/bin/rustup" toolchain install) || die "rustup could not install the pinned toolchain."
+    if [[ $dry == 1 ]]; then
+      say would "download $RUSTUP_URL and run it with: -y --no-modify-path --profile minimal --default-toolchain none"
+      say would "run: rustup toolchain install   (the pinned toolchain from rust-toolchain.toml)"
+    else
+      need_work
+      say run "download $RUSTUP_URL, then install rustup into ~/.cargo (your shell profile is not edited)"
+      curl --proto '=https' --tlsv1.2 -fsSL "$RUSTUP_URL" -o "$WORK/rustup-init.sh" || die "could not download rustup."
+      sh "$WORK/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain none \
+        || die "the rustup installer failed."
+      say run "rustup toolchain install"
+      (cd "$ROOT" && "$HOME/.cargo/bin/rustup" toolchain install) || die "rustup could not install the pinned toolchain."
+    fi
   fi
 fi
 
-# --- 3. ONNX Runtime ---------------------------------------------------------
-step 3 "ONNX Runtime (the speech models run on it)"
+# --- ONNX Runtime ---------------------------------------------------------
+step "ONNX Runtime (the speech models run on it)"
 if [[ -e "$ORT_DYLIB_PATH" ]]; then
   say ok "already installed: $ORT_DYLIB_PATH"
 elif [[ $dry == 1 ]]; then
   say would "run: brew install onnxruntime"
 elif ! command -v brew >/dev/null 2>&1; then
-  die "Homebrew is missing. Install it from https://brew.sh, then run ./install.sh again."
+  die "Homebrew is missing. Install it from https://brew.sh, then run $retry again."
 else
   say run "brew install onnxruntime"
   brew install onnxruntime || die "brew could not install onnxruntime."
+  [[ -f "$ORT_DYLIB_PATH" ]] || die "Homebrew finished but ONNX Runtime is missing at $ORT_DYLIB_PATH."
 fi
 
-# --- 4. build and sign -------------------------------------------------------
-step 4 "Build and sign Wingsuit (make: the Rust core, then Wingsuit.app signed as \"Wingsuit Dev\")"
-ident="$ROOT/shell/scripts/make-dev-identity.sh"
-if ! command -v swiftc >/dev/null 2>&1; then
+if [[ $prebuilt == 0 ]]; then
+  step "Build and sign Wingsuit (make: the Rust core, then Wingsuit.app signed as \"Wingsuit Dev\")"
+  ident="$ROOT/shell/scripts/make-dev-identity.sh"
+  if ! command -v swiftc >/dev/null 2>&1; then
+    if [[ $dry == 1 ]]; then
+      say todo "swiftc is missing. Run: xcode-select --install   (the Command Line Tools are enough)"
+    else
+      die "swiftc is missing. Run: xcode-select --install   (the Command Line Tools are enough), then ./install.sh again."
+    fi
+  fi
   if [[ $dry == 1 ]]; then
-    say todo "swiftc is missing. Run: xcode-select --install   (the Command Line Tools are enough)"
+    if out="$("$ident" --check 2>&1)"; then
+      say ok "signing identity: $(grep '^identity SHA-1' <<<"$out" || echo present)"
+    else
+      say would "run: shell/scripts/make-dev-identity.sh   (creates the identity in its own keychain; no prompts)"
+    fi
+    say would "run: make   (builds the core in release mode, then shell/build/Wingsuit.app, signed through shell/scripts/sign.sh)"
   else
-    die "swiftc is missing. Run: xcode-select --install   (the Command Line Tools are enough), then ./install.sh again."
+    say run "shell/scripts/make-dev-identity.sh"
+    "$ident" 2>&1 | sed 's/^/    /' || die "could not set up the signing identity."
+    say run "make   (only what changed is rebuilt)"
+    make -C "$ROOT" || die "make failed. See the output above."
   fi
-fi
-if [[ $dry == 1 ]]; then
-  if out="$("$ident" --check 2>&1)"; then
-    say ok "signing identity: $(grep '^identity SHA-1' <<<"$out" || echo present)"
-  else
-    say would "run: shell/scripts/make-dev-identity.sh   (creates the identity in its own keychain; no prompts)"
-  fi
-  say would "run: make   (builds the core in release mode, then shell/build/Wingsuit.app, signed through shell/scripts/sign.sh)"
-else
-  say run "shell/scripts/make-dev-identity.sh"
-  "$ident" 2>&1 | sed 's/^/    /' || die "could not set up the signing identity."
-  say run "make   (only what changed is rebuilt)"
-  make -C "$ROOT" CARGO="$(command -v cargo)" || die "make failed. See the output above."
 fi
 
-# --- 5. install the app ------------------------------------------------------
-step 5 "Install Wingsuit.app (/Applications, or ~/Applications when /Applications is not writable)"
-app_src="$ROOT/shell/build/Wingsuit.app"
+# --- install the app ------------------------------------------------------
+step "Install Wingsuit.app (/Applications, or ~/Applications when /Applications is not writable)"
 if [[ -w /Applications ]]; then app_dir="/Applications"; else app_dir="$HOME/Applications"; fi
 app_dest="$app_dir/Wingsuit.app"
 if [[ $app_dir != /Applications ]]; then
@@ -177,18 +198,18 @@ fi
 if [[ $dry == 1 ]]; then
   say would "copy $app_src to $app_dest with ditto (keeps the signature); a running Wingsuit must be quit first"
 elif [[ ! -d "$app_src" ]]; then
-  die "$app_src is missing. Step 4 should have built it."
+  die "$app_src is missing. Check the files and try again."
 elif [[ -d "$app_dest" ]] && diff -rq "$app_src" "$app_dest" >/dev/null 2>&1; then
   say ok "$app_dest is already up to date"
 else
   if pgrep -x Wingsuit >/dev/null 2>&1; then
-    die "Wingsuit is running. Quit it from its menu-bar icon, then run ./install.sh again."
+    die "Wingsuit is running. Quit it from its menu-bar icon, then run $retry again."
   fi
   mkdir -p "$app_dir"
   rm -rf "$app_dest.new"
   ditto "$app_src" "$app_dest.new" || die "could not copy the app to $app_dir."
   if ! { rm -rf "$app_dest" && mv "$app_dest.new" "$app_dest"; }; then
-    die "could not replace $app_dest. Remove it yourself, then run ./install.sh again."
+    die "could not replace $app_dest. Remove it yourself, then run $retry again."
   fi
   say done "installed $app_dest"
 fi
@@ -197,13 +218,18 @@ cli="$app_dest/Contents/MacOS/wingsuit-core"
 if [[ $dry == 1 ]]; then
   say would "link ~/.local/bin/wingsuit to $cli, unless something else has that name"
 else
-  [[ -x "$cli" ]] || cli="$ROOT/target/release/wingsuit"
+  if [[ $prebuilt == 1 ]]; then
+    # Fail before downloading models if macOS won't run the bundled core.
+    "$cli" --version || die "Could not run $cli. Check the macOS message above before retrying."
+  elif [[ ! -x "$cli" ]]; then
+    cli="$ROOT/target/release/wingsuit"
+  fi
   if link_cli "$cli" "$ROOT"; then cli="$HOME/.local/bin/wingsuit"; fi
 fi
 if ! local_bin_on_path "$USER_PATH"; then path_note; fi
 
-# --- 6. cua-driver -----------------------------------------------------------
-step 6 "cua-driver $CUA_VERSION (how agents click and type in other apps without taking your cursor)"
+# --- cua-driver -----------------------------------------------------------
+step "cua-driver $CUA_VERSION (how agents click and type in other apps without taking your cursor)"
 # The installer symlinks ~/.local/bin/cua-driver to the binary in CuaDriver.app.
 find_cua() {
   local candidate
@@ -237,10 +263,10 @@ else
 fi
 say note "Nothing to grant to cua-driver: Wingsuit runs it embedded, so Wingsuit.app's grants cover it."
 
-# --- 7. model servers --------------------------------------------------------
-step 7 "Model servers (Kev, the picker; Laya and Ollama models are optional)"
+# --- model servers --------------------------------------------------------
+step "Model servers (Kev, the picker; Laya and Ollama models are optional)"
 if [[ $local == 1 ]]; then
-  # One script owns the whole local setup; it also fetches the speech models (step 8 then skips).
+  # One script owns the whole local setup, including speech models.
   local_args=()
   if [[ $with_laya == 1 ]]; then local_args+=(--with-laya); fi
   if [[ $dry == 1 ]]; then
@@ -248,11 +274,11 @@ if [[ $local == 1 ]]; then
     bash "$ROOT/scripts/install-local.sh" --dry-run ${local_args[@]+"${local_args[@]}"} 2>&1 | sed 's/^/    /'
   else
     say run "scripts/install-local.sh ${local_args[*]:-}"
-    bash "$ROOT/scripts/install-local.sh" ${local_args[@]+"${local_args[@]}"} || warned+=("local models")
+    WINGSUIT_CLI="$cli" bash "$ROOT/scripts/install-local.sh" ${local_args[@]+"${local_args[@]}"} || warned+=("local models")
   fi
   with_laya=0; pull_models=0
 elif [[ $kev == no ]]; then
-  say skipped "Kev for Always listening. Hold and tap still work. To add Kev, run ./install.sh --with-kev"
+  say skipped "Kev for Always listening. Hold and tap still work. To add Kev, run $installer --with-kev"
 elif [[ $dry == 1 ]]; then
   command -v uv >/dev/null 2>&1 || say would "run: brew install uv"
   say would "run: KEV_MODEL=$kev_model models/kev.sh   (clones Kev, uv sync, starts it on 127.0.0.1:8080; $kev_size the first time)"
@@ -294,18 +320,17 @@ if [[ $pull_models == 1 ]]; then
     say would "run: ollama pull <each of models.local_plan, models.local_deep>"
     say "" "defaults: ${DEFAULT_LOCAL_MODELS[*]}"
   elif ! command -v ollama >/dev/null 2>&1; then
-    say error "ollama is missing. Install it from https://ollama.com/download, then run ./install.sh --pull-models again."
+    say error "ollama is missing. Install it from https://ollama.com/download, then run $installer --pull-models again."
     warned+=("Ollama models")
   elif ! installed="$(ollama list 2>/dev/null)"; then
-    say error "Ollama is not running. Open the Ollama app, then run ./install.sh --pull-models again."
+    say error "Ollama is not running. Open the Ollama app, then run $installer --pull-models again."
     warned+=("Ollama models")
   else
     # Use the configured models when the built CLI can say what they are, else the defaults.
     models=()
-    ws="$ROOT/target/release/wingsuit"
     for key in models.local_plan models.local_deep; do
       value=""
-      if [[ -x "$ws" ]]; then value="$("$ws" config get "$key" 2>/dev/null | head -1 || true)"; fi
+      if [[ -x "$cli" ]]; then value="$("$cli" config get "$key" 2>/dev/null | head -1 || true)"; fi
       [[ "$value" =~ ^[A-Za-z0-9._:/-]+$ ]] && models+=("$value")
     done
     if [[ ${#models[@]} -eq 0 ]]; then models=("${DEFAULT_LOCAL_MODELS[@]}"); fi
@@ -323,8 +348,8 @@ if [[ $pull_models == 1 ]]; then
   fi
 fi
 
-# --- 8. speech models --------------------------------------------------------
-step 8 "Speech models (Silero VAD and Smart Turn, about 10 MB)"
+# --- speech models --------------------------------------------------------
+step "Speech models (Silero VAD and Smart Turn, about 10 MB)"
 models_dir="${WINGSUIT_MODELS_DIR:-$HOME/Library/Caches/Wingsuit/models}"
 if [[ -f "$models_dir/silero_vad.onnx" && -f "$models_dir/smart-turn-v3.2-cpu.onnx" ]]; then
   say ok "already in $models_dir"
@@ -335,8 +360,8 @@ else
   bash "$ROOT/scripts/fetch-models.sh" 2>&1 | sed 's/^/    /' || die "could not fetch the speech models."
 fi
 
-# --- 9. doctor ---------------------------------------------------------------
-step 9 "wingsuit doctor (checks cua-driver, permissions, model servers, ONNX files and credentials)"
+# --- doctor ---------------------------------------------------------------
+step "wingsuit doctor (checks cua-driver, permissions, model servers, ONNX files and credentials)"
 if [[ $dry == 1 ]]; then
   say would "run: wingsuit doctor"
 elif [[ -x "$cli" ]]; then
@@ -347,12 +372,22 @@ elif [[ -x "$cli" ]]; then
   if PATH="$USER_PATH" "$cli" doctor; then
     say ok "doctor passed"
   else
-    say note "doctor listed things to fix. Permissions come after the first launch: see docs/onboarding.md."
+    doctor_status=$?
+    if [[ $prebuilt == 1 && $doctor_status -gt 1 ]]; then
+      die "Could not run wingsuit doctor. See the error above."
+    fi
+    say note "Review the checks above. Wingsuit asks for permissions when you first open it."
   fi
+elif [[ $prebuilt == 1 ]]; then
+  die "Could not find the installed command-line tool at $cli."
 else
   say note "$cli is not built yet. Run it later with: cargo run -p wingsuit -- doctor"
 fi
 
+if [[ ${#warned[@]} -gt 0 ]]; then
+  echo "these parts did not install: ${warned[*]}. Fix what they say above, then run $retry again." >&2
+  exit 1
+fi
 echo
 if [[ $dry == 1 ]]; then
   echo "dry run: nothing was changed."
@@ -362,13 +397,8 @@ else
   cat <<EOF
 install done. Next:
   1. Open Wingsuit from $app_dir. Its Setup window asks for four permissions, once.
-     Why each one, and how: docs/permissions.md and docs/onboarding.md.
   2. Check it any time: $run doctor
   3. Kev does not start on its own after a restart. Start it with: $run models up
 EOF
   if ! local_bin_on_path "$USER_PATH"; then path_note; fi
-fi
-if [[ ${#warned[@]} -gt 0 ]]; then
-  echo "these parts did not install: ${warned[*]}. Fix what they say above, then run ./install.sh again." >&2
-  exit 1
 fi

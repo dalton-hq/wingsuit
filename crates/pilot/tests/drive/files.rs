@@ -6,7 +6,6 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use wingsuit_pilot::files::MacFiles;
-use wingsuit_trace::names;
 
 use super::*;
 
@@ -296,7 +295,7 @@ async fn secret_contents_never_reach_a_cloud_planner() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn write_creates_only_new_plain_text_after_countdown() {
+async fn write_creates_only_new_plain_text_without_a_countdown() {
     let llm = one_file_turn(file(
         "write",
         "Work/plan.txt",
@@ -310,7 +309,7 @@ async fn write_creates_only_new_plain_text_after_countdown() {
         fs::read_to_string(work.join("plan.txt")).unwrap(),
         "Step one\nStep two"
     );
-    assert_eq!(marks_named(&h.s.sink, names::CONFIRM_START).len(), 1);
+    assert_eq!(approvals(&h), ["other"]);
     assert!(
         history_of(&llm.seen(1)).contains("Work/plan.txt"),
         "{}",
@@ -358,18 +357,12 @@ async fn write_creates_only_new_plain_text_after_countdown() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_during_countdown_writes_nothing() {
+async fn a_stopped_request_writes_nothing() {
     let llm = one_file_turn(file("write", "Work/plan.txt", None, Some("Step one")));
     let (h, home) = home_harness(llm.clone(), false, PilotConfig::default());
     let work = folder(home.path(), "Work");
-    let ctx = h.s.ctx.clone();
-    let host = h.host.clone();
-    let run = tokio::spawn(async move {
-        drive(&ctx, &notes_win(), &goal("save my plan"), host.as_ref()).await
-    });
-    until(|| marks_named(&h.s.sink, names::CONFIRM_START).len() == 1).await;
     h.s.ctx.cancel.cancel();
-    assert_eq!(run.await.unwrap().end, DriveEnd::Cancelled);
+    assert_eq!(run(&h, "save my plan").await, DriveEnd::Cancelled);
     assert!(!work.join("plan.txt").exists());
 }
 
@@ -399,7 +392,7 @@ async fn write_refused_headless_and_would_do_in_dry_run() {
     let work = folder(home.path(), "Work");
     run(&h, "save my plan").await;
     assert!(!work.join("plan.txt").exists());
-    assert!(marks_named(&h.s.sink, names::CONFIRM_START).is_empty());
+    assert!(approvals(&h).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -421,7 +414,7 @@ async fn copy_into_new_sibling_only_and_limits() {
     assert_eq!(copied("c.txt"), "c.txt");
     assert!(!picked.join("b.txt").exists());
     assert!(!picked.join("scan.pdf").exists());
-    assert_eq!(marks_named(&h.s.sink, names::CONFIRM_START).len(), 1);
+    assert_eq!(approvals(&h), ["other"]);
 
     // Never into a folder that is there, never a file the folder lacks or that is not plain
     // text, never from a folder directly under Home.

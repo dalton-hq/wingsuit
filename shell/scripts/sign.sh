@@ -13,6 +13,8 @@
 #   the entitlements, because the Rust core loads ONNX Runtime itself.
 # - With no identity (before `make setup`) it signs ad-hoc and says so in one
 #   line. Ad-hoc signatures change on every build, so macOS forgets grants.
+# - WINGSUIT_AD_HOC=1 skips the developer keychain for local packaging tests.
+# - scripts/sign-interim.sh supplies a temporary publisher keychain and its pinned leaf.
 # - Every codesign/security call is killed after WINGSUIT_SIGN_TIMEOUT seconds
 #   (default 30). A hang means a password prompt appeared; it is not retried.
 # - Quiet on success.
@@ -33,7 +35,19 @@ ents="${3:-}"
 [[ -z "$ents" || -f "$ents" ]] || { echo "sign.sh: no such entitlements file: $ents" >&2; exit 2; }
 
 sha=""
-if ws_is_dedicated_keychain "$WS_KEYCHAIN" && [[ -f "$WS_KEYCHAIN" && -r "$WS_PASS_FILE" ]]; then
+if [[ -n ${WINGSUIT_INTERIM_KEYCHAIN:-} || -n ${WINGSUIT_INTERIM_SHA1:-} ]]; then
+  WS_KEYCHAIN="${WINGSUIT_INTERIM_KEYCHAIN:-}"
+  [[ -z ${WINGSUIT_DEVELOPER_ID:-} && ${WINGSUIT_AD_HOC:-0} != 1 &&
+     ${WINGSUIT_INTERIM_SHA1:-} =~ ^[A-F0-9]{40}$ && $WS_KEYCHAIN == */wingsuit-interim.keychain-db &&
+     -f "$WS_KEYCHAIN" && ! -L "$WS_KEYCHAIN" ]] ||
+    { echo "Expected the temporary publisher keychain and pinned identity" >&2; exit 2; }
+  sha="$(ws_guard /usr/bin/security find-identity -p codesigning "$WS_KEYCHAIN" | ws_pick_identity_sha1 'Wingsuit Interim')"
+  [[ "$sha" == "$WINGSUIT_INTERIM_SHA1" ]] ||
+    { echo "Wrong interim code signing identity" >&2; exit 1; }
+elif [[ -n ${WINGSUIT_DEVELOPER_ID:-} ]]; then
+  [[ "$WINGSUIT_DEVELOPER_ID" == 'Developer ID Application: '* && ${WINGSUIT_AD_HOC:-0} != 1 ]] ||
+    { echo "Expected a Developer ID Application identity for distribution" >&2; exit 2; }
+elif [[ ${WINGSUIT_AD_HOC:-0} != 1 ]] && ws_is_dedicated_keychain "$WS_KEYCHAIN" && [[ -f "$WS_KEYCHAIN" && -r "$WS_PASS_FILE" ]]; then
   rc=0
   ws_unlock || rc=$?
   if [[ $rc -eq 142 ]]; then ws_hang_message "security unlock-keychain"; exit 3; fi
@@ -53,8 +67,12 @@ if ws_is_dedicated_keychain "$WS_KEYCHAIN" && [[ -f "$WS_KEYCHAIN" && -r "$WS_PA
   fi
 fi
 
-if [[ -n "$sha" ]]; then
+if [[ -n ${WINGSUIT_DEVELOPER_ID:-} ]]; then
+  base=(--force --options runtime --timestamp --sign "$WINGSUIT_DEVELOPER_ID")
+elif [[ -n "$sha" ]]; then
   base=(--force --options runtime --timestamp=none --keychain "$WS_KEYCHAIN" --sign "$sha")
+elif [[ ${WINGSUIT_AD_HOC:-0} == 1 ]]; then
+  base=(--force --options runtime --timestamp=none --sign -)
 else
   echo "sign.sh: no \"$WS_IDENTITY_NAME\" identity, signing ad-hoc: macOS permission grants will not survive rebuilds until you run 'make setup'." >&2
   base=(--force --sign -)
@@ -84,13 +102,24 @@ if [[ -d "$target" && -f "$target/Contents/Info.plist" ]]; then
   for dir in Frameworks Helpers MacOS; do
     [[ -d "$target/Contents/$dir" ]] || continue
     for item in "$target/Contents/$dir"/*; do
-      [[ -e "$item" ]] || continue
+      [[ -e "$item" && ! -L "$item" ]] || continue
       name="$(basename "$item")"
+      if [[ "$dir/$name" == Helpers/cua-driver ]]; then
+        # Keep the vendor's entitlements, Team ID and secure timestamp.
+        codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7" and identifier "cua-driver"' "$item"
+        continue
+      fi
+      case "$dir/$name" in
+        Helpers/ollama|Helpers/llama-server|Frameworks/libmlx.dylib|Frameworks/libmlxc.dylib|Frameworks/libollama_xgrammar.dylib)
+          # The hardened Ollama process and its private libraries must share their Team ID.
+          codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "3MU9H2V9Y9" and identifier "ai.ollama.ollama"' "$item"
+          continue ;;
+      esac
       [[ "$dir" == MacOS && "$name" == "$main_exec" ]] && continue
       if [[ -d "$item" ]]; then
         case "$name" in *.framework) sign_one "$item" ;; esac
       elif is_macho "$item"; then
-        if [[ "$dir" != Frameworks && -n "$ents" ]]; then
+        if [[ "$dir" == MacOS && -n "$ents" ]]; then
           sign_one "$item" ${prefix[@]+"${prefix[@]}"} --entitlements "$ents"
         else
           sign_one "$item" ${prefix[@]+"${prefix[@]}"}

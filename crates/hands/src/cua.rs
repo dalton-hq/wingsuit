@@ -90,17 +90,32 @@ type Connector = Arc<dyn Fn() -> ConnectFuture + Send + Sync>;
 
 // ------------------------------------------------------------------ binary and process args
 
-/// `$CUA_DRIVER_BINARY`, then the app bundle, then `~/.local/bin/cua-driver`, then `PATH`.
+/// Explicit override, Wingsuit's helper, the standalone driver, then PATH.
 pub fn find_binary() -> Option<PathBuf> {
-    let mut fixed = vec![PathBuf::from(APP_BINARY)];
-    if let Some(home) = std::env::var_os("HOME") {
-        fixed.push(PathBuf::from(home).join(".local/bin/cua-driver"));
-    }
+    let exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     find_binary_with(
         std::env::var_os("CUA_DRIVER_BINARY").as_deref(),
-        &fixed,
+        &install_locations(exe.as_deref(), home.as_deref()),
         std::env::var_os("PATH").as_deref(),
     )
+}
+
+fn install_locations(exe: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut locations = Vec::new();
+    // macOS may report the CLI symlink instead of the app it points into.
+    if let Some(exe) = exe.and_then(|p| p.canonicalize().ok())
+        && let Some(macos) = exe.parent()
+        && macos.ends_with("Contents/MacOS")
+        && let Some(contents) = macos.parent()
+    {
+        locations.push(contents.join("Helpers/cua-driver"));
+    }
+    locations.push(PathBuf::from(APP_BINARY));
+    if let Some(home) = home {
+        locations.push(home.join(".local/bin/cua-driver"));
+    }
+    locations
 }
 
 /// [`find_binary`] with its inputs passed in.
@@ -2687,4 +2702,35 @@ async fn read_menus_blocking(_pid: i32) -> Result<MenuRead, DriverError> {
 #[cfg(not(target_os = "macos"))]
 async fn press_menu_blocking(_pid: i32, _path: Vec<String>) -> Result<ActionOutcome, DriverError> {
     Err(DriverError::BackgroundUnsupported("menus".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_discovery_follows_the_cli_link_to_the_app_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let contents = root.join("My Apps/Wingsuit.app/Contents");
+        let core = contents.join("MacOS/wingsuit-core");
+        let helper = contents.join("Helpers/cua-driver");
+        let cli = root.join("wingsuit");
+        std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+        std::fs::write(&core, b"").unwrap();
+        std::os::unix::fs::symlink(&core, &cli).unwrap();
+        let home = root.join("home");
+        let user = home.join(".local/bin/cua-driver");
+        let default = PathBuf::from(APP_BINARY);
+        assert_eq!(
+            install_locations(Some(&cli), Some(&home)),
+            [helper, default.clone(), user.clone()]
+        );
+        // An unbundled executable never looks for helpers beside its checkout.
+        std::fs::write(root.join("core"), b"").unwrap();
+        assert_eq!(
+            install_locations(Some(&root.join("core")), Some(&home)),
+            [default, user]
+        );
+    }
 }

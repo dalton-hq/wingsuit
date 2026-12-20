@@ -184,11 +184,10 @@ func designTests() {
 
     // MARK: 7. Native settings controls
 
-    test("an on/off setting is a switch, with no word beside it; choices keep their checkboxes") {
+    test("an on/off setting is a switch with no word beside it") {
         for control in [SettingsControl.speakConfirms, .trainingLog, .captureOnlyLeased] {
             expectEqual(control.kind, .toggle, "\(control)")
         }
-        expectEqual(SettingsControl.confirmSend.kind, .checkbox(label: "Send"))
     }
 
     test("the switch is a 32 x 18 track with a 14 pt knob 2 pt in") {

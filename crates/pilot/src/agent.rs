@@ -3,15 +3,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::futures::Notified;
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use wingsuit_decide::Router;
 use wingsuit_hands::Driver;
 use wingsuit_llm::router::LlmRouter;
-use wingsuit_proto::screen::WindowRef;
 use wingsuit_trace::Tracer;
 
 use crate::config::PilotConfig;
@@ -30,58 +28,6 @@ pub enum AgentInput {
     Answer(u32),
     Skip,
     AllowForeground(u64),
-}
-
-/// A soft confirm's countdown, as the controller sees it: whether one is running, and a way to
-/// cancel it when the user touches its window (spec §7.4).
-#[derive(Debug, Default)]
-pub struct Countdown {
-    counting: AtomicBool,
-    touched: Notify,
-    /// Every window whose contents the pending action depends on.
-    windows: std::sync::Mutex<Vec<WindowRef>>,
-}
-
-impl Countdown {
-    /// A countdown starts in `win`: the returned future completes when [`Countdown::touch`]
-    /// is called for that window before [`Countdown::disarm`].
-    pub fn arm(&self, win: WindowRef) -> Notified<'_> {
-        self.arm_windows([win])
-    }
-
-    pub(crate) fn arm_windows(&self, wins: impl IntoIterator<Item = WindowRef>) -> Notified<'_> {
-        // Registered before the flag goes up, so no touch in between is lost.
-        let touched = self.touched.notified();
-        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        windows.clear();
-        windows.extend(wins);
-        self.counting.store(true, Ordering::SeqCst);
-        touched
-    }
-
-    /// The countdown is over (or paused).
-    pub fn disarm(&self) {
-        self.counting.store(false, Ordering::SeqCst);
-    }
-
-    pub fn is_counting(&self) -> bool {
-        self.counting.load(Ordering::SeqCst)
-    }
-
-    /// The user touched `win`: cancels the running countdown if it is in that window. True
-    /// when one was.
-    pub fn touch(&self, win: WindowRef) -> bool {
-        let here = self
-            .windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&win);
-        if !self.is_counting() || !here {
-            return false;
-        }
-        self.touched.notify_waiters();
-        true
-    }
 }
 
 /// The numbered asks open now, across agents, oldest first. A number the user says or types
@@ -204,8 +150,6 @@ pub struct AgentCtx {
     pub ocr: Option<Arc<dyn Ocr>>,
     /// Facts about this Mac, for the task loop's `<this_mac>` block.
     pub facts: Option<Arc<dyn MacFacts>>,
-    /// The soft confirm counting down now, for the user's touch to cancel.
-    pub countdown: Arc<Countdown>,
     /// What this run knows about screen capture. A controller shares it between a request's
     /// agents.
     pub capture: Arc<CaptureGate>,
@@ -266,7 +210,6 @@ impl AgentCtx {
             llm: None,
             ocr: None,
             facts: None,
-            countdown: Arc::default(),
             capture: Arc::default(),
             trees: Arc::default(),
             shell: None,

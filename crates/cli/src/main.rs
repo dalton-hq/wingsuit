@@ -8,6 +8,12 @@ use tracing_subscriber::EnvFilter;
 use wingsuit::Cli;
 
 fn main() -> ExitCode {
+    // The official ONNX Runtime may send an initialization event before the
+    // API can disable telemetry. Suppress its uploader and device ID at startup.
+    // SAFETY: this is the first operation in single-threaded main, before
+    // starting Tokio, any worker threads or dynamically loading ONNX Runtime.
+    unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
+
     // `WINGSUIT_LOG` takes the usual filter syntax; logs go to stderr, never stdout.
     let filter = EnvFilter::try_from_env("WINGSUIT_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
