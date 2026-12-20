@@ -72,13 +72,19 @@ fn cli_parses_every_subcommand() {
         ("down", ModelsCmd::Down),
         ("status", ModelsCmd::Status),
         ("fetch", ModelsCmd::Fetch),
-        ("install", ModelsCmd::Install),
+        ("install", ModelsCmd::Install { dry_run: false }),
     ] {
         match parse(&["models", arg]).cmd {
             Cmd::Models { cmd } => assert_eq!(cmd, want),
             other => panic!("{other:?}"),
         }
     }
+    assert!(matches!(
+        parse(&["models", "install", "--dry-run"]).cmd,
+        Cmd::Models {
+            cmd: ModelsCmd::Install { dry_run: true }
+        }
+    ));
     match parse(&["config", "path"]).cmd {
         Cmd::Config { cmd } => assert_eq!(cmd, ConfigCmd::Path),
         other => panic!("{other:?}"),

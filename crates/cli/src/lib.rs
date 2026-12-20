@@ -130,7 +130,11 @@ pub enum ModelsCmd {
     /// Download the speech models (Silero VAD, Smart Turn).
     Fetch,
     /// Set up everything a local Wingsuit needs: Ollama and its models, Kev, the speech models.
-    Install,
+    Install {
+        /// Show which models and tools would be installed without making changes.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -430,7 +434,9 @@ async fn models(cmd: ModelsCmd) -> Result<ExitCode> {
             return Ok(exit(report.ok()));
         }
         ModelsCmd::Fetch => sidecars::fetch().await?,
-        ModelsCmd::Install => sidecars::install_local(&[]).await?,
+        ModelsCmd::Install { dry_run } => {
+            sidecars::install_local(if dry_run { &["--dry-run"] } else { &[] }).await?
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

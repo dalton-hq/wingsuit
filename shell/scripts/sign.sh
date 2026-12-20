@@ -13,6 +13,7 @@
 #   the entitlements, because the Rust core loads ONNX Runtime itself.
 # - With no identity (before `make setup`) it signs ad-hoc and says so in one
 #   line. Ad-hoc signatures change on every build, so macOS forgets grants.
+# - WINGSUIT_AD_HOC=1 explicitly skips the developer keychain when packaging a download.
 # - Every codesign/security call is killed after WINGSUIT_SIGN_TIMEOUT seconds
 #   (default 30). A hang means a password prompt appeared; it is not retried.
 # - Quiet on success.
@@ -33,7 +34,7 @@ ents="${3:-}"
 [[ -z "$ents" || -f "$ents" ]] || { echo "sign.sh: no such entitlements file: $ents" >&2; exit 2; }
 
 sha=""
-if ws_is_dedicated_keychain "$WS_KEYCHAIN" && [[ -f "$WS_KEYCHAIN" && -r "$WS_PASS_FILE" ]]; then
+if [[ ${WINGSUIT_AD_HOC:-0} != 1 ]] && ws_is_dedicated_keychain "$WS_KEYCHAIN" && [[ -f "$WS_KEYCHAIN" && -r "$WS_PASS_FILE" ]]; then
   rc=0
   ws_unlock || rc=$?
   if [[ $rc -eq 142 ]]; then ws_hang_message "security unlock-keychain"; exit 3; fi
@@ -55,6 +56,8 @@ fi
 
 if [[ -n "$sha" ]]; then
   base=(--force --options runtime --timestamp=none --keychain "$WS_KEYCHAIN" --sign "$sha")
+elif [[ ${WINGSUIT_AD_HOC:-0} == 1 ]]; then
+  base=(--force --options runtime --timestamp=none --sign -)
 else
   echo "sign.sh: no \"$WS_IDENTITY_NAME\" identity, signing ad-hoc: macOS permission grants will not survive rebuilds until you run 'make setup'." >&2
   base=(--force --sign -)

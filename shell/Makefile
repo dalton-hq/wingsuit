@@ -23,6 +23,8 @@ APP       := $(BUILD)/Wingsuit.app
 CORE      ?= $(REPO_ROOT)/target/release/wingsuit
 CORE_NAME := wingsuit-core
 ORT_DYLIB ?= /opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib
+# The download carries its model helpers inside the signature.
+EXTRA_RESOURCES ?=
 
 # Signing goes through scripts/sign.sh only. It signs with the "Wingsuit Dev" identity in a
 # dedicated keychain that never prompts (make setup), or ad-hoc when that identity is missing.
@@ -87,6 +89,7 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist $(ENTITLEMENTS
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
+	if [[ -n "$(EXTRA_RESOURCES)" ]]; then ditto "$(EXTRA_RESOURCES)" "$(APP)/Contents/Resources"; fi
 	plutil -lint $(APP)/Contents/Info.plist
 	cp $(BUILD)/Wingsuit $(APP)/Contents/MacOS/Wingsuit
 	if [[ -f "$(CORE)" ]]; then \

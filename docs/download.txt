@@ -1,0 +1,28 @@
+Wingsuit for Apple silicon
+==========================
+
+You need macOS 26 or later, Homebrew (https://brew.sh), an internet
+connection and space for local models. The downloads can exceed 20 GB.
+
+1. Extract the whole ZIP and quit any running copy of Wingsuit.
+2. Double-click Install Wingsuit.command. Review the setup and type y.
+   Leave Terminal open while it installs the app, CLI, driver and models.
+3. Open Wingsuit from Applications. Follow Setup, then quit and reopen
+   Wingsuit once so it can use the permissions you granted.
+4. Hold Option-Space, say “Open example.com in Safari and tell me the
+   page title”, then release. Press Escape twice to stop all agents.
+
+The prebuilt app is ad-hoc signed and has not been notarized by Apple.
+macOS may block the installer or the app. Check that your download came
+from https://github.com/dalton-hq/wingsuit/releases and review Apple's
+guidance at https://support.apple.com/en-us/102445 before deciding
+whether to open it. You can also build from the source on GitHub.
+
+The docs/demo folder has two exercises with fictional data. Open its
+README.md to try both agents together. No email account is needed.
+
+If you need help, open Terminal and run ~/.local/bin/wingsuit doctor.
+To preview model downloads later, run ~/.local/bin/wingsuit models install --dry-run.
+
+Guide and source code
+https://github.com/dalton-hq/wingsuit

@@ -2,11 +2,11 @@
 
 Wingsuit is MIT-licensed (see [LICENSE](LICENSE)). It uses the following third-party software and models. None of it is GPL, LGPL or AGPL, and `make deny` checks the Rust dependencies on every build.
 
-## Bundled in Wingsuit.app
+## Speech runtime
 
 | Component | License | Notes |
 |---|---|---|
-| [ONNX Runtime](https://github.com/microsoft/onnxruntime) | MIT, © Microsoft Corporation | `libonnxruntime.dylib` from Homebrew is copied into `Contents/Frameworks/` and loaded at run time. |
+| [ONNX Runtime](https://github.com/microsoft/onnxruntime) | MIT, © Microsoft Corporation | The installer sets up the Homebrew runtime on your Mac. Source builds also copy the library into the app. The prebuilt ZIP uses the installed runtime. |
 
 ## Downloaded at install time
 
@@ -28,7 +28,7 @@ Wingsuit is MIT-licensed (see [LICENSE](LICENSE)). It uses the following third-p
 
 ## Rust crates
 
-The Rust dependencies are listed in `Cargo.lock`. Every one is under a license in the allow list in [deny.toml](deny.toml) (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar). To list them with their licenses:
+The download includes the dependency license texts and Rust standard library notices in its `Notices` folder. The Rust dependencies are listed in `Cargo.lock`. Every one is under a license in the allow list in [deny.toml](deny.toml) (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar). To list them with their licenses:
 
 ```sh
 cargo deny list
