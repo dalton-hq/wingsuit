@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import tempfile
 import zipfile
@@ -14,11 +15,31 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "dalton-hq/wingsuit"
 URL = f"https://github.com/{REPO}"
+CONTENTS = "Wingsuit/Wingsuit.app/Contents/"
+REUSE = "Wingsuit/Reuse.json"
+RUNTIME_FILES = (
+    "Frameworks/libonnxruntime.dylib",
+    "Frameworks/libmlx.dylib",
+    "Frameworks/libmlxc.dylib",
+    "Frameworks/libollama_xgrammar.dylib",
+    "Helpers/ollama",
+    "Helpers/llama-server",
+    "Helpers/cua-driver",
+    "Resources/mlx.metallib",
+    "Resources/Speech/silero_vad.onnx",
+    "Resources/Speech/smart-turn-v3.2-cpu.onnx",
+)
+
+
+def archive_names(version):
+    base = f"Wingsuit-{version}-macOS-arm64"
+    return base + ".zip", base + "-compact.zip"
 
 
 def asset_names(version):
-    archive = f"Wingsuit-{version}-macOS-arm64.zip"
-    return ("Wingsuit.dmg", "Wingsuit.dmg.sha256", archive, archive + ".sha256", archive + ".sig")
+    full, compact = archive_names(version)
+    return ("Wingsuit.dmg", "Wingsuit.dmg.sha256", full, full + ".sha256", full + ".sig",
+            compact, compact + ".sha256", compact + ".sig")
 
 
 def installer_link(version):
@@ -36,6 +57,8 @@ def notes(version, changes, notarized):
 Open the disk image, drag **Wingsuit** onto **Applications**, then open it from there. Setup guides you through model downloads and [permissions]({URL}/blob/v{version}/docs/permissions.md).
 
 **Already using Wingsuit?** Choose **Check for Updates…** in the Wingsuit menu, then **Update and Restart**. In 0.1.1 and 0.1.2 the menu item mentions GitHub. Version 0.1.0 needs one manual install.
+
+Use **Wingsuit.dmg** for manual installation. Only the in-app updater can use the compact ZIP.
 
 {changes}
 
@@ -57,37 +80,79 @@ def check_draft(draft, version, commit, hashes):
             raise ValueError(f"Missing or mismatched upload: {name}")
 
 
-def digest(path):
+def stream_digest(file):
     sha = hashlib.sha256()
-    with path.open("rb") as file:
-        for block in iter(lambda: file.read(1024 * 1024), b""):
-            sha.update(block)
+    for block in iter(lambda: file.read(1024 * 1024), b""):
+        sha.update(block)
     return sha.hexdigest()
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return stream_digest(file)
+
+
+def metadata(package, name):
+    if name not in package.namelist():
+        raise ValueError(f"Missing metadata: {name}")
+    item = package.getinfo(name)
+    if not stat.S_ISREG(item.external_attr >> 16) or item.file_size > 1024 * 1024:
+        raise ValueError(f"Invalid or oversized metadata: {name}")
+    return package.read(item)
+
+
+def members(package):
+    files = {}
+    for item in package.infolist():
+        if item.filename.startswith("__MACOSX/") or item.is_dir():
+            continue
+        if item.filename in files:
+            raise ValueError(f"Duplicate ZIP member: {item.filename}")
+        with package.open(item) as file:
+            files[item.filename] = (item.external_attr >> 16, stream_digest(file))
+    return files
+
+
+def check_compact(full, compact):
+    """Require identical payloads after restoring exactly the listed regular files."""
+    reuse = json.loads(metadata(compact, REUSE))
+    if not isinstance(reuse, dict) or not reuse or not reuse.keys() <= set(RUNTIME_FILES):
+        raise ValueError("Invalid compact update manifest.")
+    original, reduced = members(full), members(compact)
+    del reduced[REUSE]
+    for path, expected in reuse.items():
+        mode, actual = original.pop(CONTENTS + path, (0, None))
+        if not stat.S_ISREG(mode) or actual != expected:
+            raise ValueError(f"Invalid runtime file or digest: {path}")
+    if original != reduced:
+        raise ValueError("Compact update does not match the full ZIP.")
 
 
 def check_build(folder, version):
     names = asset_names(version)
     hashes = {name: "sha256:" + digest(folder / name) for name in names}
-    for name in (names[0], names[2]):
+    full_name, compact_name = archive_names(version)
+    for name in ("Wingsuit.dmg", full_name, compact_name):
         expected = hashes[name].split(":")[1] + "  " + name
         if (folder / (name + ".sha256")).read_text().strip() != expected:
             raise ValueError(f"Invalid checksum for {name}")
-    archive = folder / names[2]
-    # Verify the ZIP with the public key pinned in the app, without needing the private key.
+    # Authenticate both archives with the app's pinned public key before inspecting either.
     with tempfile.TemporaryDirectory() as tmp:
         public = Path(tmp) / "public.der"
         signature = Path(tmp) / "signature"
         pin = (ROOT / "shell/Resources/UpdateKey.pub").read_bytes().strip()
         public.write_bytes(base64.b64decode(b"MCowBQYDK2VwAyEA" + pin, validate=True))
-        signature.write_bytes(base64.b64decode((folder / names[4]).read_bytes().strip(), validate=True))
-        subprocess.run(["/opt/homebrew/opt/openssl@3/bin/openssl", "pkeyutl", "-verify", "-rawin",
-                        "-pubin", "-keyform", "DER", "-inkey", public, "-in", archive,
-                        "-sigfile", signature], check=True)
-    with zipfile.ZipFile(archive) as package:
-        info = plistlib.loads(package.read("Wingsuit/Wingsuit.app/Contents/Info.plist"))
+        for name in (full_name, compact_name):
+            signature.write_bytes(base64.b64decode((folder / (name + ".sig")).read_bytes().strip(), validate=True))
+            subprocess.run(["/opt/homebrew/opt/openssl@3/bin/openssl", "pkeyutl", "-verify", "-rawin",
+                            "-pubin", "-keyform", "DER", "-inkey", public, "-in", folder / name,
+                            "-sigfile", signature], check=True)
+    with zipfile.ZipFile(folder / full_name) as full, zipfile.ZipFile(folder / compact_name) as compact:
+        check_compact(full, compact)
+        info = plistlib.loads(metadata(full, CONTENTS + "Info.plist"))
         if info["CFBundleShortVersionString"] != version:
             raise ValueError("The app version does not match the release.")
-        notarized = package.read("Wingsuit/Start here.txt").rstrip().endswith(
+        notarized = metadata(full, "Wingsuit/Start here.txt").rstrip().endswith(
             b"This build is signed with Developer ID and notarized by Apple.")
     return hashes, notarized
 
@@ -124,7 +189,7 @@ def main():
     fields = "tagName,isDraft,isPrerelease,targetCommitish,body,assets"
     draft = json.loads(subprocess.check_output([*gh, "view", tag, *repo, "--json", fields]))
     check_draft(draft, version, commit, hashes)
-    print(f"Verified {tag} and all five uploads.")
+    print(f"Verified {tag} and all {len(hashes)} uploads.")
     if args.action == "publish":
         subprocess.run([*gh, "edit", tag, *repo, "--verify-tag", "--draft=false", "--latest"], check=True)
 

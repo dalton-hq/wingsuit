@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import Security
 
-/// The ZIP is the normal Mac download. Only its app is installed. Never run a downloaded installer.
+/// Both updater ZIPs produce the same signed app. Never run a downloaded installer.
 enum UpdateInstaller {
     enum Problem: LocalizedError {
         case untrusted, invalid, location, signing, changed, swap, restore
@@ -68,26 +68,46 @@ enum UpdateInstaller {
         return nil
     }
 
-    /// Report fractions for known download sizes, then nil when verification starts.
+    typealias Download = (URL, URL, (Double) -> Void) async throws -> Data
+
     static func prepare(_ release: AppRelease,
                         progress: @escaping @Sendable (Double?) -> Void = { _ in }) async throws -> StagedUpdate {
-        let stage = try StagedUpdate(app: Bundle.main.bundleURL,
-                                     runningBuild: Bundle.main.infoDictionary?["WingsuitBuildID"] as? String,
-                                     version: release.version)
-        let signature = try await ReleaseFeed.download(release, to: stage.archive) { progress($0) }
-        try Task.checkCancellation()
-        progress(nil)
-        try unpack(stage, signature: signature)
-        return stage
+        try await prepare(release, app: Bundle.main.bundleURL,
+                          runningBuild: Bundle.main.infoDictionary?["WingsuitBuildID"] as? String,
+                          download: ReleaseFeed.download, progress: progress)
     }
 
-    static func unpack(_ stage: StagedUpdate, signature: Data) throws {
+    /// Only a mismatch with the local runtime warrants another download. A signature or
+    /// bundle verification failure stops the update, as does cancelling either attempt.
+    static func prepare(_ release: AppRelease, app: URL, runningBuild: String?, download: Download,
+                        progress: @escaping @Sendable (Double?) -> Void = { _ in }) async throws -> StagedUpdate {
+        func attempt(compact: Bool) async throws -> StagedUpdate {
+            try Task.checkCancellation()
+            let stage = try StagedUpdate(app: app, runningBuild: runningBuild, version: release.version)
+            let signature = try await download(release.archiveURL(compact: compact), stage.archive) { progress($0) }
+            try Task.checkCancellation()
+            try unpack(stage, signature: signature, compact: compact) { progress(nil) }
+            return stage
+        }
+        let shader = app.appendingPathComponent("Contents/Resources/mlx.metallib")
+        if release.hasCompact, FileManager.default.fileExists(atPath: shader.path) {
+            do { return try await attempt(compact: true) }
+            catch RuntimeReuse.Mismatch.localFiles { /* Retry in a fresh staging directory. */ }
+        }
+        return try await attempt(compact: false)
+    }
+
+    static func unpack(_ stage: StagedUpdate, signature: Data, compact: Bool = false,
+                       verifying: () -> Void = {}) throws {
         let app = stage.app
         let pin = try key(in: app)
         let zip = stage.archive
         try authenticate(Data(contentsOf: zip, options: .mappedIfSafe), signature: signature, publicKey: pin)
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, stage.folder.path])
         try FileManager.default.removeItem(at: zip)
+        if compact { try RuntimeReuse.restore(stage) }
+        try Task.checkCancellation()
+        verifying()
         let next = stage.candidate
         let plist = next.appendingPathComponent("Contents/Info.plist")
         guard let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)

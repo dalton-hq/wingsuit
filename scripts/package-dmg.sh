@@ -23,7 +23,8 @@ mkdir "$stage/install"
 ditto "$app" "$stage/install/Wingsuit.app"
 ln -s /Applications "$stage/install/Applications"
 cd "$stage"
-hdiutil create -quiet -fs HFS+ -format UDZO -volname 'Drag Wingsuit to Applications' \
+# LZMA compresses the bundled MLX shaders particularly well. Supported since macOS 10.15.
+hdiutil create -quiet -fs HFS+ -format ULMO -volname 'Drag Wingsuit to Applications' \
   -srcfolder install "$name"
 
 if [[ ${3:-} == --notarize ]]; then

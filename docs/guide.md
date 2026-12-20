@@ -207,7 +207,9 @@ Choose **Check for Updates…** in the Wingsuit menu. If there’s an update, cl
 
 On 0.1.1 and 0.1.2, the menu item mentions GitHub. On 0.1.0, quit Wingsuit and [install the latest version](../README.md#quick-start) once to get the updater.
 
-Wingsuit checks the publisher’s signature before unpacking the download. It replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
+Wingsuit checks the publisher’s signature before unpacking the download. When possible, it downloads a smaller update and reuses verified copies of the speech and local AI tools already on your Mac. If those files have changed, Wingsuit automatically downloads the full update. For a manual install, use **Wingsuit.dmg**.
+
+Wingsuit replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
 
 Finish any active tasks and model downloads, then send or clear your panel draft before updating. If you start work during the download, Wingsuit stays open and keeps the verified update ready for this session. Click **Update and Restart** when you’re ready.
 

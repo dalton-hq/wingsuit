@@ -1,14 +1,15 @@
 import Foundation
 
-/// Only the version and tag cross the boundary from GitHub. Build both download URLs here.
+/// Construct all asset URLs here. Never follow an arbitrary URL from release metadata.
 struct AppRelease: Equatable, Sendable {
     let version: String
     let tag: String
+    var hasCompact = false
 
-    fileprivate var archiveURL: URL {
-        URL(string: "https://github.com/dalton-hq/wingsuit/releases/download/\(tag)/Wingsuit-\(version)-macOS-arm64.zip")!
+    func archiveURL(compact: Bool) -> URL {
+        let suffix = compact ? "-compact" : ""
+        return URL(string: "https://github.com/dalton-hq/wingsuit/releases/download/\(tag)/Wingsuit-\(version)-macOS-arm64\(suffix).zip")!
     }
-    fileprivate var signatureURL: URL { archiveURL.appendingPathExtension("sig") }
 }
 
 enum ReleaseFeed {
@@ -36,9 +37,9 @@ enum ReleaseFeed {
     // Leave room for releases that include the local runtimes in the app.
     static let archiveLimit = 512 * 1_048_576
 
-    static func download(_ release: AppRelease, to file: URL, progress: (Double) -> Void = { _ in }) async throws -> Data {
-        let sig = try signature(await fetch(release.signatureURL, limit: 256))
-        try await fetchArchive(release.archiveURL, to: file, limit: archiveLimit, progress: progress)
+    static func download(_ url: URL, to file: URL, progress: (Double) -> Void) async throws -> Data {
+        let sig = try signature(await fetch(url.appendingPathExtension("sig"), limit: 256))
+        try await fetchArchive(url, to: file, limit: archiveLimit, progress: progress)
         return sig
     }
 
@@ -76,12 +77,16 @@ enum ReleaseFeed {
         let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
         guard try newer(version, than: installed) else { return nil }
 
-        let update = AppRelease(version: version, tag: tag)
-        for url in [update.archiveURL, update.signatureURL] {
-            let matches = release.assets.filter { $0.name == url.lastPathComponent }
-            guard matches.count == 1, matches[0].state == "uploaded",
-                  matches[0].browserDownloadUrl == url.absoluteString else { throw Problem.incomplete }
+        func uploaded(_ archive: URL) -> Bool {
+            [archive, archive.appendingPathExtension("sig")].allSatisfy { url in
+                let matches = release.assets.filter { $0.name == url.lastPathComponent }
+                return matches.count == 1 && matches[0].state == "uploaded"
+                    && matches[0].browserDownloadUrl == url.absoluteString
+            }
         }
+        var update = AppRelease(version: version, tag: tag)
+        guard uploaded(update.archiveURL(compact: false)) else { throw Problem.incomplete }
+        update.hasCompact = uploaded(update.archiveURL(compact: true))
         return update
     }
 

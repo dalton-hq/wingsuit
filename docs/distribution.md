@@ -28,7 +28,7 @@ export WINGSUIT_NOTARY_PROFILE=Wingsuit
 scripts/package-mac.sh --notarize
 ```
 
-The script checks credentials first. It verifies the pinned driver and Ollama signatures, signs the other components inside out with the hardened runtime and secure timestamps, then submits the app to Apple. It requires **Accepted** before stapling the ticket. It checks the ticket and Gatekeeper assessment again on the extracted app before signing the final ZIP for updates. For a rejected submission, use the ID printed by the script.
+The script checks credentials first. It verifies the pinned driver and Ollama signatures, signs the other components inside out with the hardened runtime and secure timestamps, then submits the app to Apple. It requires **Accepted** before stapling the ticket. It checks the ticket and Gatekeeper assessment again on the extracted app before signing both update ZIPs. For a rejected submission, use the ID printed by the script.
 
 ```sh
 xcrun notarytool log SUBMISSION_ID --keychain-profile Wingsuit
@@ -39,18 +39,23 @@ xcrun notarytool log SUBMISSION_ID --keychain-profile Wingsuit
 Use `scripts/release_mac.py` for every stable release. It keeps the [Download for Mac](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg) link working and gives existing installations a signed update.
 
 1. Build from a clean release commit. For an ad-hoc build use `scripts/package-mac.sh` without flags. For Developer ID use the notarized build above. Test the result, then push the release commit to `main` and the matching `vX.Y.Z` tag.
-2. Run the draft command from that commit with a short summary of the changes. It checks the tag, the app version, both checksums and the ZIP signature. It uploads only the five release files from `build/download/vX.Y.Z/` and writes the install and update instructions.
-3. Review the draft. Keep the first line linking to this version’s `Wingsuit.dmg`. Run the publish command to compare all five uploaded digests with the local files again and mark the verified release as latest.
+2. Run the draft command from that commit with a short summary of the changes. It checks the tag, app version, three checksums, both ZIP signatures and the contents of both updates. It uploads the eight release files from `build/download/vX.Y.Z/` and writes the install and update instructions.
+3. Review the draft. Keep the first line linking to this version’s `Wingsuit.dmg`. Run the publish command to compare all uploaded digests with the local files again and mark the verified release as latest.
 
 ```sh
 scripts/release_mac.py draft --changes "Describe what changed for Mac users."
 scripts/release_mac.py publish
 ```
 
-The disk image contains Wingsuit and an Applications shortcut. Always use the same name, `Wingsuit.dmg`. The updater needs `Wingsuit-X.Y.Z-macOS-arm64.zip` containing `Wingsuit/Wingsuit.app` and its matching `.zip.sig`. Each download also has a `.sha256` file.
+The disk image contains Wingsuit and an Applications shortcut. Always use the same name, `Wingsuit.dmg`. Each download has a `.sha256` file. Each update ZIP also has a detached `.zip.sig`.
+
+- `Wingsuit-X.Y.Z-macOS-arm64.zip` contains the complete `Wingsuit/Wingsuit.app`. Older versions and source builds need this archive.
+- `Wingsuit-X.Y.Z-macOS-arm64-compact.zip` is for the updater only. It replaces large runtime files with their SHA-256 hashes in `Wingsuit/Reuse.json`. The updater authenticates the ZIP, copies matching files from the installed app into a private staging folder, then checks the complete app signature. A missing or changed runtime triggers a fresh download of the full ZIP. A signature failure stops the update.
+
+The compact ZIP reuses the driver, Ollama, MLX and the speech models. It also reuses ONNX Runtime on ad-hoc builds. Developer ID builds include that library because signing it adds a fresh timestamp. Packaging reconstructs and verifies the app before release. Keep the runtime paths in `scripts/release_mac.py` and `shell/Sources/Updates/RuntimeReuse.swift` in sync.
 
 After publication, open the public disk image, drag Wingsuit onto Applications and launch it there. Check Setup and **Check for Updates…**. Verify the previous version can update. Use a new version for subsequent changes.
 
 ## Local builds
 
-`scripts/package-mac.sh --unsigned` creates an ad-hoc test DMG and ZIP with checksums under `build/download/local/vX.Y.Z/` without an updater signature. Running the script without flags creates an ad-hoc app and signs the ZIP with the updater key. Neither mode submits anything to Apple. The explicit `--notarize` path signs, submits and staples both the app and the disk image. None of the build commands publish anything.
+`scripts/package-mac.sh --unsigned` creates an ad-hoc test DMG and both ZIPs with checksums under `build/download/local/vX.Y.Z/` without updater signatures. The script prints all three sizes for comparison. Running it without flags creates an ad-hoc app and signs both ZIPs with the updater key. Neither mode submits anything to Apple. The explicit `--notarize` path signs, submits and staples both the app and the disk image. None of the build commands publish anything.

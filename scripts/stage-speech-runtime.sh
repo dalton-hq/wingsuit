@@ -44,6 +44,8 @@ otool -L "$runtime" | awk 'NR > 2 && $1 !~ /^\/(usr\/lib|System\/Library)\// {
   print "Unexpected ONNX Runtime dependency: " $1 > "/dev/stderr"; exit 1
 }'
 install -m 755 "$runtime" "$lib/libonnxruntime.dylib"
+# Remove local symbols before Wingsuit signs this library. Keep the public ONNX API.
+strip -x "$lib/libonnxruntime.dylib"
 install -m 644 "$tmp/$ort/LICENSE" "$notices/ONNX-Runtime-LICENSE.txt"
 install -m 644 "$tmp/$ort/ThirdPartyNotices.txt" "$notices/ONNX-Runtime-ThirdPartyNotices.txt"
 install -m 644 "$tmp/$ort/Privacy.md" "$notices/ONNX-Runtime-Privacy.md"

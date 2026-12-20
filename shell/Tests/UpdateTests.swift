@@ -84,7 +84,7 @@ func updateTests() {
         expect(!fs.fileExists(atPath: folder.path), "removed only our temporary folder")
     }
 
-    test("update stages a signed package in isolation and refuses to overwrite a different install") {
+    func withPackages(_ body: (URL, URL, Curve25519.Signing.PrivateKey, Data) throws -> Void) throws {
         let fs = FileManager.default
         let root = fs.temporaryDirectory.appendingPathComponent("Wingsuit update \(UUID())")
         defer { try? fs.removeItem(at: root) }
@@ -107,6 +107,7 @@ func updateTests() {
             let resources = url.appendingPathComponent("Contents/Resources")
             try fs.createDirectory(at: mac, withIntermediateDirectories: true)
             try fs.createDirectory(at: resources, withIntermediateDirectories: true)
+            try Data("shader".utf8).write(to: resources.appendingPathComponent("mlx.metallib"))
             for name in ["Wingsuit", "wingsuit-core"] {
                 try fs.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: mac.appendingPathComponent(name))
             }
@@ -119,36 +120,102 @@ func updateTests() {
             try run(repoRoot.appendingPathComponent("shell/scripts/sign.sh").path, [url.path, "dev.wingsuit.app"])
         }
         try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", package.path, zip.path])
-        let archive = try Data(contentsOf: zip)
-        let signature = try signer.signature(for: archive)
-        do {
-            let update = try StagedUpdate(app: app, runningBuild: "0.1.0", version: "0.2.0")
-            try archive.write(to: update.archive)
+        try body(app, package, signer, Data(contentsOf: zip))
+    }
+
+    test("update stages a signed package in isolation and refuses to overwrite a different install") {
+        try withPackages { app, _, signer, archive in
+            let fs = FileManager.default
+            let signature = try signer.signature(for: archive)
             do {
-                try UpdateInstaller.unpack(update, signature: Data(repeating: 0, count: 64))
-                expect(false, "untrusted file accepted")
-            } catch UpdateInstaller.Problem.untrusted {}
-            expect(!fs.fileExists(atPath: update.candidate.path), "reject before extraction")
+                let update = try StagedUpdate(app: app, runningBuild: "0.1.0", version: "0.2.0")
+                try archive.write(to: update.archive)
+                do {
+                    try UpdateInstaller.unpack(update, signature: Data(repeating: 0, count: 64))
+                    expect(false, "untrusted file accepted")
+                } catch UpdateInstaller.Problem.untrusted {}
+                expect(!fs.fileExists(atPath: update.candidate.path), "reject before extraction")
+            }
+            func stage(_ build: String) throws -> StagedUpdate {
+                let update = try StagedUpdate(app: app, runningBuild: build, version: "0.2.0")
+                try archive.write(to: update.archive)
+                try UpdateInstaller.unpack(update, signature: signature)
+                expect(!fs.fileExists(atPath: update.archive.path), "archive removed after verification and extraction")
+                return update
+            }
+            expect((try? stage("other")) == nil, "changed before download started")
+            var prepared: StagedUpdate? = try stage("0.1.0")
+            let folder = prepared!.folder
+            expect(fs.isExecutableFile(atPath: prepared!.candidate.appendingPathComponent("Contents/MacOS/wingsuit-core").path),
+                   "CLI staged beside the matching app")
+            try Data().write(to: app.appendingPathComponent("Contents/Info.plist"))
+            do {
+                try prepared!.install(core: nil)
+                expect(false, "installed over an app that changed during staging")
+            } catch UpdateInstaller.Problem.changed {}
+            prepared = nil
+            expect(!fs.fileExists(atPath: folder.path), "temporary files removed")
         }
-        func stage(_ build: String) throws -> StagedUpdate {
-            let update = try StagedUpdate(app: app, runningBuild: build, version: "0.2.0")
-            try archive.write(to: update.archive)
-            try UpdateInstaller.unpack(update, signature: signature)
-            expect(!fs.fileExists(atPath: update.archive.path), "archive removed after verification and extraction")
-            return update
+    }
+
+    test("compact update verifies reused bytes and falls back only for incompatible local files") {
+        try withPackages { app, package, signer, full in
+            let fs = FileManager.default
+            let path = "Resources/mlx.metallib"
+            let shader = app.appendingPathComponent("Contents/" + path)
+            let bytes = try Data(contentsOf: shader)
+            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            try fs.removeItem(at: package.appendingPathComponent("Wingsuit.app/Contents/" + path))
+            func makeCompact(_ relative: String) throws -> Data {
+                try JSONEncoder().encode([relative: hash]).write(to: package.appendingPathComponent("Reuse.json"))
+                let zip = package.deletingLastPathComponent().appendingPathComponent("\(UUID()).zip")
+                let tool = Process()
+                tool.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                tool.arguments = ["-c", "-k", "--keepParent", package.path, zip.path]
+                try tool.run()
+                tool.waitUntilExit()
+                return try Data(contentsOf: zip)
+            }
+            let compact = try makeCompact(path)
+            let future = try makeCompact("Helpers/future-tool")
+            let done = DispatchSemaphore(value: 0)
+            Task.detached {
+                defer { done.signal() }
+                let release = AppRelease(version: "0.2.0", tag: "v0.2.0", hasCompact: true)
+                func check(_ payload: Data, expected: [Bool], invalid: Bool = false) async throws {
+                    var requests = [Bool]()
+                    defer { expectEqual(requests, expected) }
+                    do {
+                        let stage = try await UpdateInstaller.prepare(release, app: app, runningBuild: "0.1.0",
+                            download: { url, file, _ in
+                                let small = url.lastPathComponent.hasSuffix("-compact.zip")
+                                requests.append(small)
+                                let data = small ? payload : full
+                                try data.write(to: file)
+                                return try signer.signature(for: invalid ? Data() : data)
+                            })
+                        expect(!invalid, "bad signature accepted")
+                        expectEqual(try Data(contentsOf: stage.candidate.appendingPathComponent("Contents/" + path)), bytes)
+                    } catch UpdateInstaller.Problem.untrusted where invalid {}
+                }
+                do {
+                    try await check(compact, expected: [true])
+                    try await check(compact, expected: [true], invalid: true)
+                    try await check(future, expected: [true, false])
+                    try Data("edited".utf8).write(to: shader)
+                    try await check(compact, expected: [true, false])
+                    expectEqual(try Data(contentsOf: shader), Data("edited".utf8))
+                    let other = package.deletingLastPathComponent().appendingPathComponent("other")
+                    try bytes.write(to: other)
+                    try fs.removeItem(at: shader)
+                    try fs.createSymbolicLink(at: shader, withDestinationURL: other)
+                    try await check(compact, expected: [true, false])
+                    try fs.removeItem(at: shader)
+                    try await check(compact, expected: [false])
+                } catch { expect(false, "staging failed: \(error)") }
+            }
+            expect(done.wait(timeout: .now() + 15) == .success, "update timed out")
         }
-        expect((try? stage("other")) == nil, "changed before download started")
-        var prepared: StagedUpdate? = try stage("0.1.0")
-        let folder = prepared!.folder
-        expect(fs.isExecutableFile(atPath: prepared!.candidate.appendingPathComponent("Contents/MacOS/wingsuit-core").path),
-               "CLI staged beside the matching app")
-        try Data().write(to: app.appendingPathComponent("Contents/Info.plist"))
-        do {
-            try prepared!.install(core: nil)
-            expect(false, "installed over an app that changed during staging")
-        } catch UpdateInstaller.Problem.changed {}
-        prepared = nil
-        expect(!fs.fileExists(atPath: folder.path), "temporary files removed")
     }
 }
 

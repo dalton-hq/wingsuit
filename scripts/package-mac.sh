@@ -1,6 +1,6 @@
 #!/bin/bash
-# Assemble the drag-to-install disk image and updater ZIP without touching an installed app.
-# --unsigned skips the separate updater signature for local packaging tests.
+# Assemble the drag-to-install disk image and both updater ZIPs without touching an installed app.
+# --unsigned skips the separate updater signatures for local packaging tests.
 # --notarize requires a Developer ID Application identity and a Keychain profile.
 set -euo pipefail
 case "$*" in
@@ -87,7 +87,7 @@ EOF
 fi
 
 # Preserve relative library links and, if present, the stapled ticket.
-ditto -c -k --sequesterRsrc --keepParent "$pkg" "$stage/$name.zip"
+ditto -c -k --sequesterRsrc --keepParent --zlibCompressionLevel 9 "$pkg" "$stage/$name.zip"
 if [[ $(stat -f %z "$stage/$name.zip") -gt $((512 * 1024 * 1024)) ]]; then
   echo 'The ZIP exceeds the 512 MiB limit in installed updaters.' >&2
   exit 1
@@ -115,11 +115,22 @@ ln -s "$PWD/Wingsuit.app/Contents/MacOS/wingsuit-core" "$check/bin/wingsuit"
   "$check/bin/wingsuit" models install --dry-run | grep -i 'Settings'
 )
 cd "$stage"
-"$root/scripts/package-dmg.sh" "$app" "$stage/Wingsuit.dmg" "$@"
-shasum -a 256 "$name.zip" > "$name.zip.sha256"
-if [[ ${1:-} != --unsigned ]]; then
-  "$root/scripts/sign-update.sh" "$name.zip"
-  mv "$name.zip.sig" "$out/"
+compact="$name-compact.zip"
+python3 -B "$root/scripts/package-compact.py" "$name.zip" "$compact" "$@"
+if [[ $(stat -f %z "$compact") -ge $(stat -f %z "$name.zip") ]]; then
+  echo 'The compact update must be smaller than the full ZIP.' >&2
+  exit 1
 fi
-mv Wingsuit.dmg Wingsuit.dmg.sha256 "$name.zip" "$name.zip.sha256" "$out/"
-echo "Verified $out/Wingsuit.dmg and $out/$name.zip"
+"$root/scripts/package-dmg.sh" "$app" "$stage/Wingsuit.dmg" "$@"
+files=(Wingsuit.dmg Wingsuit.dmg.sha256)
+for zip in "$name.zip" "$compact"; do
+  shasum -a 256 "$zip" > "$zip.sha256"
+  files+=("$zip" "$zip.sha256")
+  if [[ ${1:-} != --unsigned ]]; then
+    "$root/scripts/sign-update.sh" "$zip"
+    files+=("$zip.sig")
+  fi
+done
+stat -f '%N: %z bytes' Wingsuit.dmg "$name.zip" "$compact"
+mv "${files[@]}" "$out/"
+echo "Verified the installer and both updates in $out"
