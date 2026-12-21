@@ -1723,6 +1723,48 @@ pub(crate) fn same_editor_context(before: &WindowSnapshot, after: &WindowSnapsho
     context(before).eq(context(after))
 }
 
+/// A new message may add headings of its own. Keep every previously observed
+/// heading and selection, and require a new copy of the exact draft outside
+/// the editor. The caller also verifies the document and the cleared field.
+pub(crate) fn submission_context(
+    before: &WindowSnapshot,
+    after: &WindowSnapshot,
+    draft: &str,
+) -> bool {
+    if same_editor_context(before, after) {
+        return true;
+    }
+    fn headings(s: &WindowSnapshot) -> impl Iterator<Item = &str> {
+        s.elements
+            .iter()
+            .filter(|e| e.role == "AXHeading")
+            .map(|e| e.label.as_str())
+    }
+    fn selection(s: &WindowSnapshot) -> impl Iterator<Item = (&str, &str)> {
+        s.elements
+            .iter()
+            .filter(|e| e.selected)
+            .map(|e| (e.role.as_str(), e.label.as_str()))
+    }
+    let copies = |s: &WindowSnapshot| {
+        s.elements
+            .iter()
+            .filter(|e| {
+                e.role == "AXStaticText"
+                    && !verify::is_secure(e)
+                    && (e.label == draft || e.value.as_deref() == Some(draft))
+            })
+            .count()
+    };
+    let mut current = headings(after);
+    !draft.trim().is_empty()
+        && before.info.title == after.info.title
+        && selection(before).eq(selection(after))
+        && headings(before).all(|label| current.next() == Some(label))
+        && current.next().is_some()
+        && copies(after) > copies(before)
+}
+
 /// Editors can clear a draft a few frames after a submission. Recheck the field
 /// that held it, never treating unrelated updates as a late acknowledgement.
 async fn draft_cleared(
@@ -1760,7 +1802,7 @@ async fn draft_cleared(
                 || after.info.win != before.info.win
                 || after.info.bundle_id != before.info.bundle_id
                 || after.info.title != before.info.title
-                || !same_editor_context(before, &after)
+                || !submission_context(before, &after, field.value.as_deref().unwrap_or_default())
                 || address
                     .is_some_and(|url| crate::web::page_address(&after, &after.info) != Some(url))
                 || !sysprompt::usable(&after.info)

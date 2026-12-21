@@ -294,8 +294,12 @@ pub trait DriveHost: Send + Sync {
     /// The model opened `win`'s app for the person to see (`"front": true`): bring it to the
     /// front, when the request is the person's own and in view.
     async fn show(&self, _win: &WindowInfo) {}
-    /// A background app has stopped updating its document. A host with
-    /// foreground permission can present the same window for a fresh look.
+    /// Whether we can show this window now, without asking for a new loan.
+    fn can_present(&self, _win: WindowRef) -> bool {
+        false
+    }
+    /// A background app has stopped updating or requires visible input.
+    /// Present the same window for a fresh look.
     async fn refresh_window(&self, _win: &WindowInfo) -> Result<(), &'static str> {
         Err("This session cannot bring a window forward.")
     }
@@ -3181,6 +3185,14 @@ struct Did {
 }
 
 impl Did {
+    fn presented(opened: bool) -> Self {
+        Self {
+            ok: opened,
+            said: "The window is now in view. No input was sent. Check the current target and continue from this view.".into(),
+            flow: Flow::Look,
+            guided: true,
+        }
+    }
     fn ok(said: impl Into<String>) -> Self {
         Self {
             ok: true,
@@ -3334,7 +3346,7 @@ impl Reread {
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
-    /// Never keep bringing back a window the user has put aside.
+    /// At most one presentation without intervening progress in the window.
     presented: HashSet<WindowRef>,
     /// The page the agent worked on when its tab was hidden, so it can be opened again.
     left: Option<WebRequest>,
@@ -4555,12 +4567,46 @@ async fn act_one(
     page: Option<&WebRequest>,
     ticket: &observation::Ticket,
 ) -> Did {
+    // Presentation can satisfy an explicit open request. For a blocked input,
+    // it only prepares the next turn. No click, key or submission landed.
+    let present = async |scratch: &mut Scratch, blocked: Option<&str>| {
+        let target = &obs.snap.info;
+        scratch.unsent = true;
+        if ctx.cfg.dry_run || ticket.current(ctx) != Ok(true) {
+            return Did::failed("The current plan cannot change window visibility.");
+        }
+        if let Some(reason) = blocked
+            && !host.can_present(target.win)
+        {
+            return Did::failed(reason);
+        }
+        if !scratch.presented.insert(target.win) {
+            return Did::end(
+                false,
+                "window still out of view",
+                DriveEnd::Stopped(
+                    "The window is still on another desktop. I stopped before trying again.".into(),
+                ),
+            );
+        }
+        if let Err(why) = host.refresh_window(target).await {
+            return Did::failed(why);
+        }
+        // Keep verified text, discard pointer locations and the rest of this batch.
+        scratch.front_keys = None;
+        scratch.spot = None;
+        scratch.pictures = true;
+        Did::presented(blocked.is_none())
+    };
     // A background control has a named target that the step rebinds on the
     // verified document. Pixels, scroll positions and keyboard focus can
     // be stale on another Space. Never redirect them to the current Space.
-    if win.other_desktop {
+    if win.other_desktop && !obs.unread {
         if wants_mouse(act) || act.at.is_some() || act.verb == Verb::Drag {
-            return Did::failed(copy::MOUSE_ON_ANOTHER_DESKTOP);
+            return present(scratch, Some(copy::MOUSE_ON_ANOTHER_DESKTOP)).await;
+        }
+        if act.verb == Verb::Key && page.is_none() && host.can_present(win.win) {
+            return present(scratch, Some(copy::OFF_DESKTOP_INPUT)).await;
         }
         if let Some(page) = page {
             // An app can register as a browser while using its own URL
@@ -4587,7 +4633,7 @@ async fn act_one(
                 _ => false,
             };
             if blind {
-                return Did::failed(copy::PAGE_ON_ANOTHER_DESKTOP);
+                return present(scratch, Some(copy::PAGE_ON_ANOTHER_DESKTOP)).await;
             }
         }
     }
@@ -4809,7 +4855,7 @@ async fn act_one(
             let drop_down = page.is_some() && el.role == DROP_DOWN;
             let asked = act.verb == Verb::Click
                 && wants_mouse(act)
-                && (lent || drop_down || scratch.picture.is_some());
+                && (lent || host.can_present(win.win) || drop_down || scratch.picture.is_some());
             // Pressed on an earlier turn without a change, and pressed again on the same screen:
             // the background can't reach it. It goes by the person's mouse, on their yes. A
             // risky control does only when the model asks for the mouse after seeing that
@@ -4856,7 +4902,7 @@ async fn act_one(
             let risky = crate::risk::both(risky, floor(&label));
             let in_lent = lent && (page.is_some() || !commit::is_text_role(&el.role));
             if repeat && win.other_desktop {
-                return Did::failed(NO_CHANGE_AGAIN);
+                return present(scratch, Some(NO_CHANGE_AGAIN)).await;
             }
             if repeat || asked || in_lent {
                 let cause = if repeat {
@@ -5245,24 +5291,7 @@ async fn act_one(
                         "This window is already open on another desktop. Opening it again in the background cannot refresh it.",
                     );
                 }
-                if ctx.cfg.dry_run || ticket.current(ctx) != Ok(true) {
-                    return Did::failed("The current plan cannot change window visibility.");
-                }
-                if !scratch.presented.insert(win.win) {
-                    return Did::end(false, "window still out of view",
-                        DriveEnd::Stopped("The window is still on another desktop. I stopped before trying again.".into()));
-                }
-                if let Err(why) = host.refresh_window(&obs.snap.info).await {
-                    return Did::failed(why);
-                }
-                // The renderer can replace the document and all of its
-                // controls. Never continue this batch using the old tokens.
-                return Did {
-                    flow: Flow::Look,
-                    ..Did::ok(
-                        "The window is back in view. Recheck the active document, editor and draft.",
-                    )
-                };
+                return present(scratch, None).await;
             }
             // A window as the windows block lists it (another document of this app, say), or the
             // app's own on a desktop that isn't showing: the agent works in it from the next
@@ -5746,6 +5775,13 @@ async fn act_one(
         StepOutcome::NeedsForeground(_) => {
             // The app took nothing in the background.
             scratch.unsent = true;
+            if win.other_desktop && matches!(act.verb, Verb::Click | Verb::Key | Verb::Select) {
+                return present(
+                    scratch,
+                    Some("The app refused background input on another desktop. No input was sent."),
+                )
+                .await;
+            }
             let on_drop_down = page.is_some()
                 && act
                     .n
@@ -7377,10 +7413,10 @@ async fn run(
         win.other_desktop = obs.snap.info.other_desktop;
         if win.other_desktop
             && !hidden
-            && host.pointer_still_lent(win.win)
+            && host.can_present(win.win)
             && !scratch.presented.contains(&win.win)
         {
-            obs.text.push_str("\nThis app may pause updates on another desktop. Foreground access is available for this window if the view is stale. To request a fresh view, use open with the same app and front true. Check the new observation before acting.\n");
+            obs.text.push_str("\nForeground access is granted. Work normally. If the input needs a visible window, it can be brought into view automatically. If the app has stopped updating, use open with the same app and front true. Check the new view before acting.\n");
         }
         // The page this turn works on: none while the tab is hidden.
         let here = page.clone().filter(|_| !hidden);
@@ -8216,6 +8252,14 @@ async fn run(
             }
             if did.ok && entering {
                 scratch.let_into.insert(win.bundle_id.to_lowercase());
+            }
+            if did.ok
+                && matches!(
+                    scratch.delivered,
+                    Some(StepOutcome::Done { changed: true, .. })
+                )
+            {
+                scratch.presented.remove(&was);
             }
             // A shortcut, a menu command or a button can open a window of the same app (a new
             // document, a compose window, Settings): the loop goes on in it, as a person would.

@@ -85,6 +85,7 @@ pub struct FieldInput<'a> {
     page: Option<link::Request>,
     selector: Selector,
     field: &'a Element,
+    reviewed: &'a WindowSnapshot,
     intent: &'a Intent,
 }
 
@@ -92,6 +93,7 @@ pub struct FieldInput<'a> {
 /// untouched. An uncertain write ends the run, even on reported success.
 pub enum FieldResult {
     Verified(ActionKind),
+    Presented,
     FocusRefused,
     OffDesktop,
     Unverified(String),
@@ -145,6 +147,34 @@ impl FieldInput<'_> {
         let Ok(Some(Ok(before))) = read().await else {
             return changed();
         };
+        if before.info.other_desktop {
+            // The renderer can report a visible editor during a Space
+            // transition. Verify the destination, then end this batch and
+            // let the planner observe focus and the draft in the new view.
+            if !self.host.can_present(self.win.win) {
+                return FieldResult::OffDesktop;
+            }
+            if self.target(&before).is_none()
+                || !step::same_editor_context(self.reviewed, &before)
+                || !step::review_intact(ctx, self.epoch)
+            {
+                return changed();
+            }
+            if let Err(why) = self.host.refresh_lent_window(&before.info).await {
+                return FieldResult::Failed(why);
+            }
+            let Ok(Some(Ok(shown))) = read().await else {
+                return changed();
+            };
+            if !step::same_editor_context(self.reviewed, &shown)
+                || self
+                    .target(&shown)
+                    .is_none_or(|e| e.label != self.field.label || e.value != self.field.value)
+            {
+                return changed();
+            }
+            return FieldResult::Presented;
+        }
         let Some(el) = self
             .target(&before)
             .filter(|e| e.label == self.field.label && e.value == self.field.value)
@@ -249,14 +279,19 @@ impl FieldInput<'_> {
                     sleep(Duration::from_millis(150)).await;
                     continue;
                 }
-                if !step::same_editor_context(&before, &after) {
+                let was = el.value.as_deref().unwrap_or_default();
+                let same = if keys.is_some_and(is_bare_return) {
+                    step::submission_context(&before, &after, was)
+                } else {
+                    step::same_editor_context(&before, &after)
+                };
+                if !same {
                     return false;
                 }
                 let Some(now) = self.target(&after) else {
                     return false;
                 };
                 read_field = true;
-                let was = el.value.as_deref().unwrap_or_default();
                 let value = now.value.as_deref();
                 let verified = match intent.dictation.as_deref() {
                     Some(text) => verify::typed(Some(was), value, text, false) == Some(true),
@@ -331,10 +366,10 @@ pub(super) async fn input_in_front(
             DriveEnd::Stopped(why.into()),
         )
     };
-    if win.other_desktop {
+    if win.other_desktop && (!host.can_present(win.win) || scratch.presented.contains(&win.win)) {
         return background_only(scratch, win, intent);
     }
-    if !win.on_screen || step::nobody_there(ctx) {
+    if !win.workable() || step::nobody_there(ctx) {
         return stop(copy::BACKGROUND_TYPING);
     }
     let epoch = match crate::confirm::begin(ctx) {
@@ -356,6 +391,7 @@ pub(super) async fn input_in_front(
         page: page.map(|p| on_page(p, selector.clone(), obs, scratch)),
         selector,
         field,
+        reviewed: &obs.snap,
         intent,
     };
     let out = host.input_in_front(input).await;
@@ -363,6 +399,16 @@ pub(super) async fn input_in_front(
         return Did::end(false, "stopped", DriveEnd::Cancelled);
     }
     match out {
+        FieldResult::Presented => {
+            scratch.presented.insert(win.win);
+            scratch.unsent = true;
+            if intent.dictation.is_some() {
+                scratch
+                    .blocked_return
+                    .insert(win.win, copy::OFF_DESKTOP_INPUT);
+            }
+            Did::presented(false)
+        }
         FieldResult::OffDesktop => background_only(scratch, win, intent),
         FieldResult::Verified(action) => {
             if let Some(text) = &intent.dictation {

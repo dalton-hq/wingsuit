@@ -268,6 +268,130 @@ async fn off_desktop_text_cannot_confirm_a_changed_document_or_selection() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_off_desktop_write_uses_the_existing_loan_and_rebinds_before_typing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for changed_document in [false, true] {
+        let (p, opener, llm) = page_pilot_on(
+            editor_page(),
+            &[DRAFT, DRAFT, PRESS_RETURN, SOLVED, VERDICT],
+        );
+        let win = guide_page().info.win;
+        p.fake.set_web_apps(&[("Workbench", "test.workbench")]);
+        p.fake.needs_foreground("type_text");
+        p.fake.needs_foreground("press_keys");
+        p.fake.fresh_tokens(win);
+        let visible = Arc::new(AtomicBool::new(false));
+        let shown = visible.clone();
+        let driver = p.fake.clone();
+        *opener.on_show.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(typed(&driver).len(), 1, "first try in the background");
+            assert!(pressed(&driver).is_empty());
+            shown.store(true, Ordering::Relaxed);
+        }));
+        p.fake.on_read(win, move |s| {
+            s.info.on_screen = visible.load(Ordering::Relaxed);
+            s.info.other_desktop = !s.info.on_screen;
+            s.elements[1].focused = s.info.on_screen;
+            if s.info.on_screen && changed_document {
+                s.elements[0].value = Some("workbench://app/another".into());
+            }
+        });
+        p.fake.on_keys(win, "return", |s| {
+            assert!(s.info.on_screen && s.elements[1].focused);
+            assert_eq!(s.elements[1].value.as_deref(), Some("Look at café #3?"));
+            s.elements[1].value = None;
+        });
+        send(&p, input_policy(true)).await;
+        panel(
+            &p,
+            "Type a question about the café and submit it with Return",
+        )
+        .await;
+        assert_eq!(*opener.shown.lock().unwrap(), ["Workbench"]);
+        assert!(bars(&p.ui).iter().all(|b| b.borrow_id.is_none()));
+        assert!(set_values(&p.fake).is_empty());
+        let writes = typed(&p.fake);
+        if changed_document {
+            assert_eq!(writes.len(), 1, "only the refused attempt");
+            assert!(pressed(&p.fake).is_empty());
+            continue;
+        }
+        assert!(observation(&llm, 1).contains("No input was sent"));
+        assert_eq!(
+            writes.len(),
+            3,
+            "two explicit refusals and one accepted write"
+        );
+        assert_ne!(writes[0].0, writes[2].0, "rebind after switching desktops");
+        assert!(observation(&llm, 2).contains("Field 1 contains exactly what you typed"));
+        assert_eq!(pressed(&p.fake), ["return"]);
+        assert_eq!(
+            foreground_calls(&p),
+            [true, false, true, false, true, false]
+        );
+        assert_eq!(p.fake.snapshot_of(win).unwrap().elements[1].value, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_off_desktop_key_waits_for_a_new_plan_with_visible_focus() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for key in ["left", "return"] {
+        let stale = format!(
+            r#"{{"note":"Editing","actions":[{{"do":"key","keys":"{key}"}},{{"do":"type","n":1,"text":"stale"}}],"done":false}}"#
+        );
+        let fresh = format!(
+            r#"{{"note":"Editing","actions":[{{"do":"key","keys":"{key}"}}],"done":false}}"#
+        );
+        let mut page = editor_page();
+        let win = page.info.win;
+        page.elements[1].value = Some("Existing draft".into());
+        let (p, opener, llm) = page_pilot_on(page, &[&stale, &fresh, SOLVED, VERDICT]);
+        p.fake.set_web_apps(&[("Workbench", "test.workbench")]);
+        p.fake.needs_foreground("press_keys");
+        let visible = Arc::new(AtomicBool::new(false));
+        let shown = visible.clone();
+        let driver = p.fake.clone();
+        *opener.on_show.lock().unwrap() = Some(Box::new(move || {
+            assert!(
+                pressed(&driver).is_empty(),
+                "no blind key on another desktop"
+            );
+            shown.store(true, Ordering::Relaxed);
+        }));
+        p.fake.on_read(win, move |s| {
+            s.info.on_screen = visible.load(Ordering::Relaxed);
+            s.info.other_desktop = !s.info.on_screen;
+            if s.info.on_screen {
+                s.elements[1].focused = true;
+                s.elements[1].label = "Message Visible project".into();
+            }
+        });
+        let planner = llm.clone();
+        let delivered = Arc::new(AtomicBool::new(false));
+        let sent = delivered.clone();
+        p.fake.on_keys(win, key, move |s| {
+            assert!(s.info.on_screen && s.elements[1].focused);
+            assert_eq!(turns(&planner).len(), 2, "discard the off-desktop plan");
+            assert!(!sent.swap(true, Ordering::Relaxed), "never replay the key");
+            if key == "return" {
+                s.elements[1].value = None;
+            }
+        });
+        send(&p, input_policy(true)).await;
+        panel(&p, &format!("Press {key} once in the editor")).await;
+        assert_eq!(*opener.shown.lock().unwrap(), ["Workbench"]);
+        assert!(bars(&p.ui).iter().all(|b| b.borrow_id.is_none()));
+        assert!(observation(&llm, 1).contains("Message Visible project"));
+        assert!(typed(&p.fake).is_empty(), "discard the stale batch");
+        assert!(delivered.load(Ordering::Relaxed));
+        assert_eq!(pressed(&p.fake), [key, key], "one refusal, one delivery");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_verified_editor_on_another_desktop_can_use_background_controls_without_a_loan() {
     let write = r#"{"note":"Drafting","actions":[{"do":"set","n":1,"text":"Look at café #3?"}],"done":false}"#;
     let click = r#"{"note":"Previewing","actions":[{"do":"click","n":1}],"done":false}"#;
@@ -286,12 +410,13 @@ async fn a_verified_editor_on_another_desktop_can_use_background_controls_withou
         assert_eq!(s.elements[1].value.as_deref(), Some("Look at café #3?"));
         s.elements[2].label = "Close preview".into();
     });
-    send(&p, input_policy(true)).await;
+    send(&p, input_policy(false)).await;
     panel(&p, "Preview a question about the café").await;
     assert_eq!(typed(&p.fake).len(), 1, "one refused background write");
     // Setting a page field focuses that exact control before writing it.
     assert_eq!(clicks(&p.fake), ["m:31", "m:32"]);
     assert!(pressed(&p.fake).is_empty());
+    assert!(bars(&p.ui).iter().all(|b| b.borrow_id.is_none()));
     assert!(foreground_calls(&p).is_empty() && point_clicks(&p).is_empty());
 }
 
@@ -598,6 +723,39 @@ async fn a_key_the_agent_chooses_for_a_focused_editor_can_use_the_keyboard() {
     assert!(!observation(&llm, 2).contains("contains exactly what you typed"));
     assert_eq!(foreground_calls(&p), [true, false, true, false]);
     assert_eq!(pressed(&p.fake), ["return"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_can_add_a_heading_and_the_actual_message_to_the_same_document() {
+    for (appended, changed) in [(true, false), (true, true), (false, false)] {
+        let (p, llm) = editor(&[DRAFT, PRESS_RETURN, SOLVED, VERDICT]);
+        let win = guide_page().info.win;
+        let mut page = p.fake.snapshot_of(win).unwrap();
+        page.elements[1].focused = true;
+        page.elements
+            .push(el(40, "AXHeading", "Project", r(110., 140.)));
+        page.elements
+            .push(el(41, "AXStaticText", "Look at café #3?", r(110., 170.)));
+        p.fake.add_window(page);
+        p.fake
+            .set_key_effect(win, "return", wingsuit_hands::driver::Effect::Unverifiable);
+        p.fake.on_keys(win, "return", move |s| {
+            let draft = s.elements[1].value.take().unwrap();
+            if changed {
+                s.elements[2].label = "Other conversation".into();
+            }
+            s.elements
+                .push(el(42, "AXHeading", "Author", r(110., 190.)));
+            if appended {
+                s.elements
+                    .push(el(43, "AXStaticText", &draft, r(110., 220.)));
+            }
+        });
+        send(&p, input_policy(true)).await;
+        panel(&p, "Type a question about the café and press Return").await;
+        assert_eq!(pressed(&p.fake), ["return"]);
+        assert_eq!(turns(&llm).len() > 2, appended && !changed);
+    }
 }
 
 #[tokio::test(start_paused = true)]

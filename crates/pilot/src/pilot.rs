@@ -3770,6 +3770,10 @@ impl drive::DriveHost for PanelHost<'_> {
         self.turn.reveal_app(&win.app_name, Some(win)).await;
     }
 
+    fn can_present(&self, win: WindowRef) -> bool {
+        self.turn.ui.group().is_none() && self.turn.input_allowed(win)
+    }
+
     async fn refresh_window(&self, win: &WindowInfo) -> Result<(), &'static str> {
         match self
             .turn
@@ -3859,20 +3863,28 @@ impl drive::DriveHost for PanelHost<'_> {
             .await
             .map_err(|_| "macOS couldn't bring this app forward.")?;
         let shown = async {
+            // WindowServer can expose a single frame during a Space transition
+            // before the app is ready for input. Require a stable visible read.
+            let mut was_visible = false;
             loop {
                 if !turn.input_allowed(win.win) {
                     return Err("I lost foreground access while checking the window.");
                 }
-                if let Ok(snap) = driver.snapshot(&turn.ctx.session, win.win).await
-                    && snap.info.win == win.win
-                    && snap.info.bundle_id == win.bundle_id
-                    && snap.info.on_screen
-                    && !snap.info.other_desktop
-                    && !web::private_browser_window(&snap.info)
-                    && sysprompt::usable(&snap.info)
-                {
+                let visible = driver
+                    .snapshot(&turn.ctx.session, win.win)
+                    .await
+                    .is_ok_and(|snap| {
+                        snap.info.win == win.win
+                            && snap.info.bundle_id == win.bundle_id
+                            && snap.info.on_screen
+                            && !snap.info.other_desktop
+                            && !web::private_browser_window(&snap.info)
+                            && sysprompt::usable(&snap.info)
+                    });
+                if visible && was_visible {
                     return Ok(());
                 }
+                was_visible = visible;
                 sleep(Duration::from_millis(100)).await;
             }
         };
