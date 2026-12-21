@@ -45,9 +45,9 @@ enum ModelSlot: CaseIterable {
 
     var subtitle: String {
         switch self {
-        case .fast: return "Writes, plans and takes the simple steps"
-        case .think: return "Hard steps: after a failure, or before asking you"
-        case .see: return "Reads a picture of the screen when words aren't enough"
+        case .fast: return "Handles everyday requests and plans each step"
+        case .think: return "Helps when a step fails or before Wingsuit asks you"
+        case .see: return "Reads screenshots when text alone isn’t enough"
         case .backup: return "Preferred within its price group. Automatic retries skip Gemini 4."
         }
     }

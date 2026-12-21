@@ -22,27 +22,21 @@ enum ModelOptions {
     static let other = "Other…"
     /// Think's first item on this Mac: an empty model follows Fast's.
     static let sameAsFast = SettingsOption(label: "Same as Fast", value: .string(""))
-    /// The core's Ollama defaults (`config.rs`): Fast's model, then Sees the screen's.
-    static let localDefaults = ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
-
-    /// The Ollama models for a slot: what Ollama has, in its order, with Sees the screen's vision
-    /// models marked. A saved model it doesn't have stays first, marked. With nothing known (no report yet,
-    /// or Ollama down), the saved model and the defaults. Labels are short names; values are full tags.
+    /// Only show installed models and the saved choice when it is missing.
     static func ollama(_ slot: ModelSlot, current: String, report: ModelsReport?) -> [SettingsOption] {
-        let first = slot == .think ? [sameAsFast] : []
+        var out = slot == .think ? [sameAsFast] : []
         guard let report, report.ollamaRunning else {
-            var names = current.isEmpty ? [] : [current]
-            for name in localDefaults where !names.contains(name) { names.append(name) }
-            return first + names.map { SettingsOption(label: label($0), value: .string($0)) }
+            if !current.isEmpty { out.append(SettingsOption(label: label(current), value: .string(current))) }
+            return out
         }
-        var out = first
         if !current.isEmpty, !installed(current, in: report) {
             out.append(SettingsOption(label: "\(label(current)) · not installed", value: .string(current)))
         }
         for model in report.ollamaModels {
-            let vision = slot == .see && model.vision ? " · vision" : ""
-            let size = model.memory?.fits == false ? " · too large" : ""
-            out.append(SettingsOption(label: label(model.name) + vision + size, value: .string(model.name)))
+            var text = label(model.name)
+            if slot == .see { text += model.vision ? " · sees the screen" : " · text only" }
+            if model.memory?.fits == false { text += " · too large" }
+            out.append(SettingsOption(label: text, value: .string(model.name)))
         }
         return out
     }
@@ -94,11 +88,18 @@ enum ModelOptions {
         return (p, String(id[id.index(after: colon)...]))
     }
 
-    /// A tag's short name, the text after the last "/":
-    /// "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M" → "Holo-3.1-9B-GGUF:Q4_K_M".
-    static func label(_ tag: String) -> String {
-        tag.split(separator: "/").last.map(String.init) ?? tag
-    }
+    /// Keep the quantization visible to distinguish variants of the same model.
+    static let names = [
+        "qwen3.5:2b-q4_K_M": "Qwen 3.5 2B · Q4_K_M",
+        "qwen3.5:4b": "Qwen 3.5 4B",
+        "qwen3.5:4b-q4_K_M": "Qwen 3.5 4B · Q4_K_M",
+        "qwen3.5:9b": "Qwen 3.5 9B",
+        "lfm3:1.7b-q4_K_M": "LFM3 1.7B · Q4_K_M",
+        "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M": "Holo 3.1 9B · Q4_K_M",
+    ]
+
+    /// A tag's menu label: its readable name, or the full tag as `ollama list` prints it.
+    static func label(_ tag: String) -> String { names[tag] ?? tag }
 }
 
 /// The line under the switch: a dot, then text.
@@ -200,7 +201,8 @@ enum ProviderStatus {
             guard let report else { return StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false) }
             if LocalModels.shared.isBundled, ollamaURL == LocalPlan.endpoint,
                !report.ollamaRunning || report.ollamaModels.isEmpty {
-                return StatusLine(tone: .plain, text: "Manage local models below.", checkAgain: true)
+                let text = report.ollamaRunning ? "No models installed in Ollama." : "Waiting for Ollama…"
+                return StatusLine(tone: .plain, text: text, checkAgain: true)
             }
             guard report.ollamaRunning else {
                 return StatusLine(
@@ -217,15 +219,15 @@ enum ProviderStatus {
             let overLimit = models.filter { ModelOptions.model($0.1, in: report)?.memory?.fits == false }.map(\.0)
             if !overLimit.isEmpty {
                 let text = "Choose a smaller model for \(list(overLimit)) to stay within Wingsuit’s memory limit."
-                return StatusLine(tone: .warn, text: text, checkAgain: false)
+                return StatusLine(tone: .warn, text: text, checkAgain: true)
             }
             let missing = models.filter { !ModelOptions.installed($0.1, in: report) }.map(\.0)
             if !missing.isEmpty {
                 let text = "Install or select a local model for \(list(missing))."
                 return StatusLine(tone: .warn, text: text, checkAgain: true)
             }
-            return StatusLine(tone: .ok, text: "Nothing leaves this Mac · Ollama has \(n) \(n == 1 ? "model" : "models")",
-                              checkAgain: false)
+            return StatusLine(tone: .ok, text: "\(n) \(n == 1 ? "model" : "models") installed in Ollama",
+                              checkAgain: true)
         case .claude:
             guard let report else {
                 return StatusLine(tone: .plain, text: "Checking cloud accounts…", checkAgain: false)

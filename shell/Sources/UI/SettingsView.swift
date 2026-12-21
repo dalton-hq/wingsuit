@@ -233,6 +233,8 @@ struct SettingsGroup: Equatable {
     /// Closed until its heading is clicked: knobs most people never need.
     var folded = false
 
+    var localModelRows: [SettingsRow] { rows.filter { $0.slot?.local != nil } }
+
     enum Kind: Equatable {
         /// Its rows, one under the other.
         case rows
@@ -300,7 +302,7 @@ enum SettingsSection: String, CaseIterable {
         case .models:
             return [
                 SettingsGroup(heading: "Model", rows: [
-                    row("Runs on", "On this Mac keeps requests local. Cloud asks you first", .localOnly),
+                    row("Runs on", "On this Mac uses Ollama. Cloud asks you first.", .localOnly),
                 ] + ModelSlot.allCases.map(slotRow), kind: .model),
                 SettingsGroup(heading: "Providers", rows: [], kind: .providers),
                 SettingsGroup(heading: "Advanced", rows: [
@@ -1229,6 +1231,7 @@ struct ProviderControl: View {
                 ConsentPromptView(prompt: prompt) { model.press($0) }
             } else {
                 StatusLineView(line: model.statusLine) { model.press(.checkAgain) }
+                if current == .local { OllamaDownloadControls() }
             }
         }
     }
@@ -1364,8 +1367,7 @@ struct ModelGroupView: View {
                     }
                 }
             } else {
-                LocalModelCard(report: model.ollamaReport)
-                ForEach(Array(group.rows.dropFirst()), id: \.title) {
+                ForEach(group.localModelRows, id: \.title) {
                     SettingsRowView(row: $0, model: model, pickApp: pickApp)
                 }
             }
@@ -1844,9 +1846,10 @@ struct ModelPicker: View {
                 }
             } else {
                 // An unset Think reads as following Fast.
-                let saved = model.value(control) ?? (slot == .think ? .string("") : nil)
+                let installed = ModelOptions.model(current, in: model.ollamaReport)
+                let saved = installed.map { JSONValue.string($0.name) } ?? model.value(control) ?? (slot == .think ? .string("") : nil)
                 Dropdown(label: SettingsOptions.label(for: saved, in: options),
-                         options: Self.menu(options, editing: false)) { model.pick(control, $0) }
+                         options: Self.menu(options, editing: false), selected: saved) { model.pick(control, $0) }
                     .help(current)
             }
         }

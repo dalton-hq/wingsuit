@@ -77,26 +77,34 @@ func providerTests() {
         expectEqual(ModelCatalog.claude[3].detail, "Claude · smartest, quicker · premium pricing")
     }
 
-    test("provider: Ollama lists show what is installed, by short name, vision marked for Sees the screen") {
-        let writing = ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: report())
-        expectEqual(ids(writing), ["qwen3.5:9b", holo])
-        expectEqual(labels(writing), ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M"])
-        let deep = ModelOptions.ollama(.see, current: holo, report: report())
-        expectEqual(ids(deep), ["qwen3.5:9b", holo])
-        expectEqual(labels(deep), ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M · vision"])
-        // A saved model that isn't installed stays first, marked.
-        let missing = ModelOptions.ollama(.fast, current: "qwen3.5:4b", report: report())
-        expectEqual(ids(missing), ["qwen3.5:4b", "qwen3.5:9b", holo])
-        expectEqual(labels(missing), ["qwen3.5:4b · not installed", "qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M"])
-        // With nothing known: the saved model and the defaults, once each.
-        expectEqual(ModelOptions.localDefaults, ["qwen3.5:9b", holo])
-        expectEqual(ids(ModelOptions.ollama(.fast, current: "llama4", report: nil)), ["llama4", "qwen3.5:9b", holo])
-        expectEqual(ids(ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: nil)), ["qwen3.5:9b", holo])
+    test("provider: every local slot lists the same installed Ollama models with readable labels") {
+        let tags = ["qwen3.5:4b", "qwen3.5:4b-q4_K_M", "lfm3:1.7b-q4_K_M", holo, "mystery/llama4:8b"]
+        let installed = report(models: tags.map { OllamaModel(name: $0, vision: $0 == holo || $0.hasPrefix("qwen")) })
+        let names = ["Qwen 3.5 4B", "Qwen 3.5 4B · Q4_K_M", "LFM3 1.7B · Q4_K_M", "Holo 3.1 9B · Q4_K_M", "mystery/llama4:8b"]
+        expectEqual(Set(names).count, names.count)
+        let fast = ModelOptions.ollama(.fast, current: "qwen3.5:4b", report: installed)
+        expectEqual(ids(fast), tags)
+        expectEqual(labels(fast), names)
+        let think = ModelOptions.ollama(.think, current: "qwen3.5:4b", report: installed)
+        expectEqual(ids(think), [""] + tags)
+        expectEqual(labels(think), ["Same as Fast"] + names)
+        let see = ModelOptions.ollama(.see, current: holo, report: installed)
+        expectEqual(ids(see), tags)
+        expectEqual(labels(see), ["Qwen 3.5 4B · sees the screen", "Qwen 3.5 4B · Q4_K_M · sees the screen", "LFM3 1.7B · Q4_K_M · text only",
+                                  "Holo 3.1 9B · Q4_K_M · sees the screen", "mystery/llama4:8b · text only"])
+        // A saved model that isn't installed stays first, marked, with its raw value.
+        let missing = ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: installed)
+        expectEqual(ids(missing), ["qwen3.5:9b"] + tags)
+        expectEqual(labels(missing).first, "Qwen 3.5 9B · not installed")
+        expectEqual(labels(ModelOptions.ollama(.fast, current: "custom:1b", report: installed)).first, "custom:1b · not installed")
+        // With nothing known: only the saved model, never made-up defaults.
+        expectEqual(ids(ModelOptions.ollama(.fast, current: "llama4", report: nil)), ["llama4"])
+        expectEqual(ids(ModelOptions.ollama(.fast, current: "", report: nil)), [])
         let down = report(running: false, models: [])
-        expectEqual(ids(ModelOptions.ollama(.see, current: holo, report: down)), [holo, "qwen3.5:9b"])
+        expectEqual(labels(ModelOptions.ollama(.see, current: holo, report: down)), ["Holo 3.1 9B · Q4_K_M"])
         expectEqual(ModelOptions.other, "Other…")
-        expectEqual(ModelOptions.label("hf.co/a/b/c:Q8_0"), "c:Q8_0")
-        expectEqual(ModelOptions.label("qwen3.5:9b"), "qwen3.5:9b")
+        expectEqual(ModelOptions.label("hf.co/a/b/c:Q8_0"), "hf.co/a/b/c:Q8_0")
+        expectEqual(ModelOptions.label("qwen3.5:9b"), "Qwen 3.5 9B")
     }
 
     test("provider: local Think offers Same as Fast first, then installed models with memory") {
@@ -107,12 +115,12 @@ func providerTests() {
         let think = ModelOptions.ollama(.think, current: "", report: r)
         expectEqual(think.first, ModelOptions.sameAsFast)
         expectEqual(think.first?.value, .string(""))
-        expectEqual(labels(think), ["Same as Fast", "qwen3.5:9b", "qwen3.5:27b · too large"])
+        expectEqual(labels(think), ["Same as Fast", "Qwen 3.5 9B", "qwen3.5:27b · too large"])
         // Fast and Sees the screen never offer it.
         expect(!ModelOptions.ollama(.fast, current: "", report: r).contains(ModelOptions.sameAsFast), "Fast has no follow item")
         expect(!ModelOptions.ollama(.see, current: "", report: r).contains(ModelOptions.sameAsFast), "Sees has no follow item")
         // With nothing known it still comes first.
-        expectEqual(ids(ModelOptions.ollama(.think, current: "", report: nil)), ["", "qwen3.5:9b", holo])
+        expectEqual(ids(ModelOptions.ollama(.think, current: "", report: nil)), [""])
         expectEqual(ModelPicker.menu(think, editing: false).last?.value, .null)
         expectEqual(SettingsOptions.label(for: .string(""), in: think), "Same as Fast")
 
@@ -166,10 +174,10 @@ func providerTests() {
         }
         expectEqual(line(.local, nil), StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false))
         expectEqual(line(.local, report()),
-                    StatusLine(tone: .ok, text: "Nothing leaves this Mac · Ollama has 2 models", checkAgain: false))
-        expectEqual(line(.local, report(models: [qwen])).text, "Nothing leaves this Mac · Ollama has 1 model")
+                    StatusLine(tone: .ok, text: "2 models installed in Ollama", checkAgain: true))
+        expectEqual(line(.local, report(models: [qwen])).text, "1 model installed in Ollama")
         expectEqual(line(.local, report(models: [qwen, holoModel, qwen])).text,
-                    "Nothing leaves this Mac · Ollama has 3 models")
+                    "3 models installed in Ollama")
         expectEqual(line(.local, report(models: [])),
                     StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:4b in Terminal, then Check again.",
                                checkAgain: true))
@@ -510,7 +518,7 @@ func providerTests() {
         r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 1, models: [qwen])))
         // To this Mac: the address is the same, so Ollama's answer holds and shows at once.
         r.model.update(from: state(saved(localOnly: true, consent: true), report(id: 1, models: [qwen])))
-        expectEqual(r.model.statusLine.text, "Nothing leaves this Mac · Ollama has 1 model")
+        expectEqual(r.model.statusLine.text, "1 model installed in Ollama")
         expectEqual(r.model.ollamaReport?.id, 1)
         // A new address: that answer was about the old one, for the line and the rows' menus alike.
         var moved = saved(localOnly: true, consent: true)
@@ -574,7 +582,9 @@ func providerTests() {
         expectEqual(ModelOptions.memoryLine(holo, report: report(running: false)), nil)
         expectEqual(ModelOptions.memoryLine("missing:1b", report: r), nil)
         expectEqual(labels(ModelOptions.ollama(.see, current: holo, report: r)),
-                    ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M · vision · too large"])
+                    ["Qwen 3.5 9B · text only", "Holo 3.1 9B · Q4_K_M · sees the screen · too large"])
+        expectEqual(labels(ModelOptions.ollama(.fast, current: holo, report: r)),
+                    ["Qwen 3.5 9B", "Holo 3.1 9B · Q4_K_M · too large"])
         var settings = saved(localOnly: true, consent: false)
         settings["models.local_plan"] = .string("qwen3.5:9b")
         settings["models.local_deep"] = .string(holo)

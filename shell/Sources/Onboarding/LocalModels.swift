@@ -328,11 +328,36 @@ private extension LocalModels.Phase {
     }
 }
 
+/// Settings downloads only the models assigned to the three jobs.
+struct OllamaDownloadControls: View {
+    @ObservedObject var local = LocalModels.shared
+
+    var body: some View {
+        switch local.phase {
+        case .hidden, .ready, .starting:
+            EmptyView()
+        case let .missing(names):
+            let models = names.map(ModelOptions.label).joined(separator: ", ")
+            Text("\(models) · not installed").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            PillButton.secondary("Download") {
+                local.choice = nil
+                local.installOrUse()
+            }
+        case let .pulling(name, progress):
+            Text("Downloading \(ModelOptions.label(name))…").font(.system(size: 12))
+            if let progress { ProgressView(value: progress).progressViewStyle(.linear) }
+            PillButton.secondary("Cancel") { local.refresh() }
+        case let .failed(reason):
+            Text(reason).font(.system(size: 12)).foregroundStyle(Theme.amberInk)
+                .fixedSize(horizontal: false, vertical: true)
+            PillButton.secondary("Try again") { local.refresh() }
+        }
+    }
+}
+
 struct LocalModelCard: View {
     @ObservedObject var local = LocalModels.shared
-    var setup = false
-    /// The core's answer, for its memory check. Setup has none.
-    var report: ModelsReport? = nil
     @Environment(\.snapshot) private var snapshot
 
     private var current: LocalPreset? {
@@ -340,13 +365,11 @@ struct LocalModelCard: View {
         case let .missing(names):
             if snapshot, names.count == 1 { return LocalPreset(rawValue: names[0]) }
             return local.preset
-        case .ready where !setup: return local.preset
         default: return nil
         }
     }
 
     private func label(_ item: LocalPreset) -> String {
-        if ModelOptions.model(item.rawValue, in: report)?.memory?.fits == false { return "\(item.name) · too large" }
         let size = local.tags.contains(item.rawValue) ? "installed" : item.size
         return "\(item.name) · \(size)"
     }
@@ -371,9 +394,8 @@ struct LocalModelCard: View {
 
     @ViewBuilder private var action: some View {
         switch local.phase {
-        case .hidden: EmptyView()
-        case .ready where setup: EmptyView()
-        case .missing, .ready:
+        case .hidden, .ready: EmptyView()
+        case .missing:
             switch local.step {
             case .ready: EmptyView()
             case .use: PillButton.primary("Use model") { local.installOrUse() }
@@ -402,7 +424,7 @@ struct LocalModelCard: View {
     var body: some View {
         // Hide the download controls when local models are outside the current plan.
         if local.phase != .hidden {
-            ModelDownloadCard(title: setup ? "Run AI on this Mac" : "Local models",
+            ModelDownloadCard(title: "Run AI on this Mac",
                               detail: current == nil ? detail : nil, ready: local.phase == .ready) {
                 if let current { picker(current) }
                 // Only show a percentage when the server reports progress.
@@ -410,7 +432,7 @@ struct LocalModelCard: View {
                     ProgressView(value: progress).progressViewStyle(.linear)
                 }
                 // Let users finish Setup with a different provider if a download is impractical.
-                if setup && local.phase != .ready {
+                if local.phase != .ready {
                     Button("Choose a different model or provider…", action: local.openSettings)
                         .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.accentInk)
                 }

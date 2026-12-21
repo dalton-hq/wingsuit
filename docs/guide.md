@@ -133,13 +133,15 @@ A few things are settled without asking a model, because they must be instant or
 
 Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
 
-Local-only is the default: **Runs on** in Settings › Models reads On this Mac. In the downloaded app, click **Download** under **Local models** if your model is missing. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
+Wingsuit starts with **On this Mac** selected in **Settings → Models**. **Fast**, **Think** and **Sees the screen** all list the models installed in Ollama. Choose **Same as Fast** for **Think** to follow your Fast choice. For **Sees the screen**, choose a model that can read screenshots. A model marked **too large** exceeds the memory limit. Click **Check again** to refresh the list after installing a model in Ollama.
+
+To use a model by its Ollama name, choose **Other…** and enter its full name. If a selected model is missing, the downloaded app offers **Download** under **Runs on**. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
 
 ## Quick start
 
 Open [Wingsuit.dmg](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg), drag **Wingsuit** onto **Applications**, then open it there. See [first launch](../README.md#quick-start) for signing and permissions.
 
-**Local models.** In Setup or **Settings → Models**, click **Download**. A clean install uses the same Qwen 3.5 vision model for **Fast** and **Sees the screen**. Macs with less than 32 GB of memory get the 4B model. Others get 9B. Downloads take several GB. You can cancel, retry or select a cloud provider instead. Existing choices are preserved. Model weights are separate from the app.
+**Local models.** During setup, choose a suggested model and click **Download** if needed. A clean install uses the same Qwen 3.5 vision model for **Fast** and **Sees the screen**. Macs with less than 32 GB of memory get the 4B model. Others get 9B. Downloads take several GB. You can cancel, retry or select a cloud provider instead. Existing choices are preserved. Model weights are separate from the app.
 
 Wingsuit reuses Ollama at `http://127.0.0.1:11434` or starts its bundled copy for local use. It stops only its own copy on quit. A custom Ollama address points at a server you manage yourself. **Always** listening needs the optional picker described below. Holding or tapping **⌥ Space** uses the included speech tools.
 
