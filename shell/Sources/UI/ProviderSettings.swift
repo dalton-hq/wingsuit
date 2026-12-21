@@ -38,7 +38,8 @@ enum ModelOptions {
         }
         for model in report.ollamaModels {
             let vision = slot == .see && model.vision ? " · vision" : ""
-            out.append(SettingsOption(label: label(model.name) + vision, value: .string(model.name)))
+            let size = model.memory?.fits == false ? " · too large" : ""
+            out.append(SettingsOption(label: label(model.name) + vision + size, value: .string(model.name)))
         }
         return out
     }
@@ -46,9 +47,24 @@ enum ModelOptions {
     /// Whether Ollama has `tag`. A bare name means its `:latest` tag, as `ollama pull` and the
     /// doctor's `ollama_has` read it.
     static func installed(_ tag: String, in report: ModelsReport?) -> Bool {
-        guard let report else { return false }
-        return report.ollamaModels.contains { $0.name == tag || (!tag.contains(":") && $0.name == tag + ":latest") }
+        model(tag, in: report) != nil
     }
+
+    static func model(_ tag: String, in report: ModelsReport?) -> OllamaModel? {
+        report?.ollamaModels.first { $0.name == tag || (!tag.contains(":") && $0.name == tag + ":latest") }
+    }
+
+    static func memoryLine(_ tag: String, report: ModelsReport?) -> StatusLine? {
+        guard let report, report.ollamaRunning, let entry = model(tag, in: report) else { return nil }
+        guard let memory = entry.memory else {
+            return StatusLine(tone: .plain, text: "Memory estimate unavailable", checkAgain: false)
+        }
+        let status = memory.fits ? "Fits" : "Over limit"
+        let text = "\(status) · Est. \(gib(memory.estimateMib)) · Limit \(gib(memory.limitMib))"
+        return StatusLine(tone: memory.fits ? .ok : .warn, text: text, checkAgain: false)
+    }
+
+    private static func gib(_ mib: UInt64) -> String { String(format: "%.1f GiB", Double(mib) / 1024) }
 
     /// The row's subtitle when Ollama answers without the saved model. Nil while nothing is known:
     /// the status line speaks for a missing Ollama, not every row.
@@ -99,11 +115,12 @@ struct StatusLine: Equatable {
     var checkAgain: Bool
 }
 
-/// The cloud model each slot uses, from the saved settings.
-enum CloudJobs {
-    static func models(_ values: [String: JSONValue]) -> [(ModelSlot, String)] {
+/// The model each slot uses for the selected provider.
+enum ModelJobs {
+    static func models(_ values: [String: JSONValue], provider: Provider) -> [(ModelSlot, String)] {
         ModelSlot.allCases.compactMap { slot in
-            slot.cloud.flatMap { values[settingsKey(for: $0)]?.stringValue }.map { (slot, $0) }
+            guard let control = slot.control(provider), let name = values[settingsKey(for: control)]?.stringValue else { return nil }
+            return (slot, name)
         }
     }
 }
@@ -189,8 +206,18 @@ enum ProviderStatus {
             let n = report.ollamaModels.count
             guard n > 0 else {
                 return StatusLine(tone: .warn,
-                                  text: "Ollama has no models yet. Run ollama pull qwen3.5:9b in Terminal, then Check again.",
+                                  text: "Ollama has no models yet. Run ollama pull qwen3.5:4b in Terminal, then Check again.",
                                   checkAgain: true)
+            }
+            let overLimit = models.filter { ModelOptions.model($0.1, in: report)?.memory?.fits == false }.map(\.0)
+            if !overLimit.isEmpty {
+                let text = "Choose a smaller model for \(list(overLimit)) to stay within Wingsuit’s memory limit."
+                return StatusLine(tone: .warn, text: text, checkAgain: false)
+            }
+            let missing = models.filter { !ModelOptions.installed($0.1, in: report) }.map(\.0)
+            if !missing.isEmpty {
+                let text = "Install or select a local model for \(list(missing))."
+                return StatusLine(tone: .warn, text: text, checkAgain: true)
             }
             return StatusLine(tone: .ok, text: "Nothing leaves this Mac · Ollama has \(n) \(n == 1 ? "model" : "models")",
                               checkAgain: false)

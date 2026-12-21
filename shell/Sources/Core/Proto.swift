@@ -433,6 +433,21 @@ struct OllamaModel: Codable, Equatable {
     var name: String
     /// Ollama lists "vision" among the model's capabilities.
     var vision: Bool
+    /// The core's memory check. Nil from an older core, or when it couldn't tell.
+    var memory: ModelMemory? = nil
+}
+
+struct ModelMemory: Codable, Equatable {
+    var estimateMib: UInt64
+    var limitMib: UInt64
+    /// The core checks the limit before rounding.
+    var fits: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case fits
+        case estimateMib = "estimate_mib"
+        case limitMib = "limit_mib"
+    }
 }
 
 struct LatencyRow: Codable, Equatable {

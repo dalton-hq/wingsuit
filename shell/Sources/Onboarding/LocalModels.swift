@@ -327,6 +327,8 @@ private extension LocalModels.Phase {
 struct LocalModelCard: View {
     @ObservedObject var local = LocalModels.shared
     var setup = false
+    /// The core's answer, for its memory check. Setup has none.
+    var report: ModelsReport? = nil
     @Environment(\.snapshot) private var snapshot
 
     private var current: LocalPreset? {
@@ -340,6 +342,7 @@ struct LocalModelCard: View {
     }
 
     private func label(_ item: LocalPreset) -> String {
+        if ModelOptions.model(item.rawValue, in: report)?.memory?.fits == false { return "\(item.name) · too large" }
         let size = local.tags.contains(item.rawValue) ? "installed" : item.size
         return "\(item.name) · \(size)"
     }
@@ -382,7 +385,7 @@ struct LocalModelCard: View {
         switch local.phase {
         case .hidden: return ""
         case .starting: return "Checking what’s already on this Mac…"
-        case .ready: return "Ready to work on this Mac."
+        case .ready: return "Local models installed."
         case let .missing(models):
             return "\(models.joined(separator: " and ")) · \(LocalPlan.size(models)) from Ollama"
         case let .pulling(name, progress):

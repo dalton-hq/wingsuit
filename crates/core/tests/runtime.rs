@@ -1208,6 +1208,7 @@ async fn models_report(shell: &mut FakeShell, id: u64) -> ModelsReport {
 /// answer carries the question's `id`.
 #[tokio::test]
 async fn models_report_lists_installed_ollama_models() {
+    use wingsuit_core::ollama_tags::memory_report;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let env = env().await;
@@ -1230,6 +1231,8 @@ async fn models_report_lists_installed_ollama_models() {
     let mut shell = connect(&env).await;
     shell.recv_until(is_settings, T).await.unwrap();
     let report = models_report(&mut shell, 7).await;
+    let ram = wingsuit_core::sysinfo::total_ram_bytes();
+    let holo = "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M";
     assert!(
         report
             .providers
@@ -1247,10 +1250,12 @@ async fn models_report_lists_installed_ollama_models() {
                 OllamaModel {
                     name: "qwen3.5:9b".into(),
                     vision: false,
+                    memory: memory_report("qwen3.5:9b", ram),
                 },
                 OllamaModel {
-                    name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
+                    name: holo.into(),
                     vision: true,
+                    memory: memory_report(holo, ram),
                 },
             ],
         }

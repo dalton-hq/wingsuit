@@ -217,6 +217,12 @@ struct SettingsRow: Equatable {
         }
         return nil
     }
+
+    func memory(_ values: [String: JSONValue], report: ModelsReport?) -> StatusLine? {
+        guard Provider.current(values) == .local, let control = slot?.local,
+              let name = values[settingsKey(for: control)]?.stringValue else { return nil }
+        return ModelOptions.memoryLine(name, report: report)
+    }
 }
 
 struct SettingsGroup: Equatable {
@@ -734,7 +740,7 @@ final class SettingsModel: ObservableObject {
         let p = Provider.current(values)
         return ProviderStatus.line(p, report: p == .claude ? claudeReport : ollamaReport,
                                    ollamaURL: value(.ollamaURL)?.stringValue ?? SettingsOptions.ollamaURL,
-                                   models: CloudJobs.models(values))
+                                   models: ModelJobs.models(values, provider: p))
     }
 
     /// The report, if its Claude answer is for the privacy settings in effect now.
@@ -1118,6 +1124,9 @@ struct SettingsRowView: View {
                 Text(hint ?? row.subtitle).font(.system(size: 12))
                     .foregroundStyle(hint == nil ? Theme.secondary : Theme.amberInk)
                     .fixedSize(horizontal: false, vertical: true)
+                if let memory = row.memory(model.values, report: model.ollamaReport) {
+                    StatusLineView(line: memory) {}
+                }
             }
             .frame(width: row.controls.isEmpty ? nil : SettingsView.titleColumn, alignment: .leading)
             HStack(spacing: shown.count > 1 ? 24 : 10) {
@@ -1354,7 +1363,7 @@ struct ModelGroupView: View {
                     }
                 }
             } else {
-                LocalModelCard()
+                LocalModelCard(report: model.ollamaReport)
                 ForEach(Array(group.rows.dropFirst()), id: \.title) {
                     SettingsRowView(row: $0, model: model, pickApp: pickApp)
                 }

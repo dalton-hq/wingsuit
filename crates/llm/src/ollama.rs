@@ -322,11 +322,10 @@ impl OllamaClient {
         stream: bool,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, true)?;
-        if !model_fits(model, self.memory) {
-            return Err(LlmError::NotEnoughMemory(too_big_message(
-                model,
-                self.memory,
-            )));
+        if let Some(usage) = model_memory(model, self.memory)
+            && !usage.fits()
+        {
+            return Err(LlmError::NotEnoughMemory(usage.message(model, self.memory)));
         }
         let body = build_body(model, req, stream, &self.keep_alive_for(model))?;
         Ok(self.http.post(self.endpoint.clone()).json(&body))
@@ -435,29 +434,41 @@ pub fn param_billions(model: &str) -> Option<f64> {
     best
 }
 
-fn need_gib(params: f64) -> f64 {
-    params * GIB_PER_BILLION + OVERHEAD_GIB
+pub struct ModelMemory {
+    pub estimate_gib: f64,
+    pub limit_gib: f64,
 }
 
-fn budget_gib(memory: u64) -> f64 {
-    (memory as f64 / GIB * MODEL_SHARE).max(FLOOR_GIB)
+impl ModelMemory {
+    pub fn fits(&self) -> bool {
+        self.estimate_gib <= self.limit_gib
+    }
+
+    fn message(&self, model: &str, memory: u64) -> String {
+        format!(
+            "{model} needs about {:.1} GiB. Wingsuit allows {:.1} GiB per model on this {:.0} GB Mac. Choose a smaller model in Settings › Models.",
+            self.estimate_gib,
+            self.limit_gib,
+            memory as f64 / GIB
+        )
+    }
+}
+
+/// Unknown RAM or model size leaves the estimate unavailable.
+pub fn model_memory(model: &str, memory: u64) -> Option<ModelMemory> {
+    if memory == 0 {
+        return None;
+    }
+    Some(ModelMemory {
+        estimate_gib: param_billions(model)? * GIB_PER_BILLION + OVERHEAD_GIB,
+        limit_gib: (memory as f64 / GIB * MODEL_SHARE).max(FLOOR_GIB),
+    })
 }
 
 /// Whether `model` fits a Mac with `memory` bytes. An unknown size or unknown memory (0) fits:
 /// only a model we know is too big is refused. A 4B model fits every Mac, a 9B one from 24 GB.
 pub fn model_fits(model: &str, memory: u64) -> bool {
-    match param_billions(model) {
-        Some(p) if memory > 0 => need_gib(p) <= budget_gib(memory),
-        _ => true,
-    }
-}
-
-fn too_big_message(model: &str, memory: u64) -> String {
-    let need = param_billions(model).map_or(0.0, need_gib);
-    format!(
-        "{model} needs about {need:.0} GB of memory, more than this {} GB Mac can spare for one model. Pick a smaller local model (such as qwen3.5:4b) in Settings.",
-        (memory as f64 / GIB).round()
-    )
+    model_memory(model, memory).is_none_or(|usage| usage.fits())
 }
 
 // ---- request body --------------------------------------------------------------------------

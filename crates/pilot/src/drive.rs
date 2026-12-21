@@ -2413,7 +2413,7 @@ enum NoPlan {
     /// The model took longer than its deadline.
     Slow,
     /// The model could not be reached: what its client said.
-    Unreachable(String),
+    Unreachable(wingsuit_llm::LlmError),
     /// Time until a busy model can be tried again.
     Waiting(Duration),
     /// A refusal or cloud policy block ends routing.
@@ -2426,9 +2426,10 @@ enum NoPlan {
 
 impl NoPlan {
     /// What the person reads when the loop stops for this.
-    fn stopped(&self) -> &'static str {
+    fn stopped(&self) -> &str {
         match self {
             NoPlan::Slow => copy::DRIVE_SLOW,
+            NoPlan::Unreachable(wingsuit_llm::LlmError::NotEnoughMemory(why)) => why,
             NoPlan::Unreachable(_) => copy::DRIVE_NO_MODEL,
             NoPlan::Refused => "I couldn’t use a model for this request.",
             _ => copy::DRIVE_CONFUSED,
@@ -3213,13 +3214,7 @@ async fn decide(
             Ok(Err(wingsuit_llm::LlmError::Refused(_) | wingsuit_llm::LlmError::Blocked(_))) => {
                 return (Err(NoPlan::Refused), model, ms_since(started));
             }
-            Ok(Err(e)) => {
-                return (
-                    Err(NoPlan::Unreachable(e.to_string())),
-                    model,
-                    ms_since(started),
-                );
-            }
+            Ok(Err(e)) => return (Err(NoPlan::Unreachable(e)), model, ms_since(started)),
             Ok(Ok(res)) => res,
         };
         cost.input_tokens += u64::from(res.input_tokens);
@@ -8080,7 +8075,9 @@ async fn run(
             Err(no) => {
                 let span = span.attr("outcome", json!("stopped"));
                 match &no {
-                    NoPlan::Unreachable(why) => span.attr("error", json!(clip(why, 200))).end(),
+                    NoPlan::Unreachable(why) => {
+                        span.attr("error", json!(clip(&why.to_string(), 200))).end();
+                    }
                     _ => span.end(),
                 }
                 // The reasoning model could not resolve a drafted question: the person gets it.

@@ -123,7 +123,7 @@ func providerTests() {
         expectEqual(line(.local, report(models: [qwen, holoModel, qwen])).text,
                     "Nothing leaves this Mac · Ollama has 3 models")
         expectEqual(line(.local, report(models: [])),
-                    StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:9b in Terminal, then Check again.",
+                    StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:4b in Terminal, then Check again.",
                                checkAgain: true))
         expectEqual(line(.local, report(running: false, models: [])),
                     StatusLine(tone: .warn, text: "Ollama isn't answering at 127.0.0.1:11434. Start it with ollama serve, or get it at ollama.com.",
@@ -508,5 +508,39 @@ func providerTests() {
         expectEqual(ConsentPrompt.away.buttons, [.stayLocal, .tryAgain])
         expectEqual([PromptButton.stayLocal, .useClaude, .checkAgain, .tryAgain].map(\.title),
                     ["Stay local", "Use cloud", "Check again", "Try again"])
+    }
+
+    test("provider: local rows show the core's memory fit") {
+        let wire = try ProtoCoding.decode(CoreMsg.self, from: Data(
+            #"{"type":"models.report","id":1,"claude":"ready","ollama_running":true,"ollama_models":[{"name":"qwen3.5:9b","vision":false,"memory":{"estimate_mib":6144,"limit_mib":12288,"fits":true}},{"name":"big","vision":true}]}"#.utf8))
+        let fits = ModelMemory(estimateMib: 6144, limitMib: 12288, fits: true)
+        expectEqual(wire, .modelsReport(report(models: [OllamaModel(name: "qwen3.5:9b", vision: false, memory: fits),
+                                                        OllamaModel(name: "big", vision: true)])))
+        let tooBig = OllamaModel(name: holo, vision: true, memory: ModelMemory(estimateMib: 20480, limitMib: 12288, fits: false))
+        let r = report(models: [OllamaModel(name: "qwen3.5:9b", vision: false, memory: fits), tooBig])
+        expectEqual(ModelOptions.memoryLine("qwen3.5:9b", report: r)?.text, "Fits · Est. 6.0 GiB · Limit 12.0 GiB")
+        expectEqual(ModelOptions.memoryLine(holo, report: r),
+                    StatusLine(tone: .warn, text: "Over limit · Est. 20.0 GiB · Limit 12.0 GiB", checkAgain: false))
+        // No check from the core is not a pass.
+        expectEqual(ModelOptions.memoryLine(holo, report: report())?.tone, .plain)
+        expectEqual(ModelOptions.memoryLine(holo, report: report(running: false)), nil)
+        expectEqual(ModelOptions.memoryLine("missing:1b", report: r), nil)
+        expectEqual(labels(ModelOptions.ollama(.see, current: holo, report: r)),
+                    ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M · vision · too large"])
+        var settings = saved(localOnly: true, consent: false)
+        settings["models.local_plan"] = .string("qwen3.5:9b")
+        settings["models.local_deep"] = .string(holo)
+        let recorder = Recorder(settings, report: r)
+        let model = recorder.model
+        let screen = SettingsSection.models.rows.first { $0.slot == .see }
+        expectEqual(screen?.memory(settings, report: r)?.tone, .warn)
+        expectEqual(model.statusLine.tone, .warn)
+        expectEqual(model.statusLine.text, "Choose a smaller model for Sees the screen to stay within Wingsuit’s memory limit.")
+        model.values["models.local_deep"] = .string("qwen3.5:9b")
+        expectEqual(model.statusLine.tone, .ok)
+        model.values["models.local_deep"] = .string("missing:1b")
+        expectEqual(model.statusLine.tone, .warn)
+        settings["privacy.local_only"] = .bool(false)
+        expectEqual(screen?.memory(settings, report: r), nil)
     }
 }

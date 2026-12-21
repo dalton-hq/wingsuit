@@ -54,7 +54,7 @@ func cloudProviderTests() {
 
     test("cloud: the status line names the providers the jobs use") {
         func line(_ values: [String: JSONValue], _ r: ModelsReport?) -> StatusLine {
-            ProviderStatus.line(.claude, report: r, ollamaURL: "", models: CloudJobs.models(values))
+            ProviderStatus.line(.claude, report: r, ollamaURL: "", models: ModelJobs.models(values, provider: .claude))
         }
         let r = cloudReport(providers: keyed)
         expectEqual(line(cloudValues(reason: "openrouter:google/gemini-3.5-flash"), r),

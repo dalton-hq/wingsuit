@@ -313,6 +313,16 @@ pub struct OllamaModel {
     /// Ollama lists `"vision"` among the model's capabilities. False on older Ollama versions,
     /// which list none.
     pub vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<ModelMemory>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMemory {
+    pub estimate_mib: u64,
+    pub limit_mib: u64,
+    /// The runtime checks the unrounded estimate.
+    pub fits: bool,
 }
 
 /// A speech-to-text engine (`stt.engine`).

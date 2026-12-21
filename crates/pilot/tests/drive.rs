@@ -4599,6 +4599,24 @@ async fn a_refused_or_blocked_call_stops_without_another_model() {
     }
 }
 
+/// A local model too big for this Mac stops with the reason the person can act on.
+#[tokio::test(start_paused = true)]
+async fn a_model_without_enough_memory_stops_with_its_reason() {
+    let why = "The model needs about 6.4 GiB. Wingsuit allows 5.6 GiB per model.";
+    let local = Outage::new(
+        vec![LlmError::NotEnoughMemory(why.into())],
+        ScriptLlm::new(vec![]),
+    );
+    let fake = mail_driver();
+    let router = llm_router(ScriptLlm::new(vec![]), local.clone(), false);
+    let s = llm_step_harness_with_driver(fake.clone(), fake, PilotConfig::default(), router);
+    let out = drive(&s.ctx, &mail_win(), &goal("anything"), &RecHost::default()).await;
+    assert_eq!(out.end, DriveEnd::Stopped(why.into()));
+    assert_eq!(local.asked().len(), 1);
+    let turns = marks_named(&s.sink, wingsuit_trace::names::DRIVE_TURN);
+    assert_eq!(turns[0].attrs["error"], why);
+}
+
 /// Tells the turn the server is working (as a thinking model does before its first words), stays
 /// silent for `silent`, then answers through `then`.
 struct Thinks {

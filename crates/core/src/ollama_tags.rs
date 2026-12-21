@@ -7,7 +7,8 @@
 
 use serde_json::Value;
 use url::Url;
-use wingsuit_proto::messages::OllamaModel;
+use wingsuit_llm::ollama::model_memory;
+use wingsuit_proto::messages::{ModelMemory, OllamaModel};
 
 use crate::config::is_loopback_url;
 use crate::doctor::HTTP_TIMEOUT;
@@ -58,6 +59,7 @@ pub async fn fetch(raw_url: &str) -> Result<Value, TagsError> {
 /// `model` when that is missing. `vision` is true when its `capabilities` list `"vision"`; older
 /// Ollama versions list none, so their models read as text-only.
 pub fn installed(tags: &Value) -> Vec<OllamaModel> {
+    let ram = crate::sysinfo::total_ram_bytes();
     let text = |m: &Value, key: &str| {
         m.get(key)
             .and_then(Value::as_str)
@@ -74,9 +76,23 @@ pub fn installed(tags: &Value) -> Vec<OllamaModel> {
                 .get("capabilities")
                 .and_then(Value::as_array)
                 .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("vision")));
-            Some(OllamaModel { name, vision })
+            let memory = memory_report(&name, ram);
+            Some(OllamaModel {
+                name,
+                vision,
+                memory,
+            })
         })
         .collect()
+}
+
+pub fn memory_report(name: &str, ram: u64) -> Option<ModelMemory> {
+    let usage = model_memory(name, ram)?;
+    Some(ModelMemory {
+        estimate_mib: (usage.estimate_gib * 1024.0).round() as u64,
+        limit_mib: (usage.limit_gib * 1024.0).round() as u64,
+        fits: usage.fits(),
+    })
 }
 
 #[cfg(test)]
@@ -89,7 +105,23 @@ mod tests {
         OllamaModel {
             name: name.into(),
             vision,
+            memory: memory_report(name, crate::sysinfo::total_ram_bytes()),
         }
+    }
+
+    #[test]
+    fn memory_report_for_a_16_gib_mac() {
+        let ram = 16 << 30;
+        let qwen = memory_report("qwen3.5:4b", ram).unwrap();
+        assert!(qwen.fits);
+        assert_eq!(qwen.estimate_mib, 3482);
+        let holo = memory_report("hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M", ram).unwrap();
+        assert!(!holo.fits);
+        assert_eq!(holo.estimate_mib, 6554);
+        assert_eq!(holo.limit_mib, 5734);
+        assert_eq!(qwen.limit_mib, holo.limit_mib);
+        assert_eq!(memory_report("custom", ram), None);
+        assert_eq!(memory_report("qwen3.5:4b", 0), None);
     }
 
     /// The reference capture (`docs/reference/ollama-http.md` §4), with Qwen listing no vision.
