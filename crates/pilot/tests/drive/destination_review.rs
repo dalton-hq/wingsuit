@@ -13,8 +13,8 @@ fn rooms() -> WindowSnapshot {
     s
 }
 
-const PROCEED: &str = r#"{"requested":"Design review","evidence":"Design review","reason":"The open room matches.","decision":"proceed"}"#;
-const LAUNCH: &str = r#"{"requested":"Launch planning","evidence":"Launch planning","reason":"The editor belongs to Launch planning.","decision":"proceed"}"#;
+const PROCEED: &str = r#"{"requested":"Design review","evidence":"Design review","reason":"The open room matches.","expects_reply":false,"decision":"proceed"}"#;
+const LAUNCH: &str = r#"{"requested":"Launch planning","evidence":"Launch planning","reason":"The editor belongs to Launch planning.","expects_reply":false,"decision":"proceed"}"#;
 const REPLAN: &str = r#"{"decision":"replan","reason":"The editor belongs to Design review. Launch planning is only a navigation choice."}"#;
 
 fn write(text: &str) -> Turn {
@@ -444,24 +444,24 @@ async fn an_approval_must_connect_a_named_destination_to_the_observed_label() {
     for (goal_text, reply, allowed) in [
         (
             "ask Launch planning for news",
-            r#"{"requested":"Launch planning","evidence":"Message Design review","reason":"Looks right.","decision":"proceed"}"#,
+            r#"{"requested":"Launch planning","evidence":"Message Design review","reason":"Looks right.","expects_reply":false,"decision":"proceed"}"#,
             false,
         ),
         ("ask Launch planning for news", PROCEED, false),
         ("ask Design reviewer for news", PROCEED, false),
         (
             "Ask the “Design review” conversation in the app about delays",
-            r#"{"requested":"Design review","evidence":"The heading is Design review and the editor is Message Design review.","reason":"Both identify the requested room.","decision":"proceed"}"#,
+            r#"{"requested":"Design review","evidence":"The heading is Design review and the editor is Message Design review.","reason":"Both identify the requested room.","expects_reply":false,"decision":"proceed"}"#,
             true,
         ),
         (
             "ask design review for news",
-            r#"{"requested":"design review","evidence":"Message Design review","reason":"The editor matches.","decision":"proceed"}"#,
+            r#"{"requested":"design review","evidence":"Message Design review","reason":"The editor matches.","expects_reply":false,"decision":"proceed"}"#,
             true,
         ),
         (
             "draft a question in the current editor",
-            r#"{"requested":"","evidence":"Message Design review","reason":"This is the current editor.","decision":"proceed"}"#,
+            r#"{"requested":"","evidence":"Message Design review","reason":"This is the current editor.","expects_reply":false,"decision":"proceed"}"#,
             true,
         ),
     ] {
@@ -472,4 +472,170 @@ async fn an_approval_must_connect_a_named_destination_to_the_observed_label() {
         drive(&h.s.ctx, &rooms().info, &goal(goal_text), h.host.as_ref()).await;
         assert_eq!(typed(&h.s.fake).len(), usize::from(allowed), "{reply}");
     }
+}
+
+const QUESTION: &str = r#"{"requested":"Design review","evidence":"Design review","reason":"The question needs a reply.","expects_reply":true,"decision":"proceed"}"#;
+const PENDING: &str =
+    r#"{"verdict":"waiting_for_reply","reason":"Only the outgoing message is visible."}"#;
+const ANSWERED: &str = r#"{"verdict":"answered","reason":"The new answer says Friday."}"#;
+
+fn conversation(h: &Harness) {
+    h.s.fake.add_window(rooms());
+    h.menus.on_action_late("return", |s| {
+        s.elements[1].value = None;
+        s.elements
+            .push(el(5, "AXStaticText", "When can we ship?", r(100., 200.)));
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_needs_a_new_reply_even_when_the_send_batch_claimed_done() {
+    let llm = ScriptLlm::new(vec![
+        write("When can we ship?"),
+        says(turn(
+            "Sent",
+            vec![act(json!({"do":"key","keys":"return"}))],
+            true,
+        )),
+        says(answer_turn("Sent. They are working on it.")),
+        says(answer_turn("We can ship on Friday.")),
+    ]);
+    llm.reviews.lock().unwrap().extend([QUESTION; 2]);
+    llm.script_verdicts(&[PENDING, ANSWERED]);
+    let h = cloud_harness(llm.clone());
+    conversation(&h);
+    let fake = h.s.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let mut snap = fake.snapshot_of(CHAT).unwrap();
+        snap.elements
+            .push(el(6, "AXStaticText", "Friday works.", r(100., 300.)));
+        fake.add_window(snap);
+    });
+    let start = tokio::time::Instant::now();
+    let out = drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("Ask Design review when we can ship"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(&out.end, DriveEnd::Done {answer: Some(s)} if s.contains("Friday")),
+        "{:?}",
+        out.end
+    );
+    assert!(start.elapsed() < Duration::from_secs(18));
+    assert!(llm.seen(2).contains("When can we ship?"));
+    assert!(llm.seen(3).contains("Friday works."));
+    assert_eq!(llm.audit_models(), [REASON_MODEL, REASON_MODEL]);
+    assert!(text_of(&llm.audits()[1], 0).contains("Friday works."));
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert_eq!(typed(&h.s.fake).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unverified_or_delivery_only_verdict_cannot_certify_a_reply() {
+    for verdict in ["{}", r#"{"verdict":"achieved","reason":"Sent."}"#] {
+        let llm = ScriptLlm::new(vec![
+            write("When can we ship?"),
+            submit(),
+            says(answer_turn("Sent.")),
+        ]);
+        llm.reviews.lock().unwrap().extend([QUESTION; 2]);
+        llm.script_verdicts(&[verdict]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        conversation(&h);
+        let out = drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("Ask Design review when we can ship"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(matches!(out.end, DriveEnd::Stopped(_)), "{:?}", out.end);
+        assert_eq!(pressed(&h.s.fake), ["return"]);
+        assert_eq!(llm.audits().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delivery_only_request_can_finish_without_a_reply_even_for_a_question() {
+    let llm = ScriptLlm::new(vec![
+        write("When can we ship?"),
+        submit(),
+        says(answer_turn("Sent.")),
+    ]);
+    llm.reviews.lock().unwrap().extend([PROCEED; 2]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"Sent."}"#]);
+    let h = cloud_harness(llm.clone());
+    conversation(&h);
+    let out = drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("Send Design review the message 'When can we ship?'"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert_eq!(llm.audit_models(), [SEE_MODEL]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_while_waiting_for_a_reply_ends_the_wait_without_retrying() {
+    let llm = ScriptLlm::new(vec![
+        write("When can we ship?"),
+        submit(),
+        says(turn("Checking", vec![act(json!({"do":"wait"}))], false)),
+    ]);
+    llm.reviews.lock().unwrap().extend([QUESTION; 2]);
+    let h = cloud_harness(llm.clone());
+    conversation(&h);
+    let cancel = h.s.ctx.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        cancel.cancel();
+    });
+    let out = drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("Ask Design review when we can ship"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Cancelled), "{:?}", out.end);
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert_eq!(llm.requests().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_reply_waits_only_until_the_goal_deadline_and_never_resends() {
+    let llm = ScriptLlm::new(vec![
+        write("When can we ship?"),
+        submit(),
+        says(answer_turn("Sent.")),
+    ]);
+    llm.reviews.lock().unwrap().extend([QUESTION; 2]);
+    llm.script_verdicts(&[PENDING]);
+    let mut cfg = PilotConfig::default();
+    cfg.drive.local_total_ms = 6_000;
+    let h = harness(cfg, llm.clone(), vec![]);
+    conversation(&h);
+    let start = tokio::time::Instant::now();
+    let out = drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("Ask Design review when we can ship"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(out.end, DriveEnd::Stopped(ref s) if s.contains("reply")),
+        "{:?}",
+        out.end
+    );
+    assert!(start.elapsed() < Duration::from_secs(7));
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert_eq!(llm.requests().len(), 3);
 }

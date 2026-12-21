@@ -83,7 +83,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. whole_request, when there, is what the goal is one part of: other agents do the rest, so judge only the goal. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something to be made or done (a text written, a document created, a message sent, a row added) needs a new one from this run: when the agent changed nothing, it is not_achieved, however well what was already there fits. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, page_text, found, read_before or the tools' result lines show (page_text and found hold what the page or window says, on screen or not). Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. whole_request, when there, is what the goal is one part of: other agents do the rest, so judge only the goal. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something to be made or done (a text written, a document created, a message sent, a row added) needs a new one from this run: when the agent changed nothing, it is not_achieved, however well what was already there fits. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, page_text, found, read_before or the tools' result lines show (page_text and found hold what the page or window says, on screen or not). When the goal asks an interactive conversation a question to obtain information, the agent must report the new reply. If only the submission or a response in progress is visible, say waiting_for_reply. A delivery-only goal can finish once sent, even when the sent text contains a question. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\" | \"waiting_for_reply\", \"reason\": \"...\"}.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many turns in a row the agent may stay in a browser tab that is hidden from it.
@@ -1982,7 +1982,29 @@ async fn wait_for_words(
     }
 }
 
-/// The window's tree: as a page (its document) when `page`, else as an app window.
+/// A changed window is a reason to read again, never proof of a reply.
+/// Give streaming text a moment to settle. Periodically return to the
+/// planner even on a canvas or a window with a constantly changing clock.
+async fn wait_for_change(ctx: &AgentCtx, obs: &Observed, scope: Scope, worked: &[Rect]) {
+    let mut previous = obs.state;
+    let mut changed = Instant::now();
+    let poll = async {
+        loop {
+            sleep(WORDS_POLL).await;
+            let Ok(Some(now)) = view_state(ctx, &obs.snap.info, scope, worked).await else {
+                return;
+            };
+            if now != previous {
+                previous = now;
+                changed = Instant::now();
+            } else if now != obs.state && changed.elapsed() >= WAIT {
+                return;
+            }
+        }
+    };
+    let _ = timeout(WORDS_WAIT, poll).await;
+}
+
 /// The digest an observation of `win` in `scope` would have now, from one snapshot: no
 /// observation is built and no pixels are read. `None` for an app with no window, which shows
 /// nothing to change.
@@ -2544,12 +2566,13 @@ fn full_stop(text: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Achieved,
+    WaitingForReply,
     NotAchieved(String),
     /// The text of the screen can't show what the goal asks for: a picture of the window can.
     NeedsPicture,
 }
 
-fn parse_verdict(text: &str) -> Option<Verdict> {
+fn parse_verdict(text: &str, expects_reply: bool) -> Option<Verdict> {
     let text = text.trim();
     let text = text
         .strip_prefix("```json")
@@ -2557,7 +2580,9 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
         .map_or(text, |t| t.trim_end_matches("```").trim());
     let v: Value = serde_json::from_str(text).ok()?;
     match v.get("verdict")?.as_str()? {
-        "achieved" => Some(Verdict::Achieved),
+        "achieved" if !expects_reply => Some(Verdict::Achieved),
+        "answered" if expects_reply => Some(Verdict::Achieved),
+        "waiting_for_reply" => Some(Verdict::WaitingForReply),
         "needs_picture" => Some(Verdict::NeedsPicture),
         "not_achieved" => {
             let reason = v.get("reason").and_then(Value::as_str).unwrap_or("").trim();
@@ -2573,11 +2598,20 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
 
 /// The schema of an audit's answer.
 pub fn verdict_schema() -> Value {
+    audit_schema(false)
+}
+
+fn audit_schema(expects_reply: bool) -> Value {
+    let success = if expects_reply {
+        "answered"
+    } else {
+        "achieved"
+    };
     json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "verdict": {"type": "string", "enum": ["achieved", "not_achieved", "needs_picture"]},
+            "verdict": {"type": "string", "enum": [success, "not_achieved", "needs_picture", "waiting_for_reply"]},
             "reason": {"type": "string"}
         },
         "required": ["verdict", "reason"]
@@ -2602,6 +2636,7 @@ pub const NOTHING_NEW: &str = "The agent made and changed nothing in this run: i
 /// the agent judged it from, if any, and what it tells the person.
 struct Claim {
     state: String,
+    expects_reply: bool,
     seen: Option<Vec<u8>>,
     /// A press showed only in how the window looks: the text alone can't judge this claim.
     by_looks: bool,
@@ -2624,6 +2659,7 @@ async fn audit_claim(
     by: Mind,
     Claim {
         state,
+        expects_reply,
         seen,
         by_looks,
         untouched,
@@ -2651,7 +2687,18 @@ async fn audit_claim(
     };
     let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
     let pictured_audit = format!("{audit}\n{JUDGE_THE_IMAGE}");
-    let sees = llm.uses_cloud_for(LlmRole::Deep);
+    let sees = llm.uses_cloud_for(LlmRole::Deep) && llm.uses_cloud_for(LlmRole::Plan);
+    // A reply has to answer our question in the right conversation. Use
+    // the independent reasoning model if it can see the same evidence.
+    let judge = |pictured: bool| {
+        if expects_reply && can_escalate(llm) && (!pictured || llm.reason_sees()) {
+            LlmRole::Reason
+        } else if !llm.uses_cloud_for(LlmRole::Plan) {
+            LlmRole::Plan
+        } else {
+            audit_role(llm, pictured)
+        }
+    };
     // The reasoning model made the claim: a turn of its own, reading text or seeing the picture.
     let by_reason = by == Mind::Deep && (seen.is_none() || llm.reason_sees());
     // A "done" judged from a picture of the window is audited from that picture: the text alone
@@ -2665,15 +2712,16 @@ async fn audit_claim(
             audited(
                 ctx,
                 llm,
-                audit_role(llm, true),
+                judge(true),
                 pictured_audit.clone(),
                 Some(png.clone()),
+                expects_reply,
             )
             .await,
             true,
         ),
         None => (
-            audited(ctx, llm, audit_role(llm, false), audit, None).await,
+            audited(ctx, llm, judge(false), audit, None, expects_reply).await,
             false,
         ),
     };
@@ -2690,18 +2738,24 @@ async fn audit_claim(
             Some((png, _)) => {
                 pictured = true;
                 shown = Some(png.clone());
-                audited(ctx, llm, audit_role(llm, true), pictured_audit, Some(png))
-                    .await
-                    .filter(|(v, _)| *v != Verdict::NeedsPicture)
+                audited(
+                    ctx,
+                    llm,
+                    judge(true),
+                    pictured_audit,
+                    Some(png),
+                    expects_reply,
+                )
+                .await
+                .filter(|(v, _)| *v != Verdict::NeedsPicture)
             }
             None => None,
         };
     }
     // The model that gave the verdict: a backup's, when it took the turn.
-    let model = judged.as_ref().map_or_else(
-        || llm.pick(audit_role(llm, pictured)).1,
-        |(_, by)| by.clone(),
-    );
+    let model = judged
+        .as_ref()
+        .map_or_else(|| llm.pick(judge(pictured)).1, |(_, by)| by.clone());
     let mut verdict = judged.map(|(v, _)| v);
     let mut span = span
         .attr("pictured", json!(pictured))
@@ -2715,6 +2769,7 @@ async fn audit_claim(
     // the reasoning model's own "done" is checked again by it, afresh, with the objection to
     // weigh. Its answer stands; with none, the rejection does.
     if let Some(Verdict::NotAchieved(reason)) = &verdict
+        && !expects_reply
         && by_reason
         && rechecks(llm, pictured)
     {
@@ -2732,7 +2787,7 @@ async fn audit_claim(
         } else {
             text
         };
-        let second = audited(ctx, llm, LlmRole::Reason, text, shown)
+        let second = audited(ctx, llm, LlmRole::Reason, text, shown, false)
             .await
             .filter(|(v, _)| *v != Verdict::NeedsPicture);
         let by = second
@@ -2758,6 +2813,7 @@ const JUDGE_THE_IMAGE: &str = "The image is the window as it is now: judge by it
 fn verdict_name(verdict: Option<&Verdict>) -> &'static str {
     match verdict {
         Some(Verdict::Achieved) => "achieved",
+        Some(Verdict::WaitingForReply) => "waiting_for_reply",
         Some(Verdict::NotAchieved(_)) => "not_achieved",
         Some(Verdict::NeedsPicture) | None => "no_answer",
     }
@@ -2792,6 +2848,7 @@ async fn audited(
     role: LlmRole,
     text: String,
     picture: Option<Vec<u8>>,
+    expects_reply: bool,
 ) -> Option<(Verdict, String)> {
     let (client, model) = llm.pick(role);
     let (limit, hedge) = if role == LlmRole::Reason {
@@ -2803,8 +2860,12 @@ async fn audited(
         Some(png) => vec![Part::ImagePng(png), Part::Text(text)],
         None => vec![Part::Text(text)],
     };
+    let mut system = VERIFY_PROMPT.to_string();
+    if expects_reply {
+        system.push_str("\nThis goal requires a reply. Use answered in place of achieved ONLY if the agent's answer conveys the substance of a new, complete reply to this run's question from the intended destination. Check it against the evidence and cite the reply in reason. Earlier messages and the outgoing question do not count. If still pending, use waiting_for_reply. If visible but missing or misreported in answer, use not_achieved. Never recommend resending.");
+    }
     let req = LlmRequest {
-        system: VERIFY_PROMPT.to_string(),
+        system,
         messages: vec![LlmMessage {
             role: Role::User,
             parts,
@@ -2812,7 +2873,7 @@ async fn audited(
         // Room for the model's own thinking before the short verdict.
         max_tokens: 800,
         effort: Some(Effort::Low),
-        json_schema: Some(verdict_schema()),
+        json_schema: Some(audit_schema(expects_reply)),
     };
     let until = tokio::time::Instant::now() + deadline(ctx, llm, false, role).min(limit);
     let ask = || {
@@ -2824,7 +2885,7 @@ async fn audited(
                 .ok()?;
             let by = res.answered_by.unwrap_or(model);
             (res.stop == StopReason::EndTurn)
-                .then(|| parse_verdict(&res.text))
+                .then(|| parse_verdict(&res.text, expects_reply))
                 .flatten()
                 .map(|v| (v, by))
         }
@@ -6961,6 +7022,8 @@ async fn run(
         .chain([win.win])
         .collect();
     let mut submissions: Vec<String> = Vec::new();
+    // Only an actual submission incurs the obligation, never a draft.
+    let mut expects_reply = false;
     let mut objections = 0;
     let mut history: Vec<String> = seed;
     let mut scratch = Scratch::default();
@@ -7041,7 +7104,13 @@ async fn run(
         limits.local_total_ms
     };
     let ends = Deadline::new(&ctx.gate, Duration::from_millis(u64::from(total)));
-    let too_long = || DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into());
+    let limit_reached = |reply: bool, message: &str| {
+        DriveEnd::Stopped(if reply {
+            "I ran out of time before I could verify a reply. Check the conversation before sending again.".into()
+        } else {
+            message.into()
+        })
+    };
     // The goal with what the user added while the loop worked.
     let mut steered = goal.clone();
     // What they added that no plan has read yet.
@@ -7064,10 +7133,10 @@ async fn run(
             }
         }
         if *turns >= limits.max_turns {
-            return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
+            return limit_reached(expects_reply, copy::DRIVE_BUDGET);
         }
         if ends.passed() {
-            return too_long();
+            return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
         }
         // A pause (barge-in, or the user taking the window back) holds the loop here; Stop
         // ends it.
@@ -7110,6 +7179,7 @@ async fn run(
         if !added.is_empty() {
             // The completed batch only answered the previous request.
             claimed = None;
+            expects_reply = false;
             take_added(&added, &mut unheard, &mut steered, &mut history);
         }
         let goal = &steered;
@@ -7321,6 +7391,9 @@ async fn run(
                 "<submissions>Possible submissions this run. Verify the result before doing anything similar.\n{}\n</submissions>\n",submissions.join("\n")
             ));
         }
+        if expects_reply {
+            obs.text.push_str("<reply_required>Bring back the new reply to this run's question. Read it in the intended conversation and report its substance in answer. While it is pending or streaming, wait. Never resend to get a response.</reply_required>\n");
+        }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
         let text = turn_text(
@@ -7397,7 +7470,7 @@ async fn run(
                 d = decide(ctx, host, llm, text, turn == 1, (mind, careful), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();
-                    return too_long();
+                    return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
                 }
             },
         };
@@ -7628,7 +7701,7 @@ async fn run(
             // that held before the run began, a puzzle solved earlier). It is sent back once for
             // a check; a second one is the audit's to judge in the cloud, and with no audit it
             // ends the run unconfirmed.
-            if actions.last.is_none() && plan.answer.is_none() {
+            if actions.last.is_none() && plan.answer.is_none() && !expects_reply {
                 if !reminded {
                     reminded = true;
                     retry_plan = true;
@@ -7648,6 +7721,7 @@ async fn run(
                         goal,
                         mind,
                         Claim {
+                            expects_reply: false,
                             state: turn_text(
                                 goal,
                                 checklist.as_deref(),
@@ -7720,21 +7794,25 @@ async fn run(
             }
             return DriveEnd::Asked(q);
         }
-        // Done means the observation shows the goal reached: with actions still to run, they
-        // run and the next turn checks.
-        if plan.done && plan.actions.is_empty() {
+        let mut awaiting = !hidden
+            && expects_reply
+            && matches!(plan.actions.as_slice(), [a] if a.verb == Verb::Wait && a.text.is_none() && a.gone.is_none());
+        let finishing = plan.done && plan.actions.is_empty();
+        if finishing {
             // A "done" after changes has to be true: a second look at the same screen, with the
             // answer the agent gives, if any, judged with it. So does one with nothing done on a
             // goal that asks for more than an answer: what it found may be an earlier run's work.
-            // Local models skip it (a second call would cost more than the turn).
-            if (actions.attempts > 0 || plan.question != Some(true))
-                && !settled
-                && !ctx.cfg.dry_run
-                && llm.uses_cloud_for(LlmRole::Plan)
+            // Local models ordinarily skip this extra call. A required
+            // reply still needs evidence, checked by a local model.
+            if expects_reply
+                || ((actions.attempts > 0 || plan.question != Some(true))
+                    && !settled
+                    && !ctx.cfg.dry_run
+                    && llm.uses_cloud_for(LlmRole::Plan))
             {
                 // A run the check stops ends on the check, not on planning.
                 host.progress(Progress::CheckResult);
-                let verdict = audit_claim(
+                let audit = audit_claim(
                     ctx,
                     llm,
                     win,
@@ -7743,6 +7821,7 @@ async fn run(
                     goal,
                     mind,
                     Claim {
+                        expects_reply,
                         state: turn_text(
                             goal,
                             checklist.as_deref(),
@@ -7752,14 +7831,32 @@ async fn run(
                             turn,
                             limits.max_turns,
                         ),
-                        seen,
+                        seen: seen.clone(),
                         by_looks: scratch.by_looks,
                         untouched: !actions.made,
                         answer: plan.answer.clone(),
                     },
-                )
-                .await;
-                if let Some(Verdict::NotAchieved(reason)) = verdict {
+                );
+                let verdict = tokio::select! {
+                    result = ticket.read_only(ctx, audit) => match result {
+                        Err(end) => return end,
+                        Ok(None) => {
+                            spoiled = true;
+                            continue;
+                        }
+                        Ok(Some(verdict)) => verdict,
+                    },
+                    () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
+                };
+                if verdict == Some(Verdict::WaitingForReply) {
+                    if submissions.is_empty() {
+                        return DriveEnd::Stopped(
+                            "I couldn't verify that the question was sent.".into(),
+                        );
+                    }
+                    expects_reply = true;
+                    awaiting = true;
+                } else if let Some(Verdict::NotAchieved(reason)) = verdict {
                     if rejections >= MAX_REJECTIONS {
                         return audit_refused(plan.answer.as_deref(), &reason);
                     }
@@ -7768,13 +7865,44 @@ async fn run(
                     harder = true;
                     history.push(format!("Not done yet: {}", clip(&reason, 160)));
                     continue;
+                } else if expects_reply
+                    && (verdict != Some(Verdict::Achieved) || plan.answer.is_none())
+                {
+                    return DriveEnd::Stopped(
+                        "I couldn't verify a new reply. Check the conversation before sending again.".into(),
+                    );
                 }
             }
+        }
+        if awaiting {
+            // A hidden tab or a window in use is never read by the poll.
+            if hidden {
+                waits = theirs;
+                history.push(
+                    "The conversation is out of view. Check it again before reporting a reply."
+                        .into(),
+                );
+                continue;
+            }
+            host.progress(Progress::CheckResult);
+            let change = wait_for_change(ctx, &obs, scope, &scratch.worked);
+            tokio::select! {
+                result = ticket.read_only(ctx, change) => match result {
+                    Err(end) => return end,
+                    Ok(None) => spoiled = true,
+                    Ok(Some(())) => history.push("Waited for a reply. Check the latest view.".into()),
+                },
+                () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
+            }
+            continue;
+        }
+        if finishing {
             let done = DriveEnd::Done {
                 answer: plan.answer.map(|a| clip(&a, MAX_ANSWER)),
             };
             // Words that came in while it planned or checked change the goal it judged done.
             if let Some(added) = added_before_done(&done, host) {
+                expects_reply = false;
                 take_added(&added, &mut unheard, &mut steered, &mut history);
                 continue;
             }
@@ -7794,6 +7922,7 @@ async fn run(
             ));
             continue;
         }
+        let mut batch_expects_reply = false;
         if !ctx.cfg.dry_run
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
         {
@@ -7806,7 +7935,7 @@ async fn run(
                 .agent(&ctx.name);
             let review = tokio::select! {
                 result = ticket.read_only(ctx,check) => result,
-                () = ends.wait() => return too_long(),
+                () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
             };
             match review {
                 Err(end) => return end,
@@ -7814,8 +7943,11 @@ async fn run(
                     spoiled = true;
                     continue;
                 }
-                Ok(Some(destination::Decision::Proceed)) => {
-                    span.attr("decision", json!("proceed")).end();
+                Ok(Some(destination::Decision::Proceed { expects_reply })) => {
+                    batch_expects_reply = expects_reply;
+                    span.attr("decision", json!("proceed"))
+                        .attr("expects_reply", json!(expects_reply))
+                        .end();
                     match ticket
                         .read_only(ctx, destination::still_current(ctx, &obs))
                         .await
@@ -7935,10 +8067,10 @@ async fn run(
                 Err(end) => return end,
             }
             if actions.attempts >= limits.max_actions {
-                return DriveEnd::Stopped(copy::DRIVE_BUDGET.into());
+                return limit_reached(expects_reply, copy::DRIVE_BUDGET);
             }
             if ends.passed() {
-                return too_long();
+                return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
             }
             actions.attempts += 1;
             let (line_text, hist) = describe(act, &obs, &ctx.typed_secrets());
@@ -8025,6 +8157,7 @@ async fn run(
                     destination::receipt(&obs, &scratch, act, marked, &ctx.typed_secrets())
             {
                 submissions.push(format!("Turn {turn}: {receipt}"));
+                expects_reply |= batch_expects_reply;
                 if matches!(did.flow, Flow::Next) && i + 1 < plan.actions.len() {
                     did.flow = Flow::Look;
                 }
@@ -8192,7 +8325,11 @@ async fn run(
         // Every step of a batch said to finish the goal ran: the next look is its "done", for
         // the audit to judge, where there is one in the cloud, with the answer it gives; marks
         // were for the screen before the batch.
-        if plan.done && ran_steps == plan.actions.len() && llm.uses_cloud_for(LlmRole::Plan) {
+        if plan.done
+            && !expects_reply
+            && ran_steps == plan.actions.len()
+            && llm.uses_cloud_for(LlmRole::Plan)
+        {
             claimed = Some(TurnAnswer {
                 actions: Vec::new(),
                 show: None,
