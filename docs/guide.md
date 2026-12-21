@@ -102,7 +102,7 @@ Documents open in apps, such as a note in TextEdit, are the agent's to read and 
 
 **Two apps at once**
 
-Give each agent enough information to start on its own. Try the [two recorded examples](demo/) with the sample files open in Chromium and TextEdit.
+Splitting one request across agents requires a [cloud model](#models). Give each agent enough information to start on its own. Try the [two recorded examples](demo/) with the sample files open in Chromium and TextEdit. With the default local Qwen model, ask for the two jobs separately and wait for the first to finish.
 
 | Situation | In Chromium | In TextEdit |
 |---|---|---|
@@ -119,7 +119,7 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 
 1. **Wingsuit chooses where to look first.** It uses window metadata locally to resolve app, title and location cues. With no specific cue it starts in the frontmost usable window. The agent reads the request with the selected window and plans its first actions in the same model call.
 2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or a cloud model if you allow it.
-3. **It can share the work.** For parts that belong in different apps, the agent may hand each part to its own agent.
+3. **It can share the work.** A cloud model can assign independent parts of a request to different agents.
 4. **Files go through one file action** (above): the agent chooses the folder and file. The file tool checks the destination again before saving.
 5. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
 
@@ -371,7 +371,7 @@ Other live mail evaluations still require a test address you own.
 
 ## Latency dashboard
 
-[docs/latency/index.html](latency/index.html) is the latest bench report as a static page. Regenerate it with `make dashboard`. It names the stack each run used, and its numbers are synthetic unless a run says otherwise.
+Run `make dashboard` to generate the latest local bench report at `docs/latency/index.html`. It names the stack each run used, and its numbers are synthetic unless a run says otherwise.
 
 ## Developing
 

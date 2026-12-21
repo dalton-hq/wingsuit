@@ -5,52 +5,43 @@
 <h1 align="center">Wingsuit</h1>
 
 <p align="center">
-  <strong>Run AI agents side by side in your Mac apps.</strong><br>
-  Say it or type it. Each agent gets a pointer. You keep yours.
+  <strong>Run AI agents in different Mac apps at the same time.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg"><strong>Download for Mac ↓</strong></a> ·
-  <a href="#quick-start">Install</a> ·
-  <a href="docs/demo/">Try both demos</a> ·
-  <a href="#controls">Controls</a> ·
-  <a href="#models-and-privacy">Privacy</a> ·
-  <a href="benchmarks/">Benchmarks</a> ·
+  <a href="https://raw.githubusercontent.com/dalton-hq/wingsuit/main/docs/demo/Wingsuit-examples.zip">Get the demo files (ZIP)</a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="docs/guide.md">Guide</a>
 </p>
 
-<a href="docs/demo/#design-night"><img src="docs/media/wingsuit-demo.gif" width="100%" alt="Agent A changes the venue, address and time in Chromium while agent B drafts a note to all 64 attendees in TextEdit."></a>
+<p align="center">
+  Free and open source · Apple silicon · macOS 26+ · Notarized by Apple
+</p>
 
-**You’re still working on your slides when the venue calls. The new room is across town.**
+The venue changed. **One agent updates the event page in Chromium. Another drafts an email to 64 guests in TextEdit.** Click into the draft to rewrite the opening line. The writer pauses while the browser agent keeps going.
 
-> We’re moving to The Foundry, 80 Water Street, at 7. Update the event page and draft a note to everyone coming. Leave it for me to send.
+**Local by default.** You can talk or type and run one task at a time without an API key. To split one request between agents as shown below, [connect a cloud model](#models-and-privacy).
 
-Watch the two pointers. While **A** changes the listing in Chromium, **B** writes the email in TextEdit. You can keep working on your slides. If you want to rewrite the opening line, click into the draft. B pauses and A keeps going.
+<a href="docs/demo/#design-night"><img src="docs/media/wingsuit-demo.gif" width="100%" alt="Two Wingsuit pointers. One changes the venue to The Foundry, 80 Water Street, at 7 PM. The other drafts the same details in TextEdit."></a>
 
-### Launch morning
+[Try the venue change](docs/demo/#design-night) · [See the support inbox example](#launch-morning)
 
-Four tickets came in while you were shipping. Which customers are stuck, and what can you tell them right now?
-
-<a href="docs/demo/#launch-morning"><img src="docs/media/wingsuit-triage.gif" width="100%" alt="One agent flags expired sign-in links and PDF export crashes. The other turns an engineer’s notes into a status update explaining the PNG workaround."></a>
-
-**A** flags the two bugs and leaves the feature requests alone. **B** turns a developer’s shorthand into an update that gives customers a workaround without promising a fix date.
-
-Both clips are screen recordings of a development build using Gemini and Claude. Each started with one request. We used fictional data, added titles and cut wait time. [Try the same requests with the original files →](docs/demo/)
+*Selected moments from a development build using Gemini and Claude. We used fictional data, added titles and cut waiting time. No email was sent. The recording shows the two agents at work. You can try taking over the draft yourself.*
 
 ## Quick start
 
-Click Wingsuit in the Dock to open its panel. The menu bar icon still gives you quick access to Settings and Setup. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
-
 **[Download Wingsuit for Mac ↓](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/latest)
 
-**Apple silicon · macOS 26+ · Signed with Developer ID and notarized by Apple.** No Homebrew or Terminal required.
+The download is signed with Developer ID. You don’t need Homebrew or Terminal.
 
 1. Open **Wingsuit.dmg**. Drag **Wingsuit** onto **Applications**, then open it there.
 2. In **Setup**, choose a local model and click **Download**. Keep the suggested model for everyday use, or try [Qwen 2B (experimental)](docs/research/2026-12-20-compact-model.md) for a smaller download of about 1.9 GB. It can miss steps or write in the wrong place. Wingsuit reuses installed models. You can switch models or providers in **Settings → Models**.
 3. Grant the [four permissions](docs/permissions.md) and relaunch when prompted. You can [pick a microphone](docs/guide.md#choose-a-microphone) just for Wingsuit.
-4. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. You should hear or see **Example Domain**.
 
-**Before your first task** · Wingsuit [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the [example files](docs/demo/) first. Press **Esc twice** to stop pending work.
+**Wingsuit [acts immediately](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes.** Press **Esc twice** to stop pending work. This can’t undo a completed action.
+
+Click Wingsuit in the Dock and type **“Open example.com in Safari and tell me the page title”** or hold <kbd>⌥ Space</kbd> while you say it. Look for **Example Domain**. Use the menu bar icon to reopen Settings or Setup.
 
 **Upgrading from 0.1.4 or earlier?** Choose **Check for Updates…** in the Wingsuit menu. If you’re on 0.1.0, install the disk image manually. Starting with 0.1.5, Wingsuit uses a new [signing identity](docs/onboarding.md#why-rebuilds-stop-asking). If macOS asks for access again, open **Setup…** to review permissions.
 
@@ -75,7 +66,17 @@ If setup stalls, reopen **Setup…** in the menu bar. See [model setup](docs/gui
 
 ## What to ask for
 
-Give independent jobs to different apps. When the second job needs an answer from the first, say so.
+### Launch morning
+
+Four tickets came in overnight. Two people are blocked. One agent flags the broken sign-in links and PDF exports in Chromium. The other turns the engineer’s notes into a short workaround in TextEdit.
+
+<a href="docs/demo/#launch-morning"><img src="docs/media/wingsuit-triage.gif" width="100%" alt="The support inbox shows two urgent tickets. The draft tells Mac users they can export a PNG while PDF export is broken."></a>
+
+[Try the support inbox](docs/demo/#launch-morning) · *Selected moments from the same cloud setup, with fictional tickets and waits removed. Nothing was published.*
+
+### More examples
+
+With a cloud model, give independent jobs to different apps. With the default local model, ask for one job at a time. When a step depends on an earlier result, say so.
 
 | When you’re… | Try asking… |
 | --- | --- |
