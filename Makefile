@@ -70,6 +70,7 @@ test-rust:
 test-shell-and-scripts: shell-test test-helpers test-teammate
 
 test-helpers:
+	python3 scripts/package-examples.py --check
 	python3 -B -m unittest scripts.test_bench_local_models scripts.test_release_mac scripts.test_speech_server
 	models/test-kev.sh
 	# The Ask-socket driver for the real-app agent eval: a stand-in core only.
