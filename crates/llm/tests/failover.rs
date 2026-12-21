@@ -172,3 +172,64 @@ async fn refuses_without_sending_the_request_elsewhere() {
     assert!(b.calls.requests().is_empty());
     assert_eq!(sink.spans().len(), 1);
 }
+
+#[tokio::test]
+async fn skips_aliases_and_incompatible_models_even_when_rediscovered() {
+    let mut a = vendor(
+        "gemini",
+        &["first", "alias", "compatible"],
+        vec![busy(), success()],
+    );
+    let models = &mut Arc::get_mut(&mut a).unwrap().models;
+    models[0].canonical = Some("original".into());
+    models[1].canonical = Some("original".into());
+    let mut b = vendor("openai", &["think", "text", "plain"], vec![]);
+    let models = &mut Arc::get_mut(&mut b).unwrap().models;
+    models[0].vision = false;
+    models[1].text_only = true;
+    models[2].structured = Some(false);
+    let mut cfg = LlmConfig::default();
+    cfg.deep.0 = ModelRef::cloud("gemini:first");
+    cfg.reason.0 = ModelRef::cloud("openai:think@low");
+    cfg.reason_sees = false;
+    let router = LlmRouter::new(cfg, None, Arc::new(FakeLlm::new(vec![])), true)
+        .with_compat(a.name, a)
+        .with_compat(b.name, b.clone())
+        .with_failover(Tracer::new("run", Arc::new(MemorySink::new())));
+    let (client, model) = router.pick(LlmRole::Deep);
+    let mut req = request();
+    req.json_schema = Some(serde_json::json!({"type": "object"}));
+    let answer = client.complete(&model, &req).await.unwrap();
+    assert!(b.calls.requests().is_empty());
+    assert_eq!(answer.answered_by.as_deref(), Some("compatible"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_retry_keeps_provider_waits_and_reopens_other_models() {
+    let wait = Duration::from_secs(80);
+    let a = vendor(
+        "gemini",
+        &["first", "backup"],
+        vec![Err(LlmError::RetryAfter(503, wait)), busy(), success()],
+    );
+    let b = vendor(
+        "openai",
+        &["other"],
+        vec![Err(LlmError::Status(429, String::new()))],
+    );
+    let sink = Arc::new(MemorySink::new());
+    let r = router(a, b, sink.clone());
+    let (client, model) = r.pick(LlmRole::Deep);
+    assert!(matches!(
+        client.complete(&model, &request()).await,
+        Err(LlmError::Unavailable(_))
+    ));
+    r.retry_now();
+    let answer = client.complete(&model, &request()).await.unwrap();
+    assert_eq!(answer.answered_by.as_deref(), Some("backup"));
+    let spans = sink.spans();
+    assert_eq!(spans.len(), 4);
+    assert_eq!(spans[0].attrs["retry_after_ms"], 80_000);
+    assert!(spans[0].attrs["started_unix_ms"].is_u64());
+    assert_eq!(spans[3].attrs["reason"], "cooldown");
+}

@@ -46,7 +46,7 @@ enum ModelSlot: CaseIterable {
         case .fast: return "Writes, plans and takes the simple steps"
         case .think: return "Hard steps: after a failure, or before asking you"
         case .see: return "Reads a picture of the screen when words aren't enough"
-        case .backup: return "Takes over when a model fails or doesn't answer"
+        case .backup: return "Preferred backup when Wingsuit switches models"
         }
     }
 

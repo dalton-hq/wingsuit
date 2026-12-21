@@ -807,7 +807,7 @@ fn build_llm(
     };
     let use_cloud = cloud_allowed(cfg);
     let anthropic = match cred {
-        Some(cred) if use_cloud => {
+        Some(cred) if use_cloud && provider_allowed(cfg, "anthropic") => {
             let inner: Arc<dyn LlmClient> = match clients {
                 Some(c) => c.anthropic.clone(),
                 None => {
@@ -832,7 +832,19 @@ fn build_llm(
     Ok(Arc::new(router.with_failover(tracer.clone())))
 }
 
-/// Every connected provider can supply a backup while the cloud gate is open.
+fn provider_allowed(cfg: &Config, provider: &str) -> bool {
+    let m = &cfg.models;
+    cfg.privacy.connected_provider_consent
+        || [&m.llm_plan, &m.llm_deep, &m.llm_reason, &m.llm_backup]
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .any(|id| {
+                wingsuit_llm::compat::compat_model(id).map_or("anthropic", |(p, _)| p.name)
+                    == provider
+            })
+}
+
+/// Connect only providers covered by the user's cloud consent.
 fn with_providers(
     mut router: LlmRouter,
     cfg: &Config,
@@ -843,7 +855,7 @@ fn with_providers(
         return router;
     }
     for p in &wingsuit_llm::compat::PROVIDERS {
-        let Some(key) = keys.get(p.name) else {
+        let Some(key) = keys.get(p.name).filter(|_| provider_allowed(cfg, p.name)) else {
             continue;
         };
         let base = Url::parse(p.base).expect("constant URL");
@@ -1817,6 +1829,7 @@ impl Core {
                 return;
             }
             next.privacy.cloud_consent = true;
+            next.privacy.connected_provider_consent = true;
             next.privacy.local_only = false;
             next.privacy.cloud_consent_asked = true;
         } else if let Err(e) = next.set_key("privacy.cloud_consent", serde_json::Value::Bool(false))
@@ -2286,6 +2299,23 @@ mod tests {
         assert!(!router_for(&cfg, &[("xai", "xai-1")]).uses_cloud_for(LlmRole::Reason));
         cfg.privacy.local_only = true;
         assert!(!router_for(&cfg, &[("openrouter", "sk-or-1")]).uses_cloud_for(LlmRole::Reason));
+    }
+
+    #[test]
+    fn older_cloud_consent_only_covers_selected_providers() {
+        let mut cfg = Config::default();
+        cfg.privacy.cloud_consent = true;
+        cfg.privacy.local_only = false;
+        cfg.models.llm_reason = "openrouter:reason".into();
+        assert!(provider_allowed(&cfg, "openrouter"));
+        assert!(provider_allowed(&cfg, "anthropic"));
+        assert!(!router_for(&cfg, &[("xai", "key")]).uses_cloud());
+        cfg.privacy.connected_provider_consent = true;
+        assert!(router_for(&cfg, &[("xai", "key")]).uses_cloud());
+        cfg.set_key("privacy.cloud_consent", serde_json::json!(false))
+            .unwrap();
+        assert!(!cfg.privacy.connected_provider_consent);
+        assert!(!router_for(&cfg, &[("xai", "key")]).uses_cloud());
     }
 
     #[test]

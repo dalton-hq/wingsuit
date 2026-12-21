@@ -26,7 +26,7 @@ pub const REVIEW_LOST: &str =
 pub const SAY_IT_YOURSELF: &str = "Say that to Wingsuit yourself.";
 /// The cloud consent question. With the cloud on, every step's request and window text go to the
 /// provider, and a picture of the window when the Sees the screen model is used.
-pub const CONSENT: &str = "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.";
+pub const CONSENT: &str = "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, any connected provider may receive the same data. Apps on your Never look at list are never sent.";
 /// Always listening could not ask whether words were for Wingsuit (its local model server is
 /// down): the words are dropped, and the other listen modes work without it.
 pub const ALWAYS_DOWN: &str = "Always listening isn't working right now, so I let that go. Switch to Hold or Tap in Settings \u{203a} Voice.";

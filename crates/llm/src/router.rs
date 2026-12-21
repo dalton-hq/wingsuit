@@ -267,12 +267,13 @@ impl LlmRouter {
                 if let Some((client, id)) = self.backup_for(role) {
                     alternatives.push(Candidate::new(client, id));
                 }
-                for other in [LlmRole::Plan, LlmRole::Deep, LlmRole::Reason] {
+                for other in [LlmRole::Deep, LlmRole::Reason, LlmRole::Plan] {
                     if other != role
                         && let Some((client, id)) = self.cloud_for(other)
                     {
                         let mut candidate = Candidate::new(client, id);
                         candidate.preferred = false;
+                        candidate.text_only = other == LlmRole::Reason && !self.reason_sees();
                         alternatives.push(candidate);
                     }
                 }

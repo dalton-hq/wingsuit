@@ -108,7 +108,7 @@ func cloudProviderTests() {
     test("cloud: the switch says Cloud, and consent names the providers") {
         expectEqual(ProviderControl.options.map(\.label), ["On this Mac", "Cloud"])
         expectEqual(ConsentCopy.text,
-                    "Use cloud models? Your requests and the text of the window an agent works in go to the provider you pick, and a picture of that window when an agent needs to see it. Apps on your Never look at list are never sent.")
+                    "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, any connected provider may receive the same data. Apps on your Never look at list are never sent.")
         expectEqual(ConsentCopy.useClaude, "Use cloud")
         expectEqual(ConsentPrompt.signIn.text, "Add a provider key below, or sign in to Claude with ant auth login in Terminal.")
     }

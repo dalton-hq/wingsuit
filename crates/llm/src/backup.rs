@@ -81,10 +81,14 @@ impl WithBackup {
         stream: bool,
     ) -> Option<wingsuit_trace::SpanGuard> {
         let route = self.routing.as_ref()?;
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         let mut span = route
             .tracer
             .start(names::LLM_ATTEMPT)
             .attr("request_id", json!(request_id))
+            .attr("started_unix_ms", json!(started.as_millis()))
             .attr("attempt", json!(number))
             .attr("role", json!(route.role))
             .attr("provider", json!(choice.provider()))
@@ -128,7 +132,7 @@ impl WithBackup {
                     let options = match &self.routing {
                         Some(r) => {
                             r.catalog
-                                .candidates(&r.providers, self.alternatives.clone(), req)
+                                .candidates(&r.providers, &primary, self.alternatives.clone(), req)
                                 .await
                         }
                         None => self.alternatives.clone(),
@@ -188,8 +192,17 @@ impl WithBackup {
                 .unwrap_or(Err(LlmError::Timeout)),
             };
             let elapsed = start.elapsed();
+            if tx.as_ref().is_some_and(Sender::is_closed) && result.is_err() {
+                return result;
+            }
             let (outcome, status) = outcome(result.as_ref().err());
-            if let Some(span) = span {
+            if let Some(mut span) = span {
+                if let Err(LlmError::RetryAfter(_, wait)) = &result {
+                    span = span.attr(
+                        "retry_after_ms",
+                        json!(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+                    );
+                }
                 span.attr("outcome", json!(outcome))
                     .attr("status", json!(status))
                     .attr("ms", json!(elapsed.as_millis()))

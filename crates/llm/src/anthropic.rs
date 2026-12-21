@@ -161,7 +161,7 @@ impl AnthropicClient {
 fn standard_speed<'m>(model: &'m str, e: &LlmError) -> Option<&'m str> {
     let standard = model.strip_suffix(":fast")?;
     let turned_away = match e {
-        LlmError::Status(429 | 529, _) | LlmError::RetryAfter(429 | 529, _) => true,
+        LlmError::Status(429 | 529, _) => true,
         LlmError::Status(400 | 403, msg) => {
             let msg = msg.to_ascii_lowercase();
             msg.contains("speed") || msg.contains("fast mode")

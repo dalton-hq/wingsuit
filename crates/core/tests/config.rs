@@ -418,6 +418,7 @@ fn keys_cover_every_leaf() {
         "privacy.local_only",
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
+        "privacy.connected_provider_consent",
         "bar.corner",
         "bar.orientation",
         "bar.cursor_speed_ms",

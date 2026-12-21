@@ -14,6 +14,7 @@ pub(crate) struct Candidate {
     pub client: Arc<dyn LlmClient>,
     pub model: String,
     pub preferred: bool,
+    pub text_only: bool,
     pub capabilities: Option<ListedModel>,
 }
 
@@ -23,6 +24,7 @@ impl Candidate {
             client,
             model,
             preferred: true,
+            text_only: false,
             capabilities: None,
         }
     }
@@ -39,6 +41,10 @@ impl Candidate {
     }
 
     pub fn key(&self) -> String {
+        format!("{}:{}", self.provider(), self.id())
+    }
+
+    fn canonical_key(&self) -> String {
         let id = self
             .capabilities
             .as_ref()
@@ -48,9 +54,10 @@ impl Candidate {
     }
 
     fn eligible(&self, image: bool, structured: bool) -> bool {
-        self.capabilities
-            .as_ref()
-            .is_none_or(|m| !(image && m.text_only || structured && m.structured == Some(false)))
+        !(image && self.text_only)
+            && self.capabilities.as_ref().is_none_or(|m| {
+                !(image && m.text_only || structured && m.structured == Some(false))
+            })
     }
 }
 
@@ -78,8 +85,10 @@ impl Rests {
         let Some(error) = error else {
             let record = records.entry(candidate.key()).or_default();
             record.latency = Some(record.latency.map_or(elapsed, |last| (last + elapsed) / 2));
-            record.until = None;
-            record.failures = 0;
+            if !record.required || record.until.is_none_or(|until| until <= Instant::now()) {
+                record.until = None;
+                record.failures = 0;
+            }
             return;
         };
         let (key, retryable, delay) = match error {
@@ -103,8 +112,10 @@ impl Rests {
         let wait = delay.unwrap_or(backoff).max(Duration::from_secs(1));
         let now = Instant::now();
         let until = now.checked_add(wait).unwrap_or(now + LONGEST_REST);
+        let still_required = record.required && record.until.is_some_and(|previous| previous > now);
         record.until = Some(record.until.map_or(until, |previous| previous.max(until)));
-        record.required = delay.is_some() || matches!(error, LlmError::Status(429, _));
+        record.required =
+            still_required || delay.is_some() || matches!(error, LlmError::Status(429, _));
         record.retryable = retryable;
         record.failures = record.failures.saturating_add(1);
     }
@@ -170,6 +181,7 @@ impl Catalog {
     pub async fn candidates(
         &self,
         providers: &[Arc<dyn LlmClient>],
+        primary: &Candidate,
         mut selected: Vec<Candidate>,
         req: &LlmRequest,
     ) -> Vec<Candidate> {
@@ -190,6 +202,7 @@ impl Catalog {
                             client: client.clone(),
                             model: model.id.clone(),
                             preferred: false,
+                            text_only: false,
                             capabilities: Some(model),
                         });
                     }
@@ -206,7 +219,8 @@ impl Catalog {
             }
             *cached = (Instant::now() + ttl, refreshed);
         }
-        for choice in &mut selected {
+        let mut primary = primary.clone();
+        for choice in std::iter::once(&mut primary).chain(&mut selected) {
             if let Some(found) = cached
                 .1
                 .iter()
@@ -221,9 +235,10 @@ impl Catalog {
             .iter()
             .flat_map(|m| &m.parts)
             .any(|part| matches!(part, Part::ImagePng(_)));
-        let mut distinct = HashSet::new();
+        let mut distinct = HashSet::from([primary.canonical_key()]);
         selected.retain(|choice| {
-            choice.eligible(image, req.json_schema.is_some()) && distinct.insert(choice.key())
+            distinct.insert(choice.canonical_key())
+                && choice.eligible(image, req.json_schema.is_some())
         });
         selected
     }
