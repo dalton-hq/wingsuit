@@ -263,6 +263,30 @@ class MacReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "checksum"):
                     release.check_build(folder, self.version)
 
+    def test_only_an_omitted_onnx_library_can_supply_its_exact_signed_tail(self):
+        path = release.CONTENTS + onnx.LIBRARY
+        tail = bytes(range(256)) * 512
+        library = b"executable" + tail
+        reuse = {"Helpers/ollama": hashlib.sha256(b"runtime").hexdigest(),
+                 onnx.LIBRARY: hashlib.sha256(library).hexdigest()}
+        omitted = {path: None, release.REUSE: json.dumps(reuse)}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+
+            def check(changes, suffix):
+                self.make_build(folder, full_changes={path: library},
+                                compact_changes={**changes, "Wingsuit/ONNX.tail": suffix})
+                with zipfile.ZipFile(folder / self.archive) as full, zipfile.ZipFile(folder / self.compact) as compact:
+                    release.check_compact(full, compact)
+
+            check(omitted, None)  # Older compact releases.
+            check(omitted, tail)
+            for invalid in [tail[:-1], tail + b"x", tail[::-1], (stat.S_IFLNK, tail)]:
+                with self.assertRaises(ValueError):
+                    check(omitted, invalid)
+            with self.assertRaises(ValueError):
+                check({path: library}, tail)
+
     @patch.object(release.subprocess, "run")
     def test_compact_must_reproduce_the_full_app(self, run):
         contents = "Wingsuit/Wingsuit.app/Contents/"
