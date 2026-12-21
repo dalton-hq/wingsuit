@@ -108,6 +108,9 @@ pub enum ShellMsg {
     /// The core echoes a settings snapshot even if the choice is stale or saving fails.
     #[serde(rename = "models.use_local")]
     ModelsUseLocal { current: String, model: String },
+    /// A distinct command keeps renames safe on cores where a null key means removal.
+    #[serde(rename = "keys.rename")]
+    KeysRename { provider: String, label: String },
     /// A cloud provider's API key, typed in Settings: the core keeps it in `keys.toml` and
     /// never sends it back. Without a label, a null key removes the account.
     #[serde(rename = "keys.set")]

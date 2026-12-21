@@ -147,7 +147,9 @@ enum ModelCatalog {
     /// How well `e` suits `slot`: its name's words, plus a host made for speed for Fast, and
     /// seeing for Think (so pictures stay with it).
     static func score(_ e: ModelEntry, for slot: ModelSlot) -> Int {
-        let words = "\(e.name) \(e.id)".lowercased()
+        // A random account id can contain size hints such as "8b".
+        let model = e.id.hasPrefix("claude-") ? e.id : String(e.id.drop { $0 != ":" })
+        let words = "\(e.name) \(model)".lowercased()
         var score = (weights[slot] ?? []).reduce(0) { $0 + (startsWord($1.0, in: words) ? $1.1 : 0) }
         switch slot {
         case .fast: if e.fast { score += 4 }

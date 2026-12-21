@@ -1310,7 +1310,12 @@ async fn a_provider_key_typed_in_settings_is_kept_privately() {
 async fn account_reports_keep_independent_keys_private() {
     let env = env().await;
     let r = rig(Some(env.socket()), EarsChoice::Off);
-    let rt = Runtime::start(ollama_at(NO_OLLAMA), r.opts).await.unwrap();
+    // The primary account and its sibling may use the same model.
+    let mut cfg = ollama_at(NO_OLLAMA);
+    cfg.models.llm_plan = "openai:gpt".into();
+    cfg.models.llm_reason = "openai#abc:gpt".into();
+    cfg.models.llm_backup = "openai:gpt".into();
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
     let mut shell = connect(&env).await;
     shell.recv_until(is_settings, T).await.unwrap();
     // Use two accounts of the same provider without cloud consent.
@@ -1336,6 +1341,63 @@ async fn account_reports_keep_independent_keys_private() {
         [("openai", Some("Personal")), ("openai#abc", Some("Work"))]
     );
     assert!(!format!("{report:?}").contains("secret-"));
+
+    // Renaming a primary account must leave its credential intact.
+    shell
+        .send(ShellMsg::KeysRename {
+            provider: "openai".into(),
+            label: "Home".into(),
+        })
+        .await
+        .unwrap();
+    let renamed = models_report(&mut shell, 2).await;
+    let home = renamed.providers.iter().find(|p| p.name == "openai").unwrap();
+    assert_eq!(home.account.as_deref(), Some("Home"));
+    assert_eq!(home.state, ProviderState::Unchecked);
+
+    // Removal clears the exact account in one snapshot, even without UI slot edits.
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "openai".into(),
+            key: None,
+            label: None,
+        })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    let saved = Config::load_or_default(&env.config_path()).unwrap();
+    assert!(saved.models.llm_plan.is_empty());
+    assert!(saved.models.llm_backup.is_empty());
+    assert_eq!(saved.models.llm_reason, "openai#abc:gpt");
+    rt.shutdown().await;
+}
+
+/// A failed account removal leaves the original model choices on disk.
+#[tokio::test]
+async fn failed_removal_preserves_model_choices() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let mut cfg = ollama_at(NO_OLLAMA);
+    cfg.models.llm_plan = "groq:llama".into();
+    cfg.save(&env.config_path()).unwrap();
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    // A broken file must leave both the key and its assignment untouched.
+    let file = env.home.path().join("keys.toml");
+    std::fs::write(&file, "groq = ").unwrap();
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "groq".into(),
+            key: None,
+            label: None,
+        })
+        .await
+        .unwrap();
+    models_report(&mut shell, 1).await;
+    let saved = Config::load_or_default(&env.config_path()).unwrap();
+    assert_eq!(saved.models.llm_plan, "groq:llama");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "groq = ");
     rt.shutdown().await;
 }
 

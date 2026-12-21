@@ -234,13 +234,28 @@ func modelChoiceTests() {
         expectEqual(ModelCatalog.title("groq#abc:llama-4-scout", report: r), "Llama 4 Scout · Groq · Work")
         expectEqual(ModelCatalog.typed("claude-other", entries: entries, report: r), nil)
         let o = Outbox()
+        o.model.requestModels()
         o.model.report = r
         o.model.choose(.fast, "groq:llama-4-scout")
         o.model.choose(.backup, "groq#abc:llama-4-scout")
+        expectEqual(o.model.jobs(using: "groq#abc"), [.backup])
+        o.msgs = []
         o.model.removeKey("groq#abc")
+        // An open picker must not reassign the deleted account before the report arrives.
+        o.model.choose(.fast, "groq#abc:llama-4-scout")
         expectEqual(o.model.current(.fast), "groq:llama-4-scout")
-        expectEqual(o.model.current(.backup), "")
+        expectEqual(o.sets, [])
         expect(o.msgs.contains(.keysSet(provider: "groq#abc", key: nil)), "only Work is removed")
+    }
+
+    test("slots: account ids cannot change a model's score") {
+        let primary = ModelEntry(id: "groq:llama", name: "Llama", provider: "Groq", vision: true)
+        var work = primary
+        // These are fragments of an account id, not model sizes.
+        work.id = "groq#8b405b:llama"
+        for slot in ModelSlot.allCases {
+            expectEqual(ModelCatalog.score(work, for: slot), ModelCatalog.score(primary, for: slot))
+        }
     }
 
     test("providers: add allocates an id and rename keeps it without reading the key") {
@@ -258,7 +273,7 @@ func modelChoiceTests() {
         expectEqual(label, "Account 2")
         o.model.adding = .edit(id)
         o.model.connect(id, "", label: "Work")
-        expect(o.msgs.contains(.keysSet(provider: id, key: nil, label: "Work")), "rename keeps key")
+        expect(o.msgs.contains(.keysRename(provider: id, label: "Work")), "rename keeps key")
         o.model.removeKey("claude")
         expect(o.msgs.contains(.settingsSet(key: "models.claude_enabled", value: .bool(false))), "disable external login")
     }

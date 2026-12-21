@@ -525,7 +525,7 @@ final class SettingsModel: ObservableObject {
     var visible = false
     var send: (ShellMsg) -> Void
     /// A second Add must wait until the first key appears in the account list.
-    private var accountRequest: UInt64 = 0
+    @Published private var accountRequest: UInt64 = 0
     /// An out-of-date list cannot tell whether a provider already owns a key.
     var updatingAccounts: Bool { (report?.id ?? 0) < accountRequest }
 
@@ -613,6 +613,8 @@ final class SettingsModel: ObservableObject {
     /// `id` for `slot`. Sees the screen never takes a model the list says can't see;
     /// Think saves whether its model sees, so a text-only one hands pictures to Sees the screen.
     func choose(_ slot: ModelSlot, _ id: String) {
+        // A picker opened before removal can still send its cached selection.
+        guard !updatingAccounts else { return }
         let sees = ModelCatalog.vision(id, report: report) ?? true
         if slot.needsVision, !sees { return }
         if let key = slot.key { setKey(key, .string(id)) }
@@ -643,6 +645,8 @@ final class SettingsModel: ObservableObject {
 
     /// An external sign-in can be removed without logging out of Terminal.
     func setClaude(_ enabled: Bool) {
+        // Wait for a report that reflects the updated sign-in.
+        accountRequest = lastRequest + 1
         setKey("models.claude_enabled", .bool(enabled))
         adding = nil
         requestModels()
@@ -672,13 +676,18 @@ final class SettingsModel: ObservableObject {
         let extra = !editing && (primary.map(ProviderKeys.hasKey) == true || primary?.managed == true)
         // The label can change without breaking saved model choices.
         let id = extra ? provider + "#" + UUID().uuidString.lowercased() : provider
-        // The display name to send; empty means no name change.
+        // Clearing the primary name restores the provider label.
         var name = label.trimmingCharacters(in: .whitespacesAndNewlines)
         // Every additional account needs a distinct name in the picker.
         if name.isEmpty && id.contains("#") { name = defaultLabel(String(id.prefix { $0 != "#" })) }
         // The next report must include this account before Add is offered again.
         accountRequest = lastRequest + 1
-        send(.keysSet(provider: id, key: key.isEmpty ? nil : key, label: name.isEmpty && !editing ? nil : name))
+        // Never send a removal command for a label-only edit.
+        if key.isEmpty {
+            send(.keysRename(provider: id, label: name))
+        } else {
+            send(.keysSet(provider: id, key: key, label: name.isEmpty && !editing ? nil : name))
+        }
         adding = nil
         requestModels()
     }
@@ -701,8 +710,7 @@ final class SettingsModel: ObservableObject {
             return
         }
         accountRequest = lastRequest + 1
-        // An empty role runs locally, and an empty backup stays off.
-        for slot in jobs(using: provider) { choose(slot, "") }
+        // The core owns the saved slots, including changes made after this dialog opened.
         send(.keysSet(provider: provider, key: nil))
         requestModels()
     }
@@ -1334,9 +1342,11 @@ struct ModelGroupView: View {
             if let first = group.rows.first { SettingsRowView(row: first, model: model, pickApp: pickApp) }
             if Provider.current(model.values) == .claude {
                 ForEach(ModelSlot.allCases, id: \.self) { slot in slotRow(slot) }
+                    .disabled(model.updatingAccounts)
                 LabeledRow(title: "") {
                     HStack(spacing: 10) {
                         PillButton.secondary("Pick for me") { model.pickForMe() }
+                            .disabled(model.updatingAccounts)
                         Text("The best of each from the models your providers list")
                             .font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     }
@@ -1622,6 +1632,8 @@ struct ProvidersView: View {
                 }
             }
         }
+        // Wait for saved labels and removals before offering another edit.
+        .disabled(model.updatingAccounts)
         .alert("Remove \(removal?.title ?? "account")?", isPresented: Binding(
             get: { removal != nil }, set: { showing in
                 // Dismissal must not leave a previously selected account armed for removal.

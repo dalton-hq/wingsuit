@@ -236,6 +236,10 @@ func protoTests() {
         let key = try ProtoCoding.decode(
             ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/keys.set.json")))
         expectEqual(key, .keysSet(provider: "openrouter#abc", key: "sk-or-example", label: "Work"))
+        // A core that ignores unknown fields must never confuse rename with removal.
+        let rename = jsonDict(try ProtoCoding.encode(ShellMsg.keysRename(provider: "xai", label: "Work")))
+        expectEqual(rename?["type"] as? String, "keys.rename")
+        expect(rename?["key"] == nil, "a rename has no key field")
         let removed = jsonDict(try ProtoCoding.encode(ShellMsg.keysSet(provider: "xai", key: nil)))
         expect(removed?["key"] is NSNull, "a removed key is an explicit null")
     }

@@ -275,7 +275,7 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 | **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Unassigned |
 | **Backup** | Takes over when a model fails or doesn't answer | — | Unassigned |
 
-**Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup. Wingsuit never switches keys automatically.
+**Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup. Only a Backup you select can use another key when a model fails.
 
 **Claude.** Choose **Add a provider → Claude** to use your external sign-in. Use **Remove** to disconnect it from Wingsuit. This leaves your Terminal login alone.
 

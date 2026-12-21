@@ -439,6 +439,21 @@ impl Config {
 
     /// Clear unusable selections without silently sending their jobs to another provider.
     fn clear_unavailable(&mut self) {
+        let disabled = !self.models.claude_enabled;
+        self.clear_cloud_slots(|id| {
+            // Ignore a saved Claude model when its login is disconnected.
+            !is_cloud_model(id) || (disabled && id.starts_with("claude-"))
+        });
+    }
+
+    /// Clear every role owned by the removed account, including an unused backup.
+    pub(crate) fn clear_account(&mut self, account: &str) {
+        let prefix = format!("{account}:");
+        self.clear_cloud_slots(|id| id.starts_with(&prefix));
+    }
+
+    /// Empty roles run locally and an empty backup stays off.
+    fn clear_cloud_slots(&mut self, clear: impl Fn(&str) -> bool) {
         let m = &mut self.models;
         // The backup must honor removal even when all primary roles use other providers.
         for slot in [
@@ -448,7 +463,7 @@ impl Config {
             &mut m.llm_backup,
         ] {
             // An empty slot uses the local model or leaves the backup off.
-            if !is_cloud_model(slot) || (!m.claude_enabled && slot.starts_with("claude-")) {
+            if clear(slot) {
                 slot.clear();
             }
         }

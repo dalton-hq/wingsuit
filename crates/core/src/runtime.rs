@@ -1224,10 +1224,10 @@ async fn cloud_providers(
     }
     let asks = accounts.into_iter().map(|(p, name)| {
         let key = keys.get(&name).cloned();
-        // account: the optional display name saved in `[labels]`.
-        let account = labels.get(&name).cloned();
-        // managed: only the primary id can come from the provider's environment variable.
+        // Only the primary id can come from the provider's environment variable.
         let managed = name == p.name && std::env::var_os(p.key_env).is_some();
+        // Only saved keys can have a display name.
+        let account = labels.get(&name).cloned();
         async move {
             let (state, models) = match key {
                 None => (ProviderState::NoKey, Vec::new()),
@@ -1634,16 +1634,17 @@ impl Core {
                     .await;
             }
             // A label can change without sending the key back to Settings.
+            ShellMsg::KeysRename { provider, label } => {
+                return self.set_key(&provider, None, Some(&label)).await;
+            }
             ShellMsg::KeysSet {
                 provider,
                 key,
                 label,
             } => {
-                return self.set_key(
-                    &provider,
-                    key.as_ref().map(|k| k.0.as_str()),
-                    label.as_deref(),
-                );
+                // Keep the secret borrowed only while saving the account.
+                let key = key.as_ref().map(|k| k.0.as_str());
+                return self.set_key(&provider, key, label.as_deref()).await;
             }
             ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
@@ -1821,7 +1822,7 @@ impl Core {
     }
 
     /// Keeps or removes a provider's key, then puts it to work. The key is never echoed.
-    fn set_key(&mut self, provider: &str, key: Option<&str>, label: Option<&str>) {
+    async fn set_key(&mut self, provider: &str, key: Option<&str>, label: Option<&str>) {
         // Validate account ids before using them as file keys.
         let Some(p) = wingsuit_llm::compat::account_provider(provider) else {
             self.link.send(system_bar(&format!(
@@ -1835,6 +1836,19 @@ impl Core {
                 .send(system_bar("This key is set in the environment."));
             return;
         }
+        // Keep the saved choices available for rollback until the key write succeeds.
+        let mut next = self.cfg.clone();
+        // Clear all assignments in one save before a primary id can be reused.
+        if label.is_none() && key.is_none_or(|k| k.trim().is_empty()) {
+            next.clear_account(provider);
+        }
+        // A failed settings write must leave the key in place.
+        if next != self.cfg
+            && let Err(e) = next.save(&self.config_path)
+        {
+            self.link.send(system_bar(&e.to_string()));
+            return;
+        }
         // Without a label, retain the existing replace and remove commands.
         let saved = match label {
             // Add and rename keep labels beside their keys.
@@ -1845,10 +1859,23 @@ impl Core {
         // A failed edit must not change the live client.
         if let Err(e) = saved {
             tracing::warn!("keys.toml: {e}");
+            // Restore the assignments if the key file could not be updated.
+            if next != self.cfg
+                && let Err(error) = self.cfg.save(&self.config_path)
+            {
+                tracing::warn!("could not restore model choices: {error}");
+                self.apply(next).await;
+            }
             self.link.send(system_bar(KEY_NOT_SAVED));
             return;
         }
-        self.rebuild_llm();
+        // Apply publishes a single snapshot and rebuilds the router for changed slots.
+        if next != self.cfg {
+            self.apply(next).await;
+        // Renaming alone must not reset rate limits or replace live clients.
+        } else if key.is_some() || label.is_none() {
+            self.rebuild_llm();
+        }
     }
 
     async fn consent(&mut self, cloud: bool) {
@@ -1964,9 +1991,8 @@ impl Core {
                 .then(|| self.credentials.clone());
         let url = self.cfg.models.ollama_url.clone();
         let back = self.looked.clone();
-        let keys = crate::keys::load(self.home());
-        // Account id -> display name, read beside the keys so both come from one file state.
-        let labels = crate::keys::labels(self.home());
+        // The provider report must describe the same keys it checks.
+        let (keys, labels) = crate::keys::load_accounts(self.home());
         let allowed = cloud_allowed(&self.cfg);
         let task = tokio::spawn(async move {
             let sign_in = async {

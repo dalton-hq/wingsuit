@@ -33,27 +33,49 @@ pub fn provider_keys(
     env: impl Fn(&str) -> Option<String>,
     file: Option<&str>,
 ) -> HashMap<String, String> {
+    accounts(env, file).0
+}
+
+/// Pair each key with the display name from the same file snapshot.
+fn accounts(
+    env: impl Fn(&str) -> Option<String>,
+    file: Option<&str>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
     let table: toml::Table = file.and_then(|t| t.parse().ok()).unwrap_or_default();
+    // Only a table can map account ids to names.
+    let names = table.get(LABELS).and_then(toml::Value::as_table);
     // Account id -> trimmed key, from every file line that names a known account.
     let mut keys: HashMap<String, String> = table
         .iter()
         .filter(|(id, _)| account_provider(id).is_some())
         .filter_map(|(id, v)| Some((id.clone(), v.as_str()?.trim().to_string())))
         .collect();
+    // Ignore labels without a matching saved key.
+    let mut labels: HashMap<_, _> = keys
+        .keys()
+        .filter_map(|id| Some((id.clone(), names?.get(id)?.as_str()?.to_string())))
+        .collect();
     // Apply overrides only to primary accounts.
     for p in &PROVIDERS {
         // An explicitly empty variable still masks a file key.
         if let Some(k) = env(p.key_env) {
             keys.insert(p.name.to_string(), k.trim().to_string());
+            // The name belongs to the saved key, never to an environment override.
+            labels.remove(p.name);
         }
     }
     keys.retain(|_, k| !k.is_empty());
-    keys
+    (keys, labels)
 }
 
 /// [`provider_keys`] from the real environment and `<home>/keys.toml`, which is first tightened
 /// to 0600 if anyone else could read it.
 pub fn load(home: &Path) -> HashMap<String, String> {
+    load_accounts(home).0
+}
+
+/// Read both maps once so a refresh cannot mix keys and labels from different saves.
+pub(crate) fn load_accounts(home: &Path) -> (HashMap<String, String>, HashMap<String, String>) {
     let path = keys_path(home);
     if let Ok(meta) = std::fs::metadata(&path)
         && meta.permissions().mode() & 0o077 != 0
@@ -61,22 +83,7 @@ pub fn load(home: &Path) -> HashMap<String, String> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     let file = std::fs::read_to_string(&path).ok();
-    provider_keys(|k| std::env::var(k).ok(), file.as_deref())
-}
-
-/// Read non-secret display names by stable account id.
-pub fn labels(home: &Path) -> HashMap<String, String> {
-    let table = read_table(&keys_path(home)).unwrap_or_default();
-    // Only string labels count; any other value type is ignored.
-    table
-        .get(LABELS)
-        .and_then(toml::Value::as_table)
-        .map(|l| {
-            l.iter()
-                .filter_map(|(id, v)| Some((id.clone(), v.as_str()?.to_string())))
-                .collect()
-        })
-        .unwrap_or_default()
+    accounts(|k| std::env::var(k).ok(), file.as_deref())
 }
 
 /// Keeps `key` as `provider`'s line in `<home>/keys.toml`, or removes the line and its label when
@@ -254,11 +261,13 @@ mod tests {
     #[test]
     fn named_accounts_are_read_by_full_id_and_the_environment_only_wins_the_plain_one() {
         let file = format!(
-            "openrouter = \"sk-or-file\"\n\"{WORK}\" = \" sk-or-work \"\n\"nowhere#1\" = \"x\"\n\n[labels]\n\"{WORK}\" = \"Work\"\n"
+            "openrouter = \"sk-or-file\"\n\"{WORK}\" = \" sk-or-work \"\n\"nowhere#1\" = \"x\"\n\n[labels]\nopenrouter = \"Personal\"\n\"{WORK}\" = \"Work\"\n"
         );
         // Only the plain OpenRouter id has an environment variable.
         let env = |k: &str| (k == "OPENROUTER_API_KEY").then(|| "sk-env".to_string());
-        let keys = provider_keys(env, Some(&file));
+        let (keys, labels) = accounts(env, Some(&file));
+        assert!(!labels.contains_key("openrouter"));
+        assert_eq!(labels.get(WORK).map(String::as_str), Some("Work"));
         assert_eq!(keys.get("openrouter").map(String::as_str), Some("sk-env"));
         assert_eq!(keys.get(WORK).map(String::as_str), Some("sk-or-work"));
         assert_eq!(keys.len(), 2);
@@ -280,18 +289,18 @@ mod tests {
         edit(dir.path(), WORK, " Work ", Some("sk-or-2")).unwrap();
         assert_eq!(read().get(WORK).map(String::as_str), Some("sk-or-2"));
         assert_eq!(
-            labels(dir.path()).get(WORK).map(String::as_str),
+            load_accounts(dir.path()).1.get(WORK).map(String::as_str),
             Some("Work")
         );
         edit(dir.path(), WORK, "Team", None).unwrap();
         assert_eq!(read().get(WORK).map(String::as_str), Some("sk-or-2"));
         assert_eq!(
-            labels(dir.path()).get(WORK).map(String::as_str),
+            load_accounts(dir.path()).1.get(WORK).map(String::as_str),
             Some("Team")
         );
         save(dir.path(), WORK, None).unwrap();
         assert!(!read().contains_key(WORK));
-        assert!(labels(dir.path()).is_empty());
+        assert!(load_accounts(dir.path()).1.is_empty());
         assert_eq!(
             read().get("openrouter").map(String::as_str),
             Some("sk-or-1")
@@ -320,6 +329,6 @@ mod tests {
         let err = edit(dir.path(), WORK, "Work", Some("sk-or-2")).unwrap_err();
         assert!(!err.to_string().contains("sk-or-secret"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
-        assert!(labels(dir.path()).is_empty());
+        assert!(load_accounts(dir.path()).1.is_empty());
     }
 }
