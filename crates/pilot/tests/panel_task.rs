@@ -180,8 +180,27 @@ fn target_driver(change: &str) -> Arc<FakeDriver> {
     driver
 }
 
-/// Words no rule accounts for, an app that is not open, two apps, a hidden or
-/// duplicated window, a macOS prompt in front, or no focus at all: the agent
+/// Two equally plausible documents now get a target question before either
+/// document (or the unrelated focused Mail window) goes to a planner.
+#[tokio::test(start_paused = true)]
+async fn duplicate_app_windows_ask_before_sending_a_chart_to_the_planner() {
+    let (p, brain) = harness(target_driver("duplicate"), &ASKS);
+    panel(&p, "Illuminate this chart in Fresco").await;
+    assert!(brain.requests().is_empty());
+    assert!(matches!(
+        status(&p).outcomes.as_slice(),
+        [(_, StepOutcome::Question(_))]
+    ));
+    assert!(
+        p.fake
+            .calls()
+            .iter()
+            .all(|c| matches!(c, DriverCall::ListWindows))
+    );
+}
+
+/// Words no rule accounts for, an app that is not open, two apps, a hidden
+/// window, a macOS prompt in front, or no focus at all: the agent
 /// gets the goal and works it out. Wingsuit never asks which app first, never
 /// reads the prompt, and never falls back to typing the words into the front
 /// field.
@@ -194,7 +213,6 @@ async fn an_unclear_or_ambiguous_target_goes_to_the_agent_not_into_a_field() {
         ("Illuminate this chart in MissingApp from Fresco", "none"),
         ("Illuminate this chart in Fresco from MissingApp", "none"),
         ("Illuminate this chart in Fresco", "hidden"),
-        ("Illuminate this chart in Fresco", "duplicate"),
         ("Illuminate this chart in Fresco and in Mail", "none"),
         ("Illuminate this chart in Fresco or Mail", "none"),
         ("Illuminate this chart", "no focus"),

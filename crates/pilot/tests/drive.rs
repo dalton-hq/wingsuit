@@ -20,6 +20,8 @@ mod pages;
 mod reading;
 #[path = "drive/risky.rs"]
 mod risky;
+#[path = "drive/spatial.rs"]
+mod spatial;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

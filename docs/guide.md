@@ -21,7 +21,7 @@ Questions and cloud consent still need your answer. Risky actions require Wingsu
 
 ## Things you can say
 
-Say it or type it. Every request goes to the agent, which reads it together with the window and decides what to do. The examples show what it does with them.
+Say it or type it. Once Wingsuit knows which window you mean, the agent reads your request together with that window and decides what to do. The examples show what it does with them.
 
 **One step**
 
@@ -52,6 +52,10 @@ On a page or canvas drawn without labels, such as a game board, the agent works 
 You can specify how to enter or submit text, or let Wingsuit choose based on the controls and focus it sees. If the app explicitly refuses background typing, Wingsuit can use your keyboard with permission. It rechecks the field and its contents before typing, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
 
 With two displays, you can say “Review the campaign in Dia on the right screen” or correct the agent mid-task with “Use Dia instead.” Wingsuit checks the open windows on all displays and uses the app, screen and matching title words to choose where to look. It reads one window at a time. Other browser windows are listed by app and location, with a hint when the title matches the request. Their titles stay on your Mac during selection.
+
+“Read the other window” looks for another window of the focused app. “Read the window on the other screen” uses the second display relative to the focused window. With three or more displays, name a direction or a screen number. “On the other desktop” means a window on a macOS Space that isn’t showing. Wingsuit can’t identify a Space by number.
+
+If more than one window fits, Wingsuit can ask before reading either one. Reply with a screen number, the app, or a distinctive word from the title. If a window has moved or closed, Wingsuit checks the choice again before continuing.
 
 If you switch macOS desktops, Wingsuit can still read the original window and use controls the app exposes through Accessibility. If the app stops updating or needs the keyboard or mouse in front, Wingsuit can bring the window into view using the permission you already gave. It checks that the window is unambiguous and takes a fresh look before clicking or pressing a key. If the app refused typing, Wingsuit checks the document, field and draft again before typing. If the text may already have landed, it checks the result without typing again.
 
@@ -113,7 +117,7 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 
 ### How it decides
 
-1. **Every request goes to the agent.** Typed in the pill, said aloud or sent with `wingsuit do`, no word list or rule decides what it means first. The agent reads the request with the window and plans its first actions in the same model call, so a one-step command ("open Safari", "zoom in") acts after one model request.
+1. **Wingsuit chooses where to look first.** It uses window metadata locally to resolve app, title and location cues. With no specific cue it starts in the frontmost usable window. The agent reads the request with the selected window and plans its first actions in the same model call.
 2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or a cloud model if you allow it.
 3. **It can share the work.** For parts that belong in different apps, the agent may hand each part to its own agent.
 4. **Files go through one file action** (above): the agent chooses the folder and file. The file tool checks the destination again before saving.

@@ -337,6 +337,14 @@ struct Shared {
     mouse_ask: tokio::sync::Mutex<()>,
 }
 
+/// A normal question belongs to the window that asked it. A target
+/// clarification has no such window yet.
+#[derive(Debug, Clone)]
+enum ReplyTarget {
+    Window(WindowInfo),
+    Choose(drive::WindowQuestion),
+}
+
 /// A question the task loop asked.
 #[derive(Debug, Clone)]
 struct DriveAsk {
@@ -347,8 +355,7 @@ struct DriveAsk {
     /// The goal, with any earlier questions and replies.
     goal: String,
     question: String,
-    /// The window the loop was working in.
-    win: WindowInfo,
+    target: ReplyTarget,
     /// When the question went up ([`wingsuit_proto::clock::now_ns`]). Words
     /// typed before it could not have been an answer to it.
     asked_at: u64,
@@ -2287,30 +2294,35 @@ impl Turn {
             let windows = list_windows(&self.shared, self.cancel())
                 .await
                 .unwrap_or_default();
-            let start = windows
-                .iter()
-                .find(|w| {
-                    w.win == ask.win.win
-                        && w.bundle_id == ask.win.bundle_id
-                        && w.title == ask.win.title
-                        && sysprompt::usable(w)
-                })
-                .cloned();
-            if start.is_none()
+            let start =
+                match &ask.target {
+                    ReplyTarget::Choose(question) => {
+                        question.answer(&self.ctx, &windows, &self.text).map(Some)
+                    }
+                    ReplyTarget::Window(original) => {
+                        // Ordinary replies stay in the window that asked. Only a
+                        // live question can be redirected, including within one app.
+                        if let Some(current) = windows.iter().find(|w| {
+                            drive::windows::same_window(original, w) && sysprompt::usable(w)
+                        }) {
+                            drive::windows::requested(&self.ctx, &windows, &self.text, &ask.goal)
+                                .map(|choice| {
+                                    Some(choice.unwrap_or_else(|| {
+                                        drive::windows::Target::document(current.clone())
+                                    }))
+                                })
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                };
+            let out = if matches!(start, Ok(None))
                 && let Some(text) = blackout_focus(&windows, &self.cfg)
             {
-                let out = self.drive_blocked(text);
-                self.finish(Some(&out));
-                return;
-            }
-            // Ordinary replies stay in the exact window that asked, even after
-            // a focus change. Only an explicit correction can redirect a live question.
-            let start = start.map(|original| {
-                drive::windows::requested(&self.ctx, &windows, &self.text, &ask.goal)
-                    .filter(|w| w.bundle_id != original.bundle_id)
-                    .unwrap_or(original)
-            });
-            let out = self.drive_goal(goal, start).await;
+                self.drive_blocked(text)
+            } else {
+                self.drive_goal_on(goal, start).await
+            };
             self.finish(Some(&out));
             return;
         }
@@ -3049,15 +3061,15 @@ impl Turn {
     /// A goal for the task loop, from `start` (`None`: no window to start in). One panel line
     /// for the goal, then one per action. Returns the outcome to finish the request with.
     async fn drive_goal(&self, text: String, start: Option<WindowInfo>) -> StepOutcome {
-        self.drive_goal_on(text, start, None).await
+        self.drive_goal_on(text, Ok(start.map(drive::windows::Target::document)))
+            .await
     }
 
-    /// [`Self::drive_goal`], on `page` when this request opened and verified one in `start`.
+    /// Keep the chosen identity through the lease wait, or ask before observing.
     async fn drive_goal_on(
         &self,
         text: String,
-        start: Option<WindowInfo>,
-        page: Option<web::WebRequest>,
+        start: Result<Option<drive::windows::Target>, drive::WindowQuestion>,
     ) -> StepOutcome {
         let shown = self.text.clone();
         let line = self
@@ -3065,20 +3077,27 @@ impl Turn {
             .push_line(self.name(), &shown, StepStatus::Active);
         self.ui.set_line(Some(line.clone()));
         let out = match start {
-            None => {
+            Err(choices) => {
+                let question = choices.prompt();
+                self.ui
+                    .send(CoreMsg::Bar(bar_waiting(self.name(), question)));
+                self.remember_question(text, question, ReplyTarget::Choose(choices));
+                StepOutcome::Question(question.into())
+            }
+            Ok(None) => {
                 let question = copy::WHICH_WINDOW.to_string();
                 self.ui
                     .send(CoreMsg::Bar(bar_waiting(self.name(), &question)));
                 StepOutcome::Waiting(question)
             }
-            Some(win) => {
+            Ok(Some(win)) => {
                 let goal = drive::Goal {
                     utterance: self.utterance,
                     text,
                     whole: self.share_of.clone(),
                     others: self.others.clone(),
                 };
-                self.drive_in_on(&goal, &win, Vec::new(), page).await
+                self.drive_in_on(&goal, &win).await
             }
         };
         // The loop handed the request to agents: their own lines stand for it.
@@ -3115,58 +3134,71 @@ impl Turn {
         out
     }
 
-    /// [`Self::drive_in_seeded`], on `page` when one is open and verified in `win`.
     async fn drive_in_on(
         &self,
         goal: &drive::Goal,
-        win: &WindowInfo,
-        seed: Vec<String>,
-        page: Option<web::WebRequest>,
+        target: &drive::windows::Target,
     ) -> StepOutcome {
-        let (driven, added) = self.run_loop(goal, win, seed, page).await;
-        if let drive::DriveEnd::Asked(q) = &driven.end
-            && self.task.is_none()
-        {
+        let (driven, added) = self.run_loop(goal, target).await;
+        let reply = match &driven.end {
+            drive::DriveEnd::Asked(q) => {
+                Some((q.as_str(), ReplyTarget::Window(driven.win.clone())))
+            }
+            drive::DriveEnd::Choose(choices) => {
+                Some((choices.prompt(), ReplyTarget::Choose(choices.clone())))
+            }
+            _ => None,
+        };
+        if let Some((question, target)) = reply {
+            self.remember_question(goal.adding(&added).text, question, target);
+        }
+        driven.outcome(goal)
+    }
+
+    fn remember_question(&self, goal: String, question: &str, target: ReplyTarget) {
+        if self.task.is_none() {
             self.ui.remember_question(DriveAsk {
                 agent: self.name().to_owned(),
                 utterance: self.utterance,
                 shell: self.shared.shell.subscribe(),
                 cancel: self.cancel().clone(),
-                // The reply goes on with the goal as the user corrected it.
-                goal: goal.adding(&added).text,
-                question: q.clone(),
-                win: driven.win.clone(),
+                goal,
+                question: question.into(),
+                target,
                 asked_at: wingsuit_proto::clock::now_ns(),
                 until: Instant::now() + DRIVE_ASK_TTL,
             });
         }
-        driven.outcome(goal)
     }
 
-    /// The loop itself, from `win` or on `page` (which starts with no `seed`). The user's own
+    /// The loop itself, from the selected window. The user's own
     /// request takes what they say over it while it runs, and an answer it gives stays on the
     /// bar. Returns what it did and the words the user added, oldest first.
     async fn run_loop(
         &self,
         goal: &drive::Goal,
-        win: &WindowInfo,
-        seed: Vec<String>,
-        page: Option<web::WebRequest>,
+        target: &drive::windows::Target,
     ) -> (drive::Driven, Vec<String>) {
         let host = PanelHost {
             turn: self,
             lines: Mutex::new(Vec::new()),
             added: Mutex::new(Vec::new()),
-            splits: page.is_none() && *lock(&self.split) == Split::Offered,
+            splits: *lock(&self.split) == Split::Offered,
         };
         let steering = self
             .task
             .is_none()
             .then(|| Steering::open(&self.shared, self.seat, self.name(), self.cancel().clone()));
-        let driven = match page {
-            Some(page) => drive::drive_page(&self.ctx, win, goal, &host, page).await,
-            None => drive::drive_seeded(&self.ctx, win, goal, &host, seed).await,
-        };
+        let driven = drive::drive_from(
+            &self.ctx,
+            &target.window,
+            goal,
+            &host,
+            Vec::new(),
+            None,
+            Some(target),
+        )
+        .await;
         drop(steering);
         // Only the request's first loop may share it.
         *lock(&self.split) = match &driven.end {
@@ -4209,7 +4241,10 @@ impl AgentEnd {
                         && status.agents.iter().any(|a| {
                             a.name == ask.agent
                                 && a.state == AgentState::Waiting
-                                && a.win == Some(ask.win.win)
+                                && match &ask.target {
+                                    ReplyTarget::Window(w) => a.win == Some(w.win),
+                                    ReplyTarget::Choose(_) => true,
+                                }
                         })
                 })
             })
@@ -4478,7 +4513,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 goal: format!("Choose a color in {name}"),
                 question: question.into(),
-                win: window(name, id, false),
+                target: ReplyTarget::Window(window(name, id, false)),
                 asked_at: 0,
                 until: Instant::now() + DRIVE_ASK_TTL,
             };
@@ -4505,7 +4540,10 @@ mod tests {
             AgentEnd::notice(ends, status).map(|shown| {
                 let reply = shown.reply.unwrap();
                 assert_eq!(reply.prompt(), shown.bar);
-                reply.win.win.window_id
+                let ReplyTarget::Window(w) = reply.target else {
+                    unreachable!()
+                };
+                w.win.window_id
             })
         };
         assert_eq!(choose(vec![end("A", 1), end("B", 2)], &status), Some(1));

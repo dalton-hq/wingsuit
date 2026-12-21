@@ -1,8 +1,6 @@
 import AppKit
 
-/// The app's main menu: an app menu and Edit. Wingsuit is an accessory app, so the menu never shows,
-/// but key equivalents still go through it: without Edit, ⌘V, ⌘C, ⌘X, ⌘A and ⌘Z do nothing in any
-/// field (an API key in Settings could not be pasted). Every item goes to the first responder.
+/// The app menu and Edit menu. Edit routes keyboard shortcuts like ⌘V to the focused field.
 enum EditMenu {
     @MainActor
     static func make() -> NSMenu {

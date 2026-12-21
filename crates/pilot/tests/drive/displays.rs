@@ -345,3 +345,82 @@ async fn a_spoken_review_in_the_dia_app_uses_the_right_screen_instead_of_a_chat_
     assert_eq!(turns[0].attrs["screen"], 2);
     assert!(!turns[0].attrs.to_string().contains("unpublished"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_app_only_open_cannot_choose_between_matching_windows() {
+    for case in ["listed", "truncated", "appeared"] {
+        let fake = mail_driver();
+        fake.add_window(notes());
+        two_screens(&fake);
+        fake.add_window(campaign());
+        let mut peer = campaign();
+        peer.info.win.window_id += 1;
+        let other = peer.info.win;
+        if case != "appeared" {
+            fake.add_window(peer.clone());
+        }
+        if case == "truncated" {
+            // The list reserves a place for the left display. Only one of
+            // its two matching windows fits after the named app's windows.
+            for i in 1..=16 {
+                let mut clutter = second_note(&format!("Document {i}"));
+                clutter.info.win.window_id = 100 + i;
+                fake.add_window(clutter);
+            }
+        }
+        let desktop = fake.clone();
+        let llm = ScriptLlm::new(vec![
+            Box::new(move |seen| {
+                let listed = seen.lines().filter(|s| s.starts_with("Safari — ")).count();
+                assert_eq!(listed, if case == "listed" { 2 } else { 1 }, "{seen}");
+                if case == "appeared" {
+                    desktop.add_window(peer.clone());
+                }
+                turn(
+                    "Checking",
+                    vec![act(json!({"do":"open","app":"Safari"}))],
+                    false,
+                )
+                .to_string()
+            }),
+            says(answer_turn("Which campaign?")),
+        ]);
+        let router = llm_router(llm.clone(), llm.clone(), false);
+        let s = llm_step_harness_with_driver(
+            fake.clone(),
+            fake.clone(),
+            PilotConfig::default(),
+            router,
+        );
+        let out = drive(
+            &s.ctx,
+            &notes_win(),
+            &goal("Compare the campaign with this in Notes"),
+            &RecHost::default(),
+        )
+        .await;
+        assert_eq!(out.win.win, NOTES, "{case}: {out:?}");
+        assert!(opened(&fake).is_empty(), "{case}");
+        for win in [LEFT, other] {
+            assert_eq!(snapshots_of(&fake, win), 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quoted_text_does_not_suggest_a_browser_window() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("Read."))]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    two_screens(&h.s.fake);
+    h.s.fake.add_window(campaign());
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Find the phrase “launch campaign on the left screen” here"),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = llm.seen(0);
+    assert!(seen.contains("Safari — "), "{seen}");
+    assert!(!seen.contains("title matches goal"), "{seen}");
+}

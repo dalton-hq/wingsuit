@@ -993,7 +993,7 @@ func settingsTests() {
     }
 }
 
-/// Pasting a key into Settings: an accessory app gets ⌘V only through a main menu's Paste item.
+/// Pasting a key into Settings relies on the main menu's Paste item.
 func editMenuTests() {
     test("the app has an Edit menu, so ⌘V pastes, ⌘C copies, ⌘A selects all in every field") {
         MainActor.assumeIsolated {
