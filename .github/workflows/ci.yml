@@ -36,9 +36,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Rust toolchain (pinned in rust-toolchain.toml)
         run: rustup toolchain install
-      - uses: actions/setup-python@v7
+      - uses: taiki-e/install-action@v2
         with:
-          python-version: "3.12"
+          tool: cargo-nextest
       - name: ONNX Runtime
         run: |
           brew install onnxruntime
@@ -53,7 +53,18 @@ jobs:
           key: models-${{ hashFiles('scripts/fetch-models.sh') }}
       - name: Speech models (Silero VAD, Smart Turn)
         run: scripts/fetch-models.sh
-      - run: make test
+      # Isolate tests that otherwise serialize access to WINGSUIT_HOME.
+      - run: cargo nextest run --workspace --test-threads 8
+      - run: cargo test --workspace --doc
+
+  shell-and-scripts:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: make -j3 test-shell-and-scripts
 
   deny:
     runs-on: ubuntu-latest
