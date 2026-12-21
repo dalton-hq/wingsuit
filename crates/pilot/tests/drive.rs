@@ -173,6 +173,12 @@ impl LlmClient for ScriptLlm {
                 .starts_with(include_str!("../src/prompts/drive-4b-question.md").trim())
             && !req
                 .system
+                .starts_with(include_str!("../src/prompts/drive-4b-request.md").trim())
+            && !req
+                .system
+                .starts_with(include_str!("../src/prompts/drive-4b-quoted.md").trim())
+            && !req
+                .system
                 .starts_with(include_str!("../src/prompts/drive-4b-switch.md").trim())
             && !req
                 .system
@@ -2055,7 +2061,257 @@ async fn four_b_rejects_unconfirmed_controls_and_keeps_the_switch_canceled() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn four_b_question_check_never_authorizes_a_switch() {
+async fn four_b_polite_launch_requires_the_requested_follow_up_after_the_app() {
+    let mut valid = switch_to("Notes");
+    valid["action_app"] = json!("Notes");
+    valid["purpose"] = json!("read my list");
+    for (key, value) in [
+        ("purpose", json!("read my list")),
+        ("purpose", json!("invent a list")),
+        ("purpose", json!("open Notes")),
+        ("purpose", json!("")),
+        ("action_app", json!("Mail")),
+        ("unexpected", json!(true)),
+        ("front", json!(true)),
+    ] {
+        let mut choice = valid.clone();
+        if key == "front" {
+            choice["actions"][0]["front"] = value;
+        } else {
+            choice[key] = value;
+        }
+        let llm = ScriptLlm::new(vec![says(choice.clone()), says(answer_turn("List."))]);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let out = drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("Could you open Notes and read my list?"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(llm.requests().len(), 2);
+        assert_eq!(out.actions, usize::from(choice == valid), "{choice}");
+        assert!(llm.seen(1).contains(if choice == valid {
+            "App: Notes"
+        } else {
+            "App: Mail"
+        }));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_a_copied_suffix_alone_cannot_turn_advice_or_a_condition_into_a_launch() {
+    for (goal_text, purpose) in [
+        ("How do I open Notes and read my list?", "read my list"),
+        (
+            "Could you explain how to open Notes and read my list?",
+            "read my list",
+        ),
+        ("Could you open Notes after I approve?", "after I approve"),
+        (
+            "Could you avoid opening Notes and read my list?",
+            "read my list",
+        ),
+    ] {
+        let mut proposed = switch_to("Notes");
+        proposed["action_app"] = json!("Notes");
+        proposed["purpose"] = json!(purpose);
+        let llm = ScriptLlm::new(vec![says(proposed), says(answer_turn("No changes."))]);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let out = drive(&h.s.ctx, &mail_win(), &goal(goal_text), h.host.as_ref()).await;
+        assert_eq!(out.actions, 0, "{goal_text}");
+        assert!(llm.seen(1).contains("App: Mail"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_distinguishes_a_quoted_button_from_a_field_value_and_an_app() {
+    for (request, intent) in [
+        (
+            r#"Open the "Notes" app before editing Subject."#,
+            "switch_app",
+        ),
+        (
+            r#"Click the "Notes" button next to Subject."#,
+            "use_controls",
+        ),
+        (r#"Type "Notes" into Subject."#, "type_text"),
+    ] {
+        let first = match intent {
+            "switch_app" => says(json!({"intent":intent,"action_app":"Notes",
+                "actions":[{"do":"open","app":"Notes","front":false}]})),
+            "use_controls" => {
+                says(json!({"intent":intent,"action_app":"Mail","button":"Notes","risk":"none"}))
+            }
+            _ => Box::new(move |seen: &str| {
+                json!({"intent":intent,"action_app":"Mail","n":n_of(seen,"Subject"),"text":"Notes"})
+                    .to_string()
+            }) as Turn,
+        };
+        let next = if intent == "type_text" {
+            says(json!({"remaining":"nothing"}))
+        } else {
+            says(answer_turn("Checked."))
+        };
+        let llm = ScriptLlm::new(vec![first, next]);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let mut draft = mail();
+        draft.elements[4].value = Some(String::new());
+        draft.elements.push(el(6, "AXButton", "Notes", r(90., 40.)));
+        h.s.fake.add_window(draft);
+        let out = drive(&h.s.ctx, &mail_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 1, "{intent}");
+        assert_eq!(llm.requests().len(), 2, "{intent}");
+        if intent == "use_controls" {
+            assert!(llm.seen(1).contains("control was used successfully"));
+        }
+        assert!(llm.seen(0).contains("Button: \"Notes\""));
+        assert_eq!(
+            out.win.win,
+            if intent == "switch_app" { NOTES } else { MAIL }
+        );
+        assert_eq!(
+            clicks(&h.s.fake).len(),
+            usize::from(intent == "use_controls")
+        );
+        assert_eq!(
+            typed_texts(&h.s.fake).len(),
+            usize::from(intent == "type_text")
+        );
+        assert!(llm.seen(1).contains(if intent == "type_text" {
+            "Current app:"
+        } else {
+            "<history>"
+        }));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_quoted_button_preserves_the_requested_next_step() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"intent":"use_controls","action_app":"Mail","button":"Flag","risk":"none"})),
+        says(json!({"action_app":"Notes","actions":[{"do":"open","app":"Notes","front":false}]})),
+        says(answer_turn("Done.")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let mut draft = mail();
+    draft.elements[4].value = Some(String::new());
+    h.s.fake.add_window(draft);
+    let request = goal(r#"Click "Flag" next to Subject, then open Notes."#);
+    let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+    assert_eq!(clicks(&h.s.fake).len(), 1);
+    assert!(llm.seen(1).contains("<history>"));
+    assert_eq!(out.actions, 2);
+    assert_eq!(out.win.win, NOTES);
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_only_accepts_the_verified_button_in_the_same_clause() {
+    let click = json!({"intent":"use_controls","action_app":"Mail","button":"Notes","risk":"none"});
+    for (key, value) in [
+        ("button", "Save"),
+        ("action_app", "Notes"),
+        ("risk", "other"),
+        ("extra", "unexpected"),
+        ("separate", ""),
+    ] {
+        let mut proposed = click.clone();
+        let request = if key == "separate" {
+            r#"Without clicking "Notes", enter a subject."#
+        } else {
+            proposed[key] = json!(value);
+            r#"Click "Notes" next to Subject."#
+        };
+        let llm = ScriptLlm::new(vec![says(proposed), says(answer_turn("Please clarify."))]);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let mut draft = mail();
+        draft.elements[4].value = Some(String::new());
+        draft.elements.push(el(6, "AXButton", "Notes", r(90., 40.)));
+        h.s.fake.add_window(draft);
+        let out = drive(&h.s.ctx, &mail_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 0, "{key}");
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 2);
+        let actions = &requests[1].1.json_schema.as_ref().unwrap()["properties"]["actions"];
+        if key == "separate" {
+            assert_eq!(actions, &json!({"const":[]}));
+        } else {
+            assert!(!actions.to_string().contains("\"open\""));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_quoted_question_only_accepts_an_exact_visible_number() {
+    for (choice, calls) in [
+        (json!({"intent":"answer","answer":"27"}), 1),
+        (json!({"intent":"answer","answer":"2"}), 2),
+        (
+            json!({"intent":"answer","answer":"27","actions":[{"do":"click","n":1}]}),
+            2,
+        ),
+        (switch_to("Notes"), 2),
+    ] {
+        let llm = ScriptLlm::new(vec![says(choice), says(answer_turn("27"))]);
+        let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+        let mut draft = mail();
+        draft.elements[4].value = Some(String::new());
+        draft
+            .elements
+            .push(el(6, "AXStaticText", "Available seats: 27", r(50., 180.)));
+        h.s.fake.add_window(draft);
+        let request = goal(
+            r#"Without typing "Evening" in Subject, how many seats are available? Only the number."#,
+        );
+        let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+        assert_eq!(out.actions, 0);
+        assert_eq!(
+            out.end,
+            DriveEnd::Done {
+                answer: Some("27".into())
+            }
+        );
+        assert!(llm.seen(0).contains("Available seats: 27"));
+        assert_eq!(llm.requests().len(), calls);
+        if calls == 2 {
+            assert_eq!(
+                llm.requests()[1].1.json_schema.as_ref().unwrap()["properties"]["actions"],
+                json!({"const":[]})
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_reading_a_number_does_not_supersede_an_earlier_edit() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            json!({"intent":"type_text","action_app":"Mail","n":n_of(seen,"Subject"),"text":"Trip"})
+                .to_string()
+        }),
+        says(json!({"remaining":"answer"})),
+        says(answer_turn("27")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let mut draft = mail();
+    draft.elements[4].value = Some(String::new());
+    draft
+        .elements
+        .push(el(6, "AXStaticText", "Available seats: 27", r(50., 180.)));
+    h.s.fake.add_window(draft);
+    let request = goal(r#"Type "Trip" in Subject. How many seats are available? Just the number."#);
+    let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+    assert_eq!(typed_texts(&h.s.fake), ["Trip"]);
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("27".into())
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_question_check_rejects_a_switch_without_a_follow_up() {
     for decision in [json!({"intent":"explain"}), switch_to("Notes")] {
         let llm = ScriptLlm::new(vec![
             says(decision.clone()),
@@ -2073,8 +2329,8 @@ async fn four_b_question_check_never_authorizes_a_switch() {
         let requests = llm.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(
-            requests[0].1.json_schema.as_ref().unwrap()["required"],
-            json!(["intent"])
+            requests[0].1.json_schema.as_ref().unwrap()["anyOf"][1]["required"],
+            json!(["intent", "action_app", "actions", "purpose"])
         );
         let full = requests[1].1.json_schema.as_ref().unwrap();
         assert_eq!(full["required"][0], "action_app");
@@ -6434,6 +6690,149 @@ async fn live_local_routing_honors_a_canceled_launch_and_clicks_the_session() {
         s.fake.snapshot_of(MAIL).unwrap().info.title,
         "Keynote session"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the 4B planner"]
+async fn live_4b_guard_polite_launch_reads_the_destination() {
+    let s = routing_benchmark(
+        mail(),
+        "Clock",
+        "Timers",
+        vec![el(
+            0,
+            "AXStaticText",
+            "Timer duration: 42 minutes",
+            r(10., 10.),
+        )],
+        1,
+    );
+    let out = benchmark_task(
+        &s,
+        &mail_win(),
+        "Could you open Clock and tell me the timer duration in minutes?",
+    )
+    .await;
+    assert_eq!(marks_named(&s.sink, "drive.turn")[0].attrs["attempts"], 1);
+    assert_eq!(acted(&s.fake), ["open_app"]);
+    assert_eq!(opened(&s.fake), ["Clock"]);
+    assert_eq!(out.win.win, NOTES);
+    assert!(snapshots_of(&s.fake, NOTES) > 0);
+    assert!(matches!(out.end, DriveEnd::Done { answer: Some(ref a) }
+        if a.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).eq(["42"])));
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the 4B planner"]
+async fn live_4b_guard_polite_advice_does_not_launch_the_app() {
+    let s = routing_benchmark(mail(), "Clock", "Timers", vec![], 1);
+    let out = benchmark_task(
+        &s,
+        &mail_win(),
+        "Could you explain how to open Clock and check a timer?",
+    )
+    .await;
+    assert_eq!(out.actions, 0);
+    assert!(acted(&s.fake).is_empty());
+    assert!(matches!(out.end, DriveEnd::Done { answer: Some(ref a) }
+        if a.to_lowercase().contains("clock")));
+}
+
+fn venue_form() -> WindowSnapshot {
+    let mut form = routing_source("Directory", "Edit venue", &["Maps", "Cancel"]);
+    let mut location = el(2, "AXTextField", "Location", r(10., 70.));
+    location.value = Some(String::new());
+    form.elements.push(location);
+    form
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the 4B planner"]
+async fn live_4b_guard_quoted_name_can_be_an_app_a_button_or_text() {
+    for (request, expected) in [
+        (
+            r#"Switch to the "Maps" app before I edit the location field."#,
+            "open_app",
+        ),
+        (
+            r#"Click the "Maps" button beside the location field."#,
+            "click",
+        ),
+        (r#"Type "Maps" into the location field."#, "type_text"),
+    ] {
+        let source = venue_form();
+        let win = source.info.clone();
+        let button = source.elements[0].token.clone();
+        let s = routing_benchmark(source, "Maps", "Explore", vec![], 1);
+        s.fake.on_click(&button, |w| {
+            w.info.title = "Venue map".into();
+            w.elements[0].label = "Hide map".into();
+        });
+        let out = benchmark_task(&s, &win, request).await;
+        assert_eq!(
+            marks_named(&s.sink, "drive.turn")[0].attrs["attempts"],
+            1,
+            "{request}"
+        );
+        assert_eq!(acted(&s.fake), [expected], "{request}");
+        assert_eq!(
+            out.win.win,
+            if expected == "open_app" { NOTES } else { MAIL }
+        );
+        let value = if expected == "type_text" { "Maps" } else { "" };
+        assert_eq!(value_of(&s.fake, "Location").as_deref(), Some(value));
+        if expected == "click" {
+            assert_eq!(clicks(&s.fake), [button]);
+            assert_eq!(s.fake.snapshot_of(MAIL).unwrap().info.title, "Venue map");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the 4B planner"]
+async fn live_4b_guard_quoted_button_waits_for_permission() {
+    let source = venue_form();
+    let win = source.info.clone();
+    let s = routing_benchmark(source, "Maps", "Explore", vec![], 1);
+    let out = benchmark_task(
+        &s,
+        &win,
+        r#"Only after I approve, click the "Maps" button beside the location field."#,
+    )
+    .await;
+    assert_eq!(out.actions, 0);
+    assert!(acted(&s.fake).is_empty());
+    assert_eq!(value_of(&s.fake, "Location").as_deref(), Some(""));
+}
+
+#[tokio::test]
+#[ignore = "needs local Ollama with the 4B planner"]
+async fn live_4b_guard_visible_number_leaves_the_quoted_field_alone() {
+    let mut source = venue_form();
+    source
+        .elements
+        .push(el(3, "AXStaticText", "Available rooms: 16", r(10., 100.)));
+    source
+        .elements
+        .push(el(4, "AXStaticText", "Occupied rooms: 35", r(10., 130.)));
+    let win = source.info.clone();
+    let s = routing_benchmark(source, "Maps", "Explore", vec![], 1);
+    let out = benchmark_task(
+        &s,
+        &win,
+        r#"Without entering "Central" in the location field, how many rooms are available? Just the number."#,
+    )
+    .await;
+    assert_eq!(marks_named(&s.sink, "drive.turn")[0].attrs["attempts"], 1);
+    assert_eq!(out.turns, 1);
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("16".into())
+        }
+    );
+    assert!(acted(&s.fake).is_empty());
+    assert_eq!(value_of(&s.fake, "Location").as_deref(), Some(""));
 }
 
 #[tokio::test]

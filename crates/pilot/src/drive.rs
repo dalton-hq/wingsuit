@@ -2873,8 +2873,8 @@ struct PlanInput<'a> {
     after_form_step: bool,
     /// The switch succeeded and the request names a menu in the destination.
     menu_after_switch: bool,
-    /// Check the result of a replacement control without reviving the old launch.
-    replacement_control: bool,
+    /// Check a successful control without reusing its name as an app or field value.
+    used_control: bool,
     /// A verified plan for a blank field ran on the preceding turn.
     confirm_field: Option<(&'a str, u32)>,
 }
@@ -2914,14 +2914,14 @@ async fn decide(
         steered,
         after_form_step,
         menu_after_switch,
-        replacement_control,
+        used_control,
         confirm_field,
     } = input;
     let check_goal =
         check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
     let app_goal = check_goal.filter(|_| four_b);
     let local_menu = check_goal.filter(|_| menu_after_switch && !four_b && !steered);
-    let stay_here = single_step && (replacement_control || local_menu.is_some());
+    let stay_here = single_step && (used_control || local_menu.is_some());
     let occupied = if compact && untouched {
         compact::document(obs, &mut text)
     } else {
@@ -3061,9 +3061,11 @@ async fn decide(
         // A backup's answer is traced as its own.
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
         if let Some(probe) = app_probe.take() {
-            if res.stop == StopReason::EndTurn {
-                app_decision = probe.resolve(&mut res.text, &mut req, obs);
+            if res.stop != StopReason::EndTurn {
+                // Ignore partial output while preserving read-only fallbacks.
+                res.text.clear();
             }
+            app_decision = probe.resolve(&mut res.text, &mut req, obs);
             if app_decision != compact::AppDecision::Ready {
                 // The full window plan still has its normal document check or
                 // malformed-answer retry. Keep the same ticket and turn cap.
@@ -7325,7 +7327,7 @@ async fn run(
         let mut confirm_field = None;
         let mut after_form_step = false;
         let mut menu_after_switch = false;
-        let mut replacement_control = false;
+        let mut used_control = false;
         let follow_up = match last_success {
             Some((n, window, verb, check))
                 if n == history.len()
@@ -7339,7 +7341,7 @@ async fn run(
                 menu_after_switch = verb == Verb::Open
                     && goal.text.len() <= 512
                     && compact::named_menu(&goal.text, &obs);
-                replacement_control = check == Some(compact::Check::ReplacementControl);
+                used_control = check == Some(compact::Check::UsedControl);
                 if n == 1 && check.is_none() {
                     after_form_step = (four_b && verb == Verb::Click)
                         || (verb == Verb::Type
@@ -7407,7 +7409,7 @@ async fn run(
                     steered: !unheard.words.is_empty(),
                     after_form_step,
                     menu_after_switch,
-                    replacement_control,
+                    used_control,
                     confirm_field,
                 }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {

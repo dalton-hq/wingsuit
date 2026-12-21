@@ -202,8 +202,10 @@ pub(super) struct AppProbe<'a> {
 enum ProbeKind<'a> {
     App(Option<Offer<'a>>),
     First(Offer<'a>),
+    ReadOnly(Offer<'a>),
     Question,
-    Write(Literal<'a>),
+    Request,
+    Write(Literal<'a>, Option<Offer<'a>>),
     Confirm,
 }
 
@@ -219,6 +221,11 @@ impl<'a> AppProbe<'a> {
         static SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
             serde_json::from_str(include_str!("../prompts/drive-2b-app.json")).unwrap()
         });
+        let launch_choice = || {
+            let mut switch = SCHEMA["anyOf"][1].clone();
+            require_app(&mut switch);
+            switch
+        };
         let current = &obs.snap.info.app_name;
         let latest = latest_words(goal);
         let four_b = model == SMALL_MODEL;
@@ -244,20 +251,64 @@ impl<'a> AppProbe<'a> {
                 }
                 return None;
             }
-            let field_prompt = if four_b {
-                include_str!("../prompts/drive-4b-entry.md")
+            if four_b
+                && new_request
+                && let Some(lines) = obs.reading.as_deref()
+                && let Some((question, _)) = goal.split_once('?')
+                && question
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("without ")
+                && !question.contains(['.', '!', ';', '\n'])
+                && question.matches(['"', '“', '”']).count() == 2
+            {
+                // Only offer a read for an explicit exclusion. Otherwise the
+                // quoted text may be an edit required before the answer.
+                let offer = Offer::Read(lines);
+                let (schema, prompt, text) = offer.request(current, goal);
+                (schema, prompt, text, ProbeKind::ReadOnly(offer))
             } else {
-                include_str!("../prompts/drive-2b-field.md")
-            };
-            (
-                field.schema(four_b),
-                field_prompt.trim().to_owned(),
-                format!(
-                    "Current app: {current}\nBlank field:\n{}. \"{}\"\nUser request: {latest}",
+                let mut schema = field.schema(four_b);
+                let mut text = format!(
+                    "Current app: {current}\nBlank field:\n{}. \"{}\"\n",
                     field.n, field.label
-                ),
-                ProbeKind::Write(field),
-            )
+                );
+                let mut button = None;
+                let prompt = if four_b
+                    && !goal
+                        .trim_end_matches(['.', '!', '?'])
+                        .contains(['.', '!', '?', '\n'])
+                    && let offer @ Offer::Control {
+                        key: "button",
+                        label,
+                        ..
+                    } = Offer::for_window(goal, obs)
+                    && label == field.value
+                {
+                    // The same quoted words can be a destination, a control
+                    // or literal data. Each proposal keeps its own checks.
+                    let mut click = offer.control_schema().unwrap();
+                    require_app(&mut click);
+                    schema["anyOf"]
+                        .as_array_mut()
+                        .unwrap()
+                        .extend([click, launch_choice()]);
+                    text.push_str(&format!("Button: \"{label}\"\n"));
+                    button = Some(offer);
+                    include_str!("../prompts/drive-4b-quoted.md")
+                } else if four_b {
+                    include_str!("../prompts/drive-4b-entry.md")
+                } else {
+                    include_str!("../prompts/drive-2b-field.md")
+                };
+                text.push_str(&format!("User request: {latest}"));
+                (
+                    schema,
+                    prompt.trim().to_owned(),
+                    text,
+                    ProbeKind::Write(field, button),
+                )
+            }
         } else if new_request
             && !obs.page
             && !goal.contains(super::ADDITION)
@@ -316,14 +367,34 @@ impl<'a> AppProbe<'a> {
             if earlier.is_some() || !latest.trim_end().ends_with('?') {
                 return None;
             }
-            (
-                serde_json::from_str(include_str!("../prompts/drive-4b-question.json")).unwrap(),
-                include_str!("../prompts/drive-4b-question.md")
-                    .trim()
-                    .to_owned(),
-                format!("Current app: {current}\nUser request: {latest}"),
-                ProbeKind::Question,
-            )
+            let question: serde_json::Value =
+                serde_json::from_str(include_str!("../prompts/drive-4b-question.json")).unwrap();
+            let text = format!("Current app: {current}\nUser request: {latest}");
+            if new_request && !obs.page && !goal.contains(['"', '“', '”']) {
+                let mut switch = launch_choice();
+                switch["properties"]["purpose"] = json!({"type":"string"});
+                switch["required"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("purpose"));
+                (
+                    json!({"anyOf":[question, switch]}),
+                    include_str!("../prompts/drive-4b-request.md")
+                        .trim()
+                        .to_owned(),
+                    text,
+                    ProbeKind::Request,
+                )
+            } else {
+                (
+                    question,
+                    include_str!("../prompts/drive-4b-question.md")
+                        .trim()
+                        .to_owned(),
+                    text,
+                    ProbeKind::Question,
+                )
+            }
         } else {
             let text = match earlier {
                 Some(prior) => format!(
@@ -438,13 +509,13 @@ impl<'a> AppProbe<'a> {
             return None;
         }
         let intent = choice["intent"].as_str()?;
-        if intent == "prerequisite" && matches!(self.kind, ProbeKind::Write(_)) {
+        if intent == "prerequisite" && matches!(self.kind, ProbeKind::Write(..)) {
             return Some(include_str!("../prompts/drive-2b-prerequisite.md"));
         }
         if self.four_b {
             return None;
         }
-        if matches!(self.kind, ProbeKind::Write(_)) && intent == "other" {
+        if matches!(self.kind, ProbeKind::Write(..)) && intent == "other" {
             return None;
         }
         let quotes = self.goal.matches(['"', '“', '”']).count();
@@ -475,10 +546,31 @@ impl<'a> AppProbe<'a> {
         plan: &mut LlmRequest,
         obs: &Observed,
     ) -> AppDecision {
-        let Some(mut choice) = parse_json(text) else {
-            return AppDecision::Observe;
+        let mut choice = match &self.kind {
+            // A later clause about a field does not make a button in the
+            // first clause its value. Leave both untouched if ambiguous.
+            ProbeKind::Write(field, Some(_))
+                if !mentions(first::first_clause(self.goal), &field.label.to_lowercase()) =>
+            {
+                json!({"intent":"explain"})
+            }
+            ProbeKind::ReadOnly(offer) => {
+                if let Some(reply) = parse_json(text)
+                    && let first::Reply::Plan(turn) = offer.resolve(self.goal, reply)
+                {
+                    *text = turn.to_string();
+                    return AppDecision::Ready;
+                }
+                json!({"intent":"explain"})
+            }
+            _ => {
+                let Some(choice) = parse_json(text) else {
+                    return AppDecision::Observe;
+                };
+                choice
+            }
         };
-        if let ProbeKind::App(Some(offer)) = &self.kind
+        if let ProbeKind::App(Some(offer)) | ProbeKind::Write(_, Some(offer)) = &self.kind
             && choice["intent"] == "use_controls"
         {
             // A declined or mismatched control still cancels the launch.
@@ -518,12 +610,14 @@ impl<'a> AppProbe<'a> {
             && self.earlier.is_some()
             && choice["intent"] == "switch_app"
             && matches!(choice["source"].as_str(), Some("original" | "latest"));
+        let typed = choice["intent"] == "type_text";
         let decision = self.decision(choice).unwrap_or(AppDecision::Observe);
         let schema = plan.json_schema.as_mut().expect("local planner schema");
         match decision {
             AppDecision::Ready => {
-                if let ProbeKind::Write(field) = &self.kind
+                if let ProbeKind::Write(field, _) = &self.kind
                     && self.four_b
+                    && typed
                 {
                     *text = json!({"action_app":self.current,"actions":[
                         {"do":"type","n":field.n,"text":field.value}
@@ -580,7 +674,7 @@ impl<'a> AppProbe<'a> {
     fn decision(&self, mut choice: serde_json::Value) -> Option<AppDecision> {
         if choice.as_object()?.len() == 1 {
             if self.four_b
-                && let ProbeKind::Write(field) = &self.kind
+                && let ProbeKind::Write(field, _) = &self.kind
                 && matches!(choice["intent"].as_str(), Some("create" | "replace"))
             {
                 return Some(AppDecision::BeforeField(field.n));
@@ -591,14 +685,23 @@ impl<'a> AppProbe<'a> {
                 {
                     Some(AppDecision::Here)
                 }
-                "prerequisite" if matches!(self.kind, ProbeKind::Write(_)) => {
+                "use_controls" if matches!(self.kind, ProbeKind::Write(_, Some(_))) => {
+                    Some(AppDecision::Here)
+                }
+                "prerequisite" if matches!(self.kind, ProbeKind::Write(..)) => {
                     Some(AppDecision::Explain)
                 }
                 "explain" => Some(AppDecision::Explain),
                 _ => None,
             };
         }
-        if let ProbeKind::Write(field) = &self.kind {
+        if let ProbeKind::Write(field, button) = &self.kind {
+            if button.is_some() && choice["intent"] == "switch_app" {
+                if choice["actions"][0]["app"] != field.value {
+                    return Some(AppDecision::Here);
+                }
+                return self.launch(choice);
+            }
             // Check the whole object even if a server ignored the schema.
             let expected = if self.four_b {
                 let app = choice.as_object_mut()?.remove("action_app")?;
@@ -621,11 +724,20 @@ impl<'a> AppProbe<'a> {
         }
         // A question check cannot authorize an action, even on servers
         // that ignore the schema.
-        if !matches!(self.kind, ProbeKind::App(_) | ProbeKind::First(_)) {
+        if !matches!(
+            self.kind,
+            ProbeKind::App(_) | ProbeKind::First(_) | ProbeKind::Request
+        ) {
             return None;
         }
+        self.launch(choice)
+    }
+
+    fn launch(&self, choice: serde_json::Value) -> Option<AppDecision> {
+        let request = matches!(self.kind, ProbeKind::Request);
         let updated_switch = self.earlier.is_some() && choice["intent"] == "switch_app";
-        if choice.as_object()?.len() != 2 + usize::from(updated_switch) + usize::from(self.four_b)
+        if choice.as_object()?.len()
+            != 2 + usize::from(updated_switch) + usize::from(self.four_b) + usize::from(request)
             || (updated_switch && !matches!(choice["source"].as_str(), Some("original" | "latest")))
         {
             return None;
@@ -642,7 +754,21 @@ impl<'a> AppProbe<'a> {
                 let app = action["app"].as_str()?.trim().to_lowercase();
                 // A constraint can keep an earlier destination in force. In
                 // either case the named source must actually supply the app.
-                let source = if choice["source"] == "original" {
+                let source = if request {
+                    // For a polite question the destination must precede a
+                    // separate follow-up copied verbatim from the request.
+                    let purpose = choice["purpose"].as_str()?;
+                    let prefix = self
+                        .latest
+                        .trim_end()
+                        .strip_suffix('?')?
+                        .trim_end()
+                        .strip_suffix(purpose)?;
+                    if purpose.split_whitespace().count() < 2 || !direct_launch(prefix, &app) {
+                        return None;
+                    }
+                    prefix
+                } else if choice["source"] == "original" {
                     self.earlier?
                 } else {
                     self.latest
@@ -661,6 +787,27 @@ impl<'a> AppProbe<'a> {
             _ => None,
         }
     }
+}
+
+/// A model-proposed launch from a question needs a direct request addressed
+/// to the assistant. A named app followed by a condition or a how-to example
+/// isn't enough. Other phrasings still get the full window planner.
+fn direct_launch(prefix: &str, app: &str) -> bool {
+    let prefix = prefix.trim_start().to_lowercase();
+    let Some((launch, "and" | "to")) = prefix.strip_suffix(' ').and_then(|s| s.rsplit_once(' '))
+    else {
+        return false;
+    };
+    let Some(request) = launch.strip_suffix(app).and_then(|s| s.strip_suffix(' ')) else {
+        return false;
+    };
+    let mut words = request.splitn(3, ' ');
+    matches!(words.next(), Some("can" | "could" | "will" | "would"))
+        && words.next() == Some("you")
+        && matches!(
+            words.next(),
+            Some("open" | "launch" | "start" | "bring up" | "pull up" | "switch to")
+        )
 }
 
 const CONTROLS: &str = include_str!("../prompts/drive-2b-controls.md");
@@ -748,7 +895,8 @@ pub(super) enum AppDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Check {
     Field(u32),
-    ReplacementControl,
+    UsedControl,
+    ContinueAfterClick,
     NamedMenu,
 }
 
@@ -756,10 +904,19 @@ impl AppDecision {
     pub(super) fn check_after(self, goal: &str, action: &Act) -> Option<Check> {
         match (self, action.verb) {
             (Self::Ready, Verb::Type) => Some(Check::Field(action.n?)),
+            // A verified click has consumed the quoted label. The next
+            // observation must not offer it again as a value or destination.
+            (Self::Ready, Verb::Click) if goal.contains(['"', '“']) => Some(
+                if first::first_clause(goal) == goal.trim_end_matches(['.', '!']) {
+                    Check::UsedControl
+                } else {
+                    Check::ContinueAfterClick
+                },
+            ),
             (Self::Here | Self::Ready, Verb::Click | Verb::Menu)
                 if goal.contains(super::ADDITION) =>
             {
-                Some(Check::ReplacementControl)
+                Some(Check::UsedControl)
             }
             (_, Verb::Menu) if names_path(goal, action.path.as_deref()?) => Some(Check::NamedMenu),
             _ => None,
@@ -897,7 +1054,10 @@ pub(super) fn follow_up(
     check: Option<Check>,
 ) -> Option<&'static str> {
     match action {
-        Verb::Click | Verb::Menu if check == Some(Check::ReplacementControl) => Some(
+        Verb::Click if check == Some(Check::ContinueAfterClick) => Some(
+            " The requested button was clicked successfully. Do not click it again. Continue only with the remaining steps.",
+        ),
+        Verb::Click | Verb::Menu if check == Some(Check::UsedControl) => Some(
             " The requested control was used successfully. If the last instruction was to use this control, answer exactly {\"actions\":[],\"answer\":null,\"ask\":null,\"done\":true,\"note\":\"Done\",\"risky\":[],\"show\":null}. Do not repeat the action or open an app.",
         ),
         Verb::Menu if check == Some(Check::NamedMenu) => Some(

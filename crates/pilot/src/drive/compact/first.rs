@@ -60,11 +60,7 @@ impl<'a> Offer<'a> {
             return obs.reading.as_deref().map_or(Self::App, Self::Read);
         }
         // Don't turn a later step or a condition into the first operation.
-        let clause = goal
-            .split(['.', ',', '!', ';', ':', '\n'])
-            .next()
-            .unwrap_or("");
-        Self::for_target(goal, clause, obs)
+        Self::for_target(goal, first_clause(goal), obs)
     }
 
     /// An update can begin by canceling the previous request. Only the
@@ -250,6 +246,12 @@ impl<'a> Offer<'a> {
             Value::Null
         })
     }
+}
+
+pub(super) fn first_clause(goal: &str) -> &str {
+    goal.split(['.', ',', '!', ';', ':', '\n'])
+        .next()
+        .unwrap_or("")
 }
 
 // A suffix of a decimal, a row identifier or part of a signed amount is

@@ -318,7 +318,20 @@ def switch_check(latest, earlier):
         bool(earlier) or ("?" in latest and not latest.rstrip().endswith("?")))
 
 
-def app_probe_body(current, latest, earlier="", field=None, model=COMPACT, fast_4b=False):
+def launch_choice(schema=None, model=SMALL):
+    if schema is None:
+        schema = json.loads((PROMPTS / "drive-2b-app.json").read_text())
+    switch = next(v for v in schema["anyOf"] if v["properties"]["intent"]["enum"] == ["switch_app"])
+    props = switch["properties"]
+    if model == SMALL:
+        switch["properties"] = dict(intent=props["intent"], action_app={"type": "string"}, actions=props["actions"])
+        switch["required"].insert(1, "action_app")
+    else:
+        props["actions"]["items"]["properties"]["front"] = {"const": False}
+    return switch
+
+
+def app_probe_body(current, latest, earlier="", field=None, model=COMPACT, fast_4b=False, follow_up=False):
     # Preserve schema key order. Choose intent, then the app on 4B, then actions.
     if field:
         stem = "drive-4b-field" if model == SMALL else "drive-2b-field"
@@ -349,14 +362,14 @@ def app_probe_body(current, latest, earlier="", field=None, model=COMPACT, fast_
             write["properties"] = dict(intent=props["intent"], action_app={"type": "string"}, actions=props["actions"])
             write["required"].insert(1, "action_app")
         text = f'Current app: {current}\nBlank field:\n{n}. "{label}"\nUser request: {latest}'
+    elif follow_up:
+        switch = launch_choice()
+        switch["properties"]["purpose"] = {"type": "string"}
+        switch["required"].append("purpose")
+        schema = {"anyOf": [schema, switch]}
+        system = (PROMPTS / "drive-4b-request.md").read_text().strip()
     elif stem != "drive-4b-question":
-        switch = next(v for v in schema["anyOf"] if v["properties"]["intent"]["enum"] == ["switch_app"])
-        if model == COMPACT:
-            switch["properties"]["actions"]["items"]["properties"]["front"] = {"const": False}
-        if model == SMALL:
-            props = switch["properties"]
-            switch["properties"] = dict(intent=props["intent"], action_app={"type": "string"}, actions=props["actions"])
-            switch["required"].insert(1, "action_app")
+        switch = launch_choice(schema, model)
         if earlier:
             if model == SMALL:
                 text = f"Original: {earlier}\nUpdate: {latest}"
@@ -436,10 +449,18 @@ def control_schema(formats, kind, name, check_app=False):
     return control
 
 
-def first_probe(body, current, task, offer):
+def first_probe(body, current, task, offer, field=None):
     kind, name, _ = offer
     formats = json.loads((PROMPTS / "drive-2b-first.json").read_text())
     if body["model"] == SMALL and kind != "read":
+        if field:
+            button = control_schema(formats, kind, name, check_app=True)
+            body["format"]["anyOf"].extend([button, launch_choice()])
+            body["messages"][0]["content"] = (PROMPTS / "drive-4b-quoted.md").read_text().strip()
+            n, label, _ = field
+            body["messages"][1]["content"] = (f'Current app: {current}\nBlank field:\n{n}. "{label}"\n'
+                                               f'Button: "{name}"\nUser request: {task}')
+            return
         if kind in ("button", "command"):
             body["format"]["anyOf"][0] = control_schema(formats, kind, name, check_app=True)
         body["messages"][0]["content"] = (PROMPTS / "drive-4b-control.md").read_text().strip()
@@ -502,7 +523,8 @@ def first_result(content, offer, task, current=None):
     return None, content if choice.keys() == {"intent"} else "{}"
 
 
-def app_probe_result(content, current, latest, earlier="", field=None, model=COMPACT, fast_4b=False):
+def app_probe_result(content, current, latest, earlier="", field=None, model=COMPACT, fast_4b=False,
+                     follow_up=False, quoted_button=False):
     """Return one verified open or write, or guidance for the full planner."""
     try:
         choice = json.loads(content.strip().rstrip(";"))
@@ -512,6 +534,8 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
         return None, None
     if choice.keys() == {"intent"}:
         intent = choice["intent"]
+        if quoted_button and intent == "use_controls":
+            return None, intent
         if (model == COMPACT or fast_4b) and field and intent == "prerequisite":
             return None, "prerequisite"
         if fast_4b and field and intent in ("create", "replace"):
@@ -519,7 +543,13 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
         if model == SMALL and intent != "explain" and (field or not switch_check(latest, earlier)):
             return None, None
         return None, intent if intent in ("use_controls", "type_text", "explain") else None
-    if field:
+    quoted_switch = quoted_button and choice.get("intent") == "switch_app"
+    if quoted_switch:
+        actions = choice.get("actions")
+        if (not isinstance(actions, list) or not actions or not isinstance(actions[0], dict)
+                or actions[0].get("app") != field[2]):
+            return None, "use_controls"
+    if field and not quoted_switch:
         n, _, value = field
         action = {"do": "type", "n": n, "text": value}
         expected = {"intent": "type_text", "actions": [action]}
@@ -535,12 +565,14 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
         if choice == expected and type(choice["actions"][0]["n"]) is int:
             return dict(choice, done=False), None
         return None, "type_text" if choice.get("intent") == "type_text" else None
-    if model == SMALL and not switch_check(latest, earlier):
+    if model == SMALL and not (switch_check(latest, earlier) or follow_up or quoted_button):
         return None, None
     updated_switch = bool(earlier) and choice.get("intent") == "switch_app"
     expected = {"intent", "actions", "source"} if updated_switch else {"intent", "actions"}
     if model == SMALL:
         expected.add("action_app")
+    if follow_up:
+        expected.add("purpose")
     if choice.keys() != expected or (updated_switch and choice["source"] not in ("original", "latest")):
         return None, None
     intent, actions = choice["intent"], choice["actions"]
@@ -553,6 +585,15 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
     target = action["app"].strip().lower()
     name = r"(?<!\w)" + re.escape(target) + r"(?!\w)"
     source = earlier if choice.get("source") == "original" else latest
+    if follow_up:
+        purpose = choice["purpose"]
+        source = latest.rstrip().removesuffix("?").rstrip()
+        if not isinstance(purpose, str) or len(purpose.split()) < 2 or not source.endswith(purpose):
+            return None, None
+        source = source.removesuffix(purpose)
+        if not re.fullmatch(r"(can|could|will|would) you (open|launch|start|bring up|pull up|switch to) "
+                            + re.escape(target) + r" (and|to) ", source.lstrip().lower()):
+            return None, None
     if not target or not re.search(name, source.lower()):
         return None, None
     if model == SMALL:
@@ -602,7 +643,7 @@ def planner_content(row, port, body, timeout):
     for key in ("prompt_eval_count", "prompt_eval_cached_count", "eval_count", "load_duration"):
         if key in reply:
             row[key] = row.get(key, 0) + reply[key]
-    return reply["message"]["content"]
+    return "" if reply.get("done_reason") == "length" else reply["message"]["content"]
 
 
 def failure_reason(plan, want, current_app=None):
@@ -681,7 +722,7 @@ def step_or_answer(schema):
 
 def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAMA_PORT,
             prompt_only=False, no_app_reminder=False, previous_app_check=False, previous_2b=False, previous_4b=False,
-            no_fast_2b=False, no_fast_4b=False):
+            no_fast_2b=False, no_fast_4b=False, previous_fast_4b=False):
     row = {"task": case[0], "correct": False}
     clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
     start = time.clock_gettime_ns(clock)
@@ -716,11 +757,22 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                     body["messages"][1]["content"] += " " + (PROMPTS / "drive-2b-next-field.md").read_text().strip()
             elif probe_2b or check_switch or question or (field and (initial or after_entry)):
                 earlier = earlier.rsplit("\nThey added: ", 1)[-1]
-                probe = app_probe_body(current, latest, earlier, field, model, fast_4b)
+                direct = fast_4b and not previous_fast_4b
+                follow_up = direct and question and history == "(nothing yet)" and not re.search(r'["“”]', task)
+                probe = app_probe_body(current, latest, earlier, field, model, fast_4b, follow_up)
                 offer = None
                 if (probe_2b and not no_fast_2b and not field
                         and "\nThey added: " not in task and not re.search(r'["“”]', task)):
                     offer = first_offer(task, screen)
+                elif direct and field:
+                    target = first_offer(task, screen)
+                    question_text = task.partition("?")[0]
+                    if target and ((target[0] == "button" and target[1] == field[2])
+                                   or (target[0] == "read" and history == "(nothing yet)"
+                                       and question_text.lstrip().lower().startswith("without ")
+                                       and not re.search(r"[.!;\n]", question_text)
+                                       and len(re.findall(r'["“”]', question_text)) == 2)):
+                        offer = target
                 elif fast_4b and not field and not re.search(r'["“”]', task):
                     if earlier:
                         offer = first_offer(latest, screen, update=True)
@@ -729,14 +781,22 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                         if target and target[0] == "read":
                             offer = target
                 if offer:
-                    first_probe(probe, current, task, offer)
+                    first_probe(probe, current, task, offer, field)
                 if check_switch:
                     row["switch_check"] = True
                 content = planner_content(row, ollama_port, probe, timeout)
-                if offer:
+                quoted_button = bool(field and offer and offer[0] == "button")
+                if quoted_button and not re.search(r"(?<!\w)" + re.escape(field[1]) + r"(?!\w)",
+                                                   re.split(r'[.,!?;:\n]', task, 1)[0], re.I):
+                    # A field in a later clause doesn't identify a value for the quoted button.
+                    content = '{"intent":"explain"}'
+                elif offer:
                     plan, content = first_result(content, offer, task, current if fast_4b else None)
-                if plan is None:
-                    plan, guidance = app_probe_result(content, current, latest, earlier, field, model, fast_4b)
+                if plan is None and field and offer and offer[0] == "read":
+                    guidance = "explain"
+                elif plan is None:
+                    plan, guidance = app_probe_result(content, current, latest, earlier, field, model, fast_4b,
+                                                      follow_up, quoted_button)
                 if guidance == "prerequisite":
                     hint, guidance = "prerequisite", "explain"
                 elif guidance == "existing":
@@ -855,11 +915,13 @@ def main(argv=None):
                           help="Use the app-first 4B planner without the blank-field shortcut")
     variants.add_argument("--no-fast-4b", action="store_true",
                           help="Keep the 4B planner from ca57d008 without the shorter first decisions")
+    variants.add_argument("--previous-fast-4b", action="store_true",
+                          help="Use the 4B checks from a07006e1 for questions and quoted text")
     args = parser.parse_args(argv)
     if not 1 <= args.ollama_port <= 65535:
         parser.error("--ollama-port must be between 1 and 65535")
     if (args.prompt_only or args.no_app_reminder or args.previous_app_check or args.previous_4b
-            or args.no_fast_4b) and args.model != SMALL:
+            or args.no_fast_4b or args.previous_fast_4b) and args.model != SMALL:
         parser.error("The 4B controls require --model " + SMALL)
     if args.previous_2b and args.model != COMPACT:
         parser.error("--previous-2b requires --model " + COMPACT)
@@ -875,7 +937,8 @@ def main(argv=None):
                                 ollama_port=args.ollama_port, prompt_only=args.prompt_only,
                                 no_app_reminder=args.no_app_reminder, previous_app_check=args.previous_app_check,
                                 previous_2b=args.previous_2b, previous_4b=args.previous_4b,
-                                no_fast_2b=args.no_fast_2b, no_fast_4b=args.no_fast_4b))
+                                no_fast_2b=args.no_fast_2b, no_fast_4b=args.no_fast_4b,
+                                previous_fast_4b=args.previous_fast_4b))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
         scheduled = len(MODES[mode])
@@ -894,6 +957,7 @@ def main(argv=None):
             report["app_probe"] = model == COMPACT and not (args.original_prompt or args.previous_2b)
             report["fast_2b"] = report["app_probe"] and not args.no_fast_2b
             report["fast_4b"] = report["app_first"] and not args.previous_4b and not args.no_fast_4b
+            report["direct_requests_4b"] = report["fast_4b"] and not args.previous_fast_4b
             report["switch_checks_4b"] = sum(bool(row.get("switch_check")) for row in rows)
             report["field_probe"] = report["app_probe"] or (report["app_first"] and not args.previous_4b)
             typing = [isinstance(case[-1], dict) and case[-1]["do"] == "type" for case in MODES[mode]]

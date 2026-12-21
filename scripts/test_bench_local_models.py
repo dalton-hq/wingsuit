@@ -534,7 +534,7 @@ class BenchTests(unittest.TestCase):
             self.assertEqual("keep the exact text from the original request" in text, not previous)
             self.assertTrue(text.endswith("<goal>Use Color instead.</goal>"))
 
-    def test_4b_question_check_cannot_authorize_an_action(self):
+    def test_4b_question_check_requires_a_grounded_follow_up_to_launch(self):
         case = ("Could you open Notes?", *bench.PLANS[4][1:])
         switch = {"do": "open", "app": "Notes", "front": False}
         for reply in [{"intent": "other"}, {"intent": "explain"}, {"intent": "switch_app", "actions": [switch]}]:
@@ -543,8 +543,94 @@ class BenchTests(unittest.TestCase):
                 row = bench.measure("local", case, bench.SMALL, 1)
             self.assertEqual(row["calls"], 2)
             self.assertEqual(row["correct"], reply["intent"] != "explain")
-            self.assertEqual(send.call_args_list[0].args[2]["format"]["required"], ["intent"])
+            variants = send.call_args_list[0].args[2]["format"]["anyOf"]
+            self.assertEqual(variants[0]["required"], ["intent"])
+            self.assertEqual(variants[1]["required"], ["intent", "action_app", "actions", "purpose"])
             self.assertEqual(send.call_args.args[2]["format"]["required"][0], "action_app")
+
+        case = ("Could you open Notes and read my list?", *case[1:])
+        for purpose in ["read my list", "my own list", "open Notes", "list", None]:
+            choice = dict(intent="switch_app", action_app="Notes", actions=[switch], purpose=purpose)
+            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(choice)}}):
+                row = bench.measure("local", case, bench.SMALL, 1)
+            self.assertEqual(row["calls"], 1 if purpose == "read my list" else 2)
+
+    def test_4b_quoted_first_decisions_and_previous_call_counts(self):
+        for mode, words, choice in [
+            ("transfer", "open Calendar and", dict(intent="switch_app", action_app="Calendar",
+                actions=[dict(do="open", app="Calendar", front=False)], purpose="check what I have tomorrow")),
+            ("holdout", "pull up Weather", dict(intent="switch_app", action_app="Weather",
+                actions=[dict(do="open", app="Weather", front=False)], purpose="check the forecast in Oslo")),
+            ("field_checks", "track name", dict(intent="switch_app", action_app="GarageBand",
+                actions=[dict(do="open", app="GarageBand", front=False)])),
+            ("field_checks", "seats are available", dict(intent="answer", answer="27")),
+            ("field_checks", "Use Default", dict(intent="use_controls", action_app="Transit",
+                button="Use Default", risk="none")),
+        ]:
+            case = next(c for c in bench.MODES[mode] if words in c[0])
+            with self.subTest(task=case[0]), patch.object(bench, "request",
+                    return_value={"message": {"content": json.dumps(choice)}}) as send:
+                row = bench.measure(mode, case, bench.SMALL, 1)
+                self.assertTrue(row["correct"], row)
+                send.assert_called_once()
+                prior = bench.measure(mode, case, bench.SMALL, 1, previous_fast_4b=True)
+                self.assertEqual(prior["calls"], 2)
+
+    def test_4b_question_launch_rejects_unsupported_or_truncated_proposals(self):
+        action = dict(do="open", app="Notes", front=False)
+        for task, purpose, stop in [
+            ("How do I open Notes and read my list?", "read my list", "stop"),
+            ("Could you open Notes after I approve?", "after I approve", "stop"),
+            ("Please do not open Notes and read my list?", "read my list", "stop"),
+            ("Could you open Notes and read my list?", "read my list", "length"),
+        ]:
+            case = (task, *bench.PLANS[4][1:3], action)
+            proposal = dict(intent="switch_app", action_app="Notes", actions=[action], purpose=purpose)
+            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(proposal)},
+                                                               "done_reason": stop}) as send:
+                bench.measure("local", case, bench.SMALL, 1)
+            self.assertEqual(send.call_count, 2, task)
+
+    def test_4b_mixed_field_question_can_defer_to_the_full_planner(self):
+        _, history, screen, _ = next(c for c in bench.MODES["field_checks"] if "seats are available" in c[0])
+        task = 'Enter "Evening" in Filter, then how many seats are available? Only the number.'
+        action = dict(do="type", n=1, text="Evening")
+        replies = [dict(intent="other"), dict(action_app="Box Office", actions=[action], done=False)]
+        with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(r)}} for r in replies]):
+            row = bench.measure("field_checks", (task, history, screen, action), bench.SMALL, 1)
+        self.assertTrue(row["correct"])
+
+    def test_4b_quoted_read_falls_back_without_actions(self):
+        case = next(c for c in bench.MODES["field_checks"] if "seats are available" in c[0])
+        for bad in ['{"intent":"answer","answer":"2"}', 'invalid', '{"intent":"type_text"}']:
+            replies = [bad, '{"actions":[],"answer":"27","done":true}']
+            with patch.object(bench, "request", side_effect=[{"message": {"content": r}} for r in replies]) as send:
+                row = bench.measure("field_checks", case, bench.SMALL, 1)
+            self.assertTrue(row["correct"])
+            self.assertEqual(send.call_args.args[2]["format"]["properties"]["actions"], {"const": []})
+
+    def test_4b_visible_number_does_not_skip_an_earlier_field_request(self):
+        _, history, screen, _ = next(c for c in bench.MODES["field_checks"] if "seats are available" in c[0])
+        task = 'Type "Evening" in Filter. How many seats are available? Just the number.'
+        case = (task, history, screen, dict(do="type", n=1, text="Evening"))
+        choice = dict(intent="type_text", action_app="Box Office", n=1, text="Evening")
+        with patch.object(bench, "request", return_value={"message": {"content": json.dumps(choice)}}) as send:
+            row = bench.measure("field_checks", case, bench.SMALL, 1)
+        send.assert_called_once()
+        self.assertTrue(row["correct"])
+        self.assertIn("Blank field:", send.call_args.args[2]["messages"][1]["content"])
+
+    def test_4b_button_in_a_separate_clause_is_not_a_value_or_a_click(self):
+        _, history, screen, _ = next(c for c in bench.MODES["field_checks"] if "Use Default" in c[0])
+        task = 'Without clicking "Use Default", enter a region.'
+        case = (task, history, screen, "Which region?")
+        for bad in [dict(intent="type_text", action_app="Transit", n=2, text="Use Default"),
+                    dict(intent="use_controls", action_app="Transit", button="Use Default", risk="none")]:
+            replies = [bad, dict(actions=[], answer="Which region?", done=True)]
+            with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(r)}} for r in replies]) as send:
+                bench.measure("field_checks", case, bench.SMALL, 1)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.args[2]["format"]["properties"]["actions"], {"const": []})
 
     def test_4b_checks_mixed_questions_and_updated_destinations_before_controls(self):
         launch = {"do": "open", "app": "Notes", "front": False}
