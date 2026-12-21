@@ -243,7 +243,7 @@ impl FieldInput<'_> {
             Err(DriverError::ScreenLocked) => {
                 return FieldResult::Failed(copy::SCREEN_LOCKED);
             }
-            Err(DriverError::Protocol(code)) if code == "target_focus_unconfirmed" => {
+            Err(error) if error.is_focus_refusal() => {
                 return FieldResult::FocusRefused;
             }
             Err(DriverError::StaleElement(_)) => return changed(),
@@ -447,9 +447,7 @@ pub(super) async fn input_in_front(
             scratch.blocked_return.insert(win.win, copy::FOCUS_REFUSED);
             scratch.unsent = true;
             scratch.pictures = true;
-            Did::failed(
-                "the app could not confirm keyboard focus, so nothing was typed. Check the current view and decide how to focus the intended field. Do not submit an empty draft",
-            )
+            Did::failed(FOCUS_REFUSED)
         }
         FieldResult::FocusRefused => stop(copy::FOCUS_REFUSED),
         FieldResult::Failed(why) => stop(why),
@@ -464,6 +462,8 @@ pub(super) async fn input_in_front(
         }
     }
 }
+
+pub(super) const FOCUS_REFUSED: &str = "the app could not confirm keyboard focus, so nothing was typed. Check the current view and decide how to focus the intended field. Do not submit an empty draft";
 
 // The driver explicitly refused background input, or the window moved
 // before the loan. No input went out. Let the agent reassess the controls.

@@ -197,11 +197,13 @@ impl From<StepOutcome> for Stepped {
 }
 
 /// Why an attempt stopped before acting, beyond its outcome.
-enum Halt {
+pub(crate) enum Halt {
     /// The same action met the same screen once too often.
     Looped,
     /// What the action is aimed at is not in the window any more.
     Lost,
+    /// The driver refused the target before sending any text.
+    FocusRefused,
 }
 
 /// One action the task loop chose (`drive.rs`).
@@ -862,6 +864,17 @@ async fn attempt(
             show_problem(ctx, copy::SCREEN_LOCKED);
             StepOutcome::Blocked(copy::SCREEN_LOCKED.into())
         }
+        Err(error)
+            if action == ActionKind::Type
+                && !value
+                && current.element.is_some()
+                && intent.dictation.is_some()
+                && error.is_focus_refusal() =>
+        {
+            clear(ctx, &[cursor]);
+            landed.halt = Some(Halt::FocusRefused);
+            StepOutcome::Deferred
+        }
         Err(DriverError::BackgroundUnsupported(_)) => {
             clear(ctx, &[cursor]);
             // The pilot asks to borrow the screen, once the agent is not paused.
@@ -905,10 +918,8 @@ async fn attempt(
 pub(crate) struct DriveActed {
     pub page_after: Option<WindowSnapshot>,
     pub stepped: Stepped,
-    /// The same action met the same screen once too often (`LoopDetector`): nothing landed.
-    pub looped: bool,
-    /// What the action was aimed at is not in the window any more: nothing landed.
-    pub lost: bool,
+    /// Present only when the action stopped before sending input.
+    pub halt: Option<Halt>,
     /// The driver says the click it sent probably did nothing (the control doesn't take a press,
     /// as Dia's page buttons often don't), and the window showed no change.
     pub noop: bool,
@@ -974,8 +985,6 @@ async fn drive_action_inner(
         first_write,
     };
     let out = attempt(ctx, win, intent, &forced, &mut landed).await;
-    let looped = matches!(landed.halt, Some(Halt::Looped));
-    let lost = matches!(landed.halt, Some(Halt::Lost));
     let cant_tell = match &out {
         // An app that opened shows itself: the loop looks for its window next.
         StepOutcome::Done { action, label, .. }
@@ -1014,8 +1023,7 @@ async fn drive_action_inner(
             class: landed.class,
             cant_tell,
         },
-        looped,
-        lost,
+        halt: landed.halt,
         noop,
         moved: landed.moved,
         before_png: landed.before_png,

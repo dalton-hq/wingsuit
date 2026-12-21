@@ -5380,7 +5380,7 @@ async fn act_one(
     )
     .await;
     // A page still loading moves what scrolls. With none named, it is the one there now.
-    if acted.lost
+    if matches!(acted.halt, Some(step::Halt::Lost))
         && act.verb == Verb::Scroll
         && act.n.is_none()
         && let Some(page) = page
@@ -5404,9 +5404,10 @@ async fn act_one(
     // caret change nothing the window's text shows, so the first time is a failed action: the
     // reasoning model takes the next turn, with a picture of the window. The second time ends
     // the run.
-    // A step halted as looped or lost sent nothing: the app holds nothing of it.
-    scratch.unsent |= acted.looped || acted.lost;
-    if acted.looped {
+    // An explicit pre-dispatch refusal is a failed step, never a partial
+    // write. A later recovery still has to pass the normal completion audit.
+    scratch.unsent |= acted.halt.is_some();
+    if matches!(acted.halt, Some(step::Halt::Looped)) {
         if scratch.looped {
             return Did::end(
                 false,
@@ -5423,8 +5424,13 @@ async fn act_one(
             guided: false,
         };
     }
-    if acted.lost {
-        return Did::failed(NOT_PRESSED);
+    match acted.halt {
+        Some(step::Halt::Lost) => return Did::failed(NOT_PRESSED),
+        Some(step::Halt::FocusRefused) => {
+            scratch.pictures = true;
+            return Did::failed(keyboard::FOCUS_REFUSED);
+        }
+        _ => {}
     }
     if let Some(t) = acted.stepped.cant_tell.clone() {
         // The driver says the press did nothing, and the page showed no change: it did not go

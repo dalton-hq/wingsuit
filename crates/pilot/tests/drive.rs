@@ -13698,6 +13698,76 @@ async fn a_type_turned_down_before_sending_never_blocks_a_later_done() {
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refused_type_followed_by_successful_keys_is_audited() {
+    check_type_recovery("target_focus_unconfirmed", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_type_error_still_leaves_a_possible_partial_write() {
+    check_type_recovery("unknown_delivery", false).await;
+}
+
+async fn check_type_recovery(code: &str, refused: bool) {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            let n = n_of(seen, "Quantity");
+            turn(
+                "Entering quantity",
+                vec![act(json!({"do": "type", "n": n, "text": "7"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn(
+            "Using the keyboard",
+            vec![act(json!({"do": "key", "keys": "7"}))],
+            false,
+        )),
+        says(answer_turn("Quantity set to 7.")),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"The quantity is 7."}"#]);
+    let h = cloud_harness(llm.clone());
+    let mut sheet = notes();
+    sheet.elements = vec![el(1, "AXTextField", "Quantity", r(120., 150.))];
+    h.s.fake.add_window(sheet);
+    h.s.fake
+        .fail_on("type_text", DriverError::Protocol(code.into()));
+    h.s.fake.on_keys(NOTES, "7", |s| {
+        s.elements[0].value = Some("7".into());
+        s.elements
+            .push(el(2, "AXStaticText", "Total 42", r(120., 200.)));
+    });
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Set the quantity to 7"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(typed_texts(&h.s.fake), ["7"]);
+    assert_eq!(pressed(&h.s.fake), ["7"]);
+    let audits = llm.audits();
+    if !refused {
+        assert!(audits.is_empty());
+        assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
+        return;
+    }
+    assert_eq!(audits.len(), 1, "{out:?}");
+    let checked = text_of(&audits[0], 0);
+    assert!(checked.contains("Total 42"), "{checked}");
+    assert_eq!(
+        marks_named(&h.s.sink, "drive.verify")[0].attrs["verdict"],
+        "achieved"
+    );
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Quantity set to 7.".into())
+        }
+    );
+}
+
 /// A time field in parts is set part by part. Live 2026-12-19: filling a form's delivery time,
 /// the agent stepped the minutes with about thirty arrow presses over eight turns. Each part
 /// takes its number typed, in the background (`pages.rs` fills a date that way).
