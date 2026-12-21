@@ -2302,8 +2302,13 @@ impl Turn {
                 self.finish(Some(&out));
                 return;
             }
-            // A reply belongs to the exact window that asked. A new front
-            // window can be a different document or an unrelated private app.
+            // Ordinary replies stay in the exact window that asked, even after
+            // a focus change. Only an explicit correction can redirect a live question.
+            let start = start.map(|original| {
+                drive::windows::requested(&self.ctx, &windows, &self.text, &ask.goal)
+                    .filter(|w| w.bundle_id != original.bundle_id)
+                    .unwrap_or(original)
+            });
             let out = self.drive_goal(goal, start).await;
             self.finish(Some(&out));
             return;

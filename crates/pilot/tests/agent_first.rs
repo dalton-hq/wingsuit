@@ -85,6 +85,50 @@ const TYPE_OCEAN: &str =
 const DONE: &str = r#"{"note":"Checked","actions":[],"done":true}"#;
 
 #[tokio::test(start_paused = true)]
+async fn a_named_app_on_another_display_is_read_before_the_focused_chat() {
+    let d = desk();
+    let mut campaign = mail();
+    campaign.info.focused = false;
+    campaign.info.title = "Launch campaign".into();
+    campaign.info.frame.x = -1600.;
+    for el in &mut campaign.elements {
+        el.frame.x -= 1600.;
+    }
+    let mut other = mail();
+    other.info.focused = false;
+    other.info.win.window_id += 10;
+    d.add_window(other);
+    d.add_window(campaign);
+    let (p, brain) = harness(d, &[DONE]);
+    panel(&p, "Go over the campaign in Mail").await;
+    let seen = input(&brain, 0);
+    assert!(
+        seen.contains(r#"<window>App: Mail — window "Launch campaign""#),
+        "{seen}"
+    );
+    assert_eq!(snapshots_of(&p.fake, STUDIO), 0);
+    assert!(snapshots_of(&p.fake, MAIL) > 0);
+    assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ambiguous_or_literal_app_names_do_not_redirect_the_observation() {
+    for request in [
+        "Change the caption to “use Mail”",
+        "Write 'use Mail' here",
+        "Review this in Mailbox",
+        "Compare this in Fresco with the draft in Mail",
+        "Don't use Mail",
+    ] {
+        let (p, brain) = harness(desk(), &[DONE]);
+        panel(&p, request).await;
+        let seen = input(&brain, 0);
+        assert!(seen.contains("<window>App: Fresco"), "{request}: {seen}");
+        assert_eq!(snapshots_of(&p.fake, MAIL), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unfamiliar_request_gets_the_full_planner_in_the_front_window() {
     let (p, brain) = harness(desk(), &[TYPE_OCEAN, DONE]);
     panel(&p, "Annotate these swatches").await;

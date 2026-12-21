@@ -68,6 +68,43 @@ fn fake_with_notes() -> (FakeDriver, WindowSnapshot) {
     (fake, snap)
 }
 
+#[test]
+fn display_frames_follow_the_current_layout_without_capturing() {
+    let fake = FakeDriver::default();
+    assert!(fake.display_frames().is_empty());
+    let main = Rect {
+        x: 0.,
+        y: 0.,
+        w: 1800.,
+        h: 1169.,
+    };
+    let left = Rect {
+        x: -2560.,
+        y: -124.,
+        w: 2560.,
+        h: 1440.,
+    };
+    fake.set_display_frames(vec![
+        main,
+        left,
+        main,
+        Rect::default(),
+        Rect { w: -1., ..main },
+        Rect {
+            y: f64::NAN,
+            ..main
+        },
+        Rect {
+            h: f64::INFINITY,
+            ..main
+        },
+    ]);
+    assert_eq!(fake.display_frames(), [main, left]);
+    fake.set_display_frames(vec![main]);
+    assert_eq!(fake.display_frames(), [main]);
+    assert!(fake.calls().is_empty());
+}
+
 /// A driver on a Mac where one app, a browser no list knows, opens web links.
 fn web_fake() -> FakeDriver {
     let fake = FakeDriver::default();

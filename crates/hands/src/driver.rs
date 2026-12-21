@@ -189,6 +189,23 @@ impl Press {
     }
 }
 
+/// Keep the main-first order, counting mirrored displays at the same bounds only once.
+pub(crate) fn distinct_display_frames(frames: impl IntoIterator<Item = Rect>) -> Vec<Rect> {
+    let mut distinct = Vec::new();
+    for frame in frames {
+        if frame.w > 0.
+            && frame.h > 0.
+            && [frame.x, frame.y, frame.w, frame.h]
+                .into_iter()
+                .all(f64::is_finite)
+            && !distinct.contains(&frame)
+        {
+            distinct.push(frame);
+        }
+    }
+    distinct
+}
+
 /// Background GUI automation. Every action is delivered without activating or
 /// raising the target app and without moving the user's cursor.
 ///
@@ -196,6 +213,12 @@ impl Press {
 /// (element tokens, connections) apart.
 #[async_trait]
 pub trait Driver: Send + Sync {
+    /// Active display frames in the same global top-left points as windows, main first.
+    /// Empty when unknown. Reads only geometry, never pixels.
+    fn display_frames(&self) -> Vec<Rect> {
+        Vec::new()
+    }
+
     /// Every window, front to back (z-order).
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError>;
 

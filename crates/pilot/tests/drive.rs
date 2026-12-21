@@ -10,6 +10,8 @@ mod common;
 mod desktops;
 #[path = "drive/destination_review.rs"]
 mod destination_review;
+#[path = "drive/displays.rs"]
+mod displays;
 #[path = "drive/files.rs"]
 mod file_tool;
 #[path = "drive/pages.rs"]
@@ -381,6 +383,9 @@ fn menu(path: &[&str], shortcut: Option<&str>) -> MenuCommand {
 
 #[async_trait]
 impl Driver for Menus {
+    fn display_frames(&self) -> Vec<Rect> {
+        self.fake.display_frames()
+    }
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
         self.fake.list_windows().await
     }
@@ -1478,6 +1483,8 @@ async fn two_b_rechecks_the_destination_after_a_mid_task_correction() {
         says(answer_turn("Old note")),
     ]);
     let h = compact_harness(llm.clone());
+    // A window on a hidden Space still requires the model's switch decision.
+    h.s.fake.set_other_desktop("Notes");
     let host = adding_before_second_look("Read the note in Notes instead.");
     let out = drive(&h.s.ctx, &mail_win(), &goal("Wait here"), &host).await;
     assert_eq!(out.win.win, NOTES);

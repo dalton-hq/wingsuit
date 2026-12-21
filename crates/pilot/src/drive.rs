@@ -77,6 +77,7 @@ mod reading;
 pub mod risky;
 pub mod show;
 mod tab;
+pub(crate) mod windows;
 
 /// The loop's stable instructions (byte-stable, so the prompt cache applies).
 pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
@@ -208,6 +209,7 @@ impl Goal {
 struct Unheard<'a> {
     host: &'a dyn DriveHost,
     words: Vec<String>,
+    retarget: bool,
 }
 
 impl Drop for Unheard<'_> {
@@ -240,6 +242,7 @@ fn take_added(
     history: &mut Vec<String>,
 ) {
     unheard.words.extend(added.iter().cloned());
+    unheard.retarget = true;
     *steered = steered.adding(added);
     history.push("The user added to the goal while you worked. Plan from the goal as it reads now and never repeat an input that may have landed.".into());
 }
@@ -918,6 +921,7 @@ struct Observed {
     /// Other apps' windows on screen as this turn read them ([`elsewhere`]), for an app's own
     /// window; `None` for a page or a document question.
     elsewhere: Option<u64>,
+    windows: windows::Choices,
 }
 
 impl Observed {
@@ -1726,7 +1730,10 @@ async fn observe(
     };
     let read_rest = async {
         if page {
-            (Vec::new(), Vec::new(), Vec::new(), None)
+            let windows = ctx.driver.visible_windows().await.unwrap_or_default();
+            let choices =
+                windows::Choices::new(ctx, &snap.info, &windows, &goal.text, &typed, true);
+            (Vec::new(), Vec::new(), choices, None)
         } else {
             // These reads are independent. Re-read both after every batch.
             let (commands, windows) = tokio::join!(
@@ -1744,22 +1751,10 @@ async fn observe(
                     .collect();
                 (menus, unlisted)
             };
-            // Other windows by their titles: what the goal needs may be in one of them.
-            let blackout = ctx.cfg.blackout_list();
             let windows = windows.unwrap_or_default();
             let seen_elsewhere = elsewhere(ctx, win, &windows);
-            let mut others = Vec::new();
-            for w in windows {
-                if w.win != win.win && blackout.allows(&w.bundle_id) {
-                    let line = other_window(&w, &typed, ctx.driver.opens_web(&w.bundle_id));
-                    if !others.contains(&line) {
-                        others.push(line);
-                        if others.len() == MAX_WINDOWS {
-                            break;
-                        }
-                    }
-                }
-            }
+            let others =
+                windows::Choices::new(ctx, &snap.info, &windows, &goal.text, &typed, false);
             (menus, unlisted, others, Some(seen_elsewhere))
         }
     };
@@ -1787,6 +1782,9 @@ async fn observe(
             desktop_note(info)
         )
     };
+    if let Some((_, screen)) = &others.here {
+        text.push_str(&format!(" on {screen}"));
+    }
     if let Some(f) = visible.elements.iter().find(|e| e.focused) {
         text.push_str(&format!(
             "\nFocused: {} \"{}\"",
@@ -1861,8 +1859,11 @@ async fn observe(
         let lines: Vec<String> = menus.iter().map(menu_line).collect();
         text.push_str(&format!("<menus>\n{}\n</menus>\n", lines.join("\n")));
     }
-    if !others.is_empty() {
-        text.push_str(&format!("<windows>\n{}\n</windows>\n", others.join("\n")));
+    if !others.lines.is_empty() {
+        text.push_str(&format!(
+            "<windows>\n{}\n</windows>\n",
+            others.lines.join("\n")
+        ));
     }
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
@@ -1920,6 +1921,7 @@ async fn observe(
         carets,
         text,
         elsewhere: seen_elsewhere,
+        windows: others,
     })
 }
 
@@ -2110,10 +2112,18 @@ async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<W
     }
     let blackout = ctx.cfg.blackout_list();
     let windows = ctx.driver.workable_windows().await.ok()?;
+    if app.is_none()
+        && windows
+            .iter()
+            .any(|w| w.app_name.eq_ignore_ascii_case(said))
+    {
+        return None;
+    }
     let mut found = windows.into_iter().filter(|w| {
         w.win != win.win
             && blackout.allows(&w.bundle_id)
-            && !sysprompt::is_prompt(w)
+            && sysprompt::usable(w)
+            && !web::private_browser_window(w)
             && !ctx.driver.opens_web(&w.bundle_id)
             && bare(&w.title) == title
             && match &app {
@@ -5517,7 +5527,12 @@ async fn act_one(
             // A window as the windows block lists it (another document of this app, say), or the
             // app's own on a desktop that isn't showing: the agent works in it from the next
             // turn, with no launch, no menu and no focus taken.
-            let there = match listed_window(ctx, win, &app).await {
+            let listed = match obs.windows.resolve(ctx, &app).await {
+                Err(why) => return Did::guided(why),
+                Ok(Some(next)) => Some(next),
+                Ok(None) => listed_window(ctx, win, &app).await,
+            };
+            let there = match listed {
                 Some(next) => Some(next),
                 None => on_another_desktop(ctx, app.trim()).await.filter(|w| {
                     w.win != win.win
@@ -5533,6 +5548,9 @@ async fn act_one(
                     host.show(&next).await;
                 }
                 *win = next;
+                if ctx.driver.opens_web(&win.bundle_id) {
+                    return Did::ok(format!("done: now in {}", win.app_name));
+                }
                 return Did::ok(format!(
                     "done: now in {} — \"{}\"",
                     win.app_name,
@@ -7428,6 +7446,7 @@ async fn run(
     let mut unheard = Unheard {
         host,
         words: Vec::new(),
+        retarget: false,
     };
     loop {
         // A look the person's own scrolling, clicking or typing spoiled is no turn of the
@@ -7492,6 +7511,34 @@ async fn run(
             claimed = None;
             expects_reply = false;
             take_added(&added, &mut unheard, &mut steered, &mut history);
+        }
+        // The user may have corrected the target while we were planning or auditing.
+        // Acquire its lease before taking a fresh look, just as after an open action.
+        if std::mem::take(&mut unheard.retarget)
+            && let Some(latest) = unheard.words.last()
+            && let Ok(windows) = ctx.driver.visible_windows().await
+            && let Some(next) = windows::requested(ctx, &windows, latest, &steered.text)
+            && next.win != win.win
+        {
+            if let Err(end) = move_into(ctx, win, next, host).await {
+                return end;
+            }
+            *page = None;
+            moves = tab::Moves::default();
+            looked_elsewhere = true;
+            ticket = match observation::Ticket::new(ctx, win, leased) {
+                Ok(ticket) => ticket,
+                Err(end) => return end,
+            };
+            scratch.looked = None;
+            scratch.break_after = None;
+            prior_entry = None;
+            unread = 0;
+            history.push(format!(
+                "Switched to {} for the user's correction. Check this window before acting.",
+                win.app_name
+            ));
+            continue;
         }
         let goal = &steered;
         *turns += 1;
@@ -7731,6 +7778,12 @@ async fn run(
                     Mind::Deep => "deep",
                 }),
             );
+        // A display number is enough to diagnose a wrong-screen turn locally.
+        // Never trace the window list or any titles from discovery.
+        let span = match &obs.windows.here {
+            Some((number, _)) => span.attr("screen", json!(number)),
+            None => span,
+        };
         let mut cost = TurnCost::default();
         if turn == 1 {
             host.progress(Progress::Plan);
