@@ -39,9 +39,10 @@ code named in each item. Each item says what to do and what must happen.
 
 Run these on a fresh grant state (`tccutil reset All dev.wingsuit.app`) with the user present.
 
-- [ ] **⌥Space before the Microphone grant never prompts** (`MicGate`). Before pressing any Grant
-  button, press ⌥Space and click the panel's mic. No macOS dialog appears; the bar says "Microphone is
-  off / Open Setup… in the Wingsuit menu". The Microphone dialog appears only from Setup's Grant.
+- [ ] **Voice controls never prompt** (`MicGate`). Before granting access, press ⌥Space or click the panel mic. Check that “Microphone access is off” appears without a macOS dialog.
+- [ ] **Open Privacy Settings** from the panel and the pill. Check that Microphone is first and highlighted. Choose Allow… and deny access. Open System Settings should take you to Microphone without another prompt.
+- [ ] **Review permissions** in Settings → Privacy. Turn on access in macOS, return and check that the count updates and the warning clears. Check each Manage button and relaunch when offered.
+- [ ] **Review app choices** in Privacy. Check that cloud consent matches Models and app lists match Safety after reopening Settings.
 - [ ] **The consent card survives Setup closing** (`ConsentRoute`). Signed in to Claude, first launch:
   the question shows in Setup's Cloud models row. Press Done (or close the window) without answering: the
   card comes back above the bar. Answer Use cloud on the card, then open Setup… again: the row says "Using

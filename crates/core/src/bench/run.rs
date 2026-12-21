@@ -735,7 +735,7 @@ impl InstantAgent {
         });
         match n {
             Some(n) => format!(
-                r#"{{"note":"Clicking","actions":[{{"do":"click","n":{n}}}],"answer":null,"ask":null,"done":false,"show":null}}"#
+                r#"{{"action_app":"{BENCH_APP}","note":"Clicking","actions":[{{"do":"click","n":{n}}}],"answer":null,"ask":null,"done":false,"show":null,"risky":[]}}"#
             ),
             None => INSTANT_DONE.into(),
         }

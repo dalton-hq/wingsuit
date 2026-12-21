@@ -2334,7 +2334,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wingsuit"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-core"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-decide"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -2399,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-ears"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "hound",
  "libc",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-eyes"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "png",
  "serde",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-hands"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "libc",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-llm"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-pilot"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "futures",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-proto"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "libc",
  "serde",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "wingsuit-trace"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "rusqlite",
  "serde",

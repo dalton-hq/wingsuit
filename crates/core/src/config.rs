@@ -26,9 +26,12 @@ pub(crate) const PACKAGED: bool =
 pub const BIG_MAC_RAM: u64 = 32 << 30;
 pub const KEV_SMALL: &str = "jaredpalmer/kev-0.8b";
 pub const KEV_LARGE: &str = "jaredpalmer/kev-4b";
+const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
+/// The smaller download offered in setup, only by explicit choice.
+const LOCAL_WRITER_COMPACT: &str = wingsuit_llm::ollama::COMPACT_MODEL;
 /// The local writer and planner below [`BIG_MAC_RAM`]: a 9B model (about 6.5 GB) does not fit
 /// beside macOS, the picker and the user's apps on a small Mac.
-pub const LOCAL_WRITER_SMALL: &str = "qwen3.5:4b";
+pub const LOCAL_WRITER_SMALL: &str = wingsuit_llm::ollama::SMALL_MODEL;
 /// The local writer and planner from [`BIG_MAC_RAM`] up.
 pub const LOCAL_WRITER_LARGE: &str = "qwen3.5:9b";
 /// Kev's `/v1/systemone` server. Quick questions go here too unless the user opts into
@@ -213,7 +216,7 @@ impl Default for Models {
             quick_endpoint: KEV_ENDPOINT.into(),
             quick_model: KEV_SMALL.into(),
             decide_timeout_ms: 1500,
-            ollama_url: "http://127.0.0.1:11434".into(),
+            ollama_url: DEFAULT_OLLAMA_URL.into(),
             llm_plan: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
@@ -524,6 +527,32 @@ impl Config {
         })?;
         next.validate()?;
         *self = next;
+        Ok(())
+    }
+
+    /// Setup can change a shared local model only while both roles still match
+    /// the choice it displayed. Manual settings can name other servers and models.
+    pub(crate) fn use_local_model(
+        &mut self,
+        current: &str,
+        model: String,
+    ) -> Result<(), ConfigError> {
+        let choices = [LOCAL_WRITER_COMPACT, LOCAL_WRITER_SMALL, LOCAL_WRITER_LARGE];
+        let m = &mut self.models;
+        if !self.privacy.local_only
+            || m.ollama_url != DEFAULT_OLLAMA_URL
+            || m.local_plan != current
+            || m.local_deep != current
+            || !choices.contains(&current)
+            || !choices.contains(&model.as_str())
+        {
+            return Err(invalid(
+                "models.local_plan",
+                "this choice is unavailable. Check Settings › Models.".into(),
+            ));
+        }
+        m.local_plan.clone_from(&model);
+        m.local_deep = model;
         Ok(())
     }
 

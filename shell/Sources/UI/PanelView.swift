@@ -113,6 +113,8 @@ enum PanelText {
 /// into activity. A short result and a question use the same waiting bar on the wire.
 struct PanelReadout: Equatable {
     let text: String
+    /// Permission notices offer a direct route to the affected row.
+    let permission: SetupItem?
     let detail: String?
     let agent: String?
     let unscoped: Bool
@@ -126,8 +128,10 @@ struct PanelReadout: Equatable {
     let projectsCards: Bool
     let isReceipt: Bool
 
+    /// Turn a visible bar message into panel text and an optional permission link.
     init?(_ bar: BarState, tone: PillTone = .normal, projectsCards: Bool = false, idle: Bool = false) {
         guard bar.kind != .listening, !bar.text.isEmpty else { return nil }
+        permission = SetupActions.permission(for: bar)
         text = bar.text
         self.projectsCards = projectsCards
         problem = tone == .problem || PillTone.of(bar, failedAgents: []) == .problem
@@ -328,6 +332,7 @@ extension PanelText {
     static let hints: [(key: String, word: String)] = [("⌥ Space", "talk"), ("Esc Esc", "stop all")]
 }
 
+/// Keep the current agent message and its available actions together.
 struct PanelView: View {
     var panel: PanelState?
     /// Each confirming agent's countdown (`confirmCountdowns`): the ring uses the mark's countdown_ms.
@@ -336,8 +341,8 @@ struct PanelView: View {
     var sendTyped: ((ShellMsg) -> Bool)? = nil
     /// Brings an agent's window forward (the user clicked "Jump to window").
     var jump: (WindowRef) -> Void = { _ in }
-    /// The header's gear.
-    var openSettings: () -> Void = {}
+    /// The gear reopens Settings and a warning selects Privacy.
+    var openSettings: (SettingsSection?) -> Void = { _ in }
     var dismissQuestion: (PanelReadout) -> Void = { _ in }
     /// The tallest the panel may be (the screen's room); the activity scrolls past it. nil: no cap.
     var maxHeight: CGFloat? = nil
@@ -362,6 +367,7 @@ struct PanelView: View {
         return readout
     }
 
+    /// Show the relevant fix next to a permission warning.
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 10)
@@ -410,6 +416,11 @@ struct PanelView: View {
                         if let detail = readout.detail {
                             Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                         }
+                        // Keep the fix reachable when the panel covers the compact bar.
+                        if readout.permission != nil {
+                            Button(ToastAction.fixIt(.privacy).title) { openSettings(.privacy) }
+                                .buttonStyle(.link).font(.system(size: 12, weight: .medium))
+                        }
                     }
                 }
             }
@@ -457,6 +468,7 @@ struct PanelView: View {
         .accessibilityHidden(true)
     }
 
+    /// Offer general settings access even when no permission is missing.
     private var header: some View {
         let n = StatusTitle.activeAgents(panel)
         return HStack(spacing: 8) {
@@ -484,7 +496,8 @@ struct PanelView: View {
                     showActivity.toggle()
                 }
             }
-            iconButton("gearshape", label: "Settings", on: false, action: openSettings)
+            // A gear click leaves the choice of page to Settings.
+            iconButton("gearshape", label: "Settings", on: false, action: { openSettings(nil) })
         }
         .frame(height: PanelMetrics.headerHeight)
     }

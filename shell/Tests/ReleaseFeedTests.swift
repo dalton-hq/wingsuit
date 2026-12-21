@@ -76,6 +76,24 @@ func releaseFeedTests() {
         }
     }
 
+    test("releaseFeed offers a compact update only with an exact uploaded ZIP and signature pair") {
+        let name = "Wingsuit-1.10.0-macOS-arm64-compact.zip"
+        let url = path + "v1.10.0/" + name
+        let archive = #"{"name":"\#(name)","state":"uploaded","browser_download_url":"\#(url)"}"#
+        let sig = archive.replacingOccurrences(of: ".zip", with: ".zip.sig")
+        func parse(_ assets: String) throws -> AppRelease? {
+            let json = fixture().replacingOccurrences(of: "]}",
+                with: ",\(assets)]}")
+            return try ReleaseFeed.parse(Data(json.utf8), installed: "1.9.0")
+        }
+        let pair = archive + "," + sig
+        expectEqual(try parse(pair)?.hasCompact, true)
+        for incomplete in [archive, sig, pair + "," + sig, pair.replacingOccurrences(of: "uploaded", with: "new"),
+                           pair.replacingOccurrences(of: "dalton-hq", with: "fork")] {
+            expectEqual(try parse(incomplete)?.hasCompact, false)
+        }
+    }
+
     test("releaseFeed accepts only GitHub HTTPS asset redirects without credentials") {
         for url in ["https://release-assets.githubusercontent.com/asset?token=x", path + "v1.10.0/archive"] {
             expect(ReleaseFeed.allowsRedirect(to: URL(string: url)!), url)

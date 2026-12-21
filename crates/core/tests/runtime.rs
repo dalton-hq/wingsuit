@@ -777,6 +777,105 @@ async fn settings_set_persists_and_echoes() {
     rt.shutdown().await;
 }
 
+const COMPACT: &str = "qwen3.5:2b-q4_K_M";
+const SMALL: &str = "qwen3.5:4b";
+const LARGE: &str = "qwen3.5:9b";
+
+fn one_local_model(name: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.models.local_plan = name.into();
+    cfg.models.local_deep = name.into();
+    cfg
+}
+
+async fn choose_local_model(shell: &mut FakeShell, current: &str, model: &str) -> CoreMsg {
+    shell
+        .send(ShellMsg::ModelsUseLocal {
+            current: current.into(),
+            model: model.into(),
+        })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap()
+}
+
+#[tokio::test]
+async fn use_local_model_saves_and_echoes_both_roles_together() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(one_local_model(SMALL), r.opts)
+        .await
+        .unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+
+    for (current, model) in [(SMALL, COMPACT), (COMPACT, LARGE), (LARGE, SMALL)] {
+        let expected = one_local_model(model);
+        assert_eq!(
+            choose_local_model(&mut shell, current, model).await,
+            CoreMsg::Settings {
+                settings: expected.to_json()
+            }
+        );
+        let saved = Config::load_or(&env.config_path(), Config::default()).unwrap();
+        assert_eq!(saved, expected);
+    }
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn use_local_model_rejects_stale_or_custom_settings() {
+    let mut cloud = one_local_model(SMALL);
+    cloud.privacy.local_only = false;
+    cloud.privacy.cloud_consent = true;
+    let mut custom = one_local_model(SMALL);
+    custom.models.ollama_url = NO_OLLAMA.into();
+    let mut plan = one_local_model(SMALL);
+    plan.models.local_plan = LARGE.into();
+    let mut deep = one_local_model(SMALL);
+    deep.models.local_deep = LARGE.into();
+
+    for (cfg, current, model) in [
+        (cloud, SMALL, COMPACT),
+        (custom, SMALL, COMPACT),
+        (plan, SMALL, COMPACT),
+        (deep, SMALL, COMPACT),
+        (one_local_model(LARGE), SMALL, COMPACT),
+        (one_local_model("custom"), "custom", COMPACT),
+        (one_local_model(SMALL), SMALL, "custom"),
+    ] {
+        let env = env().await;
+        let r = rig(Some(env.socket()), EarsChoice::Off);
+        let rt = Runtime::start(cfg, r.opts).await.unwrap();
+        let mut shell = connect(&env).await;
+        let before = shell.recv_until(is_settings, T).await.unwrap();
+        assert_eq!(choose_local_model(&mut shell, current, model).await, before);
+        assert!(!env.config_path().exists());
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn use_local_model_keeps_both_roles_if_saving_fails() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let rt = Runtime::start(one_local_model(SMALL), r.opts)
+        .await
+        .unwrap();
+    let mut shell = connect(&env).await;
+    let before = shell.recv_until(is_settings, T).await.unwrap();
+    std::fs::create_dir(env.config_path()).unwrap(); // The atomic rename will fail.
+    assert_eq!(choose_local_model(&mut shell, SMALL, COMPACT).await, before);
+    shell
+        .recv_until(
+            |m| matches!(m, CoreMsg::Bar(b) if b.kind == BarKind::Waiting && b.text.contains("config file")),
+            T,
+        )
+        .await
+        .unwrap();
+    rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn invalid_setting_rejected_with_message() {
     let env = env().await;

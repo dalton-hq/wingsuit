@@ -101,6 +101,15 @@ fn quick_copy_is_pinned() {
 }
 
 #[test]
+fn quick_matches_the_local_speech_filter() {
+    let speech: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../models/speech/weights/questions.json"
+    ))
+    .unwrap();
+    assert_eq!(serde_json::to_value(quick_questions(&[])).unwrap(), speech);
+}
+
+#[test]
 fn quick_adds_window_with_two_titles() {
     let t = titles(&["Inbox – 12 unread", "Re: Q4 totals"]);
     let q = quick_questions(&t);

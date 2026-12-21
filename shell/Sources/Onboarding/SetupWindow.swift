@@ -1,17 +1,59 @@
 import AppKit
 import SwiftUI
 
-/// Holds the setup state for the window and runs each event's effects.
+/// Shares permission checks and request history between Setup and Privacy.
 final class SetupModel: ObservableObject {
     @Published private(set) var state: SetupState
     /// Runs one effect (the window: the probe, the core, the store, closing).
     var perform: (SetupEffect) -> Void
 
+    /// Allow previews to display saved state without contacting macOS.
     init(state: SetupState, perform: @escaping (SetupEffect) -> Void = { _ in }) {
         self.state = state
         self.perform = perform
     }
 
+    /// Only Setup needs the background control checks.
+    var setupVisible = false { didSet { updatePolling() } }
+    /// Settings can stay open on another page without checking permissions.
+    var privacyVisible = false { didSet { updatePolling() } }
+    /// Only the running app supplies a live macOS probe.
+    var snapshot: (() -> PermissionSnapshot)?
+    /// Both windows use one timer.
+    private var timer: Timer?
+    /// Let the app remove a resolved warning without changing other messages.
+    var checked: (PermissionSnapshot, PermissionSnapshot) -> Void = { _, _ in }
+
+    /// Poll while either checklist is in use.
+    private func updatePolling() {
+        timer?.invalidate()
+        // A closed window can keep its SwiftUI view alive.
+        guard snapshot != nil, setupVisible || privacyVisible else { return }
+        refresh()
+        timer = mainTimer(after: 1, repeats: true) { [weak self] in self?.refresh() }
+    }
+
+    /// Privacy needs only silent macOS checks, without starting the driver.
+    func refresh() {
+        // Compare grants so a failed audio device is not retried every second.
+        let previous: PermissionSnapshot = state.perms
+        // Samples must never inspect the host Mac.
+        guard let snapshot = snapshot?() else { return }
+        // Setup also checks the core and saves first-run completion.
+        if setupVisible {
+            send(.polled(snapshot, nowNs: nowNs()))
+        // Privacy skips the doctor's checks and completion rules.
+        } else {
+            // Update a copy so unchanged checks do not publish a view update.
+            var next: SetupState = state
+            next.observe(snapshot)
+            // Avoid redrawing the cards on every timer tick.
+            if next != state { state = next }
+        }
+        checked(previous, snapshot)
+    }
+
+    /// Apply a user action or a status update before running its effects.
     func send(_ event: SetupEvent) {
         var next = state
         let effects = reduce(&next, event)
@@ -30,7 +72,7 @@ private struct SetupRoot: View {
 }
 
 /// "Set up Wingsuit": one titled, closable window with the live checklist. While it is visible a 1 s
-/// timer feeds the silent permission checks in; the timer stops when it closes.
+/// timer feeds the silent permission checks to both windows.
 ///
 /// It comes to the front only from `present()`, which AppController calls on first launch (the user
 /// just opened the app) and from Setup… in the menu. Core messages, polls and reconnects only update it.
@@ -41,17 +83,18 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
     private let onConsent: (Bool) -> Void
     /// The window closed (its close button or Done): AppController brings an unanswered consent back.
     var onClose: () -> Void = {}
-    private var poll: Timer?
 
     /// `send` goes to the core; `onConsent` answers the consent request (AppController clears its own
     /// pending consent and sends `ui.consent`).
-    init(store: SetupStore, send: @escaping (ShellMsg) -> Void, onConsent: @escaping (Bool) -> Void) {
+    init(model: SetupModel, store: SetupStore, send: @escaping (ShellMsg) -> Void,
+         onConsent: @escaping (Bool) -> Void) {
         self.store = store
         self.send = send
         self.onConsent = onConsent
-        self.model = SetupModel(state: SetupState(completed: store.completed))
+        // Use the same request history when users move between the two windows.
+        self.model = model
         super.init(contentRect: NSRect(origin: .zero, size: SetupView.size),
-                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
+                   styleMask: [.titled, .closable], backing: .buffered, defer: true)
         title = SetupCopy.windowTitle
         titlebarAppearsTransparent = true
         isOpaque = false
@@ -72,9 +115,9 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
         makeKeyAndOrderFront(nil)
         NSApp.activate()
         guard !wasOpen else { return }
-        model.send(.polled(PermissionProbe.snapshot(), nowNs: nowNs()))
+        // Include the background control check while Setup is visible.
+        model.setupVisible = true
         model.send(.opened(nowNs: nowNs()))
-        startPolling()
     }
 
     /// Hands the window a core-side event (a doctor report, settings, a consent request). Never raises it.
@@ -82,16 +125,9 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
         model.send(event)
     }
 
-    private func startPolling() {
-        poll?.invalidate()
-        poll = mainTimer(after: 1, repeats: true) { [weak self] in
-            self?.model.send(.polled(PermissionProbe.snapshot(), nowNs: nowNs()))
-        }
-    }
-
+    /// Keep polling if the user still has Privacy open.
     func windowWillClose(_ notification: Notification) {
-        poll?.invalidate()
-        poll = nil
+        model.setupVisible = false
         onClose()
     }
 
@@ -148,8 +184,16 @@ enum SetupSamples {
     }
 
     static func views() -> [(String, AnyView)] {
-        [("setup-fresh", fresh), ("setup-partial", partial), ("setup-done", done)].map { name, state in
-            (name, AnyView(SetupSnapshotFrame { SetupView(state: state) }))
+        var downloading = partial
+        downloading.cloudReady = false
+        let cases: [(String, SetupState, LocalModels.Phase)] = [
+            ("setup-fresh", fresh, .missing(["qwen3.5:4b"])),
+            ("setup-downloading", downloading, .pulling("qwen3.5:4b", 0.43)),
+            ("setup-partial", partial, .ready),
+            ("setup-done", done, .ready)
+        ]
+        return cases.map { name, state, phase in
+            (name, AnyView(SetupSnapshotFrame { SetupView(state: state, local: LocalModels(phase: phase)) }))
         }
     }
 }
