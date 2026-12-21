@@ -639,3 +639,34 @@ async fn a_missing_reply_waits_only_until_the_goal_deadline_and_never_resends() 
     assert_eq!(pressed(&h.s.fake), ["return"]);
     assert_eq!(llm.requests().len(), 3);
 }
+
+#[tokio::test(start_paused = true)]
+async fn heading_levels_are_not_part_of_the_destination_name() {
+    let llm = ScriptLlm::new(vec![write("Any news?"), says(answer_turn("Written."))]);
+    llm.reviews.lock().unwrap().push_back(PROCEED);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let mut s = rooms();
+    s.elements[4].value = Some("2".into());
+    let mut numbered = el(5, "AXHeading", "Phase: 3", r(300., 90.));
+    numbered.value = Some("1".into());
+    let mut value = el(6, "AXHeading", "", r(300., 150.));
+    value.value = Some("Notes".into());
+    s.elements.extend([numbered, value]);
+    h.s.fake.add_window(s);
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("write in Design review"),
+        h.host.as_ref(),
+    )
+    .await;
+    for evidence in [llm.seen(0), llm.reviewed.lock().unwrap()[0].clone()] {
+        assert!(!evidence.contains("Design review: 2"), "{evidence}");
+        assert!(
+            evidence.contains("Design review")
+                && evidence.contains("Phase: 3")
+                && evidence.contains("Notes"),
+            "{evidence}"
+        );
+    }
+}
