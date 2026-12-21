@@ -201,7 +201,7 @@ enum ProviderStatus {
             guard let report else { return StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false) }
             if LocalModels.shared.isBundled, ollamaURL == LocalPlan.endpoint,
                !report.ollamaRunning || report.ollamaModels.isEmpty {
-                let text = report.ollamaRunning ? "No models installed in Ollama." : "Waiting for Ollama…"
+                let text = report.ollamaRunning ? "No models installed in Ollama." : "Waiting for Ollama."
                 return StatusLine(tone: .plain, text: text, checkAgain: true)
             }
             guard report.ollamaRunning else {
@@ -226,7 +226,7 @@ enum ProviderStatus {
                 let text = "Install or select a local model for \(list(missing))."
                 return StatusLine(tone: .warn, text: text, checkAgain: true)
             }
-            return StatusLine(tone: .ok, text: "\(n) \(n == 1 ? "model" : "models") installed in Ollama",
+            return StatusLine(tone: .ok, text: "\(n) \(n == 1 ? "model" : "models") installed in Ollama.",
                               checkAgain: true)
         case .claude:
             guard let report else {

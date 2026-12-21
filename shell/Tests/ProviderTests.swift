@@ -174,10 +174,10 @@ func providerTests() {
         }
         expectEqual(line(.local, nil), StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false))
         expectEqual(line(.local, report()),
-                    StatusLine(tone: .ok, text: "2 models installed in Ollama", checkAgain: true))
-        expectEqual(line(.local, report(models: [qwen])).text, "1 model installed in Ollama")
+                    StatusLine(tone: .ok, text: "2 models installed in Ollama.", checkAgain: true))
+        expectEqual(line(.local, report(models: [qwen])).text, "1 model installed in Ollama.")
         expectEqual(line(.local, report(models: [qwen, holoModel, qwen])).text,
-                    "3 models installed in Ollama")
+                    "3 models installed in Ollama.")
         expectEqual(line(.local, report(models: [])),
                     StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:4b in Terminal, then Check again.",
                                checkAgain: true))
@@ -518,7 +518,7 @@ func providerTests() {
         r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 1, models: [qwen])))
         // To this Mac: the address is the same, so Ollama's answer holds and shows at once.
         r.model.update(from: state(saved(localOnly: true, consent: true), report(id: 1, models: [qwen])))
-        expectEqual(r.model.statusLine.text, "1 model installed in Ollama")
+        expectEqual(r.model.statusLine.text, "1 model installed in Ollama.")
         expectEqual(r.model.ollamaReport?.id, 1)
         // A new address: that answer was about the old one, for the line and the rows' menus alike.
         var moved = saved(localOnly: true, consent: true)
