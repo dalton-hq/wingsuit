@@ -675,15 +675,24 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
             .unwrap_or_default(),
     };
 
+    // get_window_state omits on_current_space on the current desktop.
+    // Elsewhere the AX tree can still be current while the pixels are stale.
+    let elsewhere = structured["on_current_space"] == false;
+    let minimized = structured["minimized"] == true;
+    let title = s(structured, "window_title");
     Ok(WindowSnapshot {
         info: WindowInfo {
             win,
             app_name: s(structured, "app_name"),
             bundle_id: String::new(),
-            title: s(structured, "window_title"),
+            on_screen: !minimized && !elsewhere && structured["is_on_screen"] != false,
+            other_desktop: elsewhere
+                && !minimized
+                && !title.trim().is_empty()
+                && window_frame.w > 0.
+                && window_frame.h > 0.,
+            title,
             frame: window_frame,
-            on_screen: true,
-            other_desktop: false,
             focused: false,
         },
         elements,
@@ -955,6 +964,9 @@ pub struct CuaMcpDriver {
     release: Release,
     /// Which apps open web links ([`Driver::opens_web`]).
     web_apps: crate::web_apps::WebApps,
+    /// Only real desktop connections may consult the local AX application.
+    #[cfg(target_os = "macos")]
+    read_focus: bool,
     /// Pages whose pieces were laid out ([`Driver::page_text`]).
     #[cfg(target_os = "macos")]
     laid_out: Arc<crate::ax::LaidOut>,
@@ -1345,6 +1357,8 @@ impl CuaMcpDriver {
             .await?;
         let structured = result.get("structuredContent").unwrap_or(&result);
         let (mut snap, loaded) = map_snapshot(structured, kind)?;
+        #[cfg(target_os = "macos")]
+        let mut complete = structured["degraded"] != true && structured["truncated"] != true;
         let retry = loaded
             .as_ref()
             .filter(|_| kind == SnapshotKind::Page && snap.info.win == win)
@@ -1378,8 +1392,18 @@ impl CuaMcpDriver {
                 if next.info.bundle_id != snap.info.bundle_id {
                     return Err(stale());
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    complete = structured["truncated"] != true;
+                }
                 snap = next;
             }
+        }
+        // Only consult AX for the surviving observation, never a discarded
+        // page or a synthetic connection.
+        #[cfg(target_os = "macos")]
+        if self.read_focus && complete {
+            crate::ax::focus::restore(&mut snap, win).await;
         }
         let prefix = &slot.as_ref().expect("successful observation").token_prefix;
         if !prefix.is_empty() {
@@ -1463,10 +1487,7 @@ impl CuaMcpDriver {
             let args = proxy_args(&proxy_socket);
             Box::pin(async move { McpClient::spawn(&binary, args, &EMBEDDED_ENV).await })
         })
-        .with_unseen(window_server_unseen)
-        .with_app_windows(window_server_windows)
-        .with_release(window_server_release)
-        .with_web_handlers(Arc::new(launch_services_web_handlers));
+        .with_desktop();
         driver.daemon = Some(Daemon {
             child,
             binary,
@@ -1484,10 +1505,18 @@ impl CuaMcpDriver {
                 async move { McpClient::spawn(&binary, &["mcp", "--direct"], &DIRECT_ENV).await },
             )
         })
-        .with_unseen(window_server_unseen)
-        .with_app_windows(window_server_windows)
-        .with_release(window_server_release)
-        .with_web_handlers(Arc::new(launch_services_web_handlers))
+        .with_desktop()
+    }
+
+    fn with_desktop(mut self) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            self.read_focus = true;
+        }
+        self.unseen = Arc::new(window_server_unseen);
+        self.with_app_windows(window_server_windows)
+            .with_release(window_server_release)
+            .with_web_handlers(Arc::new(launch_services_web_handlers))
     }
 
     /// Use `connector` to open every MCP connection (tests pass in-memory ones).
@@ -1504,6 +1533,8 @@ impl CuaMcpDriver {
             app_windows: Arc::new(|_| None),
             release: Arc::new(|_| {}),
             web_apps: crate::web_apps::WebApps::new(Arc::new(Vec::new)),
+            #[cfg(target_os = "macos")]
+            read_focus: false,
             #[cfg(target_os = "macos")]
             laid_out: Arc::default(),
         }

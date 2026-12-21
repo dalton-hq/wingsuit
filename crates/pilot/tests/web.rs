@@ -40,6 +40,9 @@ struct FakeOpener {
 impl Opener for FakeOpener {
     async fn show_app(&self, app: &str) -> Result<(), String> {
         self.shown.lock().unwrap().push(app.to_owned());
+        if let Some(change) = self.on_show.lock().unwrap().take() {
+            change();
+        }
         Ok(())
     }
 

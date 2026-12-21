@@ -165,10 +165,10 @@ pub const ON_ANOTHER_DESKTOP: &str = "(on another desktop)";
 
 /// A step on a page in a browser window on a desktop that isn't showing, whose result the
 /// browser would not report.
-pub const PAGE_ON_ANOTHER_DESKTOP: &str = "this page is in a browser window on another desktop, which isn't showing, and there the browser doesn't report what typing, a press or a scroll changes. Reading, find, links and go work. If the goal needs this step, end by asking the person to bring that window to the desktop they are on";
+pub const PAGE_ON_ANOTHER_DESKTOP: &str = "This page is on another desktop. No action was sent. Only verified background controls are reachable. Focus, scrolling and pixels cannot be verified here. A web form may need the window on the current desktop.";
 
 /// The person's mouse was wanted in a window on a desktop that isn't showing.
-pub const MOUSE_ON_ANOTHER_DESKTOP: &str = "the person's mouse can't reach this window: it is on another desktop, which isn't showing. Everything else works here in the background. Go another way, or finish the rest and end by asking them to switch to that desktop";
+pub const MOUSE_ON_ANOTHER_DESKTOP: &str = "The pointer cannot reach this window on another desktop. No click or drag was sent. Check the accessible controls for another way to continue.";
 
 /// An app a step opened that shows no window to work in.
 pub fn opened_no_window(app: &str) -> String {
@@ -190,6 +190,27 @@ pub fn borrow_pointer(app: &str) -> String {
         "{app} only answers your real mouse and keyboard here. May I use them? Say yes or tap Allow."
     )
 }
+
+pub(crate) fn return_unverified(read: bool) -> &'static str {
+    if read {
+        "I pressed Return, but the app showed no change. Check the result before trying again."
+    } else {
+        "I pressed Return, but I couldn't read the result. Check the app before trying again."
+    }
+}
+
+pub const ALREADY_TYPED: &str =
+    "The text is already in the field. I stopped before typing it twice.";
+pub const FOCUS_REFUSED: &str = "I couldn't confirm keyboard focus in that field, so I didn't type. Click in the field and try again.";
+pub const UNSAFE_LINE_BREAK: &str =
+    "A line break could send the message before I could check it. I left the draft alone.";
+pub const BACKGROUND_TYPING: &str =
+    "The app blocked background keyboard input. Try again and tap Allow to lend your keyboard.";
+pub const OFF_DESKTOP_INPUT: &str = "The window is on another desktop and the app refused background keyboard input. No keys were sent. Check the available controls and the draft before continuing.";
+pub const FIELD_CHANGED: &str =
+    "The field changed while I waited for the keyboard. I stopped before typing.";
+pub const KEYBOARD_REFUSED: &str =
+    "The app refused keyboard input even with access. Please check the field and try again.";
 
 /// The task loop's line while it waits for its turn with the user's mouse.
 pub const DRIVE_POINTER: &str = "Clicking with your mouse";

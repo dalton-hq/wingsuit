@@ -8,6 +8,8 @@ mod apps;
 mod common;
 #[path = "drive/desktops.rs"]
 mod desktops;
+#[path = "drive/destination_review.rs"]
+mod destination_review;
 #[path = "drive/files.rs"]
 mod file_tool;
 #[path = "drive/pages.rs"]
@@ -53,6 +55,9 @@ type Turn = Box<dyn Fn(&str) -> String + Send + Sync>;
 struct ScriptLlm {
     turns: Mutex<VecDeque<(Duration, Turn)>>,
     requests: Mutex<Vec<(String, LlmRequest)>>,
+    reviews: Mutex<VecDeque<&'static str>>,
+    reviewed: Mutex<Vec<String>>,
+    review_calls: Mutex<Vec<(String, LlmRequest)>>,
     /// Calls of other roles, answered with `{}`.
     others: Mutex<Vec<LlmRequest>>,
     /// The audit calls (a model asked whether "done" is true), answered in order, then `{}`.
@@ -72,6 +77,9 @@ impl ScriptLlm {
     fn slow(turns: Vec<(Duration, Turn)>) -> Arc<Self> {
         Arc::new(Self {
             turns: Mutex::new(turns.into()),
+            reviews: Mutex::default(),
+            reviewed: Mutex::default(),
+            review_calls: Mutex::default(),
             requests: Mutex::new(Vec::new()),
             others: Mutex::new(Vec::new()),
             verdicts: Mutex::new(VecDeque::new()),
@@ -126,6 +134,25 @@ fn text_of(req: &LlmRequest, msg: usize) -> String {
 #[async_trait]
 impl LlmClient for ScriptLlm {
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        if req
+            .json_schema
+            .as_ref()
+            .is_some_and(|s| !s["properties"]["decision"].is_null())
+        {
+            self.reviewed.lock().unwrap().push(text_of(req, 0));
+            self.review_calls
+                .lock()
+                .unwrap()
+                .push((model.to_owned(), req.clone()));
+            let text = self.reviews.lock().unwrap().pop_front().unwrap_or("{}");
+            return Ok(LlmResponse {
+                text: text.into(),
+                stop: StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+                answered_by: None,
+            });
+        }
         if req.system.starts_with(wingsuit_pilot::drive::VERIFY_PROMPT) {
             self.audits.lock().unwrap().push(req.clone());
             self.audit_models.lock().unwrap().push(model.to_string());
@@ -300,6 +327,8 @@ struct Menus {
     unsupported: bool,
     /// Clicks land but nothing can confirm them (an AXPress), so a step's check fails.
     unverified: std::sync::atomic::AtomicBool,
+    /// A compact window read can omit an editor near the end of a long page.
+    window_limit: std::sync::atomic::AtomicUsize,
     /// Per token: what a click on it changes, shown from the second read after it.
     late: Mutex<std::collections::HashMap<String, Late>>,
     /// The pending late change and the reads still to skip before it shows.
@@ -321,15 +350,16 @@ impl Menus {
             on_press: Box::new(on_press),
             unsupported: false,
             unverified: std::sync::atomic::AtomicBool::new(false),
+            window_limit: std::sync::atomic::AtomicUsize::new(usize::MAX),
             late: Mutex::new(Default::default()),
             pending: Mutex::new(None),
             screen: Mutex::new(None),
         })
     }
 
-    /// A click on `token` changes the window, but the first read after it
+    /// A click or key changes the window, but the first read after it
     /// still shows the old page (a web view that updates a frame later).
-    fn on_click_late(
+    fn on_action_late(
         &self,
         token: &str,
         effect: impl Fn(&mut WindowSnapshot) + Send + Sync + 'static,
@@ -364,6 +394,16 @@ impl Driver for Menus {
         self.fake.opens_web(bundle)
     }
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError> {
+        let mut snap = self.page_snapshot(session, win).await?;
+        snap.elements
+            .truncate(self.window_limit.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(snap)
+    }
+    async fn page_snapshot(
+        &self,
+        session: &str,
+        win: WindowRef,
+    ) -> Result<WindowSnapshot, DriverError> {
         let due = {
             let mut pending = self.pending.lock().unwrap();
             match pending.as_mut() {
@@ -430,6 +470,9 @@ impl Driver for Menus {
         win: WindowRef,
         keys: &str,
     ) -> Result<ActionOutcome, DriverError> {
+        if let Some(effect) = self.late.lock().unwrap().get(keys).cloned() {
+            *self.pending.lock().unwrap() = Some((win, 1, effect));
+        }
         let out = self.fake.press_keys(session, win, keys).await?;
         // A menu's shortcut does what the menu does, as in a real app.
         if let Some(m) = self
@@ -3212,13 +3255,18 @@ async fn compact_only_identifies_a_known_empty_unambiguous_document() {
 /// so the usual check for a repeated action on an unchanged screen never fired.
 #[tokio::test(start_paused = true)]
 async fn a_local_document_append_stops_before_typing_the_same_list_again() {
-    for second in [Some("Note"), None] {
+    for (second, blank) in [(Some("Note"), false), (None, false), (None, true)] {
         let llm = ScriptLlm::new(vec![
             append_list(Some("Note")),
             append_list(second),
             says(turn("Done", vec![], true)),
         ]);
         let h = harness(PilotConfig::default(), llm, vec![]);
+        if blank {
+            let mut snap = notes();
+            snap.elements[1].value = Some(String::new());
+            h.s.fake.add_window(snap);
+        }
         let out = drive(
             &h.s.ctx,
             &notes_win(),
@@ -3234,7 +3282,7 @@ async fn a_local_document_append_stops_before_typing_the_same_list_again() {
 
 #[tokio::test(start_paused = true)]
 async fn a_local_document_append_can_be_repeated_by_request_or_in_another_field() {
-    for another_field in [false, true] {
+    for (another_field, blank) in [(false, false), (false, true), (true, false)] {
         let second = if another_field { "Other" } else { "Note" };
         let llm = ScriptLlm::new(vec![
             append_list(Some("Note")),
@@ -3243,6 +3291,13 @@ async fn a_local_document_append_can_be_repeated_by_request_or_in_another_field(
         ]);
         let h = harness(PilotConfig::default(), llm, vec![]);
         let added = adding_before_second_look("add the same list again");
+        // In an initially empty document the entire field now matches the
+        // first write, just like an already verified message draft.
+        if blank {
+            let mut snap = notes();
+            snap.elements[1].value = Some(String::new());
+            h.s.fake.add_window(snap);
+        }
         let host: &dyn DriveHost = if another_field {
             let mut snap = notes();
             let mut other = el(2, "AXTextArea", "Other", snap.elements[1].frame);
@@ -4712,7 +4767,7 @@ async fn an_unconfirmed_page_press_is_a_fact_for_the_next_turn_not_a_stop() {
         .unwrap();
     for (key, letter) in [("c", "C"), ("a", "A"), ("t", "T")] {
         h.menus
-            .on_click_late(&format!("m:{}", 5 + "cat".find(key).unwrap()), move |s| {
+            .on_action_late(&format!("m:{}", 5 + "cat".find(key).unwrap()), move |s| {
                 if let Some(cell) = s
                     .elements
                     .iter_mut()
@@ -7642,6 +7697,76 @@ async fn a_request_naming_the_file_in_front_gets_the_usual_loop() {
     assert_eq!(llm.requests().len(), 2);
 }
 
+/// A delayed update in the field can confirm Return. Updates in an
+/// unrelated part of a streaming window cannot. Neither permits a retry.
+#[tokio::test(start_paused = true)]
+async fn a_late_return_is_checked_in_the_same_field_without_repeating_the_key() {
+    for landed in [true, false] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Sending",
+                vec![act(json!({"do":"key","keys":"return"}))],
+                false,
+            )),
+            says(turn("Checked", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let mut window = chat();
+        window.elements[1].value = Some("draft".into());
+        h.s.fake.add_window(window.clone());
+        h.menus.on_action_late("return", move |s| {
+            if landed {
+                s.elements[1].value = None;
+            } else {
+                s.elements[0].label = "Updated elsewhere".into();
+            }
+        });
+        let out = drive(
+            &h.s.ctx,
+            &window.info,
+            &goal("send my draft"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.cant_tell.is_none(), landed, "{out:?}");
+        assert_eq!(pressed(&h.s.fake), ["return"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_keeps_the_page_editor_in_view_until_the_draft_clears() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Sending",
+            vec![act(json!({"do":"key","keys":"return"}))],
+            false,
+        )),
+        says(turn("Checked", vec![], true)),
+    ]);
+    let mut page = pricing();
+    let mut field = el(3, "AXTextArea", "Message", r(100., 500.));
+    field.path = "AXWindow/AXWebArea/AXTextArea".into();
+    field.focused = true;
+    field.value = Some("draft".into());
+    page.elements.push(field);
+    let h = go_harness(&llm, false, &page);
+    h.menus
+        .window_limit
+        .store(3, std::sync::atomic::Ordering::Relaxed);
+    h.menus
+        .on_action_late("return", |s| s.elements[3].value = None);
+    let out = drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("send my draft with Return"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert_eq!(out.cant_tell, None, "{out:?}");
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_loop_return_in_a_chat_is_classified_as_a_send() {
     let llm = ScriptLlm::new(vec![Box::new(|seen: &str| {
@@ -7692,6 +7817,80 @@ async fn typed_text_with_a_new_line_in_a_chat_is_classified_as_a_send() {
     .await;
     assert_eq!(approvals(&h), ["send"]);
     assert_eq!(typed(&h.s.fake).len(), 1);
+    assert_eq!(typed(&h.s.fake)[0].1, "running late");
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_composer_line_break_cannot_submit_a_draft_or_the_rest_of_a_stale_plan() {
+    for (text, draft) in [
+        ("hello\r\n", Some("hello")),
+        ("hi\nthere", None),
+        ("\r", None),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Writing",
+                vec![
+                    act(json!({"do":"type","text":text})),
+                    act(json!({"do":"key","keys":"return"})),
+                ],
+                true,
+            )),
+            says(turn("Checked", vec![], true)),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        h.s.fake.add_window(chat());
+        drive(
+            &h.s.ctx,
+            &chat().info,
+            &goal("prepare a draft without sending"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(pressed(&h.s.fake).is_empty());
+        let writes = typed(&h.s.fake);
+        assert_eq!(writes.len(), usize::from(draft.is_some()));
+        assert_eq!(writes.first().map(|(_, s)| s.as_str()), draft);
+        assert!(llm.seen(1).contains("Return was not pressed"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_composer_write_cannot_click_send_or_submit_old_text_on_a_later_turn() {
+    for (target, text) in [("Send", "new\n"), ("Message", "two\nlines")] {
+        let llm = ScriptLlm::new(vec![
+            Box::new(move |seen: &str| {
+                let n = n_of(seen, target);
+                turn(
+                    "Writing",
+                    vec![act(json!({"do":"type","n":n,"text":text}))],
+                    false,
+                )
+                .to_string()
+            }),
+            says(turn(
+                "Sending",
+                vec![act(json!({"do":"key","keys":"return"}))],
+                true,
+            )),
+        ]);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let mut win = chat();
+        win.elements[1].value = Some("old draft".into());
+        h.s.fake.add_window(win.clone());
+        let out = drive(
+            &h.s.ctx,
+            &win.info,
+            &goal("send a new message"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(clicks(&h.s.fake).is_empty(), "{target}");
+        assert!(typed(&h.s.fake).is_empty(), "{target}");
+        assert!(pressed(&h.s.fake).is_empty(), "{target}");
+        assert!(matches!(out.end, DriveEnd::Stopped(_)));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -12138,6 +12337,69 @@ async fn a_batch_said_to_finish_the_goal_is_audited_on_the_next_look_without_a_t
     );
 }
 
+/// A finished action can change the window again between the observation and
+/// its freshness check. Refresh the evidence for the audit, not the action.
+#[tokio::test(start_paused = true)]
+async fn a_late_redraw_after_a_completed_batch_does_not_repeat_the_input() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for count in [1, 2] {
+        let press = || act(json!({"do": "key", "keys": "cmd+]"}));
+        let batch = turn("Advance", (0..count).map(|_| press()).collect(), true);
+        let llm = ScriptLlm::new(vec![says(batch.clone()), says(batch)]);
+        llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"advanced"}"#]);
+        let h = cloud_harness(llm.clone());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let arm = reads.clone();
+        h.s.fake.on_keys(NOTES, "cmd+]", move |s| {
+            arm.store(1, Ordering::SeqCst);
+            s.elements[0].value = Some("Transition".into());
+        });
+        h.s.fake.on_read(NOTES, move |s| {
+            // First the step's verification, then the audit observation. The
+            // window finishes drawing just as the loop checks that observation.
+            if reads.load(Ordering::SeqCst) != 0 && reads.fetch_add(1, Ordering::SeqCst) == 3 {
+                s.elements[0].value = Some("Finished drawing".into());
+            }
+        });
+        let request = if count == 1 {
+            "go forward once"
+        } else {
+            "go forward twice"
+        };
+        let out = drive(&h.s.ctx, &notes_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(pressed(&h.s.fake), vec!["cmd+]"; count]);
+        assert_eq!(out.end, DriveEnd::Done { answer: None });
+        assert_eq!(llm.requests().len(), 1);
+        assert_eq!(llm.audits().len(), 1);
+        let checked = text_of(&llm.audits()[0], 0);
+        assert!(checked.contains("Finished drawing"), "{checked}");
+    }
+}
+
+/// A new instruction can legitimately request the same action again. A claim
+/// made for the old goal cannot consume the new instruction.
+#[tokio::test(start_paused = true)]
+async fn new_words_after_a_completed_batch_can_request_another_press() {
+    let advance = turn(
+        "Advance",
+        vec![act(json!({"do":"key", "keys":"cmd+]"}))],
+        true,
+    );
+    let llm = ScriptLlm::new(vec![says(advance.clone()), says(advance)]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"advanced"}"#]);
+    let h = cloud_harness(llm.clone());
+    h.s.fake.on_keys(NOTES, "cmd+]", |s| {
+        s.elements[0].value.get_or_insert_default().push('!');
+    });
+    let host = adding_before_second_look("one more time");
+    let out = drive(&h.s.ctx, &notes_win(), &goal("go forward"), &host).await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(pressed(&h.s.fake), ["cmd+]", "cmd+]"]);
+    assert!(llm.seen(1).contains("They added: one more time"));
+    assert_eq!(llm.audits().len(), 1);
+}
+
 /// The audit of such a batch says what is missing, and the model goes on from there.
 #[tokio::test(start_paused = true)]
 async fn a_batch_said_to_finish_the_goal_and_found_short_goes_on_with_the_reason() {
@@ -16457,6 +16719,76 @@ async fn a_type_turned_down_before_sending_never_blocks_a_later_done() {
         llm.seen(1)
     );
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_type_followed_by_successful_keys_is_audited() {
+    check_type_recovery("target_focus_unconfirmed", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_type_error_still_leaves_a_possible_partial_write() {
+    check_type_recovery("unknown_delivery", false).await;
+}
+
+async fn check_type_recovery(code: &str, refused: bool) {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            let n = n_of(seen, "Quantity");
+            turn(
+                "Entering quantity",
+                vec![act(json!({"do": "type", "n": n, "text": "7"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn(
+            "Using the keyboard",
+            vec![act(json!({"do": "key", "keys": "7"}))],
+            false,
+        )),
+        says(answer_turn("Quantity set to 7.")),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"The quantity is 7."}"#]);
+    let h = cloud_harness(llm.clone());
+    let mut sheet = notes();
+    sheet.elements = vec![el(1, "AXTextField", "Quantity", r(120., 150.))];
+    h.s.fake.add_window(sheet);
+    h.s.fake
+        .fail_on("type_text", DriverError::Protocol(code.into()));
+    h.s.fake.on_keys(NOTES, "7", |s| {
+        s.elements[0].value = Some("7".into());
+        s.elements
+            .push(el(2, "AXStaticText", "Total 42", r(120., 200.)));
+    });
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Set the quantity to 7"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(typed_texts(&h.s.fake), ["7"]);
+    assert_eq!(pressed(&h.s.fake), ["7"]);
+    let audits = llm.audits();
+    if !refused {
+        assert!(audits.is_empty());
+        assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
+        return;
+    }
+    assert_eq!(audits.len(), 1, "{out:?}");
+    let checked = text_of(&audits[0], 0);
+    assert!(checked.contains("Total 42"), "{checked}");
+    assert_eq!(
+        marks_named(&h.s.sink, "drive.verify")[0].attrs["verdict"],
+        "achieved"
+    );
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Quantity set to 7.".into())
+        }
+    );
 }
 
 /// A time field in parts is set part by part. Live 2026-12-19: filling a form's delivery time,

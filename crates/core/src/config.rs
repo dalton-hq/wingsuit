@@ -67,6 +67,7 @@ pub const KEYS: &[&str] = &[
     "safety.confirm_pay",
     "safety.confirm_post",
     "safety.capture_only_leased",
+    "safety.always_allow_mouse_keyboard",
     "safety.blackout",
     "safety.sensitive_apps",
     "privacy.local_only",
@@ -237,6 +238,8 @@ pub struct Safety {
     pub confirm_pay: bool,
     pub confirm_post: bool,
     pub capture_only_leased: bool,
+    /// Skip the mouse and keyboard loan prompt while the interactive app is attached.
+    pub always_allow_mouse_keyboard: bool,
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
     /// Opening or first acting in one of these apps requires an attached shell.
@@ -252,6 +255,7 @@ impl Default for Safety {
             confirm_pay: true,
             confirm_post: true,
             capture_only_leased: true,
+            always_allow_mouse_keyboard: false,
             blackout: wingsuit_eyes::blackout::Blackout::default_ids(),
             sensitive_apps: wingsuit_pilot::config::default_sensitive(),
         }

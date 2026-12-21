@@ -50,6 +50,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "confirm_pay": true,
             "confirm_post": true,
             "capture_only_leased": true,
+            "always_allow_mouse_keyboard": false,
             "blackout": [
                 "com.1password.1password",
                 "com.agilebits.onepassword7",
@@ -411,6 +412,7 @@ fn keys_cover_every_leaf() {
         "safety.confirm_pay",
         "safety.confirm_post",
         "safety.capture_only_leased",
+        "safety.always_allow_mouse_keyboard",
         "safety.blackout",
         "safety.sensitive_apps",
         "privacy.local_only",
@@ -923,4 +925,24 @@ fn the_backup_model_is_a_cloud_setting() {
     }
     cfg.set_key("models.llm_backup", json!("")).unwrap();
     assert_eq!(wingsuit_core::convert::llm_config(&cfg).backup, None);
+}
+
+#[test]
+fn always_allow_mouse_keyboard_is_an_explicit_persisted_opt_in() {
+    let key = "safety.always_allow_mouse_keyboard";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[safety]\nconfirm_send = true\n").unwrap();
+    let mut cfg = Config::load_or_default(&path).unwrap();
+    assert_eq!(cfg.get_key(key), Some(json!(false)));
+    assert!(matches!(
+        cfg.set_key(key, json!("yes")),
+        Err(ConfigError::WrongType { .. })
+    ));
+    cfg.set_key(key, json!(true)).unwrap();
+    cfg.save(&path).unwrap();
+    let saved = Config::load_or_default(&path).unwrap();
+    assert_eq!(saved.get_key(key), Some(json!(true)));
+    assert!(!wingsuit_core::convert::pilot_config(&Config::default()).always_allow_mouse_keyboard);
+    assert!(wingsuit_core::convert::pilot_config(&saved).always_allow_mouse_keyboard);
 }

@@ -197,11 +197,13 @@ impl From<StepOutcome> for Stepped {
 }
 
 /// Why an attempt stopped before acting, beyond its outcome.
-enum Halt {
+pub(crate) enum Halt {
     /// The same action met the same screen once too often.
     Looped,
     /// What the action is aimed at is not in the window any more.
     Lost,
+    /// The driver refused the target before sending any text.
+    FocusRefused,
 }
 
 /// One action the task loop chose (`drive.rs`).
@@ -224,8 +226,14 @@ pub(crate) enum Aim {
     Element(Selector),
     /// A point in global screen points, with the OCR text under it when there is any.
     Point(f64, f64, Option<String>),
-    /// The window itself: a shortcut, whose keys are the intent's.
-    Keys,
+    /// Keys chosen for this window. A focused field that needed the lent
+    /// keyboard keeps that route through the same checks as any other key.
+    Keys {
+        foreground: bool,
+        /// Return must read the same page as the draft. The shorter window
+        /// snapshot can omit an editor near the end of the document.
+        return_page: Option<crate::web::WebRequest>,
+    },
     /// A menu-bar command of the window's app, by its path.
     Menu(Vec<String>),
     /// An app, by name: opened (or found running) without activating it.
@@ -256,7 +264,9 @@ impl Aim {
 
 /// What an attempt did, filled in as it goes.
 #[derive(Default)]
-struct Landed {
+struct Landed<'a> {
+    /// The verified editor behind a proposed submission by click.
+    click_draft: Option<&'a Element>,
     /// Generic planner actions must retain the same observation through
     /// the glide and the last pre-dispatch check.
     ticket: Option<crate::drive::observation::Ticket>,
@@ -291,7 +301,7 @@ struct Landed {
     mark: Option<PressMark>,
 }
 
-impl Landed {
+impl Landed<'_> {
     /// The window is not as the plan saw it any more, for an action that needs it to be.
     /// Opening an app uses nothing of the window in front: only a hold stops it.
     fn outdated(&self, ctx: &AgentCtx, action: ActionKind) -> bool {
@@ -346,7 +356,7 @@ async fn attempt(
     win: &WindowInfo,
     intent: &Intent,
     forced: &Forced,
-    landed: &mut Landed,
+    landed: &mut Landed<'_>,
 ) -> StepOutcome {
     // 1. The pause gate. Stop also ends a paused wait.
     tokio::select! {
@@ -371,7 +381,7 @@ async fn attempt(
     }
 
     // 3. The window as it is now.
-    let page_link = matches!(forced.aim.target(), Aim::Link(_));
+    let page_link = on_a_page(Some(&forced.aim));
     // A value written whole (`set`), not typed in.
     let value = matches!(forced.aim, Aim::Value(_));
     let changed = if page_link {
@@ -670,6 +680,18 @@ async fn attempt(
     if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
         return review_lost(ctx, &[cursor]);
     }
+    // A newly planned key in a field that explicitly required the keyboard
+    // goes through the host's loan once, with a fresh focus check there.
+    if matches!(
+        forced.aim,
+        Aim::Keys {
+            foreground: true,
+            ..
+        }
+    ) {
+        clear(ctx, &[cursor]);
+        return StepOutcome::NeedsForeground(copy::borrow(&win.app_name));
+    }
     // From here on nothing waits on the pause gate. Scroll can abandon the
     // receipt, but must still remember the attempt if speech changes.
 
@@ -767,6 +789,20 @@ async fn attempt(
                 check,
                 Acted {
                     action,
+                    submission: landed.ticket.as_ref().filter(|_| risky).and_then(|ticket| {
+                        let before = seen.as_ref()?;
+                        let field = if keys.is_some_and(crate::drive::is_bare_return) {
+                            before.elements.iter().find(|e| e.focused)?
+                        } else {
+                            let draft = landed.click_draft?;
+                            let current = Selector::of(draft).find_unique(before)?;
+                            if current.label != draft.label || current.value != draft.value {
+                                return None;
+                            }
+                            current
+                        };
+                        Some((ticket, field))
+                    }),
                     value,
                     page: page_link,
                     viewport,
@@ -828,6 +864,17 @@ async fn attempt(
             show_problem(ctx, copy::SCREEN_LOCKED);
             StepOutcome::Blocked(copy::SCREEN_LOCKED.into())
         }
+        Err(error)
+            if action == ActionKind::Type
+                && !value
+                && current.element.is_some()
+                && intent.dictation.is_some()
+                && error.is_focus_refusal() =>
+        {
+            clear(ctx, &[cursor]);
+            landed.halt = Some(Halt::FocusRefused);
+            StepOutcome::Deferred
+        }
         Err(DriverError::BackgroundUnsupported(_)) => {
             clear(ctx, &[cursor]);
             // The pilot asks to borrow the screen, once the agent is not paused.
@@ -871,10 +918,8 @@ async fn attempt(
 pub(crate) struct DriveActed {
     pub page_after: Option<WindowSnapshot>,
     pub stepped: Stepped,
-    /// The same action met the same screen once too often (`LoopDetector`): nothing landed.
-    pub looped: bool,
-    /// What the action was aimed at is not in the window any more: nothing landed.
-    pub lost: bool,
+    /// Present only when the action stopped before sending input.
+    pub halt: Option<Halt>,
     /// The driver says the click it sent probably did nothing (the control doesn't take a press,
     /// as Dia's page buttons often don't), and the window showed no change.
     pub noop: bool,
@@ -903,6 +948,7 @@ pub(crate) async fn drive_planned_action(
     risk: Option<RiskCategory>,
     first_write: bool,
     ticket: &crate::drive::observation::Ticket,
+    click_draft: Option<&Element>,
 ) -> DriveActed {
     drive_action_inner(
         ctx,
@@ -913,6 +959,7 @@ pub(crate) async fn drive_planned_action(
         risk,
         first_write,
         Landed {
+            click_draft,
             ticket: Some(ticket.clone()),
             ..Landed::default()
         },
@@ -929,7 +976,7 @@ async fn drive_action_inner(
     aim: Aim,
     risk: Option<RiskCategory>,
     first_write: bool,
-    mut landed: Landed,
+    mut landed: Landed<'_>,
 ) -> DriveActed {
     let forced = Forced {
         action,
@@ -938,8 +985,6 @@ async fn drive_action_inner(
         first_write,
     };
     let out = attempt(ctx, win, intent, &forced, &mut landed).await;
-    let looped = matches!(landed.halt, Some(Halt::Looped));
-    let lost = matches!(landed.halt, Some(Halt::Lost));
     let cant_tell = match &out {
         // An app that opened shows itself: the loop looks for its window next.
         StepOutcome::Done { action, label, .. }
@@ -947,7 +992,16 @@ async fn drive_action_inner(
                 && landed.passed != Some(true)
                 && landed.class == Some(ActionClass::Risky) =>
         {
-            Some(copy::cant_tell(label))
+            if *action == ActionKind::Shortcut
+                && intent
+                    .keys
+                    .as_deref()
+                    .is_some_and(crate::drive::is_bare_return)
+            {
+                Some(copy::return_unverified(landed.passed.is_some()).into())
+            } else {
+                Some(copy::cant_tell(label))
+            }
         }
         _ => None,
     };
@@ -969,8 +1023,7 @@ async fn drive_action_inner(
             class: landed.class,
             cant_tell,
         },
-        looped,
-        lost,
+        halt: landed.halt,
         noop,
         moved: landed.moved,
         before_png: landed.before_png,
@@ -1514,13 +1567,22 @@ async fn act(
 }
 
 /// How long typed text may take to show in its field, and how often the field is read for it.
-const PAGE_TEXT_WAIT: Duration = Duration::from_millis(800);
+pub(crate) const PAGE_TEXT_WAIT: Duration = Duration::from_millis(800);
 const NATIVE_TEXT_WAIT: Duration = Duration::ZERO;
-const TEXT_POLL: Duration = Duration::from_millis(60);
+pub(crate) const TEXT_POLL: Duration = Duration::from_millis(60);
 
 /// Whether the action is aimed at a control of a verified web page.
 fn on_a_page(aim: Option<&Aim>) -> bool {
-    aim.is_some_and(|a| matches!(a.target(), Aim::Link(_)))
+    aim.is_some_and(|a| {
+        matches!(
+            a.target(),
+            Aim::Link(_)
+                | Aim::Keys {
+                    return_page: Some(_),
+                    ..
+                }
+        )
+    })
 }
 
 /// Whether `target` is in a web page: the one worked on, or one an app shows in its window.
@@ -1544,6 +1606,8 @@ enum Check<'a> {
 /// What landed, for the check.
 struct Acted<'a> {
     action: ActionKind,
+    /// Binds any delayed check of a possible send to this observation.
+    submission: Option<(&'a crate::drive::observation::Ticket, &'a Element)>,
     /// A whole value written with `set_value` (`set`): the check reads the value back.
     value: bool,
     page: bool,
@@ -1653,6 +1717,131 @@ async fn changed_in_place(
         && crate::web::page_address(&after, &after.info) == Some(old)
         && verify::check(before, &after, None).ok)
         .then_some(after)
+}
+
+/// A persistent window can reuse a generically named editor when the user
+/// changes the active item. Check the surrounding context as well as the field.
+pub(crate) fn same_editor_context(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
+    fn context(snap: &WindowSnapshot) -> impl Iterator<Item = (&str, &str, bool)> {
+        snap.elements
+            .iter()
+            .filter(|e| e.role == "AXHeading" || e.selected)
+            .map(|e| (e.role.as_str(), e.label.as_str(), e.selected))
+    }
+    context(before).eq(context(after))
+}
+
+/// A new message can add headings or scroll older rows out of the tree.
+/// A changed transcript needs a new copy of the exact draft outside the
+/// editor. The caller also verifies the document and the cleared field.
+pub(crate) fn submission_context(
+    before: &WindowSnapshot,
+    after: &WindowSnapshot,
+    draft: &str,
+) -> bool {
+    if same_editor_context(before, after) {
+        return true;
+    }
+    fn headings(s: &WindowSnapshot) -> impl Iterator<Item = &str> {
+        s.elements
+            .iter()
+            .filter(|e| e.role == "AXHeading")
+            .map(|e| e.label.as_str())
+    }
+    fn selection(s: &WindowSnapshot) -> impl Iterator<Item = (&str, &str)> {
+        s.elements
+            .iter()
+            .filter(|e| e.selected)
+            .map(|e| (e.role.as_str(), e.label.as_str()))
+    }
+    let copies = |s: &WindowSnapshot| {
+        s.elements
+            .iter()
+            .filter(|e| {
+                e.role == "AXStaticText"
+                    && !verify::is_secure(e)
+                    && (e.label == draft || e.value.as_deref() == Some(draft))
+                    // Rich editors mirror their own value in a static child.
+                    // Only count copies outside editable controls.
+                    && !e.path.split('/').any(commit::is_text_role)
+            })
+            .count()
+    };
+    let mut current = headings(after);
+    let appended =
+        headings(before).all(|label| current.next() == Some(label)) && current.next().is_some();
+    let same_topic = headings(before).next().is_some_and(|label| {
+        !label.trim().is_empty()
+            && before.info.title.contains(label)
+            && headings(after).next() == Some(label)
+    });
+    !draft.trim().is_empty()
+        && before.info.title == after.info.title
+        && selection(before).eq(selection(after))
+        && (appended || same_topic)
+        && copies(after) > copies(before)
+}
+
+/// Editors can clear a draft a few frames after a submission. Recheck the field
+/// that held it, never treating unrelated updates as a late acknowledgement.
+async fn draft_cleared(
+    ctx: &AgentCtx,
+    before: &WindowSnapshot,
+    intent: &Intent,
+    ticket: &crate::drive::observation::Ticket,
+    field: &Element,
+    page: bool,
+) -> Option<WindowSnapshot> {
+    let address = if page {
+        Some(crate::web::page_address(before, &before.info)?)
+    } else {
+        None
+    };
+    if !field.enabled
+        || !commit::is_text_role(&field.role)
+        || verify::is_secure(field)
+        || field.value.as_deref().is_none_or(|v| v.trim().is_empty())
+    {
+        return None;
+    }
+    let selector = Selector::within(before, field);
+    let poll = async {
+        loop {
+            sleep(TEXT_POLL).await;
+            if ctx.gate.is_paused() || ticket.current(ctx) != Ok(true) {
+                return None;
+            }
+            let after = read_snapshot(ctx, before.info.win, intent, page)
+                .await
+                .ok()?;
+            if ctx.gate.is_paused()
+                || ticket.current(ctx) != Ok(true)
+                || after.info.win != before.info.win
+                || after.info.bundle_id != before.info.bundle_id
+                || after.info.title != before.info.title
+                || !submission_context(before, &after, field.value.as_deref().unwrap_or_default())
+                || address
+                    .is_some_and(|url| crate::web::page_address(&after, &after.info) != Some(url))
+                || !sysprompt::usable(&after.info)
+            {
+                return None;
+            }
+            let now = selector.find_unique(&after)?;
+            if verify::is_secure(now) || now.label != field.label || !now.enabled {
+                return None;
+            }
+            if now.value.as_deref().is_none_or(str::is_empty) {
+                return Some(after);
+            }
+            if now.value != field.value {
+                return None;
+            }
+        }
+    };
+    tokio::time::timeout(PAGE_TEXT_WAIT, poll)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Whether anything meaningful changed, whether the check passed (`None` when there is
@@ -1815,6 +2004,15 @@ async fn check_action(
                 }
                 let confirmed = acted.effect == Effect::Confirmed;
                 seen_after = Some(after);
+                if !v.ok
+                    && !confirmed
+                    && let Some((ticket, field)) = acted.submission
+                    && let Some(late) =
+                        draft_cleared(ctx, before, intent, ticket, field, acted.page).await
+                {
+                    seen_after = Some(late);
+                    v.ok = true;
+                }
                 match &acted.menu {
                     // A menu command: its window or its app changed, or nothing shows it (done,
                     // unverified: never pressed again).
@@ -2015,7 +2213,12 @@ fn forced_target(
         Aim::Point(x, y, under) => {
             Some(Target::point(*x, *y, under.as_deref(), intent.text.trim()))
         }
-        Aim::Keys => {
+        Aim::Keys { return_page, .. } => {
+            if let Some(page) = return_page
+                && !page.matches_exactly(seen?, win)
+            {
+                return None;
+            }
             let label = intent
                 .keys
                 .as_deref()

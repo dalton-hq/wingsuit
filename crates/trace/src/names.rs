@@ -60,6 +60,8 @@ pub const DRIVE_MOUSE_ASK: &str = "drive.mouse_ask";
 /// The agent's browser tab showed no document and was reloaded. Attrs: `attempt`, and whether a
 /// page came `back`.
 pub const DRIVE_PAGE_RECOVER: &str = "drive.page_recover";
+/// Independent check before editing or sending. Only the decision is logged.
+pub const DRIVE_REVIEW: &str = "drive.review";
 /// The second look at a loop's "done".
 pub const DRIVE_VERIFY: &str = "drive.verify";
 /// One action of the task loop. Attrs: `do`, `outcome`.

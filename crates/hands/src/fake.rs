@@ -1228,10 +1228,16 @@ impl Driver for FakeDriver {
         };
         // As for a click: on a copy, outside the lock.
         change(&mut snap);
-        if let Some(slot) = self.lock().windows.get_mut(&win) {
+        let mut state = self.lock();
+        if let Some(slot) = state.windows.get_mut(&win) {
             *slot = snap;
         }
-        Ok(outcome(Effect::Confirmed, "pressed keys"))
+        let effect = state
+            .key_effects
+            .get(&(win, keys.to_owned()))
+            .copied()
+            .unwrap_or(Effect::Confirmed);
+        Ok(outcome(effect, "pressed keys"))
     }
 
     async fn scroll_position(
