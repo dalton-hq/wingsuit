@@ -443,6 +443,7 @@ impl Driver for Menus {
         }
         Ok(out)
     }
+    /// Send a single left click at a screen point.
     async fn click_point(
         &self,
         session: &str,
@@ -452,6 +453,19 @@ impl Driver for Menus {
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.click_point(session, win, x, y).await
     }
+
+    /// Forward screen gestures to the same fake window.
+    async fn click_point_as(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+        press: Option<Press>,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.click_point_as(session, win, x, y, press).await
+    }
+
     async fn type_text(
         &self,
         session: &str,
@@ -700,17 +714,19 @@ impl DriveHost for RecHost {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.mouse.lock().unwrap().is_some()
     }
+    /// Keep the chosen gesture inside the user's mouse loan.
     async fn click_in_front(
         &self,
         session: &str,
         win: WindowRef,
         x: f64,
         y: f64,
+        press: Option<Press>,
     ) -> Option<Result<ActionOutcome, String>> {
         let fake = self.mouse.lock().unwrap().clone()?;
         fake.set_foreground_allowed(session, true).await.ok()?;
         let done = fake
-            .click_point(session, win, x, y)
+            .click_point_as(session, win, x, y, press)
             .await
             .map_err(|e| e.to_string());
         let _ = fake.set_foreground_allowed(session, false).await;
@@ -12034,7 +12050,7 @@ fn each_kind_of_action_carries_only_its_fields() {
         .unwrap();
     assert_eq!(
         spot["properties"]["do"]["enum"],
-        json!(["click", "mouse_click"])
+        json!(["click", "double_click", "right_click", "mouse_click"])
     );
     assert_eq!(spot["required"], json!(["do", "at"]), "{spot}");
     // Inside Anthropic's limits: 24 optional and 16 union-typed parameters per request.
@@ -14184,7 +14200,10 @@ async fn the_local_schema_takes_a_click_at_a_spot() {
     let spots = spot_kinds(&reqs[pictured].1);
     let at = spots
         .iter()
-        .find(|k| k["properties"]["do"]["enum"] == json!(["click", "mouse_click"]))
+        .find(|k| {
+            k["properties"]["do"]["enum"]
+                == json!(["click", "double_click", "right_click", "mouse_click"])
+        })
         .unwrap_or_else(|| panic!("{spots:?}"));
     assert_eq!(at["required"], json!(["at", "do"]));
 }
@@ -15040,10 +15059,8 @@ async fn the_cloud_planner_double_clicks() {
     assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
 }
 
-/// Both planners are offered the double, right and mouse clicks, by number and the mouse's by
-/// spot too, and both prompts show them. A cmd- or shift-click is not offered while every one
-/// is refused in the background: a model given one flat object fills every enum it sees, and
-/// would modify clicks by rote.
+/// Both planners offer the same gestures by number and by spot.
+/// Keep unsupported modifiers out of the schema so models cannot add them by rote.
 #[test]
 fn both_planners_can_double_right_and_mouse_click() {
     use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
@@ -15064,10 +15081,11 @@ fn both_planners_can_double_right_and_mouse_click() {
                             .contains(&json!(verb))
                 })
         };
+        // A gesture keeps its meaning for both kinds of target.
         for verb in ["double_click", "right_click", "mouse_click"] {
             assert!(taking("n", verb), "{verb}: {schema}");
+            assert!(taking("at", verb), "{verb}: {schema}");
         }
-        assert!(taking("at", "mouse_click"), "{schema}");
     }
     for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
         for verb in ["double_click", "right_click", "mouse_click"] {
@@ -16047,6 +16065,95 @@ async fn a_board_the_background_cant_reach_stops_when_the_mouse_is_kept() {
     let next = llm.seen(2);
     assert!(next.contains("kept their mouse"), "{next}");
     assert!(!next.contains("again with mouse_click"), "{next}");
+}
+
+/// Replan from the menu or opened item before acting on the old picture again.
+#[tokio::test(start_paused = true)]
+async fn special_picture_clicks_keep_their_gesture_and_end_the_batch() {
+    // Exercise background delivery and a mouse already lent by the user.
+    for (verb, press, lent) in [
+        ("right_click", Press::Right, false),
+        ("double_click", Press::Double, true),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            look(),
+            says(turn(
+                "Opening",
+                vec![
+                    act(json!({"do": verb, "at": [20, 20]})),
+                    act(json!({"do": "click", "at": [40, 40]})),
+                ],
+                false,
+            )),
+            says(answer_turn("Checked.")),
+        ]);
+        let h = mouse_harness(llm.clone());
+        h.host
+            .lent_before
+            .store(lent, std::sync::atomic::Ordering::SeqCst);
+        drive(&h.s.ctx, &mail_win(), &goal("inspect it"), h.host.as_ref()).await;
+        // The second target belonged to the view before the gesture.
+        let clicks = mouse_clicks(&h.s.fake);
+        assert_eq!(clicks.len(), 1);
+        assert_eq!(clicks[0].2, lent);
+        assert!(h.s.fake.calls().iter().any(|call| matches!(
+            call,
+            DriverCall::ClickPoint { press: Some(p), .. } if *p == press
+        )));
+        assert_eq!(images_in(&llm.requests()[2].1).len(), 1);
+    }
+}
+
+/// Missing focus and invalid click targets must lead back to the visible window.
+#[tokio::test(start_paused = true)]
+async fn missing_targets_offer_a_picture_before_borrowing_the_mouse() {
+    // The failed action must never send input or ask for permission.
+    for action in [
+        json!({"do": "type", "text": "song"}),
+        json!({"do": "mouse_click"}),
+        json!({"do": "right_click", "n": 350}),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn("Finding", vec![act(action)], false)),
+            click_flag(Some("mouse")),
+            says(answer_turn("Checked.")),
+        ]);
+        let h = mouse_harness(llm.clone());
+        let mut window = mail();
+        // Both editable fields are present, neither is focused.
+        for element in &mut window.elements {
+            element.focused = false;
+        }
+        h.s.fake.add_window(window);
+        drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+        assert!(typed(&h.s.fake).is_empty());
+        assert_eq!(images_in(&llm.requests()[1].1).len(), 1);
+        assert_eq!(mouse_asks(&h), 1);
+        assert_eq!(label_in_mail(&h.s.fake, 3), "Unflag");
+    }
+}
+
+/// A search shortcut that did nothing must never send text to the previous field.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_shortcut_before_typing_shows_the_controls_instead() {
+    let shortcut = || act(json!({"do": "key", "keys": "cmd+k"}));
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Searching",
+            vec![shortcut(), act(json!({"do": "type", "text": "song"}))],
+            false,
+        )),
+        says(turn("Searching again", vec![shortcut()], false)),
+        click_flag(None),
+        says(answer_turn("Checked.")),
+    ]);
+    let h = mouse_harness_on(llm.clone());
+    drive(&h.s.ctx, &mail_win(), &goal("find a song"), h.host.as_ref()).await;
+    assert!(typed(&h.s.fake).is_empty());
+    assert_eq!(images_in(&llm.requests()[1].1).len(), 1);
+    assert!(llm.seen(1).contains("visible control"));
+    assert_eq!(pressed(&h.s.fake), ["cmd+k"]);
+    assert_eq!(clicks(&h.s.fake), [token_of("Flag")]);
 }
 
 /// One spot alone may be one that shows nothing (a click to deselect): the next turn is told

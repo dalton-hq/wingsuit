@@ -369,6 +369,22 @@ pub trait Driver: Send + Sync {
         y: f64,
     ) -> Result<ActionOutcome, DriverError>;
 
+    /// Click a screen point with an optional gesture, preserving plain-click drivers.
+    async fn click_point_as(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+        press: Option<Press>,
+    ) -> Result<ActionOutcome, DriverError> {
+        // A left click could play the item instead of opening its menu.
+        if press.is_some() {
+            return Err(DriverError::BackgroundUnsupported("point gesture".into()));
+        }
+        self.click_point(session, win, x, y).await
+    }
+
     /// Insert `text` into the element (appends; it does not replace).
     async fn type_text(
         &self,

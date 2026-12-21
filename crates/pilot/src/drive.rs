@@ -341,12 +341,14 @@ pub trait DriveHost: Send + Sync {
     /// One click at `x`, `y` (global points) with the user's mouse, after their yes: the screen
     /// is lent to this loop alone for the click and given back after it. `None` when it was
     /// never lent (stopped while another agent held the screen).
+    /// The optional press keeps a right or double click intact.
     async fn click_in_front(
         &self,
         _session: &str,
         _win: wingsuit_proto::screen::WindowRef,
         _x: f64,
         _y: f64,
+        _press: Option<Press>,
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
@@ -803,7 +805,8 @@ pub fn drive_schema() -> Value {
                         json!({"n": n}),
                     ),
                     kind(&["type", "set", "select", "caret_before", "caret_after"], json!({"n": n, "text": string})),
-                    kind(&["click", "mouse_click"], json!({"at": spot})),
+                    // Picture coordinates support the same gestures as listed elements.
+                    kind(&["click", "double_click", "right_click", "mouse_click"], json!({"at": spot})),
                     // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
                     // a grammar the Claude models refuse as too large (tests/schema_live.rs).
                     // Local models still have it.
@@ -3136,7 +3139,7 @@ async fn decide(
         Some((png, picture)) => vec![
             Part::ImagePng(png),
             Part::Text(format!(
-                "{text}The image shows the window as it is now, {}×{} pixels. To click a spot that has no number, use \"at\": [x, y] in these pixels.\n",
+                "{text}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. Check the result before acting again.\n",
                 picture.size.0, picture.size.1
             )),
         ],
@@ -3610,6 +3613,10 @@ struct Scratch {
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
     /// picture, so it never spends a turn only to look again.
     pictures: bool,
+    /// Show this window once after a failed command or missing target.
+    recover: Option<WindowRef>,
+    /// Window, view digest and command label for the last unsuccessful attempt.
+    stalled: Option<(WindowRef, u64, String)>,
     /// This turn's picture, for a click at a spot in it.
     picture: Option<Picture>,
     /// The documents that lay over the page at the last turn: the turn one appears on sees it.
@@ -4897,6 +4904,12 @@ async fn act_one(
     };
     let by_n = |n: Option<u32>| -> Result<&Element, Did> {
         let Some(n) = n else {
+            // Picture clicks can use coordinates when the control has no number.
+            if act.verb == Verb::Click {
+                return Err(Did::failed(
+                    "choose a listed number or use at [x, y] on a visible control in the current image",
+                ));
+            }
             return Err(Did::failed("it needs the number of an element"));
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
@@ -5026,7 +5039,13 @@ async fn act_one(
             (ActionKind::Drag, ends.from, intent(ends.label))
         }
         Verb::Click if act.n.is_none() && act.at.is_some() => {
-            let at = act.at.unwrap_or_default();
+            // Never turn an unknown gesture into a plain click.
+            if act.how.as_deref().is_some_and(|how| !how.trim().is_empty())
+                && !wants_mouse(act)
+                && press_of(act).is_none()
+            {
+                return Did::guided(HOW_PRESSES);
+            }
             // Asked for with the picture in view: the person's mouse, on their yes.
             if wants_mouse(act) && scratch.picture.is_some() {
                 match borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Asked).await {
@@ -5035,7 +5054,7 @@ async fn act_one(
                     Err(did) => return did,
                 }
             }
-            return click_at(ctx, win, obs, at, marked, host, scratch, ticket, goal).await;
+            return click_at(ctx, win, obs, act, marked, host, scratch, ticket, goal).await;
         }
         // A double-click opens the element and a right-click shows its menu: the driver's own
         // press by the element (below, an `As` aim), never two clicks and never the pointer.
@@ -5266,7 +5285,13 @@ async fn act_one(
                         .or_else(|| implicit_field(obs));
                     match found {
                         Some(el) => el,
-                        None => return Did::failed("no text field has focus: give its number"),
+                        // A click can reveal a field that the app left out of its list.
+                        None => {
+                            scratch.recover = Some(win.win);
+                            return Did::guided(
+                                "no text field has focus. Click the visible field first or use its current number",
+                            );
+                        }
                     }
                 }
             };
@@ -6185,7 +6210,7 @@ async fn click_at(
     ctx: &AgentCtx,
     win: &WindowInfo,
     obs: &Observed,
-    at: [f64; 2],
+    act: &Act,
     marked: Option<RiskCategory>,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
@@ -6197,7 +6222,10 @@ async fn click_at(
     let Some(picture) = scratch.picture else {
         return Did::failed("there is no picture this turn to click in. Look first");
     };
-    let Some((x, y)) = picture.point(at) else {
+    // Keep the requested gesture through permission checks and dispatch.
+    let press: Option<Press> = press_of(act);
+    // Never send coordinates outside the image that supplied them.
+    let Some((x, y)) = act.at.and_then(|at| picture.point(at)) else {
         return Did::failed(format!(
             "that spot is outside the picture, which is {}×{} pixels",
             picture.size.0, picture.size.1
@@ -6215,7 +6243,10 @@ async fn click_at(
     let mut front = mouse_lent(scratch, host, win);
     // Some pages and apps take no background click at a point, and their text can't tell. The
     // first one in a window is checked in its pixels, before a whole board goes the same way.
-    let before = if !front && risk.is_none() && scratch.spots_land != Some(win.win) {
+    // Menu and open gestures get a fresh turn without repeating the click.
+    let check_spot = press.is_none() && !front && risk.is_none();
+    // One confirmed point is enough for ordinary clicks in this window.
+    let before = if check_spot && scratch.spots_land != Some(win.win) {
         verify::capture(ctx, win).await
     } else {
         None
@@ -6234,7 +6265,7 @@ async fn click_at(
         Err(end) => return Did::end(false, "stopped", end),
     }
     scratch.refused = false;
-    let mut clicked = match click_point(ctx, win, (x, y), front, host, goal).await {
+    let mut clicked = match click_point(ctx, win, (x, y), press, front, host, goal).await {
         Ok(clicked) => clicked,
         Err(did) => return did,
     };
@@ -6252,10 +6283,11 @@ async fn click_at(
                     }
                     Ok(true) => {
                         front = true;
-                        clicked = match click_point(ctx, win, (x, y), front, host, goal).await {
-                            Ok(clicked) => clicked,
-                            Err(did) => return did,
-                        };
+                        clicked =
+                            match click_point(ctx, win, (x, y), press, front, host, goal).await {
+                                Ok(clicked) => clicked,
+                                Err(did) => return did,
+                            };
                     }
                 }
             }
@@ -6272,8 +6304,22 @@ async fn click_at(
         Some(Ok(_)) => {
             // The next turn sees what the click did.
             scratch.pictures = true;
-            // The keyboard followed the click: text with no number goes to the spot.
             scratch.field = None;
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Click,
+                label: label.unwrap_or("a spot").to_owned(),
+                n: 0,
+                changed: press.is_none(),
+            });
+            // The menu or opened item changes the targets available to the next step.
+            if press.is_some() {
+                scratch.spot = None;
+                return Did {
+                    flow: Flow::Look,
+                    ..Did::ok("clicked once. Check the new view before choosing the next control")
+                };
+            }
+            // The keyboard followed the click: text with no number goes to the spot.
             scratch.spot = obs
                 .snap
                 .elements
@@ -6281,12 +6327,6 @@ async fn click_at(
                 .rev()
                 .find(|e| !e.token.is_empty() && e.frame.contains(x, y))
                 .map(|e| e.idx);
-            scratch.delivered = Some(StepOutcome::Done {
-                action: ActionKind::Click,
-                label: label.unwrap_or("a spot").to_owned(),
-                n: 0,
-                changed: true,
-            });
             scratch.front_keys = front.then_some((win.win, (x, y)));
             Did::ok(match said {
                 Some(said) => said,
@@ -6304,16 +6344,21 @@ async fn click_point(
     ctx: &AgentCtx,
     win: &WindowInfo,
     (x, y): (f64, f64),
+    press: Option<Press>,
     front: bool,
     host: &dyn DriveHost,
     goal: &Goal,
 ) -> Result<Option<Result<(), String>>, Did> {
     let clicked = if front {
-        host.click_in_front(&ctx.session, win.win, x, y)
+        host.click_in_front(&ctx.session, win.win, x, y, press)
             .await
             .map(|done| done.map(drop))
     } else {
-        match ctx.driver.click_point(&ctx.session, win.win, x, y).await {
+        match ctx
+            .driver
+            .click_point_as(&ctx.session, win.win, x, y, press)
+            .await
+        {
             Err(wingsuit_hands::DriverError::ScreenLocked) => {
                 return Err(Did::end(
                     false,
@@ -6513,6 +6558,8 @@ async fn changed_elsewhere(ctx: &AgentCtx, win: &WindowInfo, scratch: &mut Scrat
     now != before
 }
 
+/// Guide the planner without assuming that a quiet command failed.
+const USE_CONTROL: &str = "No visible change. Check the result first. If still needed, click the visible control or open the item's menu. Do not repeat the command or type into an unconfirmed field.";
 /// A spot clicked in the background that showed nothing in the window's pixels.
 const SPOT_STILL: &str = "clicked in the background, but nothing near it changed in the window's picture: the background may not reach it. If the next picture shows nothing there either, click the spot again with mouse_click";
 /// The same, when the person kept their mouse.
@@ -6862,7 +6909,7 @@ async fn in_window_by_mouse(
         Ok(false) => return Err(changed()),
         Err(end) => return Err(Did::end(false, "stopped", end)),
     }
-    match host.click_in_front(&ctx.session, win.win, x, y).await {
+    match host.click_in_front(&ctx.session, win.win, x, y, None).await {
         None => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
         Some(Err(why)) => {
             ctx.tracer.mark(
@@ -7127,7 +7174,7 @@ async fn by_pointer(
             clicked => clicked.map(|done| done.map(drop)),
         }
     } else if front {
-        let clicked = host.click_in_front(&ctx.session, win.win, x, y).await;
+        let clicked = host.click_in_front(&ctx.session, win.win, x, y, None).await;
         clicked.map(|done| done.map(drop))
     } else {
         Some(
@@ -7544,6 +7591,8 @@ async fn run(
         let careful = setback || last_mind != Some(Mind::Deep);
         let added = host.steer();
         if !added.is_empty() {
+            // The person may explicitly ask for another press.
+            scratch.stalled = None;
             // The completed batch only answered the previous request.
             claimed = None;
             expects_reply = false;
@@ -7837,7 +7886,10 @@ async fn run(
         scratch.in_front = in_front;
         // Whether this turn was meant to see the window, so a turn that asked for a picture and
         // got none is never asked again for it.
-        let seeing = !checking_batch && !hidden && (deep || scratch.pictures || came_in_front);
+        // Keep the recovery picture through a spoiled turn, then return to text.
+        let recover = scratch.recover == Some(win.win);
+        let seeing =
+            !checking_batch && !hidden && (deep || scratch.pictures || came_in_front || recover);
         let image = if seeing {
             turn_image(ctx, win, &obs, here.is_some()).await
         } else {
@@ -8560,6 +8612,7 @@ async fn run(
             }
             _ => None,
         };
+        scratch.recover = None;
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
@@ -8676,20 +8729,35 @@ async fn run(
             scratch.more_spots = plan.actions[i + 1..]
                 .iter()
                 .any(|next| next.verb == Verb::Click && next.at.is_some());
-            let mut did = act_one(
-                ctx,
-                llm,
-                win,
-                goal,
-                &obs,
-                act,
-                marked,
-                host,
-                &mut scratch,
-                here.as_ref(),
-                &ticket,
-            )
-            .await;
+            // Repeating a quiet shortcut on the same view could undo an unseen change.
+            let repeated = scratch
+                .stalled
+                .as_ref()
+                .is_some_and(|(window, state, last)| {
+                    *window == was && *state == obs.state && *last == hist
+                });
+            // Refuse before dispatch so the rest of the batch cannot run blind.
+            let mut did = if repeated {
+                scratch.recover = Some(was);
+                Did::guided(USE_CONTROL)
+            }
+            // Distinct actions keep the normal approval and delivery checks.
+            else {
+                act_one(
+                    ctx,
+                    llm,
+                    win,
+                    goal,
+                    &obs,
+                    act,
+                    marked,
+                    host,
+                    &mut scratch,
+                    here.as_ref(),
+                    &ticket,
+                )
+                .await
+            };
             if did.ok
                 && !ctx.cfg.dry_run
                 && let Some(receipt) =
@@ -8753,7 +8821,7 @@ async fn run(
             // A click in text puts the caret wherever it landed: keys planned after it would
             // act blind, unless it landed where the model saw it. Else the batch stops, and the
             // history says where the caret is.
-            let did = match act.n.zip(act.n.and_then(|n| element(&obs, n))) {
+            let mut did = match act.n.zip(act.n.and_then(|n| element(&obs, n))) {
                 Some((n, el))
                     if act.verb == Verb::Click
                         && did.ok
@@ -8791,6 +8859,45 @@ async fn run(
             };
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
+            }
+            // Preserve editing batches such as select-all followed by replacement text.
+            let command: bool = act.verb == Verb::Menu
+                || (act.verb == Verb::Key && chord.is_some_and(|k| !keyboard::editor_key(k)));
+            // Only the following step can rely on this command's focus.
+            let next = plan.actions.get(i + 1);
+            // A shortcut may leave focus in the previous field.
+            let blind_type = next.is_some_and(|a| a.verb == Verb::Type && a.n.is_none());
+            // Check the result before typing or planning another command on this view.
+            if command
+                && did.ok
+                && was == win.win
+                && matches!(did.flow, Flow::Next)
+                && (blind_type || (next.is_none() && !plan.done))
+                && matches!(
+                    scratch.delivered,
+                    Some(StepOutcome::Done { changed: false, .. })
+                )
+            {
+                scratch.stalled = Some((was, obs.state, hist.clone()));
+                scratch.recover = Some(was);
+                did.said = USE_CONTROL.into();
+                did.flow = Flow::Look;
+            }
+            // Progress releases the guard, including a click that only changes focus.
+            else if did.ok && scratch.delivered.is_some() {
+                scratch.stalled = None;
+            }
+            // Keep simple format corrections on the fast text path.
+            if !did.ok
+                && !did.guided
+                && (command || act.verb == Verb::Click)
+                && matches!(did.flow, Flow::Next)
+            {
+                scratch.recover = Some(was);
+                // A rejected command should also give way to the controls on screen.
+                if command && scratch.tried {
+                    scratch.stalled = Some((was, obs.state, hist.clone()));
+                }
             }
             if quiet_press.is_none()
                 && did.ok

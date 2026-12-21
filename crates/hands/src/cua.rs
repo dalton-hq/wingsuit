@@ -2311,12 +2311,25 @@ impl Driver for CuaMcpDriver {
             .map_err(press_refused)
     }
 
+    /// Send a single left click at a screen point.
     async fn click_point(
         &self,
         session: &str,
         win: WindowRef,
         x: f64,
         y: f64,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.click_point_as(session, win, x, y, None).await
+    }
+
+    /// Apply the gesture to the same screen point as a plain click.
+    async fn click_point_as(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+        press: Option<Press>,
     ) -> Result<ActionOutcome, DriverError> {
         // cua-driver takes pixels of a window capture: origin at the window's
         // top-left, in that capture's own scale. The scale is per capture
@@ -2327,6 +2340,10 @@ impl Driver for CuaMcpDriver {
         // atomically (click schema), so the capture is taken out of the cache:
         // its id serves exactly one click. Its pixels serve the clicks right
         // after it, which name no id.
+        // Modified clicks require a different input path.
+        if press.and_then(Press::modifier).is_some() {
+            return Err(DriverError::BackgroundUnsupported("modified_click".into()));
+        }
         let channel = self.session(session);
         let mut slot = channel.lock().await;
         let capture = self.point_capture(&mut slot, win).await?;
@@ -2345,6 +2362,14 @@ impl Driver for CuaMcpDriver {
                 "x": (x - c.bounds.x) * c.scale,
                 "y": (y - c.bounds.y) * c.scale,
             });
+            // A stale capture retry must keep the original gesture.
+            if press == Some(Press::Right) {
+                args["button"] = json!("right");
+            }
+            // Let the driver send both presses as one double-click.
+            else if press == Some(Press::Double) {
+                args["count"] = json!(2);
+            }
             if !c.id.is_empty() {
                 args["capture_id"] = json!(c.id);
             }

@@ -129,6 +129,35 @@ async fn tries_another_vendor_before_the_same_vendor_backup_and_traces_each_call
     }
 }
 
+/// Keep the screenshot when the named backup is the busy vision model itself.
+#[tokio::test(start_paused = true)]
+async fn a_busy_vision_model_hands_the_picture_to_another_provider() {
+    // Both overload and rate limits should keep the original image.
+    for status in [503, 429] {
+        let error = LlmError::Status(status, "busy".into());
+        let first = vendor("gemini", &["first"], vec![Err(error)]);
+        let other = vendor("openai", &["other"], vec![success()]);
+        // Only the connected provider has a different vision model.
+        let mut cfg = LlmConfig::default();
+        cfg.deep.0 = ModelRef::cloud("gemini:first");
+        cfg.backup = Some(cfg.deep.0.clone());
+        let router = LlmRouter::new(cfg, None, Arc::new(FakeLlm::new(vec![])), true)
+            .with_compat(first.name, first.clone())
+            .with_compat(other.name, other.clone())
+            .with_failover(Tracer::new("run", Arc::new(MemorySink::new())));
+
+        let (client, model) = router.pick(LlmRole::Deep);
+        client.complete(&model, &request()).await.unwrap();
+        assert_eq!(first.calls.requests().len(), 1);
+        let calls = other.calls.requests();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(
+            calls[0].1.messages[0].parts.as_slice(),
+            [Part::ImagePng(bytes)] if bytes.as_slice() == [1]
+        ));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn stops_at_five_distinct_models_and_avoids_busy_models() {
     let a = vendor(

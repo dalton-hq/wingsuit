@@ -3974,15 +3974,17 @@ impl drive::DriveHost for PanelHost<'_> {
         self.turn.input_allowed(win)
     }
 
+    /// Keep the chosen gesture inside the user's mouse loan.
     async fn click_in_front(
         &self,
         session: &str,
         win: wingsuit_proto::screen::WindowRef,
         x: f64,
         y: f64,
+        press: Option<wingsuit_hands::driver::Press>,
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         let driver = self.turn.shared.driver.clone();
-        let click = driver.click_point(session, win, x, y);
+        let click = driver.click_point_as(session, win, x, y, press);
         match self.turn.in_front(win, copy::DRIVE_POINTER, click).await? {
             Ok(Ok(done)) => Some(Ok(done)),
             Ok(Err(e)) => Some(Err(e.to_string())),

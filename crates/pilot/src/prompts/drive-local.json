@@ -68,6 +68,8 @@
               "do": {
                 "enum": [
                   "click",
+                  "double_click",
+                  "right_click",
                   "mouse_click"
                 ],
                 "type": "string"
