@@ -128,6 +128,10 @@ enum ProviderStatus {
         var jobs: [String: [ModelSlot]] = [:]
         var named: [String: CloudProvider] = [:]
         for (job, id) in models {
+            // Empty or missing accounts run locally, without a Claude prompt.
+            if !id.hasPrefix("claude-"), ModelOptions.cloudProvider(id, report: report) == nil {
+                return StatusLine(tone: .plain, text: "\(job.title) runs on this Mac. Pick a cloud model below.", checkAgain: false)
+            }
             var key = "claude"
             if let (p, _) = ModelOptions.cloudProvider(id, report: report) {
                 key = p.name
@@ -153,17 +157,17 @@ enum ProviderStatus {
             switch p.state {
             case .ready: continue
             case .noKey:
-                return StatusLine(tone: .warn, text: "\(p.label) has no key, so \(run(these)). Add one under Providers.",
+                return StatusLine(tone: .warn, text: "\(p.title) has no key, so \(run(these)). Add one under Providers.",
                                   checkAgain: false)
             case .failed:
                 return StatusLine(tone: .warn,
-                                  text: "\(p.label) didn't take its key, so \(run(these)). Check the key under Providers, then Check again.",
+                                  text: "\(p.title) didn't take its key, so \(run(these)). Check the key under Providers, then Check again.",
                                   checkAgain: true)
             case .unchecked:
-                return StatusLine(tone: .plain, text: "Checking \(p.label)…", checkAgain: false)
+                return StatusLine(tone: .plain, text: "Checking \(p.title)…", checkAgain: false)
             }
         }
-        let labels = order.map { named[$0]?.label ?? "Claude" }
+        let labels = order.map { named[$0]?.title ?? "Claude" }
         return StatusLine(tone: .ok, text: "Using " + labels.joined(separator: " · "), checkAgain: false)
     }
 
@@ -192,7 +196,7 @@ enum ProviderStatus {
                               checkAgain: false)
         case .claude:
             guard let report else {
-                return StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false)
+                return StatusLine(tone: .plain, text: "Checking cloud accounts…", checkAgain: false)
             }
             if let line = cloudLine(report, models: models) { return line }
             switch report.claude {
@@ -219,7 +223,7 @@ enum ProviderStatus {
     }
 }
 
-/// The inline consent prompt under the switch, opened by picking Claude before consent.
+/// Models and Privacy share this prompt, but only Models lists the accounts.
 enum ConsentPrompt: Equatable {
     /// The consent question: a sign-in is in sight.
     case ask
@@ -227,7 +231,7 @@ enum ConsentPrompt: Equatable {
     case signIn
     /// "Use cloud" was pressed; waiting for the core's answer.
     case checking
-    /// The core answered and Claude is still off.
+    /// The core answered and cloud access is still off.
     case failed
     /// The core went away before it answered (or was away when the button was pressed).
     case away
@@ -235,11 +239,11 @@ enum ConsentPrompt: Equatable {
     var text: String {
         switch self {
         case .ask: return ConsentCopy.text
-        case .signIn: return "Add a provider key below, or sign in to Claude with ant auth login in Terminal."
+        case .signIn: return "Connect a provider in Settings → Models to use cloud models."
         case .checking: return "Checking…"
         // The core turns the cloud on with a Claude sign-in or any provider key.
         case .failed:
-            return "Wingsuit found no Claude sign-in or provider key. Add a key below, or run ant auth login in Terminal, then try again."
+            return "Connect a provider in Settings → Models, then try again."
         case .away: return "\(ConnectionNotice.notConnected). Try again once it's back."
         }
     }
@@ -283,7 +287,7 @@ enum ProviderKeys {
         }
     }
 
-    /// Claude's row, which leads the list: its sign-in, not a key.
+    /// Claude uses the external sign-in instead of a saved key.
     static func claude(_ state: ClaudeState?, cloudOn: Bool) -> StatusLine {
         switch state {
         case nil: return StatusLine(tone: .plain, text: "Checking…", checkAgain: false)

@@ -35,6 +35,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "quick_model": picker_model,
             "decide_timeout_ms": 1500,
             "ollama_url": "http://127.0.0.1:11434",
+            "claude_enabled": true,
             "llm_plan": "claude-haiku-5-5",
             "llm_deep": "claude-haiku-5-5",
             "llm_reason": "claude-opus-5-5",
@@ -191,7 +192,12 @@ fn missing_file_gives_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let c = Config::load_or_default(&path).unwrap();
-    assert_eq!(c, Config::defaults_for_ram(sysinfo::total_ram_bytes()));
+    let mut defaults = Config::defaults_for_ram(sysinfo::total_ram_bytes());
+    defaults
+        .set_key("models.claude_enabled", json!(false))
+        .unwrap();
+    assert_eq!(c, defaults);
+    assert!(c.models.llm_plan.is_empty() && c.models.llm_backup.is_empty());
     assert!(!path.exists(), "loading must not create the file");
 }
 
@@ -398,6 +404,7 @@ fn keys_cover_every_leaf() {
         "models.quick_model",
         "models.decide_timeout_ms",
         "models.ollama_url",
+        "models.claude_enabled",
         "models.llm_plan",
         "models.llm_deep",
         "models.llm_reason",
@@ -773,7 +780,7 @@ fn a_wrong_typed_value_names_its_key_but_not_its_value() {
 }
 
 /// The old Settings dropdown could store a local Ollama model in a cloud slot
-/// (`models.llm_plan = "qwen3.5:9b"`). Loading puts the role's default back, so the core never
+/// (`models.llm_plan = "qwen3.5:9b"`). Loading clears the role, so the core never
 /// sends a local model name to Anthropic as a model id.
 #[test]
 fn a_local_model_in_a_cloud_slot_is_replaced_on_load() {
@@ -785,7 +792,7 @@ fn a_local_model_in_a_cloud_slot_is_replaced_on_load() {
     )
     .unwrap();
     let cfg = Config::load_or(&path, Config::default()).unwrap();
-    assert_eq!(cfg.models.llm_plan, Config::default().models.llm_plan);
+    assert!(cfg.models.llm_plan.is_empty());
     assert_eq!(
         cfg.models.llm_deep, "claude-sonnet-5-5",
         "a Claude id is kept"
@@ -854,10 +861,24 @@ fn the_reasoning_role_is_opus_by_default_and_takes_only_a_claude_model() {
     assert_eq!(loaded.models.llm_reason, "claude-opus-5-5");
     std::fs::write(&path, "[models]\nllm_reason = \"qwen3.5:9b\"\n").unwrap();
     let loaded = Config::load_or(&path, Config::default()).unwrap();
-    assert_eq!(
-        loaded.models.llm_reason, "claude-opus-5-5",
-        "a local model in the reasoning slot falls back to the default"
-    );
+    assert!(loaded.models.llm_reason.is_empty());
+}
+
+/// Disconnecting Claude keeps every selection owned by another account.
+#[test]
+fn disconnect_preserves_other_accounts_on_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config::default();
+    let id = "openai#abc:gpt";
+    cfg.set_key("models.llm_reason", json!(id)).unwrap();
+    cfg.set_key("models.claude_enabled", json!(false)).unwrap();
+    cfg.save(&path).unwrap();
+    let saved = Config::load_or_default(&path).unwrap();
+    assert_eq!(saved.models.llm_reason, id);
+    assert!(saved.models.llm_plan.is_empty());
+    assert!(saved.models.llm_deep.is_empty());
+    assert!(saved.models.llm_backup.is_empty());
 }
 
 /// A cloud role may name another provider's model by its prefix (`openrouter:…`, `xai:…`).

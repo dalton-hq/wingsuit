@@ -199,7 +199,8 @@ async fn judge(client: &dyn LlmClient, model: &str, case: &Case) -> Result<Optio
     }
 }
 
-type Keys = HashMap<&'static str, String>;
+/// Full account ids keep live requests on the selected key.
+type Keys = HashMap<String, String>;
 
 /// The models asked: `MARKS_MODELS`, or the Claude ones and Gemini's quick one with a key.
 fn models(keys: &Keys) -> Vec<String> {
@@ -216,9 +217,11 @@ fn models(keys: &Keys) -> Vec<String> {
     }
 }
 
+/// Match the account prefix used by the application router.
 async fn client_for(id: &str, keys: &Keys) -> (Arc<dyn LlmClient>, String) {
     if let Some((p, model)) = compat_model(id) {
-        let key = keys.get(p.name).expect("a key for the provider").clone();
+        let (account, _) = id.split_once(':').unwrap();
+        let key = keys.get(account).expect("a key for the account").clone();
         let client = CompatClient::new(p, Url::parse(p.base).unwrap(), key, false);
         return (Arc::new(client), model.to_string());
     }

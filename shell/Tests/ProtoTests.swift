@@ -213,6 +213,9 @@ func protoTests() {
                               state: .ready,
                               models: [CloudModel(id: "google/gemini-3.5-flash", name: "Google: Gemini 3.5 Flash",
                                                   vision: true)]),
+                // The state belongs to this account alone.
+                CloudProvider(name: "openrouter#abc", label: "OpenRouter", keysURL: "https://openrouter.ai/settings/keys",
+                              state: .failed, models: [], account: "Work"),
                 CloudProvider(name: "xai", label: "xAI Grok", keysURL: "https://console.x.ai", state: .noKey, models: []),
             ])))
         let signedOut = jsonDict(try ProtoCoding.encode(CoreMsg.modelsReport(ModelsReport(
@@ -227,7 +230,7 @@ func protoTests() {
         expectEqual(older, .modelsReport(ModelsReport(id: 1, claude: .ready, ollamaRunning: false, ollamaModels: [])))
         let key = try ProtoCoding.decode(
             ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/keys.set.json")))
-        expectEqual(key, .keysSet(provider: "openrouter", key: "sk-or-example"))
+        expectEqual(key, .keysSet(provider: "openrouter#abc", key: "sk-or-example", label: "Work"))
         let removed = jsonDict(try ProtoCoding.encode(ShellMsg.keysSet(provider: "xai", key: nil)))
         expect(removed?["key"] is NSNull, "a removed key is an explicit null")
     }

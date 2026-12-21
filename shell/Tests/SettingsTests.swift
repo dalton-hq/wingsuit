@@ -16,6 +16,7 @@ private let coreConfigKeys = [
     "models.quick_model",
     "models.decide_timeout_ms",
     "models.ollama_url",
+    "models.claude_enabled",
     "models.llm_plan",
     "models.llm_deep",
     "models.llm_reason",
@@ -82,7 +83,7 @@ func settingsTests() {
         expectEqual(
             SettingsControl.coreOnlyKeys,
             ["privacy.cloud_consent", "privacy.cloud_consent_asked", "models.llm_reason_sees",
-             "models.llm_backup", "evals.mail_test_address", "safety.countdown_ms", "safety.confirm_send",
+             "models.claude_enabled", "models.llm_backup", "evals.mail_test_address", "safety.countdown_ms", "safety.confirm_send",
              "safety.confirm_delete", "safety.confirm_pay", "safety.confirm_post"])
         expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
         expectEqual(keys.count + SettingsControl.coreOnlyKeys.count, coreConfigKeys.count)  // none twice

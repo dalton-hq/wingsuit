@@ -132,7 +132,7 @@ func providerTests() {
                     "Ollama isn't answering at localhost:9000. Start it with ollama serve, or get it at ollama.com.")
         expectEqual(line(.local, report(running: false, models: []), "not a url").text,
                     "Ollama isn't answering at not a url. Start it with ollama serve, or get it at ollama.com.")
-        expectEqual(line(.claude, nil), StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false))
+        expectEqual(line(.claude, nil), StatusLine(tone: .plain, text: "Checking cloud accounts…", checkAgain: false))
         expectEqual(line(.claude, report(claude: .ready)), StatusLine(tone: .ok, text: "Using Claude", checkAgain: false))
         expectEqual(line(.claude, report(claude: .found)),
                     StatusLine(tone: .warn, text: "Your Claude sign-in didn't work, so everything runs on this Mac. Run ant auth login in Terminal, then Check again.",
@@ -385,10 +385,10 @@ func providerTests() {
         // Consent lands and the switch flips. Report 1 answered for this Mac, so Claude is unknown yet.
         r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 1, claude: .found)))
         expectEqual(r.model.prompt, nil)
-        expectEqual(r.model.statusLine, StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false))
+        expectEqual(r.model.statusLine, StatusLine(tone: .plain, text: "Checking cloud accounts…", checkAgain: false))
         // A report asked before the flip that lands after it doesn't count either.
         r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 2, claude: .found)))
-        expectEqual(r.model.statusLine.text, "Checking your Claude sign-in…")
+        expectEqual(r.model.statusLine.text, "Checking cloud accounts…")
         // The answer for Claude.
         let asked = r.take()
         guard case let .modelsRequest(id)? = asked.last else { return expect(false, "asks again: \(asked)") }
@@ -449,7 +449,7 @@ func providerTests() {
         expectEqual(r.model.statusLine.text, "Using Claude")
         // Back, maybe as a new process: the old answer doesn't count.
         r.model.update(from: state(claude, report(id: 1, claude: .ready)))
-        expectEqual(r.model.statusLine, StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false))
+        expectEqual(r.model.statusLine, StatusLine(tone: .plain, text: "Checking cloud accounts…", checkAgain: false))
         expectEqual(r.model.ollamaReport, nil)
         r.model.update(from: state(claude, report(id: 2, claude: .signedOut)))
         expectEqual(r.model.statusLine.tone, .warn)
@@ -495,13 +495,13 @@ func providerTests() {
     test("provider: the prompt's words and buttons") {
         expectEqual(ConsentPrompt.ask.text, ConsentCopy.text)
         expectEqual(ConsentPrompt.ask.buttons, [.stayLocal, .useClaude])
-        expectEqual(ConsentPrompt.signIn.text, "Add a provider key below, or sign in to Claude with ant auth login in Terminal.")
+        expectEqual(ConsentPrompt.signIn.text, "Connect a provider in Settings → Models to use cloud models.")
         expectEqual(ConsentPrompt.signIn.buttons, [.stayLocal, .checkAgain])
         expectEqual(ConsentPrompt.checking.text, "Checking…")
         expectEqual(ConsentPrompt.checking.buttons, [])
-        // The core turns the cloud on with a Claude sign-in or any provider key, so a no names both.
+        // The same failure message works for every provider.
         expectEqual(ConsentPrompt.failed.text,
-                    "Wingsuit found no Claude sign-in or provider key. Add a key below, or run ant auth login in Terminal, then try again.")
+                    "Connect a provider in Settings → Models, then try again.")
         expectEqual(ConsentPrompt.failed.buttons, [.stayLocal, .tryAgain])
         // The core went away: say so, not that the sign-in failed.
         expectEqual(ConsentPrompt.away.text, "Wingsuit isn't working right now, so that didn't go through. Try again once it's back.")

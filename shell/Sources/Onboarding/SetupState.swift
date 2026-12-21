@@ -154,7 +154,7 @@ enum SetupCopy {
     static let relaunchHint = "Turned it on? Relaunch to finish."
     static let checking = "Checking…"
     static let signedOut =
-        "Optional. Add a provider key in Settings \u{203a} Models, or sign in to Claude with ant auth login in Terminal."
+        "Optional. Connect a provider in Settings \u{203a} Models."
     static let usingCloud = "Using cloud models"
     static let stayingLocal = "Staying local"
     static let relaunch = "Relaunch Wingsuit"

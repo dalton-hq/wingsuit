@@ -385,9 +385,13 @@ struct CloudProvider: Codable, Equatable {
     var state: ProviderState
     /// Sorted by id; empty unless `ready`.
     var models: [CloudModel]
+    /// Optional account label, separate from the stable model prefix.
+    var account: String? = nil
+    /// An environment variable owns this key.
+    var managed: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case name, label, state, models
+        case name, label, state, models, account, managed
         case keysURL = "keys_url"
     }
 }
@@ -598,9 +602,8 @@ enum ShellMsg: Codable, Equatable {
     case micClosed(tNs: UInt64)
     /// Asks which models the settings page can offer; the `models.report` echoes `id`.
     case modelsRequest(id: UInt64)
-    /// A cloud provider's API key, typed in Settings; nil removes it. The core keeps it and never
-    /// sends it back.
-    case keysSet(provider: String, key: String?)
+    /// A label alone renames the account. Omit both fields to remove it.
+    case keysSet(provider: String, key: String?, label: String? = nil)
 
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
@@ -698,7 +701,8 @@ enum ShellMsg: Codable, Equatable {
             self = .modelsRequest(id: try c.decode(UInt64.self, forKey: "id"))
         case "keys.set":
             self = .keysSet(provider: try c.decode(String.self, forKey: "provider"),
-                            key: try c.decodeIfPresent(String.self, forKey: "key"))
+                            key: try c.decodeIfPresent(String.self, forKey: "key"),
+                            label: try c.decodeIfPresent(String.self, forKey: "label"))
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
         }
@@ -759,7 +763,8 @@ enum ShellMsg: Codable, Equatable {
             try c.encode(tNs, forKey: "t_ns")
         case let .modelsRequest(id):
             try c.encode(id, forKey: "id")
-        case let .keysSet(provider, key):
+        case let .keysSet(provider, key, label):
+            try c.encodeIfPresent(label, forKey: "label")
             try c.encode(provider, forKey: "provider")
             try c.encodeNullable(key, forKey: "key")
         }

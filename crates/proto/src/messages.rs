@@ -7,7 +7,7 @@
 //! Wire conventions (the Swift mirror relies on these):
 //! - Enums are internally tagged: `ShellMsg` / `CoreMsg` with `"type"`, `Mark` with `"kind"`.
 //! - Unit enums are `snake_case` strings.
-//! - `Option` fields are always present; `None` serializes as `null` (no `skip_serializing_if`).
+//! - Optional fields use explicit nulls except for account metadata omitted by older peers.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -105,10 +105,13 @@ pub enum ShellMsg {
     #[serde(rename = "models.request")]
     ModelsRequest { id: u64 },
     /// A cloud provider's API key, typed in Settings: the core keeps it in `keys.toml` and
-    /// never sends it back. A null key removes it. The page asks for a `models.report` after.
+    /// never sends it back. Without a label, a null key removes the account.
     #[serde(rename = "keys.set")]
     KeysSet {
         provider: String,
+        /// A label without a key renames an account without reading its secret.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
         key: Option<Secret>,
     },
 }
@@ -240,6 +243,12 @@ pub struct CloudProvider {
     pub name: String,
     /// The name Settings shows.
     pub label: String,
+    /// The display name is independent of the account's model prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Environment keys can only be changed outside Wingsuit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
     /// Where to get a key.
     pub keys_url: String,
     pub state: ProviderState,

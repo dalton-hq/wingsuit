@@ -51,6 +51,7 @@ pub const KEYS: &[&str] = &[
     "models.quick_model",
     "models.decide_timeout_ms",
     "models.ollama_url",
+    "models.claude_enabled",
     "models.llm_plan",
     "models.llm_deep",
     "models.llm_reason",
@@ -186,6 +187,8 @@ pub struct Models {
     pub quick_model: String,
     pub decide_timeout_ms: u32,
     pub ollama_url: String,
+    /// Whether Wingsuit may use the external Claude sign-in.
+    pub claude_enabled: bool,
     pub llm_plan: String,
     pub llm_deep: String,
     /// The model a task loop turn escalates to when it needs harder thinking: after a
@@ -213,6 +216,8 @@ impl Default for Models {
             quick_model: KEV_SMALL.into(),
             decide_timeout_ms: 1500,
             ollama_url: "http://127.0.0.1:11434".into(),
+            // Preserve sign-in for configurations that predate the provider switch.
+            claude_enabled: true,
             llm_plan: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_deep: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
@@ -379,7 +384,13 @@ impl Config {
     /// Loads `path`. A missing file gives the defaults for this Mac's RAM; keys the file leaves
     /// out take those defaults too. A `models.stt` the file sets is kept as written.
     pub fn load_or_default(path: &Path) -> Result<Config, ConfigError> {
-        Self::load_or(path, Self::defaults_for_ram(total_ram_bytes()))
+        let mut defaults = Self::defaults_for_ram(total_ram_bytes());
+        // A fresh installation has no cloud account until the user adds one.
+        if !path.exists() {
+            defaults.models.claude_enabled = false;
+            defaults.clear_unavailable();
+        }
+        Self::load_or(path, defaults)
     }
 
     /// Loads `path` over `defaults`: a missing file gives `defaults`, and keys the file
@@ -398,11 +409,12 @@ impl Config {
         let mut merged = base.clone();
         merge(&mut merged, file.clone());
         // serde's message quotes the offending value, so it is not passed on.
-        let config: Config = serde_json::from_value(merged).map_err(|_| ConfigError::Invalid {
-            key: wrong_key(&base, &file).unwrap_or_else(|| "config.toml".into()),
-            reason: "the value has the wrong type or is not one of the allowed choices".into(),
-        })?;
-        let config = config.with_claude_cloud_models(&defaults);
+        let mut config: Config =
+            serde_json::from_value(merged).map_err(|_| ConfigError::Invalid {
+                key: wrong_key(&base, &file).unwrap_or_else(|| "config.toml".into()),
+                reason: "the value has the wrong type or is not one of the allowed choices".into(),
+            })?;
+        config.clear_unavailable();
         config.validate()?;
         Ok(config)
     }
@@ -418,26 +430,21 @@ impl Config {
         ]
     }
 
-    /// An older Settings could store a local model in a cloud slot (`llm_plan =
-    /// "qwen3.5:9b"`). Such a slot gets its value from `defaults` back, so a saved config
-    /// still loads and no local model name reaches Anthropic as a model id.
-    fn with_claude_cloud_models(mut self, defaults: &Config) -> Config {
+    /// Clear unusable selections without silently sending their jobs to another provider.
+    fn clear_unavailable(&mut self) {
         let m = &mut self.models;
-        let d = &defaults.models;
-        for (key, slot, default) in [
-            ("models.llm_plan", &mut m.llm_plan, &d.llm_plan),
-            ("models.llm_deep", &mut m.llm_deep, &d.llm_deep),
-            ("models.llm_reason", &mut m.llm_reason, &d.llm_reason),
+        // The backup must honor removal even when all primary roles use other providers.
+        for slot in [
+            &mut m.llm_plan,
+            &mut m.llm_deep,
+            &mut m.llm_reason,
+            &mut m.llm_backup,
         ] {
-            if !is_cloud_model(slot) {
-                tracing::warn!("{key} held a non-Claude model; using {default}");
-                *slot = default.clone();
+            // An empty slot uses the local model or leaves the backup off.
+            if !is_cloud_model(slot) || (!m.claude_enabled && slot.starts_with("claude-")) {
+                slot.clear();
             }
         }
-        if !m.llm_backup.is_empty() && !is_cloud_model(&m.llm_backup) {
-            m.llm_backup.clear();
-        }
-        self
     }
 
     /// Writes `path` atomically (a temp file in the same directory, then a rename), mode
@@ -514,10 +521,14 @@ impl Config {
                 }
             }
         }
-        let next: Config = serde_json::from_value(json).map_err(|e| ConfigError::Invalid {
+        let mut next: Config = serde_json::from_value(json).map_err(|e| ConfigError::Invalid {
             key: key.into(),
             reason: e.to_string(),
         })?;
+        // Forget Claude selections in the same save that disconnects it.
+        if key == "models.claude_enabled" {
+            next.clear_unavailable();
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -559,7 +570,7 @@ impl Config {
             ));
         }
         for (key, model) in self.cloud_models() {
-            if !is_cloud_model(model) {
+            if !model.is_empty() && !is_cloud_model(model) {
                 return Err(invalid(key, "must be a Claude model id (claude-…) or another provider's (openrouter:…, xai:…, gemini:…, openai:…, groq:…, cerebras:…)".into()));
             }
         }

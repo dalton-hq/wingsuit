@@ -51,8 +51,8 @@ func modelChoiceTests() {
         expectEqual(all.dropFirst(5).map(\.provider), ["OpenRouter", "OpenRouter", "Groq"])
         // Each line carries its provider's name too, for its mark.
         expectEqual(all.map(\.providerName), Array(repeating: "claude", count: 5) + ["openrouter", "openrouter", "groq"])
-        // Before the core answers, Claude's models are still there to pick.
-        expectEqual(ModelCatalog.entries(report: nil).count, 5)
+        // Wait for the core before exposing an external sign-in.
+        expectEqual(ModelCatalog.entries(report: nil).count, 0)
     }
 
     test("models: each line says in plain words what the model is good for") {
@@ -81,7 +81,7 @@ func modelChoiceTests() {
         let all = ModelCatalog.entries(report: r)
         expectEqual(ModelCatalog.typed(" openrouter:meta/llama-5 ", entries: all, report: r), "openrouter:meta/llama-5")
         expectEqual(ModelCatalog.typed("claude-sonnet-6", entries: all, report: r), "claude-sonnet-6")
-        expectEqual(ModelCatalog.typed("xai:grok-5", entries: all, report: r), "xai:grok-5")
+        expectEqual(ModelCatalog.typed("xai:grok-5", entries: all, report: r), nil)
         expectEqual(ModelCatalog.typed("gemini flash", entries: all, report: r), nil)
         expectEqual(ModelCatalog.typed("nope:thing", entries: all, report: r), nil)
         expectEqual(ModelCatalog.typed("claude-haiku-5-5", entries: all, report: r), nil)  // already listed
@@ -160,7 +160,9 @@ func modelChoiceTests() {
             expect(ModelCatalog.ranked(slot, all, report: report(claude: .signedOut)).allSatisfy { $0.provider != "Claude" },
                    "\(slot)")
         }
-        expect(ModelCatalog.ranked(.think, all, report: report()).contains { $0.provider == "Claude" }, "signed in")
+        // Signing in refreshes the catalog before suggestions are ranked.
+        let signedIn = ModelCatalog.entries(report: report())
+        expect(ModelCatalog.ranked(.think, signedIn, report: report()).contains { $0.provider == "Claude" }, "signed in")
     }
 
     test("slots: picking sets the slot's jobs; Think also saves whether it sees") {
@@ -210,16 +212,55 @@ func modelChoiceTests() {
         expect((fast.first?.entries.count ?? 0) <= 3, "three suggestions")
     }
 
-    test("providers: only connected ones are listed; the rest wait under Add a provider, each with a line") {
+    test("providers: Add lists each provider once, including connected ones") {
         let r = report()
         expectEqual(ProviderDirectory.connected(r).map(\.name), ["openrouter", "groq", "cerebras", "gemini"])
-        expectEqual(ProviderDirectory.addable(r).map(\.name), ["xai"])
+        expectEqual(ProviderDirectory.addable(r).map(\.name), providers.map(\.name))
         for name in ["openrouter", "xai", "gemini", "openai", "groq", "cerebras", "mistral", "deepseek", "together",
                      "fireworks", "deepinfra", "sambanova", "moonshot", "zai", "hyperbolic"] {
             expect(!ProviderDirectory.blurb(name).isEmpty, "\(name) has a line")
         }
         expectEqual(ProviderDirectory.blurb("openrouter"), "One key for hundreds of models from every lab")
         expectEqual(ProviderDirectory.blurb("unknown"), "")
+    }
+
+    test("providers: two accounts can list the same model without sharing a selection") {
+        var work = provider("groq#abc", "Groq", .ready, [llama])
+        work.account = "Work"
+        let r = report(claude: .signedOut, providers + [work])
+        let entries = ModelCatalog.entries(report: r)
+        expectEqual(ProviderDirectory.addable(r).map(\.name), providers.map(\.name))
+        expectEqual(ModelCatalog.search(entries, "Work").map(\.id), ["groq#abc:llama-4-scout"])
+        expectEqual(ModelCatalog.title("groq#abc:llama-4-scout", report: r), "Llama 4 Scout · Groq · Work")
+        expectEqual(ModelCatalog.typed("claude-other", entries: entries, report: r), nil)
+        let o = Outbox()
+        o.model.report = r
+        o.model.choose(.fast, "groq:llama-4-scout")
+        o.model.choose(.backup, "groq#abc:llama-4-scout")
+        o.model.removeKey("groq#abc")
+        expectEqual(o.model.current(.fast), "groq:llama-4-scout")
+        expectEqual(o.model.current(.backup), "")
+        expect(o.msgs.contains(.keysSet(provider: "groq#abc", key: nil)), "only Work is removed")
+    }
+
+    test("providers: add allocates an id and rename keeps it without reading the key") {
+        let o = Outbox()
+        o.model.report = report()
+        o.model.chooseToAdd("groq")
+        o.model.connect("groq", " second ")
+        // A second connection must not overwrite the first one.
+        guard case let .keysSet(id, key, label) = o.msgs.first else {
+            expect(false, "missing account message")
+            return
+        }
+        expect(id.hasPrefix("groq#"), "unique account id")
+        expectEqual(key, "second")
+        expectEqual(label, "Account 2")
+        o.model.adding = .edit(id)
+        o.model.connect(id, "", label: "Work")
+        expect(o.msgs.contains(.keysSet(provider: id, key: nil, label: "Work")), "rename keeps key")
+        o.model.removeKey("claude")
+        expect(o.msgs.contains(.settingsSet(key: "models.claude_enabled", value: .bool(false))), "disable external login")
     }
 
     test("providers: connecting one takes its key once, trimmed, then closes and asks again") {

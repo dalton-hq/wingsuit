@@ -390,6 +390,45 @@ fn no_backup_when_unset_the_same_model_without_a_key_or_local() {
     );
 }
 
+/// The same model on another account of its provider backs it up, with the account removed.
+#[tokio::test]
+async fn the_same_model_on_another_account_is_a_backup() {
+    let account = "openrouter#3f2b8c1e-9a4d-4e6f-b2a1-0c9d8e7f6a5b";
+    let primary = Arc::new(FakeLlm::new(vec![Err(LlmError::Status(
+        529,
+        "overloaded".into(),
+    ))]));
+    let other = Arc::new(FakeLlm::new(vec![ok("other account answered")]));
+    let mut c = cfg(Some(&format!("{account}:google/gemini-3.5-flash")));
+    c.plan.0 = ModelRef::cloud("openrouter:google/gemini-3.5-flash");
+    let r = LlmRouter::new(c, None, Arc::new(FakeLlm::new(vec![])), true)
+        .with_compat("openrouter", primary.clone())
+        .with_compat(account, other.clone());
+    assert_eq!(ask(&r, LlmRole::Plan).await, "other account answered");
+    assert_eq!(primary.requests()[0].0, "google/gemini-3.5-flash");
+    assert_eq!(other.requests()[0].0, "google/gemini-3.5-flash");
+}
+
+/// A 429 rests the model on that account only: the same model on another account is still asked.
+#[tokio::test(start_paused = true)]
+async fn a_rest_holds_for_one_account_only() {
+    let account = "openrouter#3f2b8c1e-9a4d-4e6f-b2a1-0c9d8e7f6a5b";
+    let quota = || Err(LlmError::Status(429, "quota".into()));
+    let primary = Arc::new(FakeLlm::new(vec![quota()]));
+    let other = Arc::new(FakeLlm::new(vec![ok("other account answered")]));
+    let claude = Arc::new(FakeLlm::new(vec![ok("b1"), ok("b2")]));
+    let mut c = cfg(Some("claude-haiku-5-5"));
+    c.plan.0 = ModelRef::cloud("openrouter:google/gemini-3.5-flash");
+    c.reason.0 = ModelRef::cloud(&format!("{account}:google/gemini-3.5-flash"));
+    let r = LlmRouter::new(c, Some(claude), Arc::new(FakeLlm::new(vec![])), true)
+        .with_compat("openrouter", primary.clone())
+        .with_compat(account, other.clone());
+    assert_eq!(ask(&r, LlmRole::Plan).await, "b1", "turned away");
+    assert_eq!(ask(&r, LlmRole::Reason).await, "other account answered");
+    assert_eq!(ask(&r, LlmRole::Plan).await, "b2", "resting");
+    assert_eq!((primary.requests().len(), other.requests().len()), (1, 1));
+}
+
 #[test]
 fn older_configs_have_no_backup() {
     let mut v = serde_json::to_value(LlmConfig::default()).unwrap();

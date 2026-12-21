@@ -11,6 +11,8 @@
     {"name": "openrouter", "label": "OpenRouter", "keys_url": "https://openrouter.ai/settings/keys",
      "state": "ready",
      "models": [{"id": "google/gemini-3.5-flash", "name": "Google: Gemini 3.5 Flash", "vision": true}]},
+    {"name": "openrouter#abc", "label": "OpenRouter", "account": "Work", "keys_url": "https://openrouter.ai/settings/keys",
+     "state": "failed", "models": []},
     {"name": "xai", "label": "xAI Grok", "keys_url": "https://console.x.ai", "state": "no_key", "models": []}
   ]
 }

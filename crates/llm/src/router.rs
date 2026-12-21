@@ -40,13 +40,13 @@ pub struct ModelRef {
 }
 
 impl ModelRef {
-    /// A cloud slot's model: another provider's when the id has its prefix, else Claude's.
+    /// Only explicit Claude ids can reach the Anthropic client.
     pub fn cloud(id: &str) -> Self {
         Self {
-            provider: if crate::compat::compat_model(id).is_some() {
-                Provider::Compat
-            } else {
+            provider: if id.starts_with("claude-") {
                 Provider::Anthropic
+            } else {
+                Provider::Compat
             },
             model: id.into(),
         }
@@ -115,8 +115,8 @@ impl Default for LlmConfig {
 pub struct LlmRouter {
     cfg: LlmConfig,
     anthropic: Option<Arc<dyn LlmClient>>,
-    /// OpenAI-compatible clients by provider name, one for each provider with a key.
-    compat: HashMap<&'static str, Arc<dyn LlmClient>>,
+    /// OpenAI-compatible clients by account (`openrouter` or `openrouter#<uuid>`), one per key.
+    compat: HashMap<String, Arc<dyn LlmClient>>,
     ollama: Arc<dyn LlmClient>,
     use_cloud: bool,
     /// The cloud models resting after a 429, shared by every turn's backup.
@@ -142,9 +142,9 @@ impl LlmRouter {
         }
     }
 
-    /// Adds the client for the OpenAI-compatible provider `name` (`openrouter`, `xai`, …).
-    pub fn with_compat(mut self, name: &'static str, client: Arc<dyn LlmClient>) -> Self {
-        self.compat.insert(name, client);
+    /// Adds the client for an OpenAI-compatible account (`openrouter`, `xai#<uuid>`, …).
+    pub fn with_compat(mut self, account: &str, client: Arc<dyn LlmClient>) -> Self {
+        self.compat.insert(account.to_string(), client);
         self
     }
 
@@ -154,23 +154,27 @@ impl LlmRouter {
         self.use_cloud && (self.anthropic.is_some() || !self.compat.is_empty())
     }
 
-    /// The cloud client and model id for `role`, when its provider has a client.
-    fn cloud_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String)> {
+    /// The cloud client, model id and account for `role`, when its account has a client.
+    fn cloud_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String, String)> {
         self.client_for(&self.choices(role).0)
     }
 
-    /// The client and the model id it takes for a cloud model, when its provider has a client.
-    fn client_for(&self, cloud: &ModelRef) -> Option<(Arc<dyn LlmClient>, String)> {
+    /// The client, the model id it takes and the account for a cloud model, when its account has
+    /// a client.
+    fn client_for(&self, cloud: &ModelRef) -> Option<(Arc<dyn LlmClient>, String, String)> {
         match cloud.provider {
+            // Claude's one account is named by its client's provider.
             Provider::Anthropic => self
                 .anthropic
                 .as_ref()
-                .map(|c| (Arc::clone(c), cloud.model.clone())),
+                .map(|c| (Arc::clone(c), cloud.model.clone(), c.provider().to_string())),
+            // Routed by the full account; the provider gets the model without it.
             Provider::Compat => {
-                let (p, model) = crate::compat::compat_model(&cloud.model)?;
+                let (_, model) = crate::compat::compat_model(&cloud.model)?;
+                let (account, _) = cloud.model.split_once(':')?;
                 self.compat
-                    .get(p.name)
-                    .map(|c| (Arc::clone(c), model.to_string()))
+                    .get(account)
+                    .map(|c| (Arc::clone(c), model.to_string(), account.to_string()))
             }
             Provider::Ollama => None,
         }
@@ -195,14 +199,16 @@ impl LlmRouter {
         self.cfg.reason_sees
     }
 
-    /// The backup's client and model for `role`'s cloud turns: set, its provider has a client,
-    /// and it isn't the role's own model.
+    /// The backup's client and model for `role`'s cloud turns: set, its account has a client,
+    /// and it isn't the role's own model on the same account.
     fn backup_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String)> {
         let backup = self.cfg.backup.as_ref()?;
+        // The full id names the account, so the same model on another account still backs up.
         if backup.model == self.choices(role).0.model {
             return None;
         }
         self.client_for(backup)
+            .map(|(client, model, _)| (client, model))
     }
 
     /// Haiku is the low-effort option even when selected for recovery or vision.
@@ -220,7 +226,7 @@ impl LlmRouter {
     /// consent can never reach the cloud client.
     pub fn pick(&self, role: LlmRole) -> (Arc<dyn LlmClient>, String) {
         if self.use_cloud
-            && let Some((client, model)) = self.cloud_for(role)
+            && let Some((client, model, account)) = self.cloud_for(role)
         {
             return match self.backup_for(role) {
                 Some((backup, backup_model)) => (
@@ -231,7 +237,8 @@ impl LlmRouter {
                             backup_model,
                             crate::backup::OPEN_WITHIN,
                         )
-                        .sharing(self.rests.clone()),
+                        .sharing(self.rests.clone())
+                        .for_account(account),
                     ),
                     model,
                 ),

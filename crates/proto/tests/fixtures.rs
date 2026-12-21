@@ -201,6 +201,8 @@ fn models_messages_carry_the_request_id() {
             ],
             providers: vec![
                 CloudProvider {
+                    account: None,
+                    managed: false,
                     name: "openrouter".into(),
                     label: "OpenRouter".into(),
                     keys_url: "https://openrouter.ai/settings/keys".into(),
@@ -211,7 +213,19 @@ fn models_messages_carry_the_request_id() {
                         vision: true,
                     }],
                 },
+                // A second account can fail while the primary one still works.
                 CloudProvider {
+                    account: Some("Work".into()),
+                    managed: false,
+                    name: "openrouter#abc".into(),
+                    label: "OpenRouter".into(),
+                    keys_url: "https://openrouter.ai/settings/keys".into(),
+                    state: ProviderState::Failed,
+                    models: vec![],
+                },
+                CloudProvider {
+                    account: None,
+                    managed: false,
                     name: "xai".into(),
                     label: "xAI Grok".into(),
                     keys_url: "https://console.x.ai".into(),
@@ -231,7 +245,8 @@ fn a_provider_key_is_set_and_never_printed() {
     assert_eq!(
         msg,
         ShellMsg::KeysSet {
-            provider: "openrouter".into(),
+            label: Some("Work".into()),
+            provider: "openrouter#abc".into(),
             key: Some(Secret("sk-or-example".into())),
         }
     );
@@ -241,6 +256,7 @@ fn a_provider_key_is_set_and_never_printed() {
     assert_eq!(
         msg,
         ShellMsg::KeysSet {
+            label: None,
             provider: "xai".into(),
             key: None
         }
