@@ -58,6 +58,9 @@ ifeq ($(WINGSUIT_PACKAGED),1)
 APP_FLAGS := $(filter-out -O,$(SWIFT_FLAGS)) -Osize -whole-module-optimization -Xlinker -x
 endif
 
+# Type-check each test module once, without the release optimization passes.
+TEST_FLAGS := $(filter-out -O,$(SWIFT_FLAGS)) -Onone -whole-module-optimization -D TESTING
+
 APP_MAIN     := Sources/App/main.swift
 # Sources/Tools/ holds the e2e tools (see the tools block below), never the app.
 SOURCES      := $(shell find Sources -path Sources/Tools -prune -o -name '*.swift' -print | sort)
@@ -83,7 +86,7 @@ $(BUILD)/Wingsuit: $(SOURCES) $(OVERLAY_DEPS) Makefile
 
 $(BUILD)/shell-tests: $(TEST_SOURCES) $(OVERLAY_DEPS) Makefile
 	@mkdir -p $(BUILD)
-	$(SWIFTC) $(SWIFT_FLAGS) -D TESTING $(TEST_SOURCES) -o $@
+	$(SWIFTC) $(TEST_FLAGS) $(TEST_SOURCES) -o $@
 
 # FILTER=<substring> runs only matching tests.
 test: $(BUILD)/shell-tests
@@ -177,7 +180,7 @@ $(BUILD)/key-poster: $(TOOLS_DIR)/KeyPoster.swift $(TOOL_SUPPORT) $(OVERLAY_DEPS
 # Tests/Tools/main.swift is top-level code, so no -parse-as-library.
 $(BUILD)/tools-tests: $(TOOL_SUPPORT) Tests/Harness.swift $(TOOL_TESTS) $(OVERLAY_DEPS) Makefile
 	@mkdir -p $(BUILD)
-	$(SWIFTC) $(TOOL_FLAGS) -module-name ToolsTests -D TESTING $(TOOL_SUPPORT) Tests/Harness.swift $(TOOL_TESTS) -o $@
+	$(SWIFTC) $(filter-out -module-name Wingsuit,$(TEST_FLAGS)) -module-name ToolsTests $(TOOL_SUPPORT) Tests/Harness.swift $(TOOL_TESTS) -o $@
 
 tools-test: $(BUILD)/tools-tests
 	SHELL_TEST_FILTER='$(FILTER)' $(BUILD)/tools-tests "$(REPO_ROOT)"

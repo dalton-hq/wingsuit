@@ -60,14 +60,22 @@ test-signing:
 build:
 	$(CARGO) build --workspace --release
 
-# Fast, hermetic tests only. Never drives real apps.
-test:
+# Hermetic only. CI can run the shell and script suites while Rust builds.
+.PHONY: test-rust test-shell-and-scripts test-helpers test-teammate
+test: test-rust test-shell-and-scripts
+
+test-rust:
 	$(CARGO) test --workspace
-	$(MAKE) -C shell test
+
+test-shell-and-scripts: shell-test test-helpers test-teammate
+
+test-helpers:
 	python3 -B -m unittest scripts.test_bench_local_models scripts.test_release_mac scripts.test_speech_server
 	models/test-kev.sh
 	# The Ask-socket driver for the real-app agent eval: a stand-in core only.
 	python3 -B -m unittest scripts.test_qa_ask
+
+test-teammate:
 	# The teammate suite's runner: fake desktop and stub wingsuit only.
 	scripts/qa-teammate.sh --self-test
 
