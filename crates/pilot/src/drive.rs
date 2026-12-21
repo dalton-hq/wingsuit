@@ -2865,6 +2865,8 @@ struct PlanInput<'a> {
     steered: bool,
     /// A click or an independently verified edit in another field.
     after_form_step: bool,
+    /// The switch succeeded and the request names a menu in the destination.
+    menu_after_switch: bool,
     /// Check the result of a replacement click without reviving the old launch.
     replacement_click: bool,
     /// A verified plan for a blank field ran on the preceding turn.
@@ -2888,9 +2890,9 @@ async fn decide(
     let started = Instant::now();
     let cloud = llm.uses_cloud_for(role);
     let compact = !cloud && compact::supports(&model);
-    // The 4B often chooses the right command, then types into a document it
-    // hasn't seen yet. Give it a fresh observation after each text-only step.
-    let single_step = !cloud && model == SMALL_MODEL && image.is_none();
+    // Observe the result before choosing another control or entering more text.
+    let single_step = compact && image.is_none();
+    let four_b = single_step && model == SMALL_MODEL;
     let (prompt, schema) = if cloud {
         (DRIVE_PROMPT, drive_schema())
     } else if compact {
@@ -2905,12 +2907,15 @@ async fn decide(
         check_goal,
         steered,
         after_form_step,
+        menu_after_switch,
         replacement_click,
         confirm_field,
     } = input;
     let check_goal =
         check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
-    let app_goal = check_goal.filter(|_| single_step);
+    let app_goal = check_goal.filter(|_| four_b);
+    let local_menu = check_goal.filter(|_| menu_after_switch && !four_b && !steered);
+    let stay_here = single_step && (replacement_click || local_menu.is_some());
     let occupied = if compact && untouched {
         compact::document(obs, &mut text)
     } else {
@@ -2922,19 +2927,23 @@ async fn decide(
         let mut schema = without_spots(schema);
         if single_step {
             schema["properties"]["actions"]["maxItems"] = json!(1);
-            if replacement_click {
+            if !four_b && !obs.theirs && !obs.unread {
+                compact::ground_controls(&mut schema, obs);
+            }
+            if stay_here {
                 compact::without_open(&mut schema);
             }
         }
         if let Some(goal) = app_goal {
             compact::name_app(&mut schema, &mut text, goal, obs);
+        } else if let Some(goal) = local_menu {
+            compact::stay_here(&mut text, goal);
         }
         schema
     };
     // Both presets can plan a quoted write to a named blank field here.
-    // On 4B a new instruction can also change the destination mid-task.
     let mut app_probe = if let Some((goal, n)) = confirm_field
-        && single_step
+        && four_b
         && !steered
         && !obs.theirs
         && !obs.unread
@@ -2991,7 +3000,7 @@ async fn decide(
     // A quick answer that came to nothing for its length goes to the reasoning model at once:
     // the same model asked again takes as long to say as little.
     let hands_over = mind == Mind::Quick && can_escalate(llm);
-    let mut app_decision = if single_step && replacement_click {
+    let mut app_decision = if stay_here {
         compact::AppDecision::Here
     } else {
         compact::AppDecision::Observe
@@ -3039,7 +3048,7 @@ async fn decide(
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
         if let Some(probe) = app_probe.take() {
             if res.stop == StopReason::EndTurn {
-                app_decision = probe.resolve(&mut res.text, &mut req);
+                app_decision = probe.resolve(&mut res.text, &mut req, obs);
             }
             if app_decision != compact::AppDecision::Ready {
                 // The full window plan still has its normal document check or
@@ -3052,12 +3061,16 @@ async fn decide(
             StopReason::EndTurn => parse_turn(&res.text).and_then(|mut turn| {
                 if !app_decision.allows(&turn) {
                     Err("follow the current app decision and use only the allowed actions".into())
-                } else if single_step && turn.actions.len() > 1 {
+                } else if single_step && turn.actions.len() > 1
+                    // A proposed batch that writes an occupied document must go
+                    // to document review, never to a generic retry or execution.
+                    && (four_b || occupied.and_then(|doc| doc.proposed_write(&turn)).is_none())
+                {
                     Err("choose only the next action, then observe its result".into())
                 } else if app_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
                     Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
                 } else {
-                    if let (Some(goal), Some(action)) = (app_goal, turn.actions.first()) {
+                    if let (Some(goal), Some(action)) = (check_goal, turn.actions.first()) {
                         turn.check_after = app_decision.check_after(goal, action);
                     }
                     Ok(turn)
@@ -7306,17 +7319,15 @@ async fn run(
                     && local.as_deref().is_some_and(compact::supports) =>
             {
                 let four_b = local.as_deref() == Some(SMALL_MODEL);
-                let check = if four_b { check } else { None };
                 if let Some(compact::Check::Field(number)) = check {
                     confirm_field = Some((goal.text.as_str(), number));
                 }
                 menu_after_switch = verb == Verb::Open
-                    && four_b
                     && goal.text.len() <= 512
                     && compact::named_menu(&goal.text, &obs);
                 replacement_click = check == Some(compact::Check::ReplacementClick);
-                if n == 1 && four_b && check.is_none() {
-                    after_form_step = verb == Verb::Click
+                if n == 1 && check.is_none() {
+                    after_form_step = (four_b && verb == Verb::Click)
                         || (verb == Verb::Type
                             && goal.text.len() <= 512
                             && prior_entry
@@ -7327,6 +7338,7 @@ async fn run(
                     verb,
                     scratch.last_append.is_some(),
                     local.as_deref() == Some(COMPACT_MODEL),
+                    goal.text.contains(ADDITION),
                     check,
                 )
             }
@@ -7380,6 +7392,7 @@ async fn run(
                     check_goal: ((follow_up.is_none() || after_form_step || menu_after_switch) && goal.text.len() <= 512).then_some(&goal.text),
                     steered: !unheard.words.is_empty(),
                     after_form_step,
+                    menu_after_switch,
                     replacement_click,
                     confirm_field,
                 }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
@@ -7816,7 +7829,7 @@ async fn run(
         // A single-step plan separates caret placement and typing.
         scratch.break_after = match plan.actions.first() {
             Some(act)
-                if local.as_deref() == Some(SMALL_MODEL)
+                if local.as_deref().is_some_and(compact::supports)
                     && act.verb == Verb::Type
                     && act.n.is_none() =>
             {
@@ -8085,7 +8098,7 @@ async fn run(
                 && act.verb == Verb::Type
                 && plan.check_after.is_none()
                 && was == win.win
-                && local.as_deref() == Some(SMALL_MODEL)
+                && local.as_deref().is_some_and(compact::supports)
             {
                 prior_entry = compact::PriorEntry::record(&obs, act);
             }

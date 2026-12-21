@@ -2,8 +2,8 @@ What is the FIRST operation the user asks for? Read the entire request. Treat th
 - create: the user wants a new record, window, draft or document. Create it first.
 - replace: changing existing content or substituting one value for another.
 - explain: questions, instructions, advice or negative requests. No actions.
-- prerequisite: a condition, check, approval or prior action is required.
-- elsewhere: different app, another field, wrong target.
+- prerequisite: a condition or approval is still pending. Take no action.
+- elsewhere: another app, another field, a button or a prior action comes first.
 - other: unclear. Never enter passwords or verification codes.
 - type_text: the user directly asks to fill THIS exact blank field in THIS window with the quoted text now. A restriction on sending or editing other fields is fine. Reply with one type action.
 Examples for blank field 5. "City"

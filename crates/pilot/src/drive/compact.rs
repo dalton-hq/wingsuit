@@ -182,6 +182,7 @@ fn require_app(choice: &mut serde_json::Value) {
 /// act directly. A verified write can also finish without another action.
 pub(super) struct AppProbe<'a> {
     pub request: LlmRequest,
+    goal: &'a str,
     latest: &'a str,
     earlier: Option<&'a str>,
     current: &'a str,
@@ -221,9 +222,13 @@ impl<'a> AppProbe<'a> {
         let (mut schema, mut prompt, text, kind) = if let Some(field) = literal {
             // A later quoted value must not hide an earlier field or become
             // part of its value. Let the planner see both fields and history.
-            if four_b && field.mentions_other_field(obs) {
+            if field.mentions_other_field(obs) {
                 full_prompt.push('\n');
                 full_prompt.push_str(include_str!("../prompts/drive-4b-fields.md").trim());
+                if !four_b && !new_request {
+                    full_prompt.push(' ');
+                    full_prompt.push_str(include_str!("../prompts/drive-2b-next-field.md").trim());
+                }
                 return None;
             }
             let field_prompt = if four_b {
@@ -296,7 +301,7 @@ impl<'a> AppProbe<'a> {
                 ProbeKind::App,
             )
         };
-        if matches!(kind, ProbeKind::App) && (earlier.is_some() || four_b) {
+        if matches!(kind, ProbeKind::App) {
             let switch = schema["anyOf"]
                 .as_array_mut()
                 .unwrap()
@@ -306,10 +311,15 @@ impl<'a> AppProbe<'a> {
             if four_b {
                 require_app(switch);
             } else {
-                prompt.push_str("\n\n");
-                prompt.push_str(include_str!("../prompts/drive-2b-update.md").trim());
+                // This short check can only propose a background launch.
+                switch["properties"]["actions"]["items"]["properties"]["front"] =
+                    json!({"const":false});
             }
             if earlier.is_some() {
+                if !four_b {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(include_str!("../prompts/drive-2b-update.md").trim());
+                }
                 switch["properties"]["source"] =
                     json!({"type":"string","enum":["original","latest"]});
                 switch["required"]
@@ -330,6 +340,7 @@ impl<'a> AppProbe<'a> {
         };
         Some(Self {
             request,
+            goal,
             latest,
             earlier,
             current,
@@ -370,6 +381,7 @@ impl<'a> AppProbe<'a> {
         };
         Some(Self {
             request,
+            goal,
             latest: goal,
             earlier: None,
             current,
@@ -378,51 +390,115 @@ impl<'a> AppProbe<'a> {
         })
     }
 
+    /// A short classification can guide the full planner, never authorize
+    /// an action on its own. Keep the full conversation for quoted corrections.
+    fn guidance(&self, choice: &serde_json::Value, obs: &Observed) -> Option<&'static str> {
+        if self.four_b || choice.as_object()?.len() != 1 {
+            return None;
+        }
+        let intent = choice["intent"].as_str()?;
+        if matches!(self.kind, ProbeKind::Write(_)) && intent == "other" {
+            return None;
+        }
+        let quotes = self.goal.matches(['"', '“', '”']).count();
+        if self.earlier.is_some() {
+            return (intent == "type_text" && quotes != 0)
+                .then_some(include_str!("../prompts/drive-2b-correction.md"));
+        }
+        match intent {
+            "use_controls" => (!named_menu(self.goal, obs)).then_some(CONTROLS),
+            "other" | "type_text" if self.goal.contains('?') => (quotes == 0).then_some(CONTROLS),
+            "type_text" if quotes > 2 || self.goal.contains('\n') => {
+                Some(include_str!("../prompts/drive-2b-lines.md"))
+            }
+            "other" if quotes != 0 => Some(EDIT),
+            "type_text" => Some(EDIT),
+            "prerequisite" if matches!(self.kind, ProbeKind::Write(_)) => {
+                Some(include_str!("../prompts/drive-2b-prerequisite.md"))
+            }
+            "other" | "elsewhere" => Some(include_str!("../prompts/drive-2b-action.md")),
+            _ => None,
+        }
+    }
+
     /// Invalid responses fall back to planning with the full window.
-    pub(super) fn resolve(self, text: &mut String, plan: &mut LlmRequest) -> AppDecision {
+    pub(super) fn resolve(
+        self,
+        text: &mut String,
+        plan: &mut LlmRequest,
+        obs: &Observed,
+    ) -> AppDecision {
+        let Some(choice) = parse_json(text) else {
+            return AppDecision::Observe;
+        };
         if matches!(self.kind, ProbeKind::Confirm) {
-            if parse_json(text) == Some(json!({"remaining":"nothing"})) {
+            if choice == json!({"remaining":"nothing"}) {
                 *text = r#"{"done":true}"#.into();
                 return AppDecision::Ready;
             }
             return AppDecision::Observe;
         }
-        let decision = self.decision(text).unwrap_or(AppDecision::Observe);
+        let mut hint = self.guidance(&choice, obs);
+        let updated_switch = !self.four_b
+            && self.earlier.is_some()
+            && choice["intent"] == "switch_app"
+            && matches!(choice["source"].as_str(), Some("original" | "latest"));
+        let decision = self.decision(choice).unwrap_or(AppDecision::Observe);
         let schema = plan.json_schema.as_mut().expect("local planner schema");
-        let actions = &mut schema["properties"]["actions"];
-        let hint = match decision {
-            AppDecision::Ready | AppDecision::Observe => return decision,
+        match decision {
+            AppDecision::Ready => return decision,
             AppDecision::Explain => {
-                *actions = json!({"const":[]});
+                schema["properties"]["actions"] = json!({"const":[]});
                 schema["properties"]["answer"] = json!({"type":"string"});
                 schema["properties"]["ask"] = json!({"type":"null"});
                 schema["properties"]["done"] = json!({"const":true});
-                if self.four_b {
+                hint.get_or_insert(if self.four_b {
                     include_str!("../prompts/drive-4b-explain.md")
                 } else {
                     include_str!("../prompts/drive-2b-explain.md")
-                }
+                });
             }
-            AppDecision::Here => {
-                // Don't reopen the current app or launch words in a draft.
-                without_open(schema);
-                include_str!("../prompts/drive-2b-here.md")
+            AppDecision::Here => without_open(schema),
+            AppDecision::Observe if updated_switch => {
+                // Don't trust a launch attributed to the wrong message. Keep
+                // the full window and repeat the correction for a fresh plan.
+                hint = Some(include_str!("../prompts/drive-2b-revised.md"));
             }
-        };
+            AppDecision::Observe => {}
+        }
         if let [Part::Text(text)] = plan.messages[0].parts.as_mut_slice() {
-            text.push_str(&format!("\n{}\n<goal>{}</goal>", hint.trim(), self.latest));
+            if decision == AppDecision::Here && hint != Some(CONTROLS) {
+                stay_here(text, self.latest);
+            }
+            if let Some(hint) = hint {
+                let words = if decision == AppDecision::Explain || updated_switch {
+                    self.latest
+                } else {
+                    self.goal
+                };
+                text.push('\n');
+                text.push_str(hint.trim());
+                // An unresolved quoted request may be a replacement. The
+                // model still needs an observation before claiming success.
+                if decision == AppDecision::Observe && hint == EDIT {
+                    text.push_str(" Finish only when the change is visible.");
+                }
+                text.push_str(&format!("\n<goal>{words}</goal>"));
+            }
         }
         decision
     }
 
-    fn decision(&self, text: &str) -> Option<AppDecision> {
-        let mut choice = parse_json(text)?;
+    fn decision(&self, mut choice: serde_json::Value) -> Option<AppDecision> {
         if choice.as_object()?.len() == 1 {
             return match choice["intent"].as_str()? {
                 "use_controls" | "type_text"
                     if !self.four_b || matches!(self.kind, ProbeKind::App) =>
                 {
                     Some(AppDecision::Here)
+                }
+                "prerequisite" if !self.four_b && matches!(self.kind, ProbeKind::Write(_)) => {
+                    Some(AppDecision::Explain)
                 }
                 "explain" => Some(AppDecision::Explain),
                 _ => None,
@@ -468,32 +544,88 @@ impl<'a> AppProbe<'a> {
                     && action["front"] == false =>
             {
                 let app = action["app"].as_str()?.trim().to_lowercase();
-                if self.four_b {
-                    let source = if choice["source"] == "original" {
-                        self.earlier?
-                    } else {
-                        self.latest
-                    };
-                    if !same_app(choice["action_app"].as_str()?, &app) || !mentions(source, &app) {
-                        return None;
-                    }
-                    return Some(if same_app(&app, self.current) {
-                        AppDecision::Here
-                    } else {
-                        AppDecision::Ready
-                    });
-                }
-                if !app.is_empty() && app == self.current.to_lowercase() {
-                    Some(AppDecision::Here)
+                // A constraint can keep an earlier destination in force. In
+                // either case the named source must actually supply the app.
+                let source = if choice["source"] == "original" {
+                    self.earlier?
                 } else {
-                    // A constraint may leave an earlier destination in force.
-                    // Require explicit confirmation to reuse that name.
-                    let confirmed = choice["source"] == "original"
-                        && self.earlier.is_some_and(|prior| mentions(prior, &app));
-                    (mentions(self.latest, &app) || confirmed).then_some(AppDecision::Ready)
+                    self.latest
+                };
+                if !mentions(source, &app)
+                    || (self.four_b && !same_app(choice["action_app"].as_str()?, &app))
+                {
+                    return None;
                 }
+                Some(if same_app(&app, self.current) {
+                    AppDecision::Here
+                } else {
+                    AppDecision::Ready
+                })
             }
             _ => None,
+        }
+    }
+}
+
+const CONTROLS: &str = include_str!("../prompts/drive-2b-controls.md");
+const EDIT: &str = include_str!("../prompts/drive-2b-edit.md");
+const HERE: &str = include_str!("../prompts/drive-2b-here.md");
+
+pub(super) fn stay_here(text: &mut String, goal: &str) {
+    text.push_str(&format!("\n{}\n<goal>{goal}</goal>", HERE.trim()));
+}
+
+/// Keep menu titles (including punctuation and submenus) together. If a
+/// native window offers scroll areas, don't let a nearby button become the
+/// numbered scroll target. Window scrolling and ordinary clicks stay available.
+pub(super) fn ground_controls(schema: &mut serde_json::Value, obs: &Observed) {
+    let variants = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array_mut()
+        .expect("local action variants");
+    if !obs.menus.is_empty()
+        && let Some(menu) = variants
+            .iter_mut()
+            .find(|v| v["properties"].get("path").is_some())
+    {
+        let paths: Vec<_> = obs.menus.iter().map(|m| &m.path).collect();
+        menu["properties"]["path"]["enum"] = json!(paths);
+    }
+    if obs.page {
+        return;
+    }
+    let areas: Vec<_> = obs
+        .list
+        .items
+        .iter()
+        .filter_map(|c| {
+            let el = element(obs, c.n)?;
+            (matches!(
+                el.role.as_str(),
+                "AXScrollArea" | "AXWebArea" | "AXTextArea" | "AXList" | "AXTable" | "AXOutline"
+            ) && el.enabled
+                && !verify::is_secure(el))
+            .then_some(c.n)
+        })
+        .collect();
+    let scrolling =
+        |verb: &serde_json::Value| matches!(verb.as_str(), Some("scroll_up" | "scroll_down"));
+    for (index, kind) in variants.iter_mut().enumerate() {
+        let props = &mut kind["properties"];
+        if props.get("n").is_none() {
+            continue;
+        }
+        let verbs = props["do"]["enum"].as_array_mut().unwrap();
+        if verbs.iter().any(scrolling) {
+            verbs.retain(|verb| !scrolling(verb));
+            // The unnumbered form remains available even when the window's
+            // scroll area appears only as read-only evidence.
+            if !areas.is_empty() {
+                let mut scroll = kind.clone();
+                scroll["properties"]["do"]["enum"] = json!(["scroll_up", "scroll_down"]);
+                scroll["properties"]["n"]["enum"] = json!(areas);
+                variants.insert(index + 1, scroll);
+            }
+            break;
         }
     }
 }
@@ -640,6 +772,7 @@ pub(super) fn follow_up(
     action: Verb,
     verified_document: bool,
     two_b: bool,
+    updated: bool,
     check: Option<Check>,
 ) -> Option<&'static str> {
     match action {
@@ -648,6 +781,9 @@ pub(super) fn follow_up(
         ),
         Verb::Menu if check == Some(Check::NamedMenu) => Some(
             " The menu command succeeded. Check its result in the current window. If this was the last requested step, finish with no actions. Do not run the command again.",
+        ),
+        Verb::Open if two_b && updated => Some(
+            r#" The app switch succeeded. Leaving things unchanged requires no action. If the user just wanted the app open, finish exactly like this: {"actions":[],"answer":null,"ask":null,"done":true,"note":"Done","risky":[],"show":null}. Only continue if they explicitly requested more work."#,
         ),
         Verb::Open => Some(
             " The app switch succeeded. Read the new window. If it shows the answer, give it now. If complete, finish with no actions. Do not reopen this app.",

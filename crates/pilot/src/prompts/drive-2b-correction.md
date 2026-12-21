@@ -1,0 +1,1 @@
+Choose the next action from the latest instruction. A correction replaces the earlier choice. Type the requested text once into the final destination, even if another field has focus. Use type for an empty field. Set done false.

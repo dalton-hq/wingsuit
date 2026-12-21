@@ -1133,6 +1133,10 @@ async fn two_b_can_preserve_a_destination_when_the_user_adds_a_constraint() {
     assert_eq!(out.win.win, NOTES);
     assert_eq!(out.actions, 1);
     assert!(llm.seen(1).contains("Leave it unchanged."));
+    assert!(
+        llm.seen(1)
+            .contains("Leaving things unchanged requires no action")
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1141,6 +1145,7 @@ async fn two_b_checks_an_explicit_background_open_before_using_it() {
         updated_switch("Mail", "latest"),
         updated_switch("Notes", "latest"),
         updated_switch("Note", "latest"),
+        updated_switch("Calendar", "original"),
         updated_switch("", "latest"),
         switch_to("Notes"),
         json!({"intent":"type_text","actions":[{"do":"open","app":"Calendar","front":false}]}),
@@ -1652,7 +1657,7 @@ async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() 
     use wingsuit_pilot::drive::{LOCAL_DRIVE_PROMPT, LOCAL_MAX_BATCH};
     for (model, guided, limit) in [
         ("qwen3.5:4b", true, 1),
-        ("qwen3.5:2b-q4_K_M", true, LOCAL_MAX_BATCH),
+        ("qwen3.5:2b-q4_K_M", true, 1),
         ("qwen3.5:9b", false, LOCAL_MAX_BATCH),
         ("qwen3.5:4b-custom", false, LOCAL_MAX_BATCH),
     ] {
@@ -1680,7 +1685,7 @@ async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() 
         assert_eq!(req.system != LOCAL_DRIVE_PROMPT, guided, "{model}");
         assert_eq!(
             llm.seen(start).ends_with("<goal>How much RAM?</goal>"),
-            model == "qwen3.5:4b",
+            guided,
             "{model}"
         );
         assert_eq!(
@@ -1691,8 +1696,9 @@ async fn local_planner_guidance_and_action_limit_only_apply_to_tested_presets() 
         let actions = &req.json_schema.as_ref().unwrap()["properties"]["actions"];
         assert_eq!(actions["maxItems"], limit, "{model}");
         let schema = req.json_schema.as_ref().unwrap();
-        assert_eq!(schema["properties"].get("action_app").is_some(), limit == 1);
-        if limit == 1 {
+        let name_app = model == "qwen3.5:4b";
+        assert_eq!(schema["properties"].get("action_app").is_some(), name_app);
+        if name_app {
             assert_eq!(schema["required"][0], "action_app");
             assert_eq!(
                 schema["properties"]
@@ -1816,6 +1822,194 @@ async fn four_b_switch_check_requires_a_matching_background_launch_and_source() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_b_checks_corrected_text_without_relaunching_or_losing_the_original_value() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"intent":"type_text"})),
+        says(answer_turn("Read.")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let request = goal(r#"Put "Blue" in Subject."#).adding(&["Use Body instead.".into()]);
+    drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+    assert!(llm.seen(1).contains("final destination"));
+    assert!(
+        llm.seen(1)
+            .ends_with(&format!("<goal>{}</goal>", request.text))
+    );
+    let requests = llm.requests();
+    let schema = requests[0].1.json_schema.as_ref().unwrap();
+    assert_eq!(
+        schema["anyOf"][1]["properties"]["actions"]["items"]["properties"]["front"],
+        json!({"const":false})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_does_not_give_a_button_the_number_of_a_read_only_scroll_area() {
+    let llm = ScriptLlm::new(vec![work_here(), says(answer_turn("Read."))]);
+    let h = compact_harness(llm.clone());
+    let mut snap = notes();
+    snap.elements.truncate(1);
+    snap.elements
+        .push(el(1, "AXScrollArea", "Article", r(10., 80.)));
+    h.s.fake.add_window(snap);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Scroll down."),
+        h.host.as_ref(),
+    )
+    .await;
+    let requests = llm.requests();
+    let schema = requests[1].1.json_schema.as_ref().unwrap();
+    let variants = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let scroll: Vec<_> = variants
+        .iter()
+        .map(|v| &v["properties"])
+        .filter(|p| {
+            p["do"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scroll_down"))
+        })
+        .collect();
+    assert_eq!(scroll.len(), 1);
+    assert!(scroll[0].get("n").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_keeps_no_action_available_for_negative_and_conditional_requests() {
+    for (request, intent, hint) in [
+        (
+            "Don't open Notes. Leave everything alone.",
+            "other",
+            "actions []",
+        ),
+        (
+            r#"After approval, type "Blue" in Subject."#,
+            "prerequisite",
+            "approval is missing",
+        ),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(json!({"intent":intent})),
+            says(answer_turn("No change.")),
+        ]);
+        let h = compact_harness(llm.clone());
+        let mut draft = mail();
+        draft.elements[4].value = Some(String::new());
+        h.s.fake.add_window(draft);
+        let out = drive(&h.s.ctx, &mail_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 0);
+        let seen = llm.seen(1);
+        assert!(seen.rsplit_once("listed above.").unwrap().1.contains(hint));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_cannot_act_while_waiting_for_field_approval() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"intent":"prerequisite"})),
+        Box::new(|seen| json!({"actions":[{"do":"click","n":n_of(seen, "Flag")}]}).to_string()),
+        says(answer_turn("I will wait for approval.")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let mut draft = mail();
+    draft.elements[4].value = Some(String::new());
+    h.s.fake.add_window(draft);
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal(r#"After approval, type "Blue" in Subject."#),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 0);
+    assert!(clicks(&h.s.fake).is_empty());
+    let requests = llm.requests();
+    assert_eq!(
+        requests[1].1.json_schema.as_ref().unwrap()["properties"]["actions"],
+        json!({"const":[]})
+    );
+    assert_eq!(requests[2].1.messages.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_offers_only_visible_scroll_targets_and_menu_paths() {
+    let llm = ScriptLlm::new(vec![work_here(), says(answer_turn("Read."))]);
+    let h = compact_harness(llm.clone());
+    let mut snap = notes();
+    snap.elements.truncate(1);
+    snap.elements
+        .push(el(1, "AXTextArea", "Transcript", r(10., 80.)));
+    snap.elements
+        .push(el(2, "AXTextArea", "Comments", r(20., 120.)));
+    h.s.fake.add_window(snap);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Scroll the comments."),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = llm.seen(1);
+    let requests = llm.requests();
+    let schema = requests[1].1.json_schema.as_ref().unwrap();
+    let variants = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let mut scrolls = vec![];
+    for v in variants {
+        let props = &v["properties"];
+        let verbs = props["do"]["enum"].as_array().unwrap();
+        if verbs.contains(&json!("scroll_up")) && props.get("n").is_some() {
+            scrolls.push(props["n"]["enum"].clone());
+        }
+        if verbs.contains(&json!("click")) {
+            assert!(props["n"].get("enum").is_none());
+        }
+        if verbs.contains(&json!("menu")) {
+            assert_eq!(props["path"]["enum"], json!([["File", "New Note"]]));
+        }
+    }
+    let mut expected = [n_of(&seen, "Transcript"), n_of(&seen, "Comments")];
+    expected.sort();
+    assert_eq!(scrolls, vec![json!(expected)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_uses_the_destination_menu_without_reopening_the_app() {
+    let llm = ScriptLlm::new(vec![
+        says(switch_to("Notes")),
+        says(switch_to("Notes")),
+        says(answer_turn("Read.")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("Switch to Notes and use its File menu."),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 1);
+    let seen = llm.seen(1);
+    assert!(seen.contains("The app switch succeeded"));
+    assert!(seen.contains("use the listed menu path"));
+    let requests = llm.requests();
+    let schema = requests[1].1.json_schema.as_ref().unwrap();
+    assert!(
+        !schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["properties"]["do"]["enum"] == json!(["open"]))
+    );
+    assert_eq!(requests[2].1.messages.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn four_b_uses_a_named_menu_after_a_switch_without_reopening_the_app() {
     let llm = ScriptLlm::new(vec![
         says(json!({"action_app":"Notes","actions":[{"do":"open","app":"Notes","front":false}]})),
@@ -1836,23 +2030,25 @@ async fn four_b_uses_a_named_menu_after_a_switch_without_reopening_the_app() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn four_b_checks_the_replacement_click_without_reviving_a_canceled_launch() {
-    let llm = ScriptLlm::new(vec![
-        work_here(),
-        Box::new(|seen| {
-            json!({"action_app":"Mail","actions":[{"do":"click","n":n_of(seen,"Flag")}]})
-                .to_string()
-        }),
-        says(json!({"actions":[{"do":"open","app":"Notes","front":false}]})),
-        says(answer_turn("Done.")),
-    ]);
-    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
-    let request = goal("Open Notes.").adding(&["Stay here and click Flag instead.".into()]);
-    let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
-    assert_eq!(out.win.win, MAIL);
-    assert_eq!(out.actions, 1);
-    assert!(llm.seen(2).contains("control was used successfully"));
-    assert_eq!(llm.requests()[3].1.messages.len(), 3);
+async fn compact_checks_the_replacement_click_without_reviving_a_canceled_launch() {
+    for model in ["qwen3.5:4b", "qwen3.5:2b-q4_K_M"] {
+        let llm = ScriptLlm::new(vec![
+            work_here(),
+            Box::new(|seen| {
+                json!({"action_app":"Mail","actions":[{"do":"click","n":n_of(seen,"Flag")}]})
+                    .to_string()
+            }),
+            says(json!({"actions":[{"do":"open","app":"Notes","front":false}]})),
+            says(answer_turn("Done.")),
+        ]);
+        let h = local_preset_harness(llm.clone(), model);
+        let request = goal("Open Notes.").adding(&["Stay here and click Flag instead.".into()]);
+        let out = drive(&h.s.ctx, &mail_win(), &request, h.host.as_ref()).await;
+        assert_eq!(out.win.win, MAIL);
+        assert_eq!(out.actions, 1);
+        assert!(llm.seen(2).contains("control was used successfully"));
+        assert_eq!(llm.requests()[3].1.messages.len(), 3);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2131,28 +2327,30 @@ async fn four_b_field_can_follow_a_verified_write_to_a_different_field() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn four_b_keeps_both_fields_in_view_for_separate_instructions() {
-    let llm = ScriptLlm::new(vec![
-        Box::new(|seen| {
-            assert!(seen.contains("Never combine values."));
-            assert!(!seen.contains("Blank field:"));
-            json!({"action_app":"Renamer","actions":[{"do":"type","n":n_of(seen,"Find"),"text":"draft.pdf"}]}).to_string()
-        }),
-        Box::new(|seen| {
-            assert!(seen.contains("Never combine values."));
-            assert!(seen.contains(r#""Find" = "draft.pdf""#));
-            json!({"action_app":"Renamer","actions":[{"do":"type","n":n_of(seen,"Replace With"),"text":"final_v2.pdf"}]}).to_string()
-        }),
-        says(json!({"done":true})),
-    ]);
-    let h = local_preset_harness(llm, "qwen3.5:4b");
-    let form = renamer("");
-    let win = form.info.clone();
-    h.s.fake.add_window(form);
-    let request = r#"First type draft.pdf in Find. Then type "final_v2.pdf" in Replace With."#;
-    let out = drive(&h.s.ctx, &win, &goal(request), h.host.as_ref()).await;
-    assert_eq!(out.actions, 2);
-    assert_eq!(typed_texts(&h.s.fake), ["draft.pdf", "final_v2.pdf"]);
+async fn compact_keeps_both_fields_in_view_for_separate_instructions() {
+    for model in ["qwen3.5:4b", "qwen3.5:2b-q4_K_M"] {
+        let llm = ScriptLlm::new(vec![
+            Box::new(|seen| {
+                assert!(seen.contains("Never combine values."));
+                assert!(!seen.contains("Blank field:"));
+                json!({"action_app":"Renamer","actions":[{"do":"type","n":n_of(seen,"Find"),"text":"draft.pdf"}]}).to_string()
+            }),
+            Box::new(|seen| {
+                assert!(seen.contains("Never combine values."));
+                assert!(seen.contains(r#""Find" = "draft.pdf""#));
+                json!({"action_app":"Renamer","actions":[{"do":"type","n":n_of(seen,"Replace With"),"text":"final_v2.pdf"}]}).to_string()
+            }),
+            says(json!({"done":true})),
+        ]);
+        let h = local_preset_harness(llm, model);
+        let form = renamer("");
+        let win = form.info.clone();
+        h.s.fake.add_window(form);
+        let request = r#"First type draft.pdf in Find. Then type "final_v2.pdf" in Replace With."#;
+        let out = drive(&h.s.ctx, &win, &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 2);
+        assert_eq!(typed_texts(&h.s.fake), ["draft.pdf", "final_v2.pdf"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -15285,40 +15483,45 @@ async fn typing_before_a_line_break_never_adds_an_empty_line() {
 
 /// The 4B takes a fresh observation between placing the caret and typing.
 #[tokio::test(start_paused = true)]
-async fn four_b_checks_the_newly_observed_caret_across_turns() {
-    for (form, result) in [
-        ("Name:\nCity:", "Name: Dana\nCity:"),
-        ("City:\nName:", "City:\nName: Dana\n"),
-    ] {
-        let write = || {
-            says(
-                json!({"action_app":"Notes","action_kind":"edit_current_document",
+async fn compact_checks_the_newly_observed_caret_across_turns() {
+    for model in ["qwen3.5:4b", "qwen3.5:2b-q4_K_M"] {
+        for (form, result) in [
+            ("Name:\nCity:", "Name: Dana\nCity:"),
+            ("City:\nName:", "City:\nName: Dana\n"),
+        ] {
+            let write = || {
+                says(
+                    json!({"action_app":"Notes","action_kind":"edit_current_document",
             "actions":[{"do":"type","text":" Dana\n"}]}),
+                )
+            };
+            let mut steps: Vec<Turn> = vec![
+                Box::new(|seen| {
+                    json!({"action_app":"Notes","actions":[
+                        {"do":"caret_after","n":n_of(seen, "Note"),"text":"Name:"}
+                    ]})
+                    .to_string()
+                }),
+                write(),
+                write(),
+                says(answer_turn("Filled.")),
+            ];
+            if model == "qwen3.5:2b-q4_K_M" {
+                steps.insert(0, work_here());
+            }
+            let h = local_preset_harness(ScriptLlm::new(steps), model);
+            h.s.fake.add_window(form_note(form));
+            let out = drive(
+                &h.s.ctx,
+                &notes_win(),
+                &goal("Fill in my name"),
+                h.host.as_ref(),
             )
-        };
-        let llm = ScriptLlm::new(vec![
-            Box::new(|seen| {
-                json!({"action_app":"Notes","actions":[
-                    {"do":"caret_after","n":n_of(seen, "Note"),"text":"Name:"}
-                ]})
-                .to_string()
-            }),
-            write(),
-            write(),
-            says(answer_turn("Filled.")),
-        ]);
-        let h = local_preset_harness(llm, "qwen3.5:4b");
-        h.s.fake.add_window(form_note(form));
-        let out = drive(
-            &h.s.ctx,
-            &notes_win(),
-            &goal("Fill in my name"),
-            h.host.as_ref(),
-        )
-        .await;
-        assert_eq!(out.actions, 2);
-        let snap = h.s.fake.snapshot_of(NOTES).unwrap();
-        assert_eq!(snap.elements[1].value.as_deref(), Some(result));
+            .await;
+            assert_eq!(out.actions, 2);
+            let snap = h.s.fake.snapshot_of(NOTES).unwrap();
+            assert_eq!(snap.elements[1].value.as_deref(), Some(result));
+        }
     }
 }
 

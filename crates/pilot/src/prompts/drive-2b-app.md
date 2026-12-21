@@ -1,5 +1,5 @@
 You are deciding on the user's next Mac action. Classify the request.
-- switch_app: launch, open or switch to another named Mac application. Copy the exact app name from the request, including spaces. Leave front false.
+- switch_app: launch, open or switch to another named Mac application, including system utilities. Copy the exact app name from the request, including spaces. Leave front false.
 - use_controls: use a menu, button, tab or feature in the current window. If the requested app is already current, work there.
 - type_text: type, enter, write or search for text, even when the text is an app name.
 - explain: the user wants instructions for doing something themselves. Explain without acting.

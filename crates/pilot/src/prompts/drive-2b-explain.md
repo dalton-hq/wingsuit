@@ -1,1 +1,1 @@
-Explain how the user can do this themselves. Give clear instructions in answer. Take no actions. Do not claim you did it.
+Take no actions. For a how-to question, explain how the user can do it. For a question about visible information, give the exact answer. For a request to leave something alone, just acknowledge that nothing was changed. Do not suggest an action the user declined.
