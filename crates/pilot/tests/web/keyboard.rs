@@ -727,7 +727,13 @@ async fn a_key_the_agent_chooses_for_a_focused_editor_can_use_the_keyboard() {
 
 #[tokio::test(start_paused = true)]
 async fn return_can_add_a_heading_and_the_actual_message_to_the_same_document() {
-    for (appended, changed) in [(true, false), (true, true), (false, false)] {
+    for (appended, changed, redraw) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+        (false, false, true),
+        (false, false, false),
+    ] {
         let (p, llm) = editor(&[DRAFT, PRESS_RETURN, SOLVED, VERDICT]);
         let win = guide_page().info.win;
         let mut page = p.fake.snapshot_of(win).unwrap();
@@ -736,13 +742,37 @@ async fn return_can_add_a_heading_and_the_actual_message_to_the_same_document() 
             .push(el(40, "AXHeading", "Project", r(110., 140.)));
         page.elements
             .push(el(41, "AXStaticText", "Look at café #3?", r(110., 170.)));
+        if redraw {
+            page.elements
+                .push(el(44, "AXHeading", "Previous author", r(110., 180.)));
+        }
         p.fake.add_window(page);
+        // A scrolling transcript evicts an old heading and briefly disables the
+        // editor while the newly submitted message is laid out.
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        p.fake.on_read(win, move |s| {
+            // A rich text editor also exposes its own draft as static text.
+            s.elements.retain(|e| e.idx != 45);
+            if let Some(draft) = s.elements[1].value.as_deref() {
+                let mut echo = el(45, "AXStaticText", draft, r(200., 500.));
+                echo.path = "AXWindow/AXWebArea/AXTextArea/AXStaticText".into();
+                s.elements.push(echo);
+            }
+            if redraw && s.elements.iter().any(|e| e.label == "Author") {
+                s.elements[1].enabled =
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
+            }
+        });
         p.fake
             .set_key_effect(win, "return", wingsuit_hands::driver::Effect::Unverifiable);
         p.fake.on_keys(win, "return", move |s| {
             let draft = s.elements[1].value.take().unwrap();
+            s.elements.retain(|e| e.idx != 45);
             if changed {
                 s.elements[2].label = "Other conversation".into();
+            }
+            if redraw {
+                s.elements.pop();
             }
             s.elements
                 .push(el(42, "AXHeading", "Author", r(110., 190.)));

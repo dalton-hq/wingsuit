@@ -1723,9 +1723,9 @@ pub(crate) fn same_editor_context(before: &WindowSnapshot, after: &WindowSnapsho
     context(before).eq(context(after))
 }
 
-/// A new message may add headings of its own. Keep every previously observed
-/// heading and selection, and require a new copy of the exact draft outside
-/// the editor. The caller also verifies the document and the cleared field.
+/// A new message can add headings or scroll older rows out of the tree.
+/// A changed transcript needs a new copy of the exact draft outside the
+/// editor. The caller also verifies the document and the cleared field.
 pub(crate) fn submission_context(
     before: &WindowSnapshot,
     after: &WindowSnapshot,
@@ -1753,15 +1753,24 @@ pub(crate) fn submission_context(
                 e.role == "AXStaticText"
                     && !verify::is_secure(e)
                     && (e.label == draft || e.value.as_deref() == Some(draft))
+                    // Rich editors mirror their own value in a static child.
+                    // Only count copies outside editable controls.
+                    && !e.path.split('/').any(commit::is_text_role)
             })
             .count()
     };
     let mut current = headings(after);
+    let appended =
+        headings(before).all(|label| current.next() == Some(label)) && current.next().is_some();
+    let same_topic = headings(before).next().is_some_and(|label| {
+        !label.trim().is_empty()
+            && before.info.title.contains(label)
+            && headings(after).next() == Some(label)
+    });
     !draft.trim().is_empty()
         && before.info.title == after.info.title
         && selection(before).eq(selection(after))
-        && headings(before).all(|label| current.next() == Some(label))
-        && current.next().is_some()
+        && (appended || same_topic)
         && copies(after) > copies(before)
 }
 

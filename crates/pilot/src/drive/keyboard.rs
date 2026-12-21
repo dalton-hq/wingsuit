@@ -280,15 +280,23 @@ impl FieldInput<'_> {
                     continue;
                 }
                 let was = el.value.as_deref().unwrap_or_default();
-                let same = if keys.is_some_and(is_bare_return) {
+                let submitting = keys.is_some_and(is_bare_return) && !was.trim().is_empty();
+                let same = if submitting {
                     step::submission_context(&before, &after, was)
                 } else {
                     step::same_editor_context(&before, &after)
                 };
-                if !same {
-                    return false;
-                }
-                let Some(now) = self.target(&after) else {
+                let Some(now) = self.target(&after).filter(|_| same) else {
+                    // Submission can briefly replace the editor or its surrounding
+                    // rows. Only retry observation within this window and deadline.
+                    if submitting
+                        && after.info.win == before.info.win
+                        && after.info.bundle_id == before.info.bundle_id
+                        && after.info.title == before.info.title
+                    {
+                        sleep(step::TEXT_POLL).await;
+                        continue;
+                    }
                     return false;
                 };
                 read_field = true;
@@ -296,7 +304,7 @@ impl FieldInput<'_> {
                 let verified = match intent.dictation.as_deref() {
                     Some(text) => verify::typed(Some(was), value, text, false) == Some(true),
                     None if keys.is_some_and(is_bare_return) => {
-                        !was.is_empty() && value.is_none_or(str::is_empty)
+                        submitting && value.is_none_or(str::is_empty)
                     }
                     None if keys.is_some_and(navigation) => {
                         now.focused
