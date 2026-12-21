@@ -150,6 +150,7 @@ pub fn account_provider(account: &str) -> Option<&'static CompatProvider> {
     provider(account_name(account)?)
 }
 
+/// The provider name of a primary or `name#<uuid>` account, or `None` for a malformed id.
 fn account_name(account: &str) -> Option<&str> {
     // The primary account: the provider's own name.
     let Some((name, uuid)) = account.split_once('#') else {
@@ -165,18 +166,26 @@ fn account_name(account: &str) -> Option<&str> {
 /// Saved keys share the account picker, even when they use different HTTP APIs.
 #[derive(Clone, Copy)]
 pub struct KeyProvider {
+    /// Account id prefix saved with the key, such as `anthropic-api`.
     pub name: &'static str,
+    /// Provider name shown in Settings.
     pub label: &'static str,
+    /// Page where the user creates a key.
     pub keys_url: &'static str,
+    /// HTTP API that the saved key calls.
     pub api: KeyApi,
 }
 
+/// Selects the wire protocol for a saved provider key.
 #[derive(Clone, Copy)]
 pub enum KeyApi {
+    /// Claude Messages API with an `x-api-key` header.
     Anthropic,
+    /// OpenAI Chat Completions API at this provider.
     Compat(&'static CompatProvider),
 }
 
+/// Claude API keys get their own account name, separate from the Claude sign-in.
 const CONSOLE: KeyProvider = KeyProvider {
     name: "anthropic-api",
     label: "Claude API",
@@ -184,6 +193,7 @@ const CONSOLE: KeyProvider = KeyProvider {
     api: KeyApi::Anthropic,
 };
 
+/// Every provider that accepts a saved key, with the Claude API first.
 pub fn key_providers() -> impl Iterator<Item = KeyProvider> {
     std::iter::once(CONSOLE).chain(PROVIDERS.iter().map(|p| KeyProvider {
         name: p.name,
@@ -193,6 +203,7 @@ pub fn key_providers() -> impl Iterator<Item = KeyProvider> {
     }))
 }
 
+/// The key provider for a primary or named account id.
 pub fn key_provider(account: &str) -> Option<KeyProvider> {
     let name = account_name(account)?;
     key_providers().find(|p| p.name == name)
@@ -201,6 +212,7 @@ pub fn key_provider(account: &str) -> Option<KeyProvider> {
 /// Strip only the account prefix, keeping Claude speed presets intact.
 pub fn console_model(id: &str) -> Option<(&str, &str)> {
     let (account, model) = id.split_once(':')?;
+    // Only Claude ids on a valid Claude API account qualify, so other ids stay on their provider.
     (account_name(account)? == CONSOLE.name && model.starts_with("claude-"))
         .then_some((account, model))
 }

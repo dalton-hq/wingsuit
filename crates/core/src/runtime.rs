@@ -836,35 +836,43 @@ fn build_llm(
     Ok(Arc::new(router.with_failover(tracer.clone())))
 }
 
+/// Limit earlier cloud consent to accounts selected for a job.
 fn account_allowed(cfg: &Config, account: &str) -> bool {
     let m = &cfg.models;
     cfg.privacy.connected_provider_consent
         || [&m.llm_plan, &m.llm_deep, &m.llm_reason, &m.llm_backup]
             .into_iter()
             .any(|id| {
+                // Only bare Claude IDs belong to the external sign-in.
                 if account == "anthropic" {
                     id.starts_with("claude-")
                 } else {
+                    // Match the full account prefix, including a named key.
                     id.split_once(':')
                         .is_some_and(|(prefix, _)| prefix == account)
                 }
             })
 }
 
+/// Identify credentials that Settings cannot replace or remove.
 fn managed_key(p: KeyProvider, account: &str) -> bool {
-    // Environment credentials belong to the external Claude connection.
+    // The external Claude connection owns environment credentials, so saved API keys stay editable.
     match p.api {
         KeyApi::Anthropic => false,
+        // An environment override controls only the primary account.
         KeyApi::Compat(c) => account == p.name && std::env::var_os(c.key_env).is_some(),
     }
 }
 
+/// Use the same API and saved credential for discovery and task requests.
 fn key_client(p: KeyProvider, key: String) -> Arc<dyn LlmClient> {
     match p.api {
+        // Each compatible service has its own versioned base URL.
         KeyApi::Compat(compat) => {
             let base = Url::parse(compat.base).expect("constant URL");
             Arc::new(CompatClient::new(compat, base, key, false))
         }
+        // Console keys use the native Claude API independently of sign-in.
         KeyApi::Anthropic => {
             let base = Url::parse(ANTHROPIC_API).expect("constant URL");
             Arc::new(AnthropicClient::new(base, Credential::ApiKey(key), false))
@@ -886,9 +894,11 @@ fn with_providers(
         if !account_allowed(cfg, account) {
             continue;
         }
+        // Unknown saved accounts cannot supply a request destination.
         let Some(p) = key_provider(account) else {
             continue;
         };
+        // Keep the live consent check around every account client.
         let inner = key_client(p, key.clone());
         router = router.with_account(
             account,
@@ -1266,18 +1276,13 @@ async fn cloud_providers(
         // Only saved keys can have a display name.
         let account = labels.get(&name).cloned();
         async move {
+            // Show saved accounts before consent without contacting providers.
             let (state, models) = match key {
                 None => (ProviderState::NoKey, Vec::new()),
                 Some(_) if !allowed => (ProviderState::Unchecked, Vec::new()),
                 Some(key) => {
-                    let listed = match p.api {
-                        KeyApi::Anthropic => key_client(p, key).models().await,
-                        KeyApi::Compat(c) => {
-                            let base = Url::parse(c.base).expect("constant URL");
-                            wingsuit_llm::compat::list_models(c, &base, &key, false).await
-                        }
-                    };
-                    match listed {
+                    // Each client already knows how to list its own chat models.
+                    match key_client(p, key).models().await {
                         Ok(listed) => (
                             ProviderState::Ready,
                             listed
@@ -2421,6 +2426,7 @@ mod tests {
         assert!(!router_for(&cfg, &[("openrouter", "sk-or-1")]).uses_cloud_for(LlmRole::Reason));
     }
 
+    /// Account prefixes keep Console keys separate from each other and from sign-in.
     #[test]
     fn console_keys_route_by_account_without_enabling_the_claude_login() {
         let mut cfg = Config::default();
@@ -2432,7 +2438,11 @@ mod tests {
         cfg.set_key("models.claude_enabled", serde_json::json!(false))
             .unwrap();
         assert!(cfg.models.llm_backup.is_empty());
-        let keys = [("anthropic-api", "personal"), ("anthropic-api#work", "work")];
+        // Selecting the work key must never fall back to the personal key.
+        let keys = [
+            ("anthropic-api", "personal"),
+            ("anthropic-api#work", "work"),
+        ];
         let router = router_for(&cfg, &keys);
         let (client, model) = router.pick(LlmRole::Reason);
         assert_eq!(client.provider(), "anthropic");

@@ -41,7 +41,8 @@ struct LocalPlan: Equatable {
               settings["models.ollama_url"]?.stringValue == Self.endpoint,
               let fast = settings["models.local_plan"]?.stringValue, !fast.isEmpty,
               let vision = settings["models.local_deep"]?.stringValue, !vision.isEmpty else { return nil }
-        var selected = fast == vision ? [fast] : [fast, vision]
+        var selected = fast == vision ? [fast] : [fast, vision]  // Ollama tags to install, without repeats.
+        // An empty Think follows Fast, so only its own distinct model adds a download.
         if let think = settings["models.local_reason"]?.stringValue, !think.isEmpty, !selected.contains(think) {
             selected.append(think)
         }
@@ -332,22 +333,30 @@ private extension LocalModels.Phase {
 struct OllamaDownloadControls: View {
     @ObservedObject var local = LocalModels.shared
 
+    /// Keep downloads under Runs on without adding a second model picker.
     var body: some View {
         switch local.phase {
+        // Keep setup controls hidden until a download needs attention.
         case .hidden, .ready, .starting:
             EmptyView()
+        // A shared model needs only one download.
         case let .missing(names):
             let models = names.map(ModelOptions.label).joined(separator: ", ")
             Text("\(models) · not installed").font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             PillButton.secondary("Download") {
+                // Clear the setup preset so Download uses the saved job choices.
                 local.choice = nil
                 local.installOrUse()
             }
+        // Identify the active tag when several jobs need downloads.
         case let .pulling(name, progress):
             Text("Downloading \(ModelOptions.label(name))…").font(.system(size: 12))
+            // Only show a percentage when the server reports progress.
             if let progress { ProgressView(value: progress).progressViewStyle(.linear) }
+            // Refresh cancels the pull and reads what is installed again.
             PillButton.secondary("Cancel") { local.refresh() }
+        // Show the reason and let the user check again.
         case let .failed(reason):
             Text(reason).font(.system(size: 12)).foregroundStyle(Theme.amberInk)
                 .fixedSize(horizontal: false, vertical: true)
@@ -356,6 +365,7 @@ struct OllamaDownloadControls: View {
     }
 }
 
+/// First-time setup can assign a suggested model to several jobs at once.
 struct LocalModelCard: View {
     @ObservedObject var local = LocalModels.shared
     @Environment(\.snapshot) private var snapshot
@@ -394,6 +404,7 @@ struct LocalModelCard: View {
 
     @ViewBuilder private var action: some View {
         switch local.phase {
+        // Installed models need no action in the card.
         case .hidden, .ready: EmptyView()
         case .missing:
             switch local.step {

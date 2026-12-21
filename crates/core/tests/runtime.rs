@@ -1311,6 +1311,7 @@ async fn a_provider_key_typed_in_settings_is_kept_privately() {
     rt.shutdown().await;
 }
 
+/// Disconnecting a saved key clears only jobs that reference that account.
 #[tokio::test]
 async fn removing_a_console_key_preserves_the_login_and_other_models() {
     let env = env().await;
@@ -1337,6 +1338,7 @@ async fn removing_a_console_key_preserves_the_login_and_other_models() {
         .iter()
         .find(|p| p.name == "anthropic-api")
         .unwrap();
+    // Saving a key while local must neither contact Claude nor echo the secret.
     assert_eq!(api.state, ProviderState::Unchecked);
     assert_eq!(api.account.as_deref(), Some("Work"));
     assert!(!format!("{report:?}").contains("fake-console-key"));

@@ -187,8 +187,10 @@ async fn stops_at_five_distinct_models_and_avoids_busy_models() {
     assert_eq!(sink.spans()[7].attrs["model"], "first");
 }
 
+/// Gemini 4 runs as the selected model, but retries skip it by id and by canonical alias.
 #[tokio::test]
 async fn gemini_four_is_only_used_when_selected_as_the_primary() {
+    // Streaming and plain calls share the same retry path.
     for stream in [true, false] {
         let mut a = vendor(
             "gemini",
@@ -200,6 +202,7 @@ async fn gemini_four_is_only_used_when_selected_as_the_primary() {
             ],
             vec![busy(), success()],
         );
+        // `alias` hides Gemini 4 behind its canonical id.
         Arc::get_mut(&mut a).unwrap().models[1].canonical = Some("google/gemini-4-carbon".into());
         let mut cfg = LlmConfig::default();
         cfg.deep.0 = ModelRef::cloud("gemini:gemini-4-neon");
@@ -219,6 +222,7 @@ async fn gemini_four_is_only_used_when_selected_as_the_primary() {
         let spans = sink.spans();
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].attrs["model"], "gemini-4-neon");
+        // Only the retry records the selected group’s weight.
         assert!(spans[0].attrs.get("retry_weight").is_none());
         assert_eq!(spans[1].attrs["model"], "gemini-3.1-flash-lite");
         assert_eq!(spans[1].attrs["retry_weight"], 8);

@@ -93,6 +93,7 @@ impl WithBackup {
         }
     }
 
+    /// Record the account and retry decision without including request content.
     fn attempt(
         &self,
         choice: &Candidate,
@@ -118,6 +119,7 @@ impl WithBackup {
             .attr("reason", json!(reason))
             .attr("stream", json!(stream))
             .attr("outcome", json!("cancelled"));
+        // Only a randomly selected retry has a group weight.
         if reason != "preferred" {
             span = span.attr("retry_weight", json!(choice.retry_weight()));
         }
@@ -130,6 +132,7 @@ impl WithBackup {
         Some(span)
     }
 
+    /// Keep streaming and single-response requests on the same retry policy.
     async fn run(
         &self,
         model: &str,
@@ -162,6 +165,7 @@ impl WithBackup {
                         }
                         None => self.alternatives.clone(),
                     };
+                    // Some models are never retry targets, even as a fixed backup.
                     options.retain(Candidate::allowed_backup);
                     choices = Some(options);
                 }

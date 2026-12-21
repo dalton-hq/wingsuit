@@ -889,6 +889,7 @@ async fn a_model_too_big_for_this_mac_is_refused_before_any_request() {
         );
         let text = err.to_string();
         assert!(text.contains(model) && text.contains("16 GB"), "{text}");
+        // The message shows the estimate and the per-model limit.
         assert!(
             text.contains("6.4 GiB") && text.contains("5.6 GiB"),
             "{text}"

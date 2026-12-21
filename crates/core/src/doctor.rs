@@ -707,7 +707,9 @@ pub async fn quick_check(cfg: &Config, picker_ok: bool) -> Check {
 fn local_models(cfg: &Config) -> Vec<String> {
     let m = &cfg.models;
     let mut out: Vec<String> = Vec::new();
+    // Follow the order of the three local menus in Settings.
     for model in [&m.local_plan, &m.local_reason, &m.local_deep] {
+        // Think can follow Fast, and any two jobs can share a download.
         if !model.is_empty() && !out.contains(model) {
             out.push(model.clone());
         }
@@ -1456,6 +1458,7 @@ mod tests {
         let check = ollama_check(&cfg).await;
         assert!(check.ok && check.fix.is_none(), "{check:?}");
         assert_eq!(check.detail, format!("{at} has qwen3.5:9b"));
+        // A separate Think model can be missing even when Fast is ready.
         cfg.models.local_reason = "think:4b".into();
         let check = ollama_check(&cfg).await;
         assert_eq!(check.detail, format!("{at} is missing think:4b"));

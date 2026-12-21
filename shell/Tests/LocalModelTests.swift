@@ -35,8 +35,10 @@ func localModelTests() {
         settings["models.local_deep"] = .string("other")
         expectEqual(LocalPlan(settings)?.missing(from: ["other:latest"]), ["qwen3.5:4b"])
         expectEqual(LocalPlan(settings)?.missing(from: ["qwen3.5:4b"]), ["other"])
+        // A distinct Think model is part of the download plan.
         settings["models.local_reason"] = .string("think:4b")
         expectEqual(LocalPlan(settings)?.missing(from: ["qwen3.5:4b", "other:latest"]), ["think:4b"])
+        // An empty or shared Think adds no download.
         for choice in ["", "qwen3.5:4b", "other"] {
             settings["models.local_reason"] = .string(choice)
             expectEqual(LocalPlan(settings)?.models, ["qwen3.5:4b", "other"])

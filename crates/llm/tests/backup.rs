@@ -254,6 +254,7 @@ fn cfg(backup: Option<&str>) -> LlmConfig {
     }
 }
 
+/// The Gemini 4 rule also applies to a backup the user named, so the busy error is returned.
 #[tokio::test]
 async fn a_fixed_backup_cannot_retry_on_gemini_four() {
     let busy = LlmError::Status(503, "busy".into());

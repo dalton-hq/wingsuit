@@ -72,9 +72,11 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
             },
         )
     };
+    // Resolve the link each time so changing Fast also updates an unassigned Think.
     let reason = if m.local_reason.is_empty() {
         &m.local_plan
     } else {
+        // An explicit Think choice survives later changes to Fast.
         &m.local_reason
     };
     LlmConfig {
@@ -389,6 +391,7 @@ mod tests {
 
         cfg.set_key("models.local_reason", serde_json::json!("think:4b"))
             .unwrap();
+        // A local override must leave cloud routing and both other jobs alone.
         let split = llm_config(&cfg);
         assert_eq!(split.reason.1.model, "think:4b");
         assert_eq!(split.reason.1.provider, Provider::Ollama);

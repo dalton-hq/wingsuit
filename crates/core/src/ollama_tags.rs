@@ -59,6 +59,7 @@ pub async fn fetch(raw_url: &str) -> Result<Value, TagsError> {
 /// `model` when that is missing. `vision` is true when its `capabilities` list `"vision"`; older
 /// Ollama versions list none, so their models read as text-only.
 pub fn installed(tags: &Value) -> Vec<OllamaModel> {
+    // Compare every installed tag against the same physical RAM budget.
     let ram = crate::sysinfo::total_ram_bytes();
     let text = |m: &Value, key: &str| {
         m.get(key)
@@ -86,7 +87,9 @@ pub fn installed(tags: &Value) -> Vec<OllamaModel> {
         .collect()
 }
 
+/// Send the runtime decision to Settings, with display sizes rounded to whole MiB.
 pub fn memory_report(name: &str, ram: u64) -> Option<ModelMemory> {
+    // An unknown model size must stay distinct from a model that fits.
     let usage = model_memory(name, ram)?;
     Some(ModelMemory {
         estimate_mib: (usage.estimate_gib * 1024.0).round() as u64,
@@ -109,6 +112,7 @@ mod tests {
         }
     }
 
+    /// The same Mac can run Qwen 4B and still reject Holo 9B.
     #[test]
     fn memory_report_for_a_16_gib_mac() {
         let ram = 16 << 30;

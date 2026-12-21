@@ -315,6 +315,7 @@ impl OllamaClient {
         }
     }
 
+    /// Apply the same memory guard to streaming and single-response requests.
     fn request(
         &self,
         model: &str,
@@ -322,6 +323,7 @@ impl OllamaClient {
         stream: bool,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, true)?;
+        // Refuse a model known to be too big before Ollama starts loading it.
         if let Some(usage) = model_memory(model, self.memory)
             && !usage.fits()
         {
@@ -434,16 +436,21 @@ pub fn param_billions(model: &str) -> Option<f64> {
     best
 }
 
+/// Estimated memory for one local model against the share Wingsuit allows on this Mac.
 pub struct ModelMemory {
+    /// Weights plus runtime overhead, in GiB.
     pub estimate_gib: f64,
+    /// Per-model share of this Mac's RAM, never below the floor, in GiB.
     pub limit_gib: f64,
 }
 
 impl ModelMemory {
+    /// Whether the estimate stays within the per-model limit.
     pub fn fits(&self) -> bool {
         self.estimate_gib <= self.limit_gib
     }
 
+    /// Error text that shows both numbers, so the user can pick a model that fits.
     fn message(&self, model: &str, memory: u64) -> String {
         format!(
             "{model} needs about {:.1} GiB. Wingsuit allows {:.1} GiB per model on this {:.0} GB Mac. Choose a smaller model in Settings › Models.",
@@ -456,6 +463,7 @@ impl ModelMemory {
 
 /// Unknown RAM or model size leaves the estimate unavailable.
 pub fn model_memory(model: &str, memory: u64) -> Option<ModelMemory> {
+    // Zero means the RAM size could not be read.
     if memory == 0 {
         return None;
     }

@@ -278,16 +278,20 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 
 ## Models
 
-Settings › Models has one switch and four model slots. **Runs on** chooses On this Mac (the default: every model is local, and nothing leaves loopback) or Cloud. Each slot takes any model from a provider you've connected. **Pick for me** fills the slots with the best model of each kind your providers list.
+In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud**. On this Mac is the default. The three local menus use the same list of installed Ollama models. Cloud adds **Backup** and lets you choose models from connected accounts or use **Pick for me**.
 
 | Slot | What it does | On this Mac (16 GB) | Cloud on first launch |
 |---|---|---|---|
 | **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Unassigned |
-| **Think** | Hard steps: after a failure, when stuck, or before it asks you | Same as Fast, or a separate Ollama model | Unassigned |
+| **Think** | Helps when a step fails or before Wingsuit asks you | Same as Fast, or a separate Ollama model | Unassigned |
 | **Sees the screen** | Reads a picture of the window when its words aren't enough | Qwen on a clean packaged install, or your saved vision model | Unassigned |
 | **Backup** | Preferred within its price group | — | Unassigned |
 
-**Local recovery.** Under **On this Mac**, leave **Think** on **Same as Fast** to use one planner, or choose another installed model. When Fast cannot produce a usable plan after a correction, a separate Think model can take over. Wingsuit asks Ollama to unload the previous model when switching. Each model must fit the memory limit on its own. Pictures go to **Sees the screen**. The cloud Backup slot stays off in local mode.
+**Local recovery.** When Fast cannot produce a usable plan after a correction, a separate Think model can take over. With **Same as Fast**, Wingsuit can try once more from the original request and window without repeating the rejected answers. Pictures go to **Sees the screen**.
+
+**Memory.** Wingsuit asks Ollama to unload the previous model when switching. Settings compares each model’s estimated memory use with the same limit Wingsuit checks before loading it. On a 16 GiB Mac, the limit is 5.6 GiB per model. Qwen 3.5 4B needs an estimated 3.4 GiB and Holo 9B needs 6.4 GiB. If Wingsuit cannot estimate the size, it says so. A model that fits can still fail if the Mac is short on free memory.
+
+**Screen actions.** When a shortcut leaves the screen unchanged, Wingsuit checks the result before typing into a field. It can use a visible control instead of repeating the shortcut. After a right-click or double-click on a screenshot, it checks the window before the next action.
 
 **Working while Wingsuit plans.** You can work in another window. If the view changes in the agent’s window, Wingsuit checks numbered controls again before using them. If the document, target or page changed, it plans again. A click based on an old screenshot always needs a fresh plan after a view change. If planning fails, the bar shows the reason.
 
@@ -301,7 +305,7 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 
 **If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It skips models known to lack a required feature. You can select Gemini 4 manually for a primary role. **Pick for me** and automatic retries skip Gemini 4, even if it was saved as Backup.
 
-**Retry costs.** Wingsuit estimates cost from model names. It gives Flash-Lite and similar models a weight of 8, Flash and similar models 3, and other or unknown models 1. Each retry draws a group at random using these weights. Only groups with available models take part. Within that group, Wingsuit prefers a different provider, then your Backup, and breaks ties at random. It can try the same model on a second account if you set it as Backup. Actual prices and free quotas depend on your account.
+**Retry costs.** Wingsuit estimates cost from model names. It gives Flash-Lite and similar models a weight of 8, Flash and similar models 3, and other or unknown models 1. Each retry draws a group at random using these weights. Only groups with available models take part. Within that group, Wingsuit prefers a different provider, then your Backup, then a model known to support structured replies. It breaks remaining ties at random. It can try the same model on a second account if you set it as Backup. Actual prices and free quotas depend on your account.
 
 If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
 

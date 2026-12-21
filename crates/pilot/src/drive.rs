@@ -681,11 +681,14 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
 
 // Parser details can include private text. Only the fixed message goes to the bar and trace.
 struct Rejection {
+    /// Parser detail for the model's one correction, never shown or traced.
     feedback: String,
+    /// Fixed text safe for the bar and the turn trace.
     message: &'static str,
 }
 
 impl Rejection {
+    /// Pair a correction for the model with a safe message for the user.
     fn new(feedback: impl Into<String>, message: &'static str) -> Self {
         Self {
             feedback: feedback.into(),
@@ -694,6 +697,7 @@ impl Rejection {
     }
 }
 
+/// Parses one model turn, keeping the model's feedback apart from the fixed user message.
 fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
     let t = text.trim();
     let t = t
@@ -709,6 +713,7 @@ fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
     plain_verbs(&mut v);
     let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| {
         let detail = e.to_string();
+        // Map serde's error kind to fixed text so the model's words never reach the bar.
         let message = if detail.starts_with("unknown variant") {
             "The model chose an option Wingsuit does not support."
         } else if detail.starts_with("missing field") {
@@ -2483,6 +2488,7 @@ impl NoPlan {
     fn stopped(&self) -> &str {
         match self {
             NoPlan::Slow => copy::DRIVE_SLOW,
+            // The memory reason names a limit the person can act on.
             NoPlan::Unreachable(wingsuit_llm::LlmError::NotEnoughMemory(why)) => why,
             NoPlan::Unreachable(_) => copy::DRIVE_NO_MODEL,
             NoPlan::Refused => "I couldn’t use a model for this request.",
@@ -3069,9 +3075,13 @@ const RECHECK_HEDGE: Duration = Duration::from_secs(6);
 /// A malformed first response costs tokens too.
 #[derive(Default)]
 struct TurnCost {
+    /// Model calls made for this turn.
     attempts: u32,
+    /// Fixed rejection messages, in order, without model text.
     rejections: Vec<&'static str>,
+    /// Input tokens across every attempt.
     input_tokens: u64,
+    /// Output tokens across every attempt.
     output_tokens: u64,
 }
 
@@ -3266,6 +3276,7 @@ async fn decide(
                 return (Err(NoPlan::Slow), model, ms_since(started));
             }
             Err(why) => {
+                // Explain why the model stopped without quoting its reply.
                 let message = match why {
                     Unanswered::Slow => "The model ran out of time while correcting its plan.",
                     Unanswered::Runaway => "The model kept repeating the same words.",
@@ -3298,8 +3309,10 @@ async fn decide(
                 continue;
             }
         }
+        // A truncated reply must never run even if part of it parses.
         let parsed = match res.stop {
             StopReason::EndTurn => parse_plan(&res.text).and_then(|mut turn| {
+                // Validate the app and action count before accepting an otherwise valid reply.
                 if !app_decision.allows(&turn) {
                     Err(Rejection::new(
                         "follow the current app decision and use only the allowed actions",
@@ -3333,8 +3346,10 @@ async fn decide(
             )),
             _ => Err(Rejection::new("no answer", "The model gave no answer.")),
         };
+        // Trace each rejection by its fixed message.
         if let Err(error) = &parsed {
             cost.rejections.push(error.message);
+            // A cut-off answer while handing over gets no correction turn.
             if res.stop == StopReason::MaxTokens && hands_over {
                 return (
                     Err(NoPlan::Confused(error.message)),
@@ -3378,6 +3393,7 @@ async fn decide(
                 let why = error.feedback;
                 garbled = true;
                 host.progress(Progress::RetryPlan);
+                // Reserve a fresh attempt for local runs with no other planner.
                 if !cloud && !can_escalate(llm) {
                     recovery = Some(req.messages.len());
                 }
@@ -3394,6 +3410,7 @@ async fn decide(
             }
             // Ask again from the original window, without the rejected answers to copy.
             Err(error) => {
+                // Consume the retry once so repeated bad replies cannot extend the loop.
                 let Some(fresh) = recovery.take() else {
                     return (
                         Err(NoPlan::Confused(error.message)),
@@ -3408,6 +3425,7 @@ async fn decide(
                     &format!("{prompt}\n{}", compact::RECOVER),
                     &ctx.cfg.instructions,
                 );
+                // Attach only the safe reason to the original request.
                 if let Some(ask) = req.messages.last_mut() {
                     ask.parts.push(Part::Text(format!(
                         "\nTwo answers were rejected. {why} Plan again from the goal and window above.\n"
@@ -3419,6 +3437,7 @@ async fn decide(
         }
         retried = true;
     }
+    // Only a failed document review leaves the loop without returning.
     let why = "The model could not confirm the edit to the existing document.";
     (Err(NoPlan::Confused(why)), model, ms_since(started))
 }
@@ -3527,7 +3546,9 @@ struct Did {
 }
 
 impl Did {
+    /// Recheck the window before repeating a press that lost its page.
     fn page_disappeared(scratch: &mut Scratch) -> Self {
+        // The point-click route belonged to the page that is gone.
         scratch.point_lands = None;
         Self {
             flow: Flow::Look,
@@ -5853,6 +5874,7 @@ async fn act_one(
         }
         _ => {}
     }
+    // A press that took the page away is not a success, even when the driver reported one.
     if matches!(act.verb, Verb::Click | Verb::Select)
         && let Some(after) = &acted.page_after
         && tab::lost_document(after, win)
@@ -6407,6 +6429,7 @@ async fn click_at(
                     }
                     Ok(true) => {
                         front = true;
+                        // The user lent the pointer for the same gesture.
                         clicked =
                             match click_point(ctx, win, (x, y), press, front, host, goal).await {
                                 Ok(clicked) => clicked,
@@ -6478,6 +6501,7 @@ async fn click_point(
             .await
             .map(|done| done.map(drop))
     } else {
+        // Stop on a locked screen even when the gesture runs in the background.
         match ctx
             .driver
             .click_point_as(&ctx.session, win.win, x, y, press)
@@ -7033,6 +7057,7 @@ async fn in_window_by_mouse(
         Ok(false) => return Err(changed()),
         Err(end) => return Err(Did::end(false, "stopped", end)),
     }
+    // This fallback activates a listed control with one ordinary click.
     match host.click_in_front(&ctx.session, win.win, x, y, None).await {
         None => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
         Some(Err(why)) => {
@@ -7237,6 +7262,7 @@ async fn by_pointer(
     if let Some(png) = shot {
         scratch.shot = Some((win.win, scratch.batch, png));
     }
+    // Never send a pointer click to a window that already lost its page.
     if tab::lost_document(&before, win) {
         return Err(Did::page_disappeared(scratch));
     }
@@ -7339,6 +7365,7 @@ async fn by_pointer(
             () = sleep(POINTER_POLL) => {}
         }
         let after = read().await?;
+        // A vanished page is not the change that confirms the click.
         if tab::lost_document(&after, win) {
             return Err(Did::page_disappeared(scratch));
         }
@@ -7527,6 +7554,7 @@ impl<'a> Deadline<'a> {
     }
 }
 
+/// Keep each planned action tied to the window state that the model saw.
 #[allow(clippy::too_many_arguments)]
 async fn run(
     ctx: &AgentCtx,
@@ -7863,6 +7891,7 @@ async fn run(
             }
             Err(end) => return end,
         };
+        // Carry the expected window through any recheck after planning.
         let checked_target = if theirs { None } else { expected.take() };
         // A window the last batch opened late, after its own check: this turn works in it.
         if turn > 1
@@ -8150,6 +8179,7 @@ async fn run(
                 span = span.attr("page_geometry", json!(web::page_geometry(&obs.snap)));
             }
         }
+        // A recovery picture uses an escalation, so it cannot repeat without limit.
         if escalate || (recover && image.is_some()) {
             escalations += 1;
         }
@@ -8185,6 +8215,7 @@ async fn run(
             .attr("attempts", json!(cost.attempts))
             .attr("input_tokens", json!(cost.input_tokens))
             .attr("output_tokens", json!(cost.output_tokens));
+        // Rejections hold only fixed messages, so they are safe to trace.
         let span = if cost.rejections.is_empty() {
             span
         } else {
@@ -8300,14 +8331,18 @@ async fn run(
                 }
             }
         };
+        // Reuse a plan after movement only if its targets still match.
         let span = match ticket.standing(ctx) {
             Ok(Standing::Current) => span,
+            // A plan that touches no window still stands on the moved view.
             Ok(Standing::Moved) if plan.needs_no_window() => {
+                // A window-independent step still needs a valid lease.
                 if let Err(end) = ticket.rebase(ctx) {
                     return end;
                 }
                 span
             }
+            // Numbered targets can be read again and compared before anything is sent.
             Ok(Standing::Moved) if !hidden && observation::targeted(&plan) => {
                 let read = observe(
                     ctx,
@@ -8323,12 +8358,15 @@ async fn run(
                     now.as_ref()
                         .is_ok_and(|now| observation::same_targets(&plan, &obs, now))
                 };
+                // Discard the result if another change occurred during the read.
                 match ticket.recheck(ctx, read, holds).await {
+                    // Act on the fresh read so the driver tokens are current.
                     Ok(Some(Ok(now))) => {
                         obs.snap = now.snap;
                         obs.list = now.list;
                         span.attr("targets_rechecked", json!(true))
                     }
+                    // Keep the expected window when a changed target forces a fresh plan.
                     Ok(_) => {
                         expected = checked_target;
                         span.attr("outcome", json!("view_changed")).end();
@@ -8338,6 +8376,7 @@ async fn run(
                     Err(end) => return end,
                 }
             }
+            // Any other plan was made on a view that is gone.
             Ok(_) => {
                 span.attr("outcome", json!("view_changed")).end();
                 spoiled = true;
@@ -8826,6 +8865,7 @@ async fn run(
             }
             _ => None,
         };
+        // A recovery picture applies to one accepted turn.
         scratch.recover = None;
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;

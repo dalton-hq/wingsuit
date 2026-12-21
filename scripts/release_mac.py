@@ -30,6 +30,7 @@ REUSE = "Wingsuit/Reuse.json"
 ONNX_LIBRARY = "Frameworks/libonnxruntime.dylib"
 ONNX_TAIL = "Wingsuit/ONNX.tail"
 ONNX_TAIL_SIZE = 128 * 1024
+# Compact updates ship their own patched driver even when other files are reused.
 RUNTIME_FILES = (
     ONNX_LIBRARY,
     "Frameworks/libmlx.dylib",

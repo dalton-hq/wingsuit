@@ -430,6 +430,7 @@ fn the_models_in_config_are_the_ones_pulled_and_never_replaced() {
         1,
         "{calls}"
     );
+    // A separate Think choice needs exactly one download.
     assert_eq!(calls.matches("ollama pull think:4b").count(), 1, "{calls}");
     assert!(calls.contains("ollama pull llava:7b"), "{calls}");
     assert!(!calls.contains("qwen3.5"), "{calls}");

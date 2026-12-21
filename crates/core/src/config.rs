@@ -203,11 +203,13 @@ pub struct Models {
     /// Whether `llm_reason` sees images. Settings sets it from the model's listing; a text-only
     /// thinking model hands pictures of the window to `llm_deep`.
     pub llm_reason_sees: bool,
-    /// Preferred fallback within a provider. Empty leaves the choice to the router.
+    /// Preferred backup within its retry group. Empty lets the router choose.
     pub llm_backup: String,
+    /// Ollama tag for Fast and the default for Think.
     pub local_plan: String,
     /// Empty follows Fast, including after the user changes it.
     pub local_reason: String,
+    /// Ollama tag for requests that include screenshots.
     pub local_deep: String,
 }
 

@@ -54,7 +54,7 @@ fn accounts(
         .keys()
         .filter_map(|id| Some((id.clone(), names?.get(id)?.as_str()?.to_string())))
         .collect();
-    // Apply overrides only to primary accounts.
+    // Environment overrides apply only to primary OpenAI-compatible accounts.
     for p in &PROVIDERS {
         // An explicitly empty variable still masks a file key.
         if let Some(k) = env(p.key_env) {

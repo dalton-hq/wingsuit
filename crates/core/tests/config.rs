@@ -162,6 +162,7 @@ fn installed_local_model_choices_survive_new_defaults() {
     for ram in [16 * GIB, 32 * GIB] {
         let c = Config::load_or(&path, Config::defaults_for_ram(ram)).unwrap();
         assert_eq!(c.models.local_plan, "writer:4b");
+        // An existing config without a Think entry keeps following Fast.
         assert!(c.models.local_reason.is_empty());
         assert_eq!(c.models.local_deep, "vision:7b");
     }

@@ -244,8 +244,10 @@ cua_is_pinned() {   # the cua-driver we can find reports exactly the pinned vers
   bin="$(find_cua)" || return 1
   "$bin" --version 2>/dev/null | grep -Eq "(^|[^0-9.])${CUA_VERSION//./\\.}($|[^0-9.])"
 }
+# The app already carries the macOS click fix and needs no second driver.
 if [[ -x "$app_dest/Contents/Helpers/wingsuit-cua-driver" ]]; then
   say ok "Using the driver bundled with Wingsuit"
+# Source installs can reuse the pinned standalone driver.
 elif cua_is_pinned; then
   say ok "already installed: $("$(find_cua)" --version 2>/dev/null | head -1)"
 elif [[ $dry == 1 ]]; then
@@ -328,6 +330,7 @@ if [[ $pull_models == 1 ]]; then
   else
     # Use the configured models when the built CLI can say what they are, else the defaults.
     models=()
+    # An empty Think setting follows Fast and needs no separate pull.
     for key in models.local_plan models.local_reason models.local_deep; do
       value=""
       if [[ -x "$cli" ]]; then value="$("$cli" config get "$key" 2>/dev/null | head -1 || true)"; fi

@@ -132,6 +132,7 @@ impl Ticket {
         let shown = self.viewport;
         self.viewport = self.revision(ctx)?;
         let value = self.read_only(ctx, work).await?.filter(holds);
+        // A rejected read leaves the plan's original view in force.
         if value.is_none() {
             self.viewport = shown;
         }
@@ -211,6 +212,7 @@ pub(super) fn targeted(plan: &TurnAnswer) -> bool {
         })
 }
 
+/// Whether a fresh read shows the same window, page and numbered targets the plan used.
 pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) -> bool {
     let before = &shown.snap;
     let after = &now.snap;
@@ -225,14 +227,18 @@ pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) 
     {
         return false;
     }
+    // A web page must still be at the same address.
     if shown.page {
         let url = web::page_address(before, &before.info);
+        // Two missing addresses cannot establish that this is the same page.
         if url.is_none() || url != web::page_address(after, &after.info) {
             return false;
         }
     }
     plan.actions.iter().all(|act| {
+        // Coordinates and focus alone cannot identify a control after a view change.
         let Some(n) = act.n else { return false };
+        // Both snapshots must contain the requested control.
         let (Some(was), Some(fresh)) = (element(shown, n), element(now, n)) else {
             return false;
         };

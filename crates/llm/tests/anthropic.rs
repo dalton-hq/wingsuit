@@ -89,6 +89,7 @@ fn header<'a>(r: &'a wiremock::Request, name: &str) -> Option<&'a str> {
     r.headers.get(name).map(|v| v.to_str().unwrap())
 }
 
+/// A Claude API key lists models with its own header and skips retired ones.
 #[tokio::test]
 async fn console_catalog_uses_the_key_and_reports_names_and_vision() {
     let server = MockServer::start().await;

@@ -160,6 +160,7 @@ impl LlmRouter {
         self.with_account(account, client)
     }
 
+    /// Adds the client for any saved key account, including `anthropic-api` Claude API keys.
     pub fn with_account(mut self, account: &str, client: Arc<dyn LlmClient>) -> Self {
         self.accounts.insert(account.to_string(), client);
         self
@@ -187,6 +188,7 @@ impl LlmRouter {
                 .map(|c| (Arc::clone(c), cloud.model.clone(), c.provider().to_string())),
             // Routed by the full account; the provider gets the model without it.
             Provider::Anthropic | Provider::Compat => {
+                // Preserve model suffixes such as the Claude speed preset.
                 let (account, model) = if cloud.provider == Provider::Anthropic {
                     console_model(&cloud.model)?
                 } else {
@@ -217,9 +219,11 @@ impl LlmRouter {
 
     /// Whether a picture may go to the reason role's model (see [`LlmConfig::reason_sees`]).
     pub fn reason_sees(&self) -> bool {
+        // Only the cloud catalog supplies the saved vision flag.
         if self.uses_cloud_for(LlmRole::Reason) {
             self.cfg.reason_sees
         } else {
+            // Offline, pictures go only to the local model that is also the screen reader.
             self.cfg.reason.1 == self.cfg.deep.1
         }
     }
@@ -239,6 +243,7 @@ impl LlmRouter {
     /// Local image models have their own format and take no Claude controls.
     pub fn deep_effort(&self) -> Option<Effort> {
         let id = self.cfg.deep.0.model.as_str();
+        // A Claude API account prefix must not hide Haiku from the effort check.
         let model = console_model(id).map_or(id, |(_, model)| model);
         self.uses_cloud_for(LlmRole::Deep).then_some(match model {
             "claude-haiku-5-5" | "claude-haiku-5-5:no-thinking" => Effort::Low,

@@ -132,6 +132,7 @@ cmp "$root/shell/Resources/UpdateKey.pub" Wingsuit.app/Contents/Resources/Update
 if [[ $1 == --interim ]]; then
   cmp "$root/shell/Resources/InterimSigner.sha1" Wingsuit.app/Contents/Resources/InterimSigner.sha1
 fi
+# All shipped executables must run without the build machine’s libraries.
 for exe in Wingsuit.app/Contents/{MacOS/{Wingsuit,wingsuit-core},Helpers/{ollama,llama-server,wingsuit-cua-driver,speech-embed},Frameworks/*.dylib}; do
   lipo "$exe" -verify_arch arm64
   if LC_ALL=C grep -aFq "$HOME/" "$exe"; then echo "Build path in $exe" >&2; exit 1; fi

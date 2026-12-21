@@ -109,6 +109,7 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/Upda
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	if [[ -n "$(EXTRA_RESOURCES)" ]]; then ditto "$(EXTRA_RESOURCES)" "$(APP)/Contents/Resources"; fi
+	# Build the same patched driver for local installs and release bundles.
 	"$(REPO_ROOT)/scripts/stage-cua-driver.sh" "$(abspath $(APP))/Contents"
 	"$(REPO_ROOT)/scripts/stage-kev.sh" "$(abspath $(APP))/Contents"
 	cp Resources/UpdateKey.pub $(APP)/Contents/Resources/

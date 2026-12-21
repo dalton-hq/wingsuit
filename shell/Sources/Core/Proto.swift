@@ -437,12 +437,14 @@ struct OllamaModel: Codable, Equatable {
     var memory: ModelMemory? = nil
 }
 
+/// The core's estimate of whether an Ollama model fits Wingsuit's memory limit.
 struct ModelMemory: Codable, Equatable {
-    var estimateMib: UInt64
-    var limitMib: UInt64
+    var estimateMib: UInt64  // MiB the model is expected to use when loaded.
+    var limitMib: UInt64  // MiB Wingsuit allows a local model to use on this Mac.
     /// The core checks the limit before rounding.
     var fits: Bool
 
+    /// The core sends snake_case keys.
     enum CodingKeys: String, CodingKey {
         case fits
         case estimateMib = "estimate_mib"

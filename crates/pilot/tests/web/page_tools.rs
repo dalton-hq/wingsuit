@@ -1503,6 +1503,7 @@ fn submit_form() -> WindowSnapshot {
     page
 }
 
+/// A pointer click that empties the page fails instead of counting the change as success.
 #[tokio::test(start_paused = true)]
 async fn losing_the_document_does_not_confirm_a_pointer_click() {
     let (probe, _, llm) = page_pilot_on(submit_form(), &[SOLVED]);
@@ -1517,6 +1518,7 @@ async fn losing_the_document_does_not_confirm_a_pointer_click() {
     p.fake.pointer_only(win);
     p.fake.points_land(win);
     p.fake.presses_noop(win);
+    // The click leaves only the address bar, as a crashed tab does.
     p.fake.on_click("m:40", |s| {
         s.elements.retain(|e| e.idx == 31);
     });

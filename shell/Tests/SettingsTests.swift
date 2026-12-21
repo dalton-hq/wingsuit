@@ -126,6 +126,7 @@ func settingsTests() {
         func row(_ title: String) -> SettingsRow? { rows.first { $0.title == title } }
         let local: [String: JSONValue] = ["privacy.local_only": .bool(true)]
         let claude: [String: JSONValue] = ["privacy.local_only": .bool(false)]
+        // Backup belongs to the cloud panel only.
         let group = SettingsSection.models.groups[0]
         expectEqual(group.localModelRows.map(\.title), ["Fast", "Think", "Sees the screen"])
         expectEqual(group.localModelRows.flatMap { $0.visible(local) }, [.localPlan, .localReason, .localDeep])

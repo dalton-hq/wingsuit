@@ -3222,12 +3222,15 @@ async fn four_b_retries_an_oversized_plan_before_any_action_lands() {
     assert_eq!(llm.requests()[1].1.messages.len(), 3);
 }
 
+/// Two actions where the 4B planner may take only one, so the turn is rejected.
 fn oversized() -> Turn {
     says(json!({"actions":[{"do":"menu","path":["File","New Note"]},{"do":"wait"}]}))
 }
 
+/// The recovery rules added only to the one fresh ask.
 const RECOVER_PROMPT: &str = include_str!("../src/prompts/drive-compact-recover.md");
 
+/// With no other planner, a failed correction gets one fresh ask from the original window.
 #[tokio::test(start_paused = true)]
 async fn four_b_alone_asks_once_more_from_the_window_after_a_failed_correction() {
     let llm = ScriptLlm::new(vec![
@@ -3265,6 +3268,7 @@ async fn four_b_alone_asks_once_more_from_the_window_after_a_failed_correction()
     assert_eq!(fresh.json_schema, requests[1].1.json_schema);
 }
 
+/// A third rejection stops the planner with a safe message.
 #[tokio::test(start_paused = true)]
 async fn four_b_alone_stops_after_one_fresh_ask_and_runs_nothing() {
     let llm = ScriptLlm::new(vec![oversized(), oversized(), oversized(), oversized()]);
@@ -3285,6 +3289,7 @@ async fn four_b_alone_stops_after_one_fresh_ask_and_runs_nothing() {
     assert_eq!(llm.requests().len(), 3);
 }
 
+/// A separate reasoning model takes over, so the fresh local ask is never used.
 #[tokio::test(start_paused = true)]
 async fn four_b_with_a_distinct_reasoning_model_hands_over_without_the_fresh_ask() {
     use wingsuit_llm::router::{LlmConfig, LlmRouter};
@@ -3295,6 +3300,7 @@ async fn four_b_with_a_distinct_reasoning_model_hands_over_without_the_fresh_ask
     ]);
     let mut h = local_preset_harness(llm.clone(), "qwen3.5:4b");
     let mut cfg = LlmConfig::default();
+    // Only Think uses a different model in this setup.
     for slot in [&mut cfg.plan, &mut cfg.deep] {
         slot.1.model = "qwen3.5:4b".into();
     }
@@ -3944,6 +3950,7 @@ async fn invalid_json_gets_one_retry_with_the_error() {
     assert_eq!(out.turns, 1);
 }
 
+/// A lone local planner gets a correction and one fresh ask, then stops with the last reason.
 #[tokio::test(start_paused = true)]
 async fn a_single_local_planner_stops_after_one_fresh_try_with_a_clear_message() {
     let llm = ScriptLlm::new(vec![raw("nope"), raw("{}"), raw("{\"note\": 3}")]);
@@ -3958,6 +3965,7 @@ async fn a_single_local_planner_stops_after_one_fresh_try_with_a_clear_message()
     assert_eq!(trace["rejections"][2], message);
 }
 
+/// Parser details can hold private text, so the bar and trace show only fixed messages.
 #[tokio::test(start_paused = true)]
 async fn a_rejection_never_echoes_the_models_private_text() {
     let bad = r#"{"actions":[{"do":"private text"}]}"#;

@@ -18,6 +18,7 @@ struct ModelEntry: Equatable {
     /// Said instead of what the model sees (Claude's: "fastest Claude").
     var note: String? = nil
 
+    /// Checks both id and display name, since aliases can hide the model family.
     var isGemini4: Bool { ModelCatalog.isGemini4(id) || ModelCatalog.isGemini4(name) }
 
     /// "OpenRouter · sees the screen · very fast host".
@@ -87,9 +88,12 @@ enum ModelSlot: CaseIterable {
 }
 
 enum ModelCatalog {
+    /// Keep Gemini 4 available for explicit primary choices only.
     static func isGemini4(_ name: String) -> Bool {
         let normalized = name.lowercased().filter { !" -_".contains($0) }
+        // Provider prefixes and separators vary across catalogs.
         guard let match = normalized.range(of: "gemini4") else { return false }
+        // A following digit means another version, such as Gemini 40.
         return normalized[match.upperBound...].first?.isNumber != true
     }
 
@@ -178,6 +182,7 @@ enum ModelCatalog {
     /// given a report, Claude counts only while signed in. Ties keep the list's order.
     static func ranked(_ slot: ModelSlot, _ entries: [ModelEntry], report: ModelsReport? = nil) -> [ModelEntry] {
         let claudeOut = report?.claude == .signedOut
+        // Automatic picks skip Gemini 4 in every slot.
         return entries.enumerated()
             .filter { !$0.element.isGemini4 }
             .filter { !slot.needsVision || $0.element.vision }
@@ -193,6 +198,7 @@ enum ModelCatalog {
     /// searching, only matches. Sees the screen lists only models that see.
     static func sections(_ entries: [ModelEntry], query: String, slot: ModelSlot,
                          report: ModelsReport?) -> [(title: String, entries: [ModelEntry])] {
+        // Backup never lists Gemini 4, because automatic retries must skip it.
         let usable = entries.filter { (slot != .see || $0.vision) && (slot != .backup || !$0.isGemini4) }
         let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
         var out: [(title: String, entries: [ModelEntry])] = []
@@ -214,6 +220,7 @@ enum ModelCatalog {
     /// provider the core knows.
     static func typed(_ query: String, entries: [ModelEntry], report: ModelsReport?, slot: ModelSlot = .fast) -> String? {
         let id = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A typed Backup follows the same Gemini 4 rule as the list.
         if slot == .backup && isGemini4(id) { return nil }
         guard !id.isEmpty, !id.contains(where: \.isWhitespace), !entries.contains(where: { $0.id == id }) else { return nil }
         // Manually typed ids obey the same connection rules as the list.
@@ -221,6 +228,7 @@ enum ModelCatalog {
         // A removed or unavailable account cannot receive a custom model.
         guard let colon = id.firstIndex(of: ":"), id.index(after: colon) < id.endIndex,
               let account = report?.provider(String(id[..<colon])), account.state == .ready else { return nil }
+        // An Anthropic API key serves only Claude models.
         if account.vendor == "anthropic-api", !id[id.index(after: colon)...].hasPrefix("claude-") { return nil }
         return id
     }

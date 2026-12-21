@@ -132,15 +132,19 @@ func modelChoiceTests() {
     test("slots: Gemini 4 is available only as a manual primary choice") {
         let id = "openrouter:google/gemini-4-carbon"
         let entry = ModelEntry(id: id, name: "Gemini Carbon", provider: "OpenRouter", vision: true)
+        // Only the display name says Gemini 4, so the check must read names too.
         let alias = ModelEntry(id: "openrouter:alias", name: "Gemini 4 Neon", provider: "OpenRouter", vision: true)
         let entries = [entry, alias]
+        // The same exclusion applies to every automatic choice.
         for slot in ModelSlot.allCases {
             expect(ModelCatalog.ranked(slot, entries).isEmpty, "no automatic Gemini 4 picks")
         }
         let backups = ModelCatalog.sections(entries, query: "gemini", slot: .backup, report: report())
         expect(backups.isEmpty, "no Gemini 4 backups")
+        // A user can still search and pick it for a primary job.
         let manual = ModelCatalog.sections(entries, query: "carbon", slot: .fast, report: report())
         expectEqual(manual.first?.entries.first?.id, id)
+        // Typed ids follow the same rule as the list.
         expectEqual(ModelCatalog.typed(id, entries: [], report: report(), slot: .backup), nil)
         expectEqual(ModelCatalog.typed(id, entries: [], report: report(), slot: .fast), id)
         expect(!ModelCatalog.isGemini4("gemma-4-26b-it"), "Gemma stays available")
@@ -248,19 +252,23 @@ func modelChoiceTests() {
         ])
         let o = Outbox()
         o.model.report = report(claude: .signedOut, [api])
-        let keyID = "anthropic-api:" + id
+        let keyID = "anthropic-api:" + id  // The same model reached through the API key account.
+        // The API key works while the sign-in is out, and accepts only Claude ids.
         expectEqual(ModelCatalog.typed("anthropic-api:gpt", entries: [], report: o.model.report), nil)
         expectEqual(ModelCatalog.typed(keyID, entries: [], report: o.model.report), keyID)
         expectEqual(ModelCatalog.entries(report: o.model.report).map(\.id), [keyID])
         expectEqual(ModelCatalog.title(keyID, report: o.model.report), "Claude Haiku 5.5 · Claude API")
         expectEqual(ProviderDirectory.blurb(api.name), "Use an Anthropic Console API key")
         o.model.report = report(claude: .ready, [api] + providers)
+        // When Fast uses a Claude key, suggest a different provider for Backup.
         o.model.values = jobs(keyID, id, id)
         expectEqual(o.model.suggestion(.backup)?.providerName, "openrouter")
+        // Each account tracks only the jobs that use it.
         o.model.values = jobs("openai:gpt", id, id)
         o.model.choose(.think, keyID)
         expectEqual(o.model.jobs(using: "claude"), [.see])
         expectEqual(o.model.jobs(using: api.name), [.think])
+        // Removing the API key leaves the sign-in and other jobs alone.
         o.model.removeKey(api.name)
         expect(o.msgs.contains(.keysSet(provider: api.name, key: nil)), "remove only the key")
         expectEqual(o.model.current(.fast), "openai:gpt")
@@ -384,6 +392,7 @@ func modelChoiceTests() {
 
     test("providers: every provider and Claude has a mark that draws") {
         MainActor.assumeIsolated {
+            // The two Claude account types share one provider icon.
             for name in ["claude", "anthropic-api", "openrouter", "xai", "gemini", "openai", "groq", "cerebras", "mistral", "deepseek",
                          "together", "fireworks", "deepinfra", "sambanova", "moonshot", "zai", "hyperbolic"] {
                 let image = ProviderIcon.image(name)

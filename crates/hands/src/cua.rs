@@ -101,6 +101,7 @@ pub fn find_binary() -> Option<PathBuf> {
     )
 }
 
+/// Prefer the bundled driver with the timestamp fix over standalone installations.
 fn install_locations(exe: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut locations = Vec::new();
     // macOS may report the CLI symlink instead of the app it points into.
@@ -2370,6 +2371,7 @@ impl Driver for CuaMcpDriver {
             else if press == Some(Press::Double) {
                 args["count"] = json!(2);
             }
+            // Bind the gesture to the exact capture when the driver supplies an ID.
             if !c.id.is_empty() {
                 args["capture_id"] = json!(c.id);
             }

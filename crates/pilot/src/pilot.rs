@@ -4007,6 +4007,7 @@ impl drive::DriveHost for PanelHost<'_> {
     }
 
     /// Keep the chosen gesture inside the user's mouse loan.
+    /// Preserve the gesture when the user lends Wingsuit the pointer.
     async fn click_in_front(
         &self,
         session: &str,

@@ -102,12 +102,14 @@ impl AnthropicClient {
         let body = build_body(model, req, stream)?;
         let request = self.http.post(self.endpoint.clone()).json(&body);
         let mut rb = Self::authenticate(request, cred)?;
+        // Server-side fallbacks are a beta feature and need their opt-in header.
         if body.get("fallbacks").is_some() {
             rb = rb.header("anthropic-beta", FALLBACK_BETA);
         }
         Ok(rb)
     }
 
+    /// Adds the API version and one hidden credential header, shared by messages and the catalog.
     fn authenticate(
         request: reqwest::RequestBuilder,
         cred: &Credential,
@@ -202,10 +204,12 @@ impl AnthropicClient {
 
 #[async_trait]
 impl LlmClient for AnthropicClient {
+    /// List active Claude models available to this credential.
     async fn models(&self) -> Result<Vec<crate::compat::ListedModel>, LlmError> {
         let mut url = self.endpoint.clone();
         url.set_path("/v1/models");
         policy::check_url(&url, self.local_only)?;
+        // A short timeout keeps Settings responsive when the catalog is slow.
         let response = Self::authenticate(self.http.get(url), &self.credential())?
             .timeout(std::time::Duration::from_secs(8))
             .send()
@@ -218,16 +222,20 @@ impl LlmClient for AnthropicClient {
             ));
         }
         let data: Value = response.json().await.map_err(map_reqwest)?;
+        // Claude models from the key's catalog, sorted by id for a stable picker order.
         let mut models: Vec<_> = data["data"]
             .as_array()
+            // Reject incomplete responses so Settings can report a failed lookup.
             .ok_or_else(|| LlmError::Parse("missing model list".into()))?
             .iter()
+            // Retired models can no longer answer requests.
             .filter(|item| item["lifecycle"] != "retired")
             .filter_map(|item| {
                 let id = item["id"].as_str()?.to_owned();
                 let capabilities = &item["capabilities"];
                 let images = capabilities["image_input"]["supported"].as_bool();
                 Some(crate::compat::ListedModel {
+                    // Show the readable name when the catalog gives one.
                     name: item["display_name"].as_str().unwrap_or(&id).to_owned(),
                     id,
                     vision: images == Some(true),

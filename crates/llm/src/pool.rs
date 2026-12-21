@@ -58,6 +58,7 @@ impl Candidate {
         format!("{}:{id}", self.provider())
     }
 
+    /// Id, canonical id and display name in one lowercase, hyphenated form for name rules.
     fn names(&self) -> impl Iterator<Item = String> {
         let info = self.capabilities.as_ref();
         [
@@ -70,6 +71,7 @@ impl Candidate {
         .map(|name| name.to_ascii_lowercase().replace([' ', '_'], "-"))
     }
 
+    /// Exclude Gemini 4 from retries without excluding versions like Gemini 40.
     pub(crate) fn allowed_backup(&self) -> bool {
         !self.names().any(|name| {
             name.replace('-', "")
@@ -78,9 +80,12 @@ impl Candidate {
         })
     }
 
+    /// Use name-based price groups without requiring live pricing data.
     pub(crate) fn retry_weight(&self) -> u64 {
         let mut weight = 1;
+        // Any of the model's names can place it in a cheaper tier.
         for name in self.names() {
+            // The cheapest tier wins at once.
             if name.ends_with(":free")
                 || name.contains("gemma-4-")
                 || name.contains("flash-lite")
@@ -89,6 +94,7 @@ impl Candidate {
             {
                 return 8;
             }
+            // Keep looking, since another name may still match the cheapest tier.
             if ["-flash", "-mini", "claude-haiku-"]
                 .into_iter()
                 .any(|part| name.contains(part))
@@ -107,11 +113,16 @@ impl Candidate {
     }
 }
 
+/// Rest state for one model, account or provider key.
 #[derive(Default)]
 struct History {
+    /// End of the current rest, or `None` when the key may be used.
     until: Option<Instant>,
+    /// Whether a manual retry may end the rest early.
     retryable: bool,
+    /// Whether the rest must run out, as after a rate limit or a server delay.
     required: bool,
+    /// Failures in a row, which grow the backoff.
     failures: u32,
 }
 
@@ -125,6 +136,7 @@ impl Rests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Update the retry delay for the account or model affected by this result.
     pub(crate) fn note(&self, candidate: &Candidate, error: Option<&LlmError>) {
         let mut records = self.records();
         let Some(error) = error else {
@@ -189,6 +201,7 @@ impl Rests {
         .max_by_key(|(wait, _)| *wait)
     }
 
+    /// Choose an eligible retry group before ranking its models.
     pub(crate) fn choose(
         &self,
         choices: &[Candidate],
@@ -198,6 +211,7 @@ impl Rests {
         // Draw a group first so a large catalog cannot drown out a few cheap models.
         let mut groups = BTreeMap::<u64, Vec<&Candidate>>::new();
         for choice in choices {
+            // Skip models already tried in this request and models still resting.
             if !tried.contains(&choice.key()) && self.blocked(choice).is_none() {
                 groups
                     .entry(choice.retry_weight())
@@ -205,6 +219,7 @@ impl Rests {
                     .push(choice);
             }
         }
+        // Use one random seed for the group draw and tie breaks.
         let random = RandomState::new();
         draw_group(groups, random.hash_one(()))?
             .into_iter()
@@ -214,6 +229,7 @@ impl Rests {
                     choice.provider() == previous,
                     !choice.preferred,
                     !info.is_some_and(|m| m.structured == Some(true)),
+                    // Random last key spreads retries across equal models.
                     random.hash_one(choice.key()),
                 )
             })
@@ -221,9 +237,12 @@ impl Rests {
     }
 }
 
+/// Choose among available groups in proportion to their weights.
 fn draw_group(groups: BTreeMap<u64, Vec<&Candidate>>, draw: u64) -> Option<Vec<&Candidate>> {
     let mut ticket = draw.checked_rem(groups.keys().sum())?;
+    // Walk the groups until the ticket lands inside one weight range.
     for (weight, group) in groups {
+        // The remaining ticket is relative to the start of this group.
         if ticket < weight {
             return Some(group);
         }
@@ -316,6 +335,7 @@ mod tests {
     use super::*;
     use crate::fake::FakeLlm;
 
+    /// A group of 100 regular models still gets only one of twelve tickets.
     #[test]
     fn a_large_catalog_does_not_change_the_odds_for_flash_lite() {
         let client = Arc::new(FakeLlm::new(vec![]));
@@ -329,6 +349,7 @@ mod tests {
             (other.retry_weight(), vec![&other; 100]),
         ]);
         let mut counts = HashMap::new();
+        // 12 is the total weight 8 + 3 + 1, so each ticket is drawn once.
         for ticket in 0..12 {
             let group = draw_group(groups.clone(), ticket).unwrap();
             *counts.entry(group[0].id()).or_insert(0) += 1;
@@ -339,6 +360,7 @@ mod tests {
         assert!(draw_group(BTreeMap::new(), 0).is_none());
     }
 
+    /// Gemma 4 stays allowed, while Gemini 4 is caught by its canonical id or display name.
     #[test]
     fn retry_rules_cover_provider_aliases_and_distinguish_gemma() {
         let client = Arc::new(FakeLlm::new(vec![]));

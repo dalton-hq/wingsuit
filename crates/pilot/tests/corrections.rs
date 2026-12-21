@@ -594,6 +594,7 @@ async fn a_click_in_a_window_the_loop_only_looked_at_pauses_nothing() {
     let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
     type_in(&p, "bump the font up a bit").await;
     until(|| llm.seen().len() == 1).await;
+    // Only a fresh read between user input and the planned click can validate the target.
     let before = p.fake.calls().len();
     click_in_the_editor(&p).await;
     idle(&p).await;

@@ -81,6 +81,7 @@ func providerTests() {
         let tags = ["qwen3.5:4b", "qwen3.5:4b-q4_K_M", "lfm3:1.7b-q4_K_M", holo, "mystery/llama4:8b"]
         let installed = report(models: tags.map { OllamaModel(name: $0, vision: $0 == holo || $0.hasPrefix("qwen")) })
         let names = ["Qwen 3.5 4B", "Qwen 3.5 4B · Q4_K_M", "LFM3 1.7B · Q4_K_M", "Holo 3.1 9B · Q4_K_M", "mystery/llama4:8b"]
+        // Variants of one model must never share a label.
         expectEqual(Set(names).count, names.count)
         let fast = ModelOptions.ollama(.fast, current: "qwen3.5:4b", report: installed)
         expectEqual(ids(fast), tags)
@@ -103,6 +104,7 @@ func providerTests() {
         let down = report(running: false, models: [])
         expectEqual(labels(ModelOptions.ollama(.see, current: holo, report: down)), ["Holo 3.1 9B · Q4_K_M"])
         expectEqual(ModelOptions.other, "Other…")
+        // Unknown tags keep the full name so the user sees what Ollama has.
         expectEqual(ModelOptions.label("hf.co/a/b/c:Q8_0"), "hf.co/a/b/c:Q8_0")
         expectEqual(ModelOptions.label("qwen3.5:9b"), "Qwen 3.5 9B")
     }
@@ -581,6 +583,7 @@ func providerTests() {
         expectEqual(ModelOptions.memoryLine(holo, report: report())?.tone, .plain)
         expectEqual(ModelOptions.memoryLine(holo, report: report(running: false)), nil)
         expectEqual(ModelOptions.memoryLine("missing:1b", report: r), nil)
+        // Menus mark a model that does not fit, in every slot.
         expectEqual(labels(ModelOptions.ollama(.see, current: holo, report: r)),
                     ["Qwen 3.5 9B · text only", "Holo 3.1 9B · Q4_K_M · sees the screen · too large"])
         expectEqual(labels(ModelOptions.ollama(.fast, current: holo, report: r)),
@@ -594,10 +597,12 @@ func providerTests() {
         expectEqual(screen?.memory(settings, report: r)?.tone, .warn)
         expectEqual(model.statusLine.tone, .warn)
         expectEqual(model.statusLine.text, "Choose a smaller model for Sees the screen to stay within Wingsuit’s memory limit.")
+        // The status line must reflect the model saved for the job.
         model.values["models.local_deep"] = .string("qwen3.5:9b")
         expectEqual(model.statusLine.tone, .ok)
         model.values["models.local_deep"] = .string("missing:1b")
         expectEqual(model.statusLine.tone, .warn)
+        // Cloud rows never show a local memory line.
         settings["privacy.local_only"] = .bool(false)
         expectEqual(screen?.memory(settings, report: r), nil)
     }

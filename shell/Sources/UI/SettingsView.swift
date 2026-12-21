@@ -63,6 +63,7 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmReason: return "models.llm_reason"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
+    // An empty saved tag preserves the link to Fast.
     case .localReason: return "models.local_reason"
     case .alwaysAllowMouseKeyboard: return "safety.always_allow_mouse_keyboard"
     case .captureOnlyLeased: return "safety.capture_only_leased"
@@ -219,7 +220,9 @@ struct SettingsRow: Equatable {
         return nil
     }
 
+    /// Think shares Fast’s memory estimate unless it has its own model.
     func memory(_ values: [String: JSONValue], report: ModelsReport?) -> StatusLine? {
+        // Only rows with a local model, while running on this Mac, show a fit line.
         guard Provider.current(values) == .local, let control = slot?.local,
               let name = values[settingsKey(for: control)]?.stringValue else { return nil }
         return ModelOptions.memoryLine(name, report: report)
@@ -233,6 +236,7 @@ struct SettingsGroup: Equatable {
     /// Closed until its heading is clicked: knobs most people never need.
     var folded = false
 
+    /// The slot rows that have an Ollama model on this Mac.
     var localModelRows: [SettingsRow] { rows.filter { $0.slot?.local != nil } }
 
     enum Kind: Equatable {
@@ -625,7 +629,8 @@ final class SettingsModel: ObservableObject {
     /// "openrouter" for "openrouter:google/gemini-3.5-flash"; "claude" for Claude's.
     private func providerName(of id: String) -> String {
         guard let colon = id.firstIndex(of: ":"), !id.hasPrefix("claude-") else { return "claude" }
-        let vendor = String(id[..<colon].prefix { $0 != "#" })
+        let vendor = String(id[..<colon].prefix { $0 != "#" })  // Provider name without the account suffix.
+        // The API key and the sign-in both reach Anthropic, so they count as one provider.
         return vendor == "anthropic-api" ? "claude" : vendor
     }
 
@@ -804,6 +809,7 @@ final class SettingsModel: ObservableObject {
         permissions.privacyVisible = false
         permissionFocus = nil
         editing = nil
+        // Reopening starts without a half-finished provider form.
         adding = nil
     }
 
@@ -1129,6 +1135,7 @@ struct SettingsRowView: View {
                 Text(hint ?? row.subtitle).font(.system(size: 12))
                     .foregroundStyle(hint == nil ? Theme.secondary : Theme.amberInk)
                     .fixedSize(horizontal: false, vertical: true)
+                // Show the fit check under the subtitle when the core sent one.
                 if let memory = row.memory(model.values, report: model.ollamaReport) {
                     StatusLineView(line: memory) {}
                 }
@@ -1233,6 +1240,7 @@ struct ProviderControl: View {
                 ConsentPromptView(prompt: prompt) { model.press($0) }
             } else {
                 StatusLineView(line: model.statusLine) { model.press(.checkAgain) }
+                // Keep downloads next to the Ollama status so they use the selected jobs.
                 if current == .local { OllamaDownloadControls() }
             }
         }
@@ -1369,6 +1377,7 @@ struct ModelGroupView: View {
                     }
                 }
             } else {
+                // Fast, Think and Sees the screen each pick from the same Ollama list.
                 ForEach(group.localModelRows, id: \.title) {
                     SettingsRowView(row: $0, model: model, pickApp: pickApp)
                 }
@@ -1746,6 +1755,7 @@ struct KeyCard: View {
             // Return and the button must enforce the same rules.
             guard canSave else { return }
             model.connect(provider.name, key, label: name)
+            // Do not keep the secret in the field after it is sent.
             key = ""
         }
         VStack(alignment: .leading, spacing: 10) {
@@ -1848,8 +1858,9 @@ struct ModelPicker: View {
                     model.setTyped(control, $0)
                 }
             } else {
-                // An unset Think reads as following Fast.
+                // A bare saved name selects its installed tag, such as `:latest`.
                 let installed = ModelOptions.model(current, in: model.ollamaReport)
+                // An unset Think reads as following Fast.
                 let saved = installed.map { JSONValue.string($0.name) } ?? model.value(control) ?? (slot == .think ? .string("") : nil)
                 Dropdown(label: SettingsOptions.label(for: saved, in: options),
                          options: Self.menu(options, editing: false), selected: saved) { model.pick(control, $0) }

@@ -231,6 +231,7 @@ async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
             let w = Window::new(&[reply, ANSWER]);
             let (end, ()) = tokio::join!(w.run("What is visible?"), async {
                 until(|| w.calls() == 1).await;
+                // A real scroll moves the target even if the same control stays visible.
                 if pause { w.pause() } else { w.scroll() }
             });
             assert_eq!(
@@ -336,6 +337,7 @@ async fn a_click_stands_when_a_fresh_read_shows_its_target_unchanged() {
     assert_eq!(w.calls(), 2);
 }
 
+/// A title change means the same-looking button may act on another document.
 #[tokio::test(start_paused = true)]
 async fn the_same_button_in_another_document_is_never_clicked() {
     let w = Window::new(&[CLICK, ANSWER]);
@@ -353,10 +355,12 @@ async fn the_same_button_in_another_document_is_never_clicked() {
 #[tokio::test(start_paused = true)]
 async fn a_moved_target_or_a_spot_click_is_planned_again() {
     const SPOT: &str = r#"{"actions":[{"do":"click","at":[40,80]}]}"#;
+    // A changed control and stale pixel coordinates both require another plan.
     for (reply, change) in [(CLICK, true), (SPOT, false)] {
         let w = Window::new(&[reply, ANSWER]);
         let (end, ()) = tokio::join!(w.run("What is visible?"), async {
             until(|| w.calls() == 1).await;
+            // Keep the screen identical for the coordinate case.
             if change {
                 w.update(|s| s.elements[0].label = "Outline".into());
             }

@@ -104,6 +104,7 @@ if [[ -d "$target" && -f "$target/Contents/Info.plist" ]]; then
     for item in "$target/Contents/$dir"/*; do
       [[ -e "$item" && ! -L "$item" ]] || continue
       name="$(basename "$item")"
+      # Our source build needs its own screen and automation entitlements.
       if [[ "$dir/$name" == Helpers/wingsuit-cua-driver ]]; then
         sign_one "$item" ${prefix[@]+"${prefix[@]}"} --entitlements "$target/Contents/Resources/UpdateSigning/CuaDriver.entitlements"
         continue
