@@ -70,6 +70,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "local_only": true,
             "cloud_consent": false,
             "cloud_consent_asked": false,
+            "connected_provider_consent": false,
         },
         "bar": {
             "corner": "bottom_center",
