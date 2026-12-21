@@ -35,6 +35,7 @@ pub const OVERLAY_SHOWN: &str = "overlay.shown";
 pub const DRIVER_ACTION: &str = "driver.action";
 pub const VERIFY: &str = "verify.done";
 pub const LLM_FIRST_TOKEN: &str = "llm.first_token";
+pub const LLM_ATTEMPT: &str = "llm.attempt";
 pub const LLM_DONE: &str = "llm.done";
 /// A timed approval was granted automatically. Only the risk category is recorded.
 pub const CONFIRM_AUTO: &str = "confirm.auto";

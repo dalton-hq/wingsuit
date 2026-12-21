@@ -633,6 +633,9 @@ struct AgentCardView: View {
                     Text("Failed").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.errorInk)
                         .accessibilityHidden(true)
                 }
+                if card.retryable == true && card.state == .working {
+                    SmallButton(title: "Retry now") { send(.uiRetryModel(agent: card.agent)) }
+                }
                 if let resume = PanelActions.resume(card, readout: readout) {
                     SmallButton(title: PanelText.resume) { send(resume) }
                         .accessibilityLabel("Resume \(PanelText.agentName(card.agent))")

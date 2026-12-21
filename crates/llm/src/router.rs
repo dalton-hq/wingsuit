@@ -1,9 +1,12 @@
 //! Role router: picks the client and model for plan, deep-think and reason calls.
 
+use crate::backup::{Routing, WithBackup};
+use crate::pool::{Candidate, Catalog};
 use crate::{Effort, LlmClient};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use wingsuit_trace::Tracer;
 
 /// Cloud is opt-in. Keep all freshly configured roles on the same standard
 /// low-effort model, including recovery, unless the user chooses another.
@@ -119,7 +122,9 @@ pub struct LlmRouter {
     compat: HashMap<&'static str, Arc<dyn LlmClient>>,
     ollama: Arc<dyn LlmClient>,
     use_cloud: bool,
-    /// The cloud models resting after a 429, shared by every turn's backup.
+    tracer: Option<Tracer>,
+    catalog: Catalog,
+    /// Shared by every turn using these credentials.
     rests: crate::backup::Rests,
 }
 
@@ -138,8 +143,15 @@ impl LlmRouter {
             compat: HashMap::new(),
             ollama,
             use_cloud,
+            tracer: None,
+            catalog: Catalog::default(),
             rests: crate::backup::Rests::default(),
         }
+    }
+
+    pub fn with_failover(mut self, tracer: Tracer) -> Self {
+        self.tracer = Some(tracer);
+        self
     }
 
     /// Adds the client for the OpenAI-compatible provider `name` (`openrouter`, `xai`, …).
@@ -219,6 +231,74 @@ impl LlmRouter {
     /// pair always goes to the Ollama client, whatever its `provider` says, so declining cloud
     /// consent can never reach the cloud client.
     pub fn pick(&self, role: LlmRole) -> (Arc<dyn LlmClient>, String) {
+        self.pick_with_context(role, None, None)
+    }
+
+    pub fn retry_now(&self) {
+        self.rests.retry_now();
+    }
+
+    pub fn pick_for(
+        &self,
+        role: LlmRole,
+        utterance: u64,
+        agent: &str,
+    ) -> (Arc<dyn LlmClient>, String) {
+        self.pick_with_context(role, Some(utterance), Some(agent.to_owned()))
+    }
+
+    fn pick_with_context(
+        &self,
+        role: LlmRole,
+        utterance: Option<u64>,
+        agent: Option<String>,
+    ) -> (Arc<dyn LlmClient>, String) {
+        if let Some(tracer) = &self.tracer {
+            let cloud = self.uses_cloud_for(role);
+            let (main, model) = if cloud {
+                self.cloud_for(role).expect("cloud client available")
+            } else {
+                (self.ollama.clone(), self.choices(role).1.model.clone())
+            };
+            let mut alternatives = Vec::new();
+            let mut providers = Vec::new();
+            if cloud {
+                providers.extend(self.anthropic.iter().chain(self.compat.values()).cloned());
+                if let Some((client, id)) = self.backup_for(role) {
+                    alternatives.push(Candidate::new(client, id));
+                }
+                for other in [LlmRole::Plan, LlmRole::Deep, LlmRole::Reason] {
+                    if other != role
+                        && let Some((client, id)) = self.cloud_for(other)
+                    {
+                        let mut candidate = Candidate::new(client, id);
+                        candidate.preferred = false;
+                        alternatives.push(candidate);
+                    }
+                }
+            }
+            let routing = Routing {
+                tracer: tracer.clone(),
+                catalog: self.catalog.clone(),
+                providers,
+                utterance,
+                agent,
+                role: match role {
+                    LlmRole::Plan => "fast",
+                    LlmRole::Deep => "vision",
+                    LlmRole::Reason => "think",
+                },
+            };
+            return (
+                Arc::new(WithBackup::routed(
+                    main,
+                    alternatives,
+                    routing,
+                    self.rests.clone(),
+                )),
+                model,
+            );
+        }
         if self.use_cloud
             && let Some((client, model)) = self.cloud_for(role)
         {

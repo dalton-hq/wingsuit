@@ -349,6 +349,16 @@ impl AgentManager {
         true
     }
 
+    pub(crate) fn retry_model(&self, name: &str) {
+        for seat in lock(&self.inner)
+            .live
+            .iter()
+            .filter(|l| l.name == name && !l.gate.is_paused())
+        {
+            seat.gate.retry_model.notify_waiters();
+        }
+    }
+
     /// Resumes agent `name` alone. True when it was held.
     pub fn resume(&self, name: &str) -> bool {
         let mut inner = lock(&self.inner);

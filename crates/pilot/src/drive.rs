@@ -2260,7 +2260,7 @@ async fn described(ctx: &AgentCtx, llm: &LlmRouter, png: &[u8], goal: &Goal) -> 
         return None;
     }
     let (png, _) = crate::vision::fit_for_claude(png)?;
-    let (client, model) = llm.pick(LlmRole::Deep);
+    let (client, model) = llm.pick_for(LlmRole::Deep, goal.utterance, &ctx.name);
     let req = LlmRequest {
         system: system_prompt(LOOK_PROMPT, &ctx.cfg.instructions),
         messages: crate::vision::user(vec![
@@ -2392,12 +2392,19 @@ async fn page_rows(ctx: &AgentCtx, win: &WindowInfo, png: Option<Vec<u8>>) -> Op
 
 // ---------------------------------------------------------------- decide
 
+/// How often a wait for the model checks for words the person said.
+const STEER_POLL: Duration = Duration::from_millis(250);
+
 /// Why a turn got no plan.
 enum NoPlan {
     /// The model took longer than its deadline.
     Slow,
     /// The model could not be reached: what its client said.
     Unreachable(String),
+    /// Time until a busy model can be tried again.
+    Waiting(Duration),
+    /// A refusal or cloud policy block ends routing.
+    Refused,
     /// Two answers in a row did not parse.
     Confused,
     End(DriveEnd),
@@ -2410,6 +2417,7 @@ impl NoPlan {
         match self {
             NoPlan::Slow => copy::DRIVE_SLOW,
             NoPlan::Unreachable(_) => copy::DRIVE_NO_MODEL,
+            NoPlan::Refused => "I couldn’t use a model for this request.",
             _ => copy::DRIVE_CONFUSED,
         }
     }
@@ -2764,12 +2772,22 @@ async fn audit_claim(
                 pictured_audit.clone(),
                 Some(png.clone()),
                 expects_reply,
+                goal.utterance,
             )
             .await,
             true,
         ),
         None => (
-            audited(ctx, llm, judge(false), audit, None, expects_reply).await,
+            audited(
+                ctx,
+                llm,
+                judge(false),
+                audit,
+                None,
+                expects_reply,
+                goal.utterance,
+            )
+            .await,
             false,
         ),
     };
@@ -2793,6 +2811,7 @@ async fn audit_claim(
                     pictured_audit,
                     Some(png),
                     expects_reply,
+                    goal.utterance,
                 )
                 .await
                 .filter(|(v, _)| *v != Verdict::NeedsPicture)
@@ -2835,9 +2854,17 @@ async fn audit_claim(
         } else {
             text
         };
-        let second = audited(ctx, llm, LlmRole::Reason, text, shown, false)
-            .await
-            .filter(|(v, _)| *v != Verdict::NeedsPicture);
+        let second = audited(
+            ctx,
+            llm,
+            LlmRole::Reason,
+            text,
+            shown,
+            false,
+            goal.utterance,
+        )
+        .await
+        .filter(|(v, _)| *v != Verdict::NeedsPicture);
         let by = second
             .as_ref()
             .map_or_else(|| llm.pick(LlmRole::Reason).1, |(_, by)| by.clone());
@@ -2897,8 +2924,9 @@ async fn audited(
     text: String,
     picture: Option<Vec<u8>>,
     expects_reply: bool,
+    utterance: u64,
 ) -> Option<(Verdict, String)> {
-    let (client, model) = llm.pick(role);
+    let (client, model) = llm.pick_for(role, utterance, &ctx.name);
     let (limit, hedge) = if role == LlmRole::Reason {
         (RECHECK_LIMIT, RECHECK_HEDGE)
     } else {
@@ -2978,6 +3006,8 @@ struct TurnCost {
 }
 
 struct PlanInput<'a> {
+    /// The utterance this turn serves, for the model pool and its trace.
+    utterance: u64,
     text: String,
     obs: &'a Observed,
     untouched: bool,
@@ -3008,7 +3038,7 @@ async fn decide(
     ticket: &observation::Ticket,
     image: Option<(Vec<u8>, Picture)>,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
-    let (client, model) = llm.pick(role);
+    let (client, model) = llm.pick_for(role, input.utterance, &ctx.name);
     let started = Instant::now();
     let cloud = llm.uses_cloud_for(role);
     let compact = !cloud && compact::supports(&model);
@@ -3023,6 +3053,7 @@ async fn decide(
         (LOCAL_DRIVE_PROMPT, LOCAL_SCHEMA.clone())
     };
     let PlanInput {
+        utterance: _,
         mut text,
         obs,
         untouched,
@@ -3163,6 +3194,12 @@ async fn decide(
                 return (Err(NoPlan::Slow), model, ms_since(started));
             }
             Err(_) => return (Err(NoPlan::Confused), model, ms_since(started)),
+            Ok(Err(wingsuit_llm::LlmError::Unavailable(wait))) => {
+                return (Err(NoPlan::Waiting(wait)), model, ms_since(started));
+            }
+            Ok(Err(wingsuit_llm::LlmError::Refused(_) | wingsuit_llm::LlmError::Blocked(_))) => {
+                return (Err(NoPlan::Refused), model, ms_since(started));
+            }
             Ok(Err(e)) => {
                 return (
                     Err(NoPlan::Unreachable(e.to_string())),
@@ -7846,6 +7883,7 @@ async fn run(
             None => tokio::select! {
                 biased;
                 d = decide(ctx, host, llm, PlanInput {
+                    utterance: goal.utterance,
                     text,
                     obs: &obs,
                     untouched: !scratch.added_to.contains(&win.win),
@@ -7884,6 +7922,53 @@ async fn run(
             }
             Err(NoPlan::Stale) => {
                 span.attr("outcome", json!("view_changed")).end();
+                spoiled = true;
+                continue;
+            }
+            // Every model is cooling down: wait without escalating, then plan again from a fresh look.
+            Err(NoPlan::Waiting(wait)) => {
+                span.attr("outcome", json!("model_waiting"))
+                    .attr(
+                        "wait_ms",
+                        json!(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+                    )
+                    .end();
+                let retry = ctx.gate.retry_model.notified();
+                tokio::pin!(retry);
+                if !host.progress(Progress::WaitModel) {
+                    ctx.ui.send(CoreMsg::Bar(bar_driving(
+                        &ctx.name,
+                        Progress::WaitModel.label(),
+                    )));
+                }
+                let until = Instant::now() + wait;
+                // Words the person says meanwhile retry at once, with the goal as corrected.
+                let mut heard = tokio::time::interval(STEER_POLL);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
+                        () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
+                        () = tokio::time::sleep_until(until) => break,
+                        () = &mut retry => {
+                            llm.retry_now();
+                            break;
+                        },
+                        _ = heard.tick() => {
+                            let added = host.steer();
+                            if !added.is_empty() {
+                                claimed = None;
+                                expects_reply = false;
+                                take_added(&added, &mut unheard, &mut steered, &mut history);
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Keep completed steps, never a picture or page permission from the old look.
+                scratch.looked = None;
+                moves.held();
+                retry_plan = true;
                 spoiled = true;
                 continue;
             }

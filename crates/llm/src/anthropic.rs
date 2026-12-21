@@ -130,6 +130,9 @@ impl AnthropicClient {
             .request(model, req, false, cred)?
             .timeout(self.timeouts.total);
         let resp = rb.send().await.map_err(map_reqwest)?;
+        if let Some(error) = crate::http::retry_after(&resp) {
+            return Err(error);
+        }
         let status = resp.status();
         let text = resp.text().await.map_err(map_reqwest)?;
         if !status.is_success() {
@@ -158,7 +161,7 @@ impl AnthropicClient {
 fn standard_speed<'m>(model: &'m str, e: &LlmError) -> Option<&'m str> {
     let standard = model.strip_suffix(":fast")?;
     let turned_away = match e {
-        LlmError::Status(429 | 529, _) => true,
+        LlmError::Status(429 | 529, _) | LlmError::RetryAfter(429 | 529, _) => true,
         LlmError::Status(400 | 403, msg) => {
             let msg = msg.to_ascii_lowercase();
             msg.contains("speed") || msg.contains("fast mode")
@@ -194,6 +197,46 @@ impl AnthropicClient {
 
 #[async_trait]
 impl LlmClient for AnthropicClient {
+    async fn models(&self) -> Result<Vec<crate::compat::ListedModel>, LlmError> {
+        let mut url = self.endpoint.clone();
+        url.set_path("/v1/models");
+        policy::check_url(&url, self.local_only)?;
+        let request = self
+            .http
+            .get(url)
+            .header("anthropic-version", ANTHROPIC_VERSION);
+        let request = match self.credential() {
+            Credential::Bearer(token) => request.bearer_auth(token),
+            Credential::ApiKey(key) => request.header("x-api-key", key),
+        };
+        let response = request.send().await.map_err(map_reqwest)?;
+        if !response.status().is_success() {
+            return Err(LlmError::Status(
+                response.status().as_u16(),
+                "catalog unavailable".into(),
+            ));
+        }
+        let data: Value = response.json().await.map_err(map_reqwest)?;
+        Ok(data["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let id = item["id"].as_str()?.to_owned();
+                let capabilities = &item["capabilities"];
+                let images = capabilities["image_input"]["supported"].as_bool();
+                Some(crate::compat::ListedModel {
+                    name: id.clone(),
+                    id,
+                    vision: images == Some(true),
+                    text_only: images == Some(false),
+                    structured: capabilities["structured_outputs"]["supported"].as_bool(),
+                    ..Default::default()
+                })
+            })
+            .collect())
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         match self.complete_once(model, req).await {
             Err(e) => match standard_speed(model, &e) {

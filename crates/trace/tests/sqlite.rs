@@ -77,3 +77,19 @@ fn write_failures_are_counted_not_hidden() {
     let err = sink.last_error().expect("an error is kept");
     assert!(err.contains("spans"), "error names the problem: {err}");
 }
+
+#[test]
+fn only_model_attempts_reach_the_attempt_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("attempts.jsonl");
+    let db = dir.path().join("traces.db");
+    let sink = SqliteSink::open_with_attempt_log(&db, &log).unwrap();
+    sink.record(span("r", "drive.turn", 1, 2, None));
+    let attempt = span("r", wingsuit_trace::names::LLM_ATTEMPT, 2, 4, Some(1));
+    sink.record(attempt.clone());
+    sink.flush();
+    let contents = std::fs::read_to_string(log).unwrap();
+    assert_eq!(contents.lines().count(), 1);
+    assert_eq!(serde_json::from_str::<Span>(&contents).unwrap(), attempt);
+    assert_eq!(sqlite::load(&db, None).unwrap().len(), 2);
+}

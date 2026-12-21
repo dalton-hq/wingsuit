@@ -4395,6 +4395,187 @@ async fn a_planner_that_cannot_be_reached_hands_the_turn_to_the_reasoning_model(
     assert!(failed.contains("overloaded"), "{failed}");
 }
 
+/// Fails each call with the next scripted error, then answers through `then`. Records every model asked.
+struct Outage {
+    errors: Mutex<VecDeque<LlmError>>,
+    asked: Mutex<Vec<String>>,
+    then: Arc<dyn LlmClient>,
+}
+
+impl Outage {
+    fn new(errors: Vec<LlmError>, then: Arc<dyn LlmClient>) -> Arc<Self> {
+        Arc::new(Self {
+            errors: Mutex::new(errors.into()),
+            asked: Mutex::default(),
+            then,
+        })
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl LlmClient for Outage {
+    async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.asked.lock().unwrap().push(model.into());
+        let next = self.errors.lock().unwrap().pop_front();
+        match next {
+            Some(e) => Err(e),
+            None => self.then.complete(model, req).await,
+        }
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        req: &LlmRequest,
+        tx: Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        self.asked.lock().unwrap().push(model.into());
+        let next = self.errors.lock().unwrap().pop_front();
+        match next {
+            Some(e) => Err(e),
+            None => self.then.stream(model, req, tx).await,
+        }
+    }
+
+    fn provider(&self) -> &'static str {
+        "anthropic"
+    }
+}
+
+/// A drive over `cloud` in the Notes window.
+fn outage_harness(cloud: Arc<Outage>) -> S {
+    let fake = mail_driver();
+    fake.add_window(notes());
+    let m = Menus::new(fake.clone(), vec![], new_note);
+    let router = llm_router(cloud, ScriptLlm::new(vec![]), true);
+    llm_step_harness_with_driver(fake, m, PilotConfig::default(), router)
+}
+
+/// Waiting preserves the turn and the selected model.
+#[tokio::test(start_paused = true)]
+async fn an_exhausted_model_pool_waits_then_plans_again_without_escalating() {
+    let planner = ScriptLlm::new(vec![says(answer_turn("Checked the window."))]);
+    let cloud = Outage::new(
+        vec![LlmError::Unavailable(Duration::from_secs(30))],
+        planner.clone(),
+    );
+    let s = outage_harness(cloud.clone());
+    let host = RecHost::default();
+    let started = tokio::time::Instant::now();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Checked the window.".into())
+        }
+    );
+    assert!(started.elapsed() >= Duration::from_secs(30));
+    assert_eq!(cloud.asked()[..2], [PLAN_MODEL, PLAN_MODEL]);
+    let models: Vec<String> = planner.requests().into_iter().map(|(m, _)| m).collect();
+    assert_eq!(models, [PLAN_MODEL]);
+    assert_eq!(out.turns, 1);
+    assert!(
+        host.phases
+            .lock()
+            .unwrap()
+            .contains(&wingsuit_pilot::status::Progress::WaitModel)
+    );
+    let turns = marks_named(&s.sink, wingsuit_trace::names::DRIVE_TURN);
+    assert_eq!(
+        turns[0].attrs["outcome"], "model_waiting",
+        "{:?}",
+        turns[0].attrs
+    );
+    assert_eq!(turns[0].attrs["wait_ms"], 30_000);
+}
+
+/// Stop during the wait ends the goal at once.
+#[tokio::test(start_paused = true)]
+async fn stop_during_a_model_wait_cancels_at_once() {
+    let cloud = Outage::new(
+        vec![LlmError::Unavailable(Duration::from_secs(600))],
+        ScriptLlm::new(vec![says(answer_turn("Checked the window."))]),
+    );
+    let s = outage_harness(cloud.clone());
+    let ctx = s.ctx.clone();
+    let started = tokio::time::Instant::now();
+    let run = tokio::spawn(async move {
+        drive(&ctx, &notes_win(), &goal("anything"), &RecHost::default()).await
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    s.ctx.cancel.cancel();
+    let out = run.await.unwrap();
+    assert_eq!(out.end, DriveEnd::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(600));
+    assert_eq!(cloud.asked(), [PLAN_MODEL]);
+}
+
+/// A cooldown longer than the goal's time ends at the goal's deadline, not after the cooldown.
+#[tokio::test(start_paused = true)]
+async fn a_model_wait_keeps_the_goal_deadline() {
+    let cloud = Outage::new(
+        vec![LlmError::Unavailable(Duration::from_secs(24 * 3600))],
+        ScriptLlm::new(vec![says(answer_turn("Checked the window."))]),
+    );
+    let s = outage_harness(cloud.clone());
+    let started = tokio::time::Instant::now();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &RecHost::default()).await;
+    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_TOO_LONG.into()));
+    assert!(started.elapsed() < Duration::from_secs(24 * 3600));
+    assert_eq!(cloud.asked(), [PLAN_MODEL]);
+}
+
+/// Words the person says during the wait retry now, with the goal as corrected.
+#[tokio::test(start_paused = true)]
+async fn words_said_during_a_model_wait_retry_at_once() {
+    let planner = ScriptLlm::new(vec![says(answer_turn("Checked the window."))]);
+    let cloud = Outage::new(
+        vec![LlmError::Unavailable(Duration::from_secs(600))],
+        planner.clone(),
+    );
+    let s = outage_harness(cloud.clone());
+    // Nothing before the first look, a correction during the wait.
+    let host = SteerHost {
+        rec: RecHost::default(),
+        said: Mutex::new(vec![vec![], vec!["try again".into()]].into()),
+        unheard: Mutex::default(),
+    };
+    let started = tokio::time::Instant::now();
+    let out = drive(&s.ctx, &notes_win(), &goal("anything"), &host).await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("Checked the window.".into())
+        }
+    );
+    assert!(started.elapsed() < Duration::from_secs(600));
+    assert_eq!(cloud.asked()[..2], [PLAN_MODEL, PLAN_MODEL]);
+    assert!(
+        planner.seen(0).contains("They added: try again"),
+        "{}",
+        planner.seen(0)
+    );
+}
+
+/// A refusal, or local-only mode blocking the call, ends the goal without asking another model.
+#[tokio::test(start_paused = true)]
+async fn a_refused_or_blocked_call_stops_without_another_model() {
+    for error in [
+        LlmError::Refused(Some("no".into())),
+        LlmError::Blocked("cloud".into()),
+    ] {
+        let cloud = Outage::new(vec![error], ScriptLlm::new(vec![]));
+        let s = outage_harness(cloud.clone());
+        let out = drive(&s.ctx, &notes_win(), &goal("anything"), &RecHost::default()).await;
+        assert!(matches!(out.end, DriveEnd::Stopped(_)));
+        assert_eq!(cloud.asked(), [PLAN_MODEL]);
+    }
+}
+
 /// Tells the turn the server is working (as a thinking model does before its first words), stays
 /// silent for `silent`, then answers through `then`.
 struct Thinks {

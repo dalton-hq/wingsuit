@@ -370,7 +370,11 @@ impl Runtime {
         let persistent = matches!(opts.trace, TraceChoice::Sqlite);
         let tracer = match opts.trace {
             TraceChoice::Sqlite => {
-                let sink = SqliteSink::open(&home.join("traces.db")).context("traces.db")?;
+                let sink = SqliteSink::open_with_attempt_log(
+                    &home.join("traces.db"),
+                    &home.join("logs/model-attempts.jsonl"),
+                )
+                .context("traces.db")?;
                 Tracer::new(run_id(), Arc::new(sink))
             }
             TraceChoice::Memory(sink) => Tracer::new(run_id(), sink),
@@ -391,6 +395,7 @@ impl Runtime {
                 &gate,
                 clients.as_ref(),
                 &home,
+                &tracer,
             )?,
         };
 
@@ -789,6 +794,7 @@ fn build_llm(
     gate: &Arc<AtomicBool>,
     clients: Option<&LlmClients>,
     home: &Path,
+    tracer: &Tracer,
 ) -> Result<Arc<LlmRouter>> {
     let ollama_url =
         Url::parse(&cfg.models.ollama_url).context("models.ollama_url is not a URL")?;
@@ -822,11 +828,11 @@ fn build_llm(
         None if use_cloud => crate::keys::load(home),
         _ => Default::default(),
     };
-    Ok(Arc::new(with_providers(router, cfg, &keys, gate)))
+    let router = with_providers(router, cfg, &keys, gate);
+    Ok(Arc::new(router.with_failover(tracer.clone())))
 }
 
-/// Adds a client, behind `gate`, for each OpenAI-compatible provider a cloud role names and
-/// `keys` has a key for. Without cloud consent none is added.
+/// Every connected provider can supply a backup while the cloud gate is open.
 fn with_providers(
     mut router: LlmRouter,
     cfg: &Config,
@@ -836,13 +842,8 @@ fn with_providers(
     if !cloud_allowed(cfg) {
         return router;
     }
-    let m = &cfg.models;
-    let mut added = std::collections::HashSet::new();
-    for id in [&m.llm_plan, &m.llm_deep, &m.llm_reason, &m.llm_backup] {
-        let Some((p, _)) = wingsuit_llm::compat::compat_model(id) else {
-            continue;
-        };
-        let (Some(key), true) = (keys.get(p.name), added.insert(p.name)) else {
+    for p in &wingsuit_llm::compat::PROVIDERS {
+        let Some(key) = keys.get(p.name) else {
             continue;
         };
         let base = Url::parse(p.base).expect("constant URL");
@@ -1590,6 +1591,7 @@ impl Core {
                 choice,
             },
             ShellMsg::UiStop { agent, t_ns } => PilotEvent::Stop { agent, t_ns },
+            ShellMsg::UiRetryModel { agent } => PilotEvent::RetryModel { agent },
             ShellMsg::UiResume { agent, .. } => PilotEvent::Resume { agent },
             ShellMsg::UiAllowForeground { agent, borrow_id } => {
                 PilotEvent::AllowForeground { agent, borrow_id }
@@ -1888,6 +1890,7 @@ impl Core {
             &self.gate,
             self.clients.as_ref(),
             self.home(),
+            &self.tracer,
         ) {
             Ok(llm) => {
                 self.llm.send_replace(llm);
@@ -2229,6 +2232,11 @@ impl CloudGate {
 
 #[async_trait]
 impl LlmClient for CloudGate {
+    async fn models(&self) -> Result<Vec<wingsuit_llm::compat::ListedModel>, LlmError> {
+        self.check()?;
+        self.inner.models().await
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         self.check()?;
         self.inner.complete(model, req).await
