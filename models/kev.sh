@@ -12,8 +12,8 @@
 #   KEV_HOME    checkout directory (default ~/Library/Application Support/Wingsuit/kev)
 #   KEV_UPDATE  0 to skip `git pull` when the checkout exists (default 1)
 #   KEV_API_KEY, KEV_TEMPERATURE, KEV_DTYPE, ...  passed through to kev.serve (see Kev's README)
-# Runs `.venv/bin/python -m kev.serve`, which is what `uv run --extra serve python -m kev.serve` executes after
-# `uv sync --extra serve`; calling the venv directly keeps the PID in the pid file the server's own.
+#   WINGSUIT_KEV_SPEECH  0 to use unmodified upstream serving on Kev 0.8B
+# The default 0.8B Mac launcher adds the Wingsuit speech filter on the same MLX model.
 set -euo pipefail
 
 FOREGROUND=0
@@ -90,8 +90,17 @@ fi
 echo "kev.sh: uv sync --extra serve"
 (cd "$KEV_HOME" && "$UV" sync --extra serve --quiet)
 
+SPEECH_DIR="$(cd "$(dirname "$0")" && pwd -P)/speech"
 cd "$KEV_HOME"
 CMD=(.venv/bin/python -m kev.serve --run "$KEV_MODEL" --port "$PORT")
+# Serve custom checkpoints, backend overrides and 4B exactly as upstream.
+if [[ "$KEV_MODEL" == jaredpalmer/kev-0.8b && ${WINGSUIT_KEV_SPEECH:-1} == 1 &&
+      ${KEV_BACKEND:-mlx} == mlx && -z ${KEV_DTYPE:-} && -z ${KEV_TEMPERATURE:-} &&
+      -z ${KEV_LORA_SCALE:-} && -z ${KEV_MERGE:-} &&
+      $(uname -sm) == "Darwin arm64" ]]; then
+  export PYTHONPATH="$PWD"
+  CMD=(.venv/bin/python -B "$SPEECH_DIR/speech_server.py" --port "$PORT")
+fi
 if [ "$FOREGROUND" = 1 ]; then
   echo "kev.sh: exec ${CMD[*]}"
   exec "${CMD[@]}"

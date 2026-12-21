@@ -1,0 +1,32 @@
+{
+  "for_me": {
+    "instructions": "Is the user talking to the computer assistant (giving it a command, dictating text, or asking it something), rather than to another person or to themselves?",
+    "type": "noul"
+  },
+  "kind": {
+    "criteria": {
+      "chatter": "Talk not meant for the assistant",
+      "command": "An instruction to operate the computer",
+      "dictation": "Words the user wants typed exactly as said",
+      "edit": "A correction to text just dictated, like 'make that a colon' or 'delete that'",
+      "question": "A question for the assistant, such as how to do something"
+    },
+    "instructions": "What kind of speech is this?",
+    "type": "choice"
+  },
+  "risk": {
+    "criteria": [
+      "Nothing changes",
+      "Easily undone",
+      "Changes something",
+      "Hard to undo",
+      "Sends, deletes, pays or posts"
+    ],
+    "instructions": "How bad would it be if this request were carried out by mistake?",
+    "type": "score"
+  },
+  "still_talking": {
+    "instructions": "Is the user's sentence unfinished, so more words are likely coming?",
+    "type": "noul"
+  }
+}

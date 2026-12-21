@@ -61,4 +61,34 @@ case "$out" in *"is taken by something that is not Kev"*) ;; *) fail "foreign li
 stop_server
 ok "refuses a port held by another server"
 
+# Exercise both launchers with an existing checkout and no network or model.
+mkdir -p "$KEV_HOME/.git" "$KEV_HOME/.venv/bin" "$WORK/bin"
+printf '#!/bin/bash\nexit 0\n' > "$WORK/bin/uv"
+printf '#!/bin/bash\necho Darwin arm64\n' > "$WORK/bin/uname"
+cat > "$KEV_HOME/.venv/bin/python" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@"
+EOF
+chmod +x "$WORK/bin/uv" "$WORK/bin/uname" "$KEV_HOME/.venv/bin/python"
+unset KEV_BACKEND KEV_DTYPE KEV_TEMPERATURE KEV_LORA_SCALE KEV_MERGE
+export PATH="$WORK/bin:$PATH" KEV_UPDATE=0
+port="$(free_port)"
+out="$(KEV_MODEL=jaredpalmer/kev-0.8b WINGSUIT_KEV_SPEECH=1 "$KEV_SH" --foreground "$port")"
+grep -Fxq "$ROOT/models/speech/speech_server.py" <<<"$out" || fail "missing speech server"
+grep -Fxq "$port" <<<"$out" || fail "missing port"
+ok "uses the trained speech guard with local Kev 0.8B"
+for model in jaredpalmer/kev-4b custom/checkpoint; do
+  out="$(KEV_MODEL="$model" "$KEV_SH" --foreground "$port")"
+  grep -Fxq kev.serve <<<"$out" && grep -Fxq "$model" <<<"$out" || fail "changed $model"
+done
+out="$(KEV_MODEL=jaredpalmer/kev-0.8b WINGSUIT_KEV_SPEECH=0 "$KEV_SH" --foreground "$port")"
+grep -Fxq kev.serve <<<"$out" || fail "missing original server"
+ok "keeps 4B, custom checkpoints and explicit opt-outs on upstream Kev"
+
+for override in KEV_BACKEND=torch KEV_DTYPE=float32 KEV_TEMPERATURE=2 KEV_LORA_SCALE=0.5 KEV_MERGE=0; do
+  out="$(env KEV_MODEL=jaredpalmer/kev-0.8b WINGSUIT_KEV_SPEECH=1 "$override" "$KEV_SH" --foreground "$port")"
+  grep -Fxq kev.serve <<<"$out" || fail "ignored $override"
+done
+ok "preserves Kev model and inference overrides"
+
 echo "$pass passed"
