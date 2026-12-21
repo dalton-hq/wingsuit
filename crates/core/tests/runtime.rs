@@ -1351,7 +1351,11 @@ async fn account_reports_keep_independent_keys_private() {
         .await
         .unwrap();
     let renamed = models_report(&mut shell, 2).await;
-    let home = renamed.providers.iter().find(|p| p.name == "openai").unwrap();
+    let home = renamed
+        .providers
+        .iter()
+        .find(|p| p.name == "openai")
+        .unwrap();
     assert_eq!(home.account.as_deref(), Some("Home"));
     assert_eq!(home.state, ProviderState::Unchecked);
 
