@@ -877,8 +877,8 @@ final class AppController: NSObject {
             self?.updateItem.action = busy ? nil : #selector(AppController.updateFromMenu)
         }
         updater.prepare = { [weak self] release, progress in
-            let stage = try await UpdateInstaller.prepare(release) { fraction in
-                DispatchQueue.main.async { progress(fraction) }
+            let stage = try await UpdateInstaller.prepare(release) { step in
+                DispatchQueue.main.async { progress(step) }
             }
             return { [weak self] in
                 try stage.install(core: self?.launcher.ownedPID)

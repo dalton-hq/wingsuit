@@ -2,13 +2,14 @@
 """Produce a signed-update payload that can reuse the installed runtime files."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import zipfile
 
-from release_mac import CONTENTS, REUSE, RUNTIME_FILES, check_compact, digest
+from release_mac import CONTENTS, ONNX_TAIL, ONNX_TAIL_SIZE, REUSE, RUNTIME_FILES, check_compact, digest
 from reuse_interim_onnx import LIBRARY, can_omit
 
 
@@ -27,8 +28,14 @@ def main():
         files = {}
         for name in RUNTIME_FILES:
             source = root / CONTENTS / name
-            if name == LIBRARY and not can_omit(source, interim=args.interim, notarize=args.notarize):
-                continue
+            if name == LIBRARY:
+                if not can_omit(source, interim=args.interim, notarize=args.notarize):
+                    continue
+                # Local builds can have the same code with a different signature.
+                # Older updaters ignore this file and still require the original digest.
+                with source.open("rb") as library:
+                    library.seek(-ONNX_TAIL_SIZE, os.SEEK_END)
+                    (root / ONNX_TAIL).write_bytes(library.read(ONNX_TAIL_SIZE))
             files[name] = digest(source)
             source.rename(root / source.name)
         (root / REUSE).write_text(json.dumps(files, sort_keys=True))

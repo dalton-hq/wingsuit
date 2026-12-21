@@ -5,13 +5,10 @@ struct UpdateControls: View {
 
     private var status: String {
         switch updater.phase {
-        case .idle: return ""
-        case .checking: return "Checking for updates…"
+        case .idle, .checking, .updating: return ""
         case .current: return "You’re up to date."
         case let .available(release):
             return ["Version \(release.version) is available.", updater.blocker].compactMap { $0 }.joined(separator: " ")
-        case .downloading: return "Downloading update…"
-        case .installing: return "Installing update…"
         case let .failed(message): return message
         }
     }
@@ -25,11 +22,12 @@ struct UpdateControls: View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Software updates").font(.system(size: Ramp.title, weight: .semibold)).foregroundStyle(Theme.text)
             HStack(spacing: 16) {
-                label("Wingsuit \(updater.version)", status)
                 if updater.phase.inProgress {
-                    UpdateProgress(phase: updater.phase).frame(maxWidth: 160, alignment: .leading)
-                    Button("Cancel", action: updater.cancel).buttonStyle(.plain)
+                    UpdateStatus(version: updater.version, phase: updater.phase, blocker: updater.blocker)
+                        .frame(width: SettingsView.titleColumn, alignment: .leading)
+                    Button("Cancel", action: updater.cancel).font(Theme.font).buttonStyle(.plain)
                 } else {
+                    label("Wingsuit \(updater.version)", status)
                     Button(action: updater.perform) {
                         Text(available ? "Update and Restart" : "Check for Updates")
                             .font(.system(size: 13, weight: .medium))
