@@ -129,6 +129,23 @@ func modelChoiceTests() {
         expectEqual(see.first?.id, "openrouter:google/gemini-3.5-flash")
     }
 
+    test("slots: Gemini 4 is available only as a manual primary choice") {
+        let id = "openrouter:google/gemini-4-carbon"
+        let entry = ModelEntry(id: id, name: "Gemini Carbon", provider: "OpenRouter", vision: true)
+        let alias = ModelEntry(id: "openrouter:alias", name: "Gemini 4 Neon", provider: "OpenRouter", vision: true)
+        let entries = [entry, alias]
+        for slot in ModelSlot.allCases {
+            expect(ModelCatalog.ranked(slot, entries).isEmpty, "no automatic Gemini 4 picks")
+        }
+        let backups = ModelCatalog.sections(entries, query: "gemini", slot: .backup, report: report())
+        expect(backups.isEmpty, "no Gemini 4 backups")
+        let manual = ModelCatalog.sections(entries, query: "carbon", slot: .fast, report: report())
+        expectEqual(manual.first?.entries.first?.id, id)
+        expectEqual(ModelCatalog.typed(id, entries: [], report: report(), slot: .backup), nil)
+        expectEqual(ModelCatalog.typed(id, entries: [], report: report(), slot: .fast), id)
+        expect(!ModelCatalog.isGemini4("gemma-4-26b-it"), "Gemma stays available")
+    }
+
     test("slots: a name's words count only where a word begins") {
         expect(ModelCatalog.startsWord("mini", in: "openai: gpt-5 mini"), "a word")
         expect(ModelCatalog.startsWord("mini", in: "gpt-5-mini"), "after a dash")

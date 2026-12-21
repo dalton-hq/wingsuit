@@ -279,7 +279,7 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 | **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Unassigned |
 | **Think** | Hard steps: after a failure, when stuck, or before it asks you | the Fast model | Unassigned |
 | **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Unassigned |
-| **Backup** | Preferred backup when Wingsuit switches models | — | Unassigned |
+| **Backup** | Preferred within its price group | — | Unassigned |
 
 **Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup.
 
@@ -287,11 +287,15 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 
 **Removal.** Wingsuit lists affected jobs before removing an account. Those jobs run locally until you pick another model. An empty Backup leaves the choice to Wingsuit. Keys set through environment variables are managed outside Wingsuit.
 
-**If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It can try the same model on a second account if you set it as Backup. It prefers another provider after a failure and skips models known to lack a required feature. A provider may leave some features out of its list. If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
+**If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It skips models known to lack a required feature. You can select Gemini 4 manually for a primary role. **Pick for me** and automatic retries skip Gemini 4, even if it was saved as Backup.
+
+**Retry costs.** Wingsuit estimates cost from model names. It gives Flash-Lite and similar models a weight of 8, Flash and similar models 3, and other or unknown models 1. Each retry draws a group at random using these weights. Only groups with available models take part. Within that group, Wingsuit prefers a different provider, then your Backup, and breaks ties at random. It can try the same model on a second account if you set it as Backup. Actual prices and free quotas depend on your account.
+
+If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
 
 If you already use Cloud, Wingsuit stays with the accounts selected in your four slots. To include other connected accounts, switch **Runs on** to **On this Mac**, then choose **Cloud** and accept the updated question. Each provider may charge for requests.
 
-**Model attempts.** In `~/Library/Application Support/Wingsuit`, compare `logs/model-attempts.jsonl` with the `llm.attempt` rows in `traces.db` using the run and request ID. Each row records the model, provider, account ID, attempt number, timing and outcome. These rows leave out prompts, pictures and keys.
+**Model attempts.** In `~/Library/Application Support/Wingsuit`, compare `logs/model-attempts.jsonl` with the `llm.attempt` rows in `traces.db` using the run and request ID. Each row records the model, provider, account ID, attempt number, timing and outcome. On a fallback, `retry_weight` shows the weight of the selected group. These rows leave out prompts, pictures and keys.
 
 **Providers.** Claude (sign in with `ant auth login`, or an API key), plus OpenRouter, OpenAI, Google Gemini, xAI Grok, Groq, Cerebras, Mistral, DeepSeek, Together AI, Fireworks AI, DeepInfra, SambaNova, Moonshot Kimi, Z.ai GLM and Hyperbolic with an API key, and Ollama on your Mac. Keys are stored in `~/Library/Application Support/Wingsuit/keys.toml` (mode 0600) and never written to traces or logs.
 

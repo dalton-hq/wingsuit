@@ -188,6 +188,44 @@ async fn stops_at_five_distinct_models_and_avoids_busy_models() {
 }
 
 #[tokio::test]
+async fn gemini_four_is_only_used_when_selected_as_the_primary() {
+    for stream in [true, false] {
+        let mut a = vendor(
+            "gemini",
+            &[
+                "gemini-4-neon",
+                "alias",
+                "gemini-4-live",
+                "gemini-3.1-flash-lite",
+            ],
+            vec![busy(), success()],
+        );
+        Arc::get_mut(&mut a).unwrap().models[1].canonical = Some("google/gemini-4-carbon".into());
+        let mut cfg = LlmConfig::default();
+        cfg.deep.0 = ModelRef::cloud("gemini:gemini-4-neon");
+        cfg.plan.0 = ModelRef::cloud("gemini:gemini-4-live");
+        cfg.backup = Some(ModelRef::cloud("gemini:gemini-4-hydrogen"));
+        let sink = Arc::new(MemorySink::new());
+        let router = LlmRouter::new(cfg, None, Arc::new(FakeLlm::new(vec![])), true)
+            .with_compat("gemini", a)
+            .with_failover(Tracer::new("run", sink.clone()));
+        let (client, model) = router.pick(LlmRole::Deep);
+        let (tx, _rx) = mpsc::channel(64);
+        if stream {
+            client.stream(&model, &request(), tx).await.unwrap();
+        } else {
+            client.complete(&model, &request()).await.unwrap();
+        }
+        let spans = sink.spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].attrs["model"], "gemini-4-neon");
+        assert!(spans[0].attrs.get("retry_weight").is_none());
+        assert_eq!(spans[1].attrs["model"], "gemini-3.1-flash-lite");
+        assert_eq!(spans[1].attrs["retry_weight"], 8);
+    }
+}
+
+#[tokio::test]
 async fn refuses_without_sending_the_request_elsewhere() {
     let a = vendor("gemini", &["first"], vec![Err(LlmError::Refused(None))]);
     let b = vendor("openai", &["other"], vec![success()]);

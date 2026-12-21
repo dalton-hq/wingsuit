@@ -118,6 +118,9 @@ impl WithBackup {
             .attr("reason", json!(reason))
             .attr("stream", json!(stream))
             .attr("outcome", json!("cancelled"));
+        if reason != "preferred" {
+            span = span.attr("retry_weight", json!(choice.retry_weight()));
+        }
         if let Some(id) = route.utterance {
             span = span.utterance(id);
         }
@@ -151,7 +154,7 @@ impl WithBackup {
                 Some(primary.clone())
             } else {
                 if choices.is_none() {
-                    let options = match &self.routing {
+                    let mut options = match &self.routing {
                         Some(r) => {
                             r.catalog
                                 .candidates(&r.providers, &primary, self.alternatives.clone(), req)
@@ -159,6 +162,7 @@ impl WithBackup {
                         }
                         None => self.alternatives.clone(),
                     };
+                    options.retain(Candidate::allowed_backup);
                     choices = Some(options);
                 }
                 if count == 0 {
@@ -237,7 +241,7 @@ impl WithBackup {
             if local {
                 return result;
             }
-            self.rests.note(&choice, elapsed, result.as_ref().err());
+            self.rests.note(&choice, result.as_ref().err());
             match result {
                 Ok(mut answer) => {
                     if choice.key() != primary.key() {

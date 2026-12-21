@@ -18,6 +18,8 @@ struct ModelEntry: Equatable {
     /// Said instead of what the model sees (Claude's: "fastest Claude").
     var note: String? = nil
 
+    var isGemini4: Bool { ModelCatalog.isGemini4(id) || ModelCatalog.isGemini4(name) }
+
     /// "OpenRouter · sees the screen · very fast host".
     var detail: String {
         var parts = [provider, note ?? (vision ? "sees the screen" : "text only")]
@@ -46,7 +48,7 @@ enum ModelSlot: CaseIterable {
         case .fast: return "Writes, plans and takes the simple steps"
         case .think: return "Hard steps: after a failure, or before asking you"
         case .see: return "Reads a picture of the screen when words aren't enough"
-        case .backup: return "Preferred backup when Wingsuit switches models"
+        case .backup: return "Preferred within its price group. Automatic retries skip Gemini 4."
         }
     }
 
@@ -91,6 +93,12 @@ enum ModelSlot: CaseIterable {
 }
 
 enum ModelCatalog {
+    static func isGemini4(_ name: String) -> Bool {
+        let normalized = name.lowercased().filter { !" -_".contains($0) }
+        guard let match = normalized.range(of: "gemini4") else { return false }
+        return normalized[match.upperBound...].first?.isNumber != true
+    }
+
     static let claude: [ModelEntry] = [
         ModelEntry(id: "claude-haiku-5-5", name: "Claude Haiku 5.5", provider: "Claude", vision: true,
                    note: "fastest Claude"),
@@ -177,6 +185,7 @@ enum ModelCatalog {
     static func ranked(_ slot: ModelSlot, _ entries: [ModelEntry], report: ModelsReport? = nil) -> [ModelEntry] {
         let claudeOut = report?.claude == .signedOut
         return entries.enumerated()
+            .filter { !$0.element.isGemini4 }
             .filter { !slot.needsVision || $0.element.vision }
             .filter { !(claudeOut && $0.element.provider == "Claude") }
             .sorted { a, b in
@@ -190,7 +199,7 @@ enum ModelCatalog {
     /// searching, only matches. Sees the screen lists only models that see.
     static func sections(_ entries: [ModelEntry], query: String, slot: ModelSlot,
                          report: ModelsReport?) -> [(title: String, entries: [ModelEntry])] {
-        let usable = slot == .see ? entries.filter(\.vision) : entries
+        let usable = entries.filter { (slot != .see || $0.vision) && (slot != .backup || !$0.isGemini4) }
         let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
         var out: [(title: String, entries: [ModelEntry])] = []
         if !searching {
@@ -209,8 +218,9 @@ enum ModelCatalog {
 
     /// A model id typed in the search, usable as it is: one word, not listed, naming Claude or a
     /// provider the core knows.
-    static func typed(_ query: String, entries: [ModelEntry], report: ModelsReport?) -> String? {
+    static func typed(_ query: String, entries: [ModelEntry], report: ModelsReport?, slot: ModelSlot = .fast) -> String? {
         let id = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if slot == .backup && isGemini4(id) { return nil }
         guard !id.isEmpty, !id.contains(where: \.isWhitespace), !entries.contains(where: { $0.id == id }) else { return nil }
         // Manually typed ids obey the same connection rules as the list.
         if id.hasPrefix("claude-") { return report?.claude == .ready ? id : nil }

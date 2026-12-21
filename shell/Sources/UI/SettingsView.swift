@@ -1460,7 +1460,7 @@ struct ModelBrowserView: View {
     var body: some View {
         let entries = ModelCatalog.entries(report: model.report)
         let sections = ModelCatalog.sections(entries, query: text, slot: slot, report: model.report)
-        let raw = ModelCatalog.typed(text, entries: entries, report: model.report)
+        let raw = ModelCatalog.typed(text, entries: entries, report: model.report, slot: slot)
         let more = ProviderDirectory.addable(model.report).filter { $0.state == .noKey }.count
         VStack(spacing: 0) {
             HStack(spacing: 8) {

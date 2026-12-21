@@ -1,6 +1,7 @@
 //! Candidate selection and shared provider health for one router.
 use crate::{LlmClient, LlmError, LlmRequest, Part, compat::ListedModel};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -57,6 +58,47 @@ impl Candidate {
         format!("{}:{id}", self.provider())
     }
 
+    fn names(&self) -> impl Iterator<Item = String> {
+        let info = self.capabilities.as_ref();
+        [
+            Some(self.id()),
+            info.and_then(|m| m.canonical.as_deref()),
+            info.map(|m| m.name.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|name| name.to_ascii_lowercase().replace([' ', '_'], "-"))
+    }
+
+    pub(crate) fn allowed_backup(&self) -> bool {
+        !self.names().any(|name| {
+            name.replace('-', "")
+                .split_once("gemini4")
+                .is_some_and(|(_, tail)| !tail.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    }
+
+    pub(crate) fn retry_weight(&self) -> u64 {
+        let mut weight = 1;
+        for name in self.names() {
+            if name.ends_with(":free")
+                || name.contains("gemma-4-")
+                || name.contains("flash-lite")
+                || name.contains("-nano")
+                || name.ends_with("gpt-6-luna")
+            {
+                return 8;
+            }
+            if ["-flash", "-mini", "claude-haiku-"]
+                .into_iter()
+                .any(|part| name.contains(part))
+            {
+                weight = 3;
+            }
+        }
+        weight
+    }
+
     fn eligible(&self, image: bool, structured: bool) -> bool {
         !(image && self.text_only)
             && self.capabilities.as_ref().is_none_or(|m| {
@@ -71,7 +113,6 @@ struct History {
     retryable: bool,
     required: bool,
     failures: u32,
-    latency: Option<Duration>,
 }
 
 #[derive(Default, Clone)]
@@ -84,11 +125,10 @@ impl Rests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn note(&self, candidate: &Candidate, elapsed: Duration, error: Option<&LlmError>) {
+    pub(crate) fn note(&self, candidate: &Candidate, error: Option<&LlmError>) {
         let mut records = self.records();
         let Some(error) = error else {
             let record = records.entry(candidate.key()).or_default();
-            record.latency = Some(record.latency.map_or(elapsed, |last| (last + elapsed) / 2));
             if !record.required || record.until.is_none_or(|until| until <= Instant::now()) {
                 record.until = None;
                 record.failures = 0;
@@ -155,24 +195,38 @@ impl Rests {
         previous: &str,
         tried: &HashSet<String>,
     ) -> Option<Candidate> {
-        choices
-            .iter()
-            .filter(|choice| !tried.contains(&choice.key()) && self.blocked(choice).is_none())
+        // Draw a group first so a large catalog cannot drown out a few cheap models.
+        let mut groups = BTreeMap::<u64, Vec<&Candidate>>::new();
+        for choice in choices {
+            if !tried.contains(&choice.key()) && self.blocked(choice).is_none() {
+                groups.entry(choice.retry_weight()).or_default().push(choice);
+            }
+        }
+        let random = RandomState::new();
+        draw_group(groups, random.hash_one(()))?
+            .into_iter()
             .min_by_key(|choice| {
-                let latency = self.records().get(&choice.key()).and_then(|h| h.latency);
                 let info = choice.capabilities.as_ref();
                 (
                     choice.provider() == previous,
                     !choice.preferred,
-                    latency.unwrap_or(Duration::MAX),
                     !info.is_some_and(|m| m.structured == Some(true)),
-                    std::cmp::Reverse(info.map_or(0, |m| m.created)),
-                    choice.model.len(),
-                    choice.key(),
+                    random.hash_one(choice.key()),
                 )
             })
             .cloned()
     }
+}
+
+fn draw_group(groups: BTreeMap<u64, Vec<&Candidate>>, draw: u64) -> Option<Vec<&Candidate>> {
+    let mut ticket = draw.checked_rem(groups.keys().sum())?;
+    for (weight, group) in groups {
+        if ticket < weight {
+            return Some(group);
+        }
+        ticket -= weight;
+    }
+    None
 }
 
 type CatalogSnapshot = (Instant, Vec<Candidate>);
@@ -251,5 +305,52 @@ impl Catalog {
                 && choice.eligible(image, req.json_schema.is_some())
         });
         selected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeLlm;
+
+    #[test]
+    fn a_large_catalog_does_not_change_the_odds_for_flash_lite() {
+        let client = Arc::new(FakeLlm::new(vec![]));
+        let model = |id: &str| Candidate::new(client.clone(), id.into(), "gemini".into());
+        let lite = model("gemini-3.1-flash-lite");
+        let flash = model("google/gemini-3.8-flash@low");
+        let other = model("unknown");
+        let groups = BTreeMap::from([
+            (lite.retry_weight(), vec![&lite]),
+            (flash.retry_weight(), vec![&flash]),
+            (other.retry_weight(), vec![&other; 100]),
+        ]);
+        let mut counts = HashMap::new();
+        for ticket in 0..12 {
+            let group = draw_group(groups.clone(), ticket).unwrap();
+            *counts.entry(group[0].id()).or_insert(0) += 1;
+        }
+        assert_eq!(counts[lite.id()], 8);
+        assert_eq!(counts[flash.id()], 3);
+        assert_eq!(counts[other.id()], 1);
+        assert!(draw_group(BTreeMap::new(), 0).is_none());
+    }
+
+    #[test]
+    fn retry_rules_cover_provider_aliases_and_distinguish_gemma() {
+        let client = Arc::new(FakeLlm::new(vec![]));
+        let mut model = Candidate::new(client, "gemma-4-26b-it".into(), "gemini".into());
+        assert!(model.allowed_backup());
+        model.model = "alias".into();
+        model.capabilities = Some(ListedModel {
+            canonical: Some("google/gemini-4-carbon".into()),
+            ..Default::default()
+        });
+        assert!(!model.allowed_backup());
+        model.capabilities = Some(ListedModel {
+            name: "Gemini 4 Neon".into(),
+            ..Default::default()
+        });
+        assert!(!model.allowed_backup());
     }
 }
