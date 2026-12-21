@@ -230,61 +230,59 @@ fn the_agent_can_choose_an_input_method_when_the_goal_leaves_it_open() {
         wingsuit_pilot::drive::LOCAL_DRIVE_PROMPT,
     ] {
         assert!(prompt.contains("requested input method"));
-        assert!(prompt.contains("background") && prompt.contains("empty field"));
-        assert!(!prompt.contains("Use type on the numbered field"));
+        for preference in [
+            "Use type on the numbered field",
+            "least interruption",
+            "empty field can take a whole value with set",
+            "Set can fill an empty field in the background",
+            "prefer the matching visible control",
+        ] {
+            assert!(!prompt.contains(preference), "{preference}");
+        }
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_rejected_edit_returns_to_the_agent_before_interrupting_the_user() {
-    for choose_keyboard in [false, true] {
-        let llm = ScriptLlm::new(vec![
-            write("Any news?"),
-            if choose_keyboard {
-                write("Any news?")
-            } else {
+async fn entry_and_submission_follow_the_agents_independent_choices() {
+    for replace in [false, true] {
+        for button in [false, true] {
+            let edit = if replace {
                 set_turn("Message Design review", "Any news?")
-            },
-            submit(),
-            says(answer_turn("Sent.")),
-        ]);
-        llm.reviews.lock().unwrap().extend([PROCEED; 3]);
-        let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
-        if !choose_keyboard {
-            Arc::get_mut(&mut h.s.ctx).unwrap().llm =
-                Some(llm_router(llm.clone(), llm.clone(), true));
-            h.s.ctx
-                .leases
-                .lock()
-                .unwrap()
-                .acquire(&h.s.ctx.name, CHAT)
-                .unwrap();
-            *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
-        }
-        h.s.fake.add_window(rooms());
-        h.s.fake.needs_foreground("type_text");
-        h.menus
-            .on_action_late("return", |s| s.elements[1].value = None);
-        drive(
-            &h.s.ctx,
-            &rooms().info,
-            &goal("ask Design review for news"),
-            h.host.as_ref(),
-        )
-        .await;
-        assert_eq!(mouse_asks(&h), usize::from(choose_keyboard));
-        assert!(llm.seen(1).contains("refused background typing"));
-        if choose_keyboard {
-            // The host kept the keyboard. No action may follow that refusal.
-            assert!(sets(&h.s.fake).is_empty());
-            assert!(pressed(&h.s.fake).is_empty());
-        } else {
-            let requests = llm.requests();
-            assert_eq!(requests[1].0, REASON_MODEL);
-            assert!(!images(&requests[1].1).is_empty());
-            assert!(llm.seen(1).contains("set") && llm.seen(1).contains("keyboard access"));
-            assert_eq!(sets(&h.s.fake), [("m:1".into(), "Any news?".into())]);
-            assert_eq!(pressed(&h.s.fake), ["return"]);
+            } else {
+                write("Any news?")
+            };
+            let send: Turn = if button {
+                Box::new(|seen| {
+                    turn(
+                        "Sending",
+                        vec![act(json!({"do":"click","n":n_of(seen,"Send")}))],
+                        false,
+                    )
+                    .to_string()
+                })
+            } else {
+                submit()
+            };
+            let llm = ScriptLlm::new(vec![edit, send, says(answer_turn("Sent."))]);
+            llm.reviews.lock().unwrap().extend([PROCEED; 2]);
+            let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+            h.s.fake.add_window(rooms());
+            h.menus
+                .on_action_late(if button { "m:0" } else { "return" }, |s| {
+                    s.elements[1].value = None
+                });
+            drive(
+                &h.s.ctx,
+                &rooms().info,
+                &goal("send Design review a message about the news"),
+                h.host.as_ref(),
+            )
+            .await;
+            assert_eq!(sets(&h.s.fake).len(), usize::from(replace));
+            assert_eq!(typed(&h.s.fake).len(), usize::from(!replace));
+            assert_eq!(clicks(&h.s.fake).len(), usize::from(button));
+            assert_eq!(pressed(&h.s.fake).len(), usize::from(!button));
+            assert_eq!(llm.reviewed.lock().unwrap().len(), 2);
         }
     }
 }

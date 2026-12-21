@@ -650,6 +650,40 @@ fn input_policy(enabled: bool) -> PilotEvent {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reviewed_type_in_an_empty_editor_uses_existing_permission_without_replanning() {
+    let review = r#"{"requested":"Project","evidence":"Message Project","reason":"The editor matches.","expects_reply":false,"decision":"proceed"}"#;
+    let (p, llm) = editor(&[DRAFT, review, PRESS_RETURN, review, SOLVED, VERDICT]);
+    let win = guide_page().info.win;
+    let mut page = p.fake.snapshot_of(win).unwrap();
+    let mut heading = el(32, "AXHeading", "Project", r(200., 100.));
+    heading.path = "AXWindow/AXWebArea/AXHeading".into();
+    page.elements.push(heading);
+    page.elements[1].focused = true;
+    p.fake.add_window(page);
+    p.fake.on_keys(win, "return", |s| {
+        assert_eq!(s.elements[1].value.as_deref(), Some("Look at café #3?"));
+        s.elements[1].value = None;
+    });
+    send(&p, input_policy(true)).await;
+    panel(&p, "Send Project a question about the café").await;
+    assert_eq!(
+        typed(&p.fake).len(),
+        2,
+        "one refusal and one verified write"
+    );
+    assert!(
+        !p.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, DriverCall::SetValue { .. }))
+    );
+    assert!(pointer_asks(&p).is_empty());
+    assert!(observation(&llm, 2).contains("Field 1 contains exactly what you typed"));
+    assert_eq!(pressed(&p.fake), ["return"]);
+    assert_eq!(foreground_calls(&p), [true, false, true, false]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn always_allow_uses_the_keyboard_only_when_needed_and_is_not_a_timed_loan() {
     let (p, _) = editor(&[DRAFT, SOLVED, VERDICT, DRAFT, SOLVED, VERDICT]);
     let original = p.fake.snapshot_of(guide_page().info.win).unwrap();

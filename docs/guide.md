@@ -45,7 +45,7 @@ The agent follows its own clicks, to another site or into a new tab. If you swit
 
 On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself.
 
-If an app explicitly rejects background typing in an empty field, the agent can reconsider the edit before using your keyboard. Even with permission, Wingsuit checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
+You can specify how to enter or submit text, or let Wingsuit choose based on the controls and focus it sees. If the app explicitly refuses background typing, Wingsuit can use your keyboard with permission. It rechecks the field and its contents before typing, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
 
 When you ask a conversation for information, Wingsuit looks for a new reply and reports the answer. It can wait for the reply without sending the question again. If you only want a message delivered, ask Wingsuit to send it. It can finish once it sees delivery.
 

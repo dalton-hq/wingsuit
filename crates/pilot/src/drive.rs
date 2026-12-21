@@ -3387,9 +3387,6 @@ struct Scratch {
     /// A field last edited through the lent keyboard. A new command at its
     /// caret can use that route only if the next observation proves its focus.
     keyboard_field: Option<(WindowRef, Selector)>,
-    /// Windows where the agent has already learned that background typing
-    /// is unavailable. A further request can ask for the keyboard.
-    refused_typing: HashSet<WindowRef>,
     /// A refused write must not let a later Return submit whatever was there
     /// before. A verified write in the same window clears the reason.
     blocked_return: HashMap<WindowRef, &'static str>,
@@ -5679,26 +5676,8 @@ async fn act_one(
             DriveEnd::Ended(StepOutcome::Blocked(text)),
         ),
         StepOutcome::NeedsForeground(_) if let Some(field) = input_field => {
-            // The reviewed plan assumed it could type in the background.
-            // This explicit refusal guarantees nothing landed. Let the
-            // agent reconsider the cost before requesting a keyboard loan.
-            if act.verb == Verb::Type
-                && obs.has_context
-                && field.value.as_deref().is_none_or(str::is_empty)
-                && !mouse_lent(scratch, host, win)
-                && scratch.refused_typing.insert(win.win)
-            {
-                scratch.unsent = true;
-                scratch
-                    .blocked_return
-                    .entry(win.win)
-                    .or_insert(copy::BACKGROUND_TYPING);
-                // This is a planning setback. The agent needs a fresh view
-                // and the tradeoff between the available input methods.
-                return Did::failed(
-                    "the app refused background typing. Nothing was entered. This field was empty. On a numbered field, set can replace the whole value in the background with readback. Another type here requires keyboard access. Choose based on the requested input method and the current field contents",
-                );
-            }
+            // An explicit refusal guarantees that nothing landed. Keep
+            // the reviewed action and recheck permission and the field.
             keyboard::input_in_front(ctx, obs, field, &intent, page, host, scratch, ticket, goal)
                 .await
         }
