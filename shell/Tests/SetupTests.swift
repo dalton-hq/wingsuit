@@ -258,7 +258,7 @@ func setupTests() {
         _ = reduce(&neither, .doctor(cuaGood + [signedOut, noKeys], nowNs: 2))
         expectEqual(neither.cloudReady, false)
         expectEqual(row(neither, .cloud).detail,
-                    "Optional. Add a provider key in Settings \u{203a} Models, or sign in to Claude with ant auth login in Terminal.")
+                    "Optional. Connect a provider in Settings \u{203a} Models.")
     }
 
     test("the cloud row never blocks completion") {

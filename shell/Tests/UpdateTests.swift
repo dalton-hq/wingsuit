@@ -229,20 +229,29 @@ func updateTests() {
                 defer { done.signal() }
                 let release = AppRelease(version: "0.2.0", tag: "v0.2.0", hasCompact: true)
                 func check(_ payload: Data, expected: [Bool], invalid: Bool = false) async throws {
+                    let steps = Locked<[UpdateStep]>([])
                     var requests = [Bool]()
                     defer { expectEqual(requests, expected) }
                     do {
                         let stage = try await UpdateInstaller.prepare(release, app: app, runningBuild: "0.1.0",
-                            download: { url, file, _ in
+                            download: { url, file, report in
+                                let prior = steps.with { $0.last }
+                                if !requests.isEmpty {
+                                    expectEqual(prior, .downloading(nil, full: true), "explain the full download")
+                                }
+                                report(DownloadProgress(received: 3, total: 6))
                                 let small = url.lastPathComponent.hasSuffix("-compact.zip")
                                 requests.append(small)
                                 let data = small ? payload : full
                                 try data.write(to: file)
                                 return try signer.signature(for: invalid ? Data() : data)
-                            })
+                            }, progress: { step in steps.with { $0.append(step) } })
+                        expectEqual(steps.with { $0.last }, .preparing)
                         expect(!invalid, "bad signature accepted")
                         expectEqual(try Data(contentsOf: stage.candidate.appendingPathComponent("Contents/" + path)), bytes)
-                    } catch UpdateInstaller.Problem.untrusted where invalid {}
+                    } catch UpdateInstaller.Problem.untrusted where invalid {
+                        expectEqual(steps.with { $0.last }, .preparing, "stop reporting a download before verification")
+                    }
                 }
                 do {
                     try await check(compact, expected: [true])
@@ -383,6 +392,24 @@ func updaterFlowTests() {
         model.stop()
     }
 
+    test("update status names the version and explains a fallback without technical details") {
+        let release = AppRelease(version: "1.0.1", tag: "v1.0.1")
+        let bytes = DownloadProgress(received: 4_000_000, total: 8_000_000, bytesPerSecond: 1_000_000)
+        func status(_ step: UpdateStep, blocker: String? = nil) -> UpdateStatus {
+            UpdateStatus(version: "1.0.0", phase: .updating(release, step), blocker: blocker)
+        }
+        expectEqual(status(.downloading(bytes)).headline, "Downloading Wingsuit 1.0.1")
+        expectEqual(status(.preparing).headline, "Preparing Wingsuit 1.0.1…")
+        expectEqual(status(.preparing, blocker: "Finish your voice session first.").detail,
+                    "Finish your voice session first.")
+        expectEqual(status(.downloading(nil, full: true)).headline, "Downloading the full update")
+        expectEqual(bytes.fraction, 0.5)
+        expect(bytes.detail.contains(" of "), "show the amount downloaded and total")
+        expect(bytes.detail.contains("/s"), "include measured speed")
+        let unknown = DownloadProgress(received: 1024, total: nil)
+        expect(!unknown.detail.contains(" of ") && !unknown.detail.contains("/s"), "omit unknown totals and rates")
+    }
+
     test("update shows download progress, cancels cleanly and retries without another check") {
         let model = AppUpdater(version: "1.0.0", automatic: false)
         let release = AppRelease(version: "1.0.1", tag: "v1.0.1")
@@ -396,28 +423,29 @@ func updaterFlowTests() {
             }
             expect(check(), "timed out in \(model.phase)")
         }
+        let bytes = DownloadProgress(received: 42, total: 100)
         var lateProgress: AppUpdater.Progress?
         model.prepare = { _, report in
             lateProgress = report
-            report(0.42)
+            report(.downloading(bytes))
             try await Task.sleep(nanoseconds: 5_000_000_000)
             return { restarts += 1 }
         }
         model.perform()
         wait { model.phase == .available(release) }
         model.perform()
-        wait { model.phase == .downloading(release, 0.42) }
+        wait { model.phase == .updating(release, .downloading(bytes)) }
         model.cancel()
         expectEqual(model.phase, .available(release))
         model.prepare = { _, report in
-            lateProgress?(0.91)
-            expectEqual(model.phase, .downloading(release, nil), "ignore the previous download")
-            report(nil)
+            lateProgress?(.preparing)
+            expectEqual(model.phase, .updating(release, .downloading(nil)), "ignore the previous download")
+            report(.preparing)
             try await Task.sleep(nanoseconds: 5_000_000_000)
             return { restarts += 1 }
         }
         model.perform()
-        wait { model.phase == .installing(release) }
+        wait { model.phase == .updating(release, .preparing) }
         model.cancel()
         expectEqual(checks, 1)
         expectEqual(restarts, 0)

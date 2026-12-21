@@ -13,6 +13,7 @@ let suites: [() -> Void] = [
     settingsTests,
     releaseFeedTests,
     updateTests,
+    runtimeReuseTests,
     updaterFlowTests,
     editMenuTests,
     providerTests,

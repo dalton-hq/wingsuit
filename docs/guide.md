@@ -6,14 +6,14 @@ The [README](../README.md) is the short version. This page has the details: what
 
 Steps that normally have a countdown run as soon as the other checks pass. There is no countdown on screen or spoken warning. This includes requests from the pill, voice, CLI and MCP. Check the recipient, amount or file name before asking. **Stop** and **Esc Esc** cancel pending work and cannot undo an action already sent to an app.
 
-In the 0.1.5 download, Wingsuit asks before borrowing your mouse.
+**Mouse and keyboard access.** Wingsuit tries background actions first. By default, it asks before using your mouse or keyboard in the foreground. Starting in 0.1.6, turn on **Settings → Safety → Always allow mouse and keyboard** to skip that prompt across apps while Wingsuit is open. The 0.1.5 download asks before borrowing your mouse and has no switch.
 
-**Source builds after 0.1.5** also support foreground keyboard input. By default, Wingsuit asks before using your mouse or keyboard in the foreground. To skip that prompt across apps, turn on **Settings → Safety → Always allow mouse and keyboard**. This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
+This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
 
 Questions and cloud consent still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
 
 <details>
-<summary>See the Safety settings in the source build</summary>
+<summary>See the Safety settings in 0.1.6</summary>
 
 ![Safety settings explain automatic approval, mouse permission and which apps are hidden from agents](media/settings-safety-dark.png)
 
@@ -47,7 +47,7 @@ The agent follows its own clicks, to another site or into a new tab. If you swit
 
 On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself.
 
-**Text entry and replies in source builds after 0.1.5**
+**Text entry and replies in 0.1.6**
 
 You can specify how to enter or submit text, or let Wingsuit choose based on the controls and focus it sees. If the app explicitly refuses background typing, Wingsuit can use your keyboard with permission. It rechecks the field and its contents before typing, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
 
@@ -112,7 +112,7 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 ### How it decides
 
 1. **Every request goes to the agent.** Typed in the pill, said aloud or sent with `wingsuit do`, no word list or rule decides what it means first. The agent reads the request with the window and plans its first actions in the same model call, so a one-step command ("open Safari", "zoom in") acts after one model request.
-2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or Claude if you allow it.
+2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or a cloud model if you allow it.
 3. **It can share the work.** For parts that belong in different apps, the agent may hand each part to its own agent.
 4. **Files go through one file action** (above): the agent chooses the folder and file. The file tool checks the destination again before saving.
 5. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
@@ -213,7 +213,7 @@ The Wingsuit menu shows the version and a build ID derived from the app and core
 wingsuit doctor
 ```
 
-It checks cua-driver and its permissions, the model endpoints, the ONNX files and your Claude credentials, and prints a fix for each failure. The permissions are Wingsuit.app's own, read from the running app, so open the app first. If `wingsuit` is not found, use `~/.local/bin/wingsuit`.
+It checks cua-driver and its permissions, the model endpoints, the ONNX files and your connected providers, and prints a fix for each failure. The permissions are Wingsuit.app's own, read from the running app, so open the app first. If `wingsuit` is not found, use `~/.local/bin/wingsuit`.
 
 If Wingsuit can't use cua-driver (it is missing, or another version), the bar says so. Run `wingsuit doctor`, fix what it lists, then quit Wingsuit and open it again.
 
@@ -260,7 +260,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 ## Privacy
 
 - **Local-only by default** (`privacy.local_only = true`). In this mode the core only contacts loopback addresses, in the HTTP layer and in every model client, and a test checks it. The cloud LLM roles are off. The cua-driver that Wingsuit runs has its telemetry and its update check turned off. Local only covers what Wingsuit sends; a page you ask it to open is your browser's request.
-- **Cloud is opt-in, twice.** You connect a provider (sign in to Claude with `ant auth login`, or paste a key under Settings › Models › Providers), then pick Cloud under **Runs on** and agree to Wingsuit's question: *Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, any connected provider may receive the same data. Apps on your Never look at list are never sent.* Only after both does Wingsuit send anything. Runs on is the only cloud control: switching back to On this Mac withdraws your yes, so Cloud asks again next time.
+- **Cloud is opt-in, twice.** You connect a provider (sign in to Claude with `ant auth login`, or paste a key under Settings › Models › Providers), then pick Cloud under **Runs on** and agree to Wingsuit's question: *Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, Wingsuit may send the same data through any connected account. Apps on your Never look at list are never sent.* Only after both does Wingsuit send anything. Runs on is the only cloud control: switching back to On this Mac withdraws your yes, so Cloud asks again next time.
 - **What is sent when you agree:** the text of the window an agent works in, your request, and a picture of that one window when the agent needs to see it. The picker and the quick questions stay local unless you choose a hosted picker yourself.
 - **Blackout list.** Apps on the "Never look at" list are never captured, read or sent anywhere. The defaults are 1Password (both versions), Bitwarden, Keychain Access and Passwords. You can add more in Settings.
 - **Sensitive apps.** Wingsuit must be open for an agent to launch one of these apps or start working in its window. The “Never look at” list always takes priority. The defaults are System Settings, Keychain Access, Passwords, Terminal and Activity Monitor. Change the list in Settings › Safety.
@@ -272,18 +272,24 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 
 Settings › Models has one switch and four model slots. **Runs on** chooses On this Mac (the default: every model is local, and nothing leaves loopback) or Cloud. Each slot takes any model from a provider you've connected. **Pick for me** fills the slots with the best model of each kind your providers list.
 
-| Slot | What it does | On this Mac (16 GB) | Cloud default |
+| Slot | What it does | On this Mac (16 GB) | Cloud on first launch |
 |---|---|---|---|
-| **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Claude Haiku 5.5 |
-| **Think** | Hard steps: after a failure, when stuck, or before it asks you | the Fast model | Claude Opus 5.5 |
-| **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Claude Haiku 5.5 |
-| **Backup** | Preferred backup when Wingsuit switches models | — | Claude Haiku 5.5 |
+| **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Unassigned |
+| **Think** | Hard steps: after a failure, when stuck, or before it asks you | the Fast model | Unassigned |
+| **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Unassigned |
+| **Backup** | Preferred backup when Wingsuit switches models | — | Unassigned |
 
-**If a cloud model is busy.** Wingsuit tries up to five different models per request, starting with your selected model when available. It prefers another provider after a failure and skips models known to lack a required feature. A provider may leave some features out of its list. If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
+**Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup.
 
-If you already use Cloud, Wingsuit stays with the providers selected in your four slots. To include other connected providers, switch **Runs on** to **On this Mac**, then choose **Cloud** and accept the updated question. Each provider may charge for requests.
+**Claude.** Choose **Add a provider → Claude** to use your external sign-in. Use **Remove** to disconnect it from Wingsuit. This leaves your Terminal login alone.
 
-**Model attempts.** In `~/Library/Application Support/Wingsuit`, compare `logs/model-attempts.jsonl` with the `llm.attempt` rows in `traces.db` using the run and request ID. Each row records the model, provider, attempt number, timing and outcome. These rows leave out prompts, pictures and keys.
+**Removal.** Wingsuit lists affected jobs before removing an account. Those jobs run locally until you pick another model. An empty Backup leaves the choice to Wingsuit. Keys set through environment variables are managed outside Wingsuit.
+
+**If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It can try the same model on a second account if you set it as Backup. It prefers another provider after a failure and skips models known to lack a required feature. A provider may leave some features out of its list. If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
+
+If you already use Cloud, Wingsuit stays with the accounts selected in your four slots. To include other connected accounts, switch **Runs on** to **On this Mac**, then choose **Cloud** and accept the updated question. Each provider may charge for requests.
+
+**Model attempts.** In `~/Library/Application Support/Wingsuit`, compare `logs/model-attempts.jsonl` with the `llm.attempt` rows in `traces.db` using the run and request ID. Each row records the model, provider, account ID, attempt number, timing and outcome. These rows leave out prompts, pictures and keys.
 
 **Providers.** Claude (sign in with `ant auth login`, or an API key), plus OpenRouter, OpenAI, Google Gemini, xAI Grok, Groq, Cerebras, Mistral, DeepSeek, Together AI, Fireworks AI, DeepInfra, SambaNova, Moonshot Kimi, Z.ai GLM and Hyperbolic with an API key, and Ollama on your Mac. Keys are stored in `~/Library/Application Support/Wingsuit/keys.toml` (mode 0600) and never written to traces or logs.
 

@@ -106,13 +106,14 @@ enum ModelCatalog {
     /// Hosts that run models on chips made for speed.
     static let fastHosts: Set<String> = ["groq", "cerebras", "sambanova"]
 
-    /// Claude's models, then every connected provider's, in the core's order.
+    /// Only connected accounts contribute models to search and suggestions.
     static func entries(report: ModelsReport?) -> [ModelEntry] {
-        var out = claude
+        // Claude models appear only while its sign-in is ready.
+        var out = report?.claude == .ready ? claude : []
         for p in report?.providers ?? [] where p.state == .ready {
             for m in p.models {
-                out.append(ModelEntry(id: "\(p.name):\(m.id)", name: ModelOptions.modelName(m), provider: p.label,
-                                      providerName: p.name, vision: m.vision, fast: fastHosts.contains(p.name)))
+                out.append(ModelEntry(id: "\(p.name):\(m.id)", name: ModelOptions.modelName(m), provider: p.title,
+                                      providerName: p.vendor, vision: m.vision, fast: fastHosts.contains(p.vendor)))
             }
         }
         return out
@@ -146,7 +147,9 @@ enum ModelCatalog {
     /// How well `e` suits `slot`: its name's words, plus a host made for speed for Fast, and
     /// seeing for Think (so pictures stay with it).
     static func score(_ e: ModelEntry, for slot: ModelSlot) -> Int {
-        let words = "\(e.name) \(e.id)".lowercased()
+        // A random account id can contain size hints such as "8b".
+        let model = e.id.hasPrefix("claude-") ? e.id : String(e.id.drop { $0 != ":" })
+        let words = "\(e.name) \(model)".lowercased()
         var score = (weights[slot] ?? []).reduce(0) { $0 + (startsWord($1.0, in: words) ? $1.1 : 0) }
         switch slot {
         case .fast: if e.fast { score += 4 }
@@ -209,9 +212,11 @@ enum ModelCatalog {
     static func typed(_ query: String, entries: [ModelEntry], report: ModelsReport?) -> String? {
         let id = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, !id.contains(where: \.isWhitespace), !entries.contains(where: { $0.id == id }) else { return nil }
-        if id.hasPrefix("claude-") { return id }
+        // Manually typed ids obey the same connection rules as the list.
+        if id.hasPrefix("claude-") { return report?.claude == .ready ? id : nil }
+        // A removed or unavailable account cannot receive a custom model.
         guard let colon = id.firstIndex(of: ":"), id.index(after: colon) < id.endIndex,
-              report?.provider(String(id[..<colon])) != nil else { return nil }
+              report?.provider(String(id[..<colon]))?.state == .ready else { return nil }
         return id
     }
 
@@ -221,7 +226,7 @@ enum ModelCatalog {
         if let e = entries(report: report).first(where: { $0.id == id }) {
             return e.provider == "Claude" ? e.name : "\(e.name) · \(e.provider)"
         }
-        if let (p, model) = ModelOptions.cloudProvider(id, report: report) { return "\(model) · \(p.label)" }
+        if let (p, model) = ModelOptions.cloudProvider(id, report: report) { return "\(model) · \(p.title)" }
         return id
     }
 
@@ -235,10 +240,22 @@ enum ModelCatalog {
 enum AddProvider: Equatable {
     case choosing
     case key(String)
+    /// Editing must never create a second key by accident.
+    case edit(String)
+}
+
+/// Separate the provider's icon and capabilities from the selected account.
+extension CloudProvider {
+    /// The prefix before the optional account suffix.
+    var vendor: String { String(name.prefix { $0 != "#" }) }
+
+    /// Show the same account label in Settings, search results and model selections.
+    var title: String { account.map { "\(label) · \($0)" } ?? label }
 }
 
 enum ProviderDirectory {
     private static let blurbs = [
+        "claude": "Use your Claude sign-in",
         "openrouter": "One key for hundreds of models from every lab",
         "xai": "Grok models",
         "gemini": "Google's Gemini models, including Flash",
@@ -263,7 +280,8 @@ enum ProviderDirectory {
         (report?.providers ?? []).filter { $0.state != .noKey }
     }
 
+    /// Keep one tile per provider, including providers with saved keys.
     static func addable(_ report: ModelsReport?) -> [CloudProvider] {
-        (report?.providers ?? []).filter { $0.state == .noKey }
+        (report?.providers ?? []).filter { $0.name == $0.vendor }
     }
 }

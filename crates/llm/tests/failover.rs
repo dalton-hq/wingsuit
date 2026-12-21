@@ -233,3 +233,33 @@ async fn manual_retry_keeps_provider_waits_and_reopens_other_models() {
     assert!(spans[0].attrs["started_unix_ms"].is_u64());
     assert_eq!(spans[3].attrs["reason"], "cooldown");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_selected_backup_account_survives_primary_quota_and_auth_errors() {
+    for status in [429, 401] {
+        let primary = vendor(
+            "openai",
+            &["shared"],
+            vec![Err(LlmError::Status(status, String::new()))],
+        );
+        let backup = vendor("openai", &["shared"], vec![success(), success()]);
+        let sink = Arc::new(MemorySink::new());
+        let mut cfg = LlmConfig::default();
+        cfg.deep.0 = ModelRef::cloud("openai:shared");
+        cfg.backup = Some(ModelRef::cloud("openai#work:shared"));
+        let router = LlmRouter::new(cfg, None, Arc::new(FakeLlm::new(vec![])), true)
+            .with_compat("openai", primary.clone())
+            .with_compat("openai#work", backup.clone())
+            .with_failover(Tracer::new("run", sink.clone()));
+        let (client, model) = router.pick(LlmRole::Deep);
+        for _ in 0..2 {
+            client.complete(&model, &request()).await.unwrap();
+        }
+        assert_eq!(primary.calls.requests().len(), 1);
+        assert_eq!(backup.calls.requests().len(), 2);
+        let spans = sink.spans();
+        assert_eq!(spans[0].attrs["account"], "openai");
+        assert_eq!(spans[1].attrs["account"], "openai#work");
+        assert_eq!(spans[2].attrs["model"], "shared");
+    }
+}

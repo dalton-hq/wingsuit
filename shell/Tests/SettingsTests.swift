@@ -16,6 +16,7 @@ private let coreConfigKeys = [
     "models.quick_model",
     "models.decide_timeout_ms",
     "models.ollama_url",
+    "models.claude_enabled",
     "models.llm_plan",
     "models.llm_deep",
     "models.llm_reason",
@@ -84,7 +85,7 @@ func settingsTests() {
         expectEqual(
             SettingsControl.coreOnlyKeys,
             ["privacy.cloud_consent", "privacy.cloud_consent_asked", "privacy.connected_provider_consent",
-             "models.llm_reason_sees",
+             "models.llm_reason_sees", "models.claude_enabled",
              "models.llm_backup", "evals.mail_test_address", "safety.countdown_ms", "safety.confirm_send",
              "safety.confirm_delete", "safety.confirm_pay", "safety.confirm_post"])
         expectEqual(Set(keys).union(SettingsControl.coreOnlyKeys), Set(coreConfigKeys))
@@ -966,7 +967,7 @@ func settingsTests() {
     test("consent buttons send ui.consent and the copy is the spec's") {
         expectEqual(ConsentCopy.useClaude, "Use cloud")
         expectEqual(ConsentCopy.stayLocal, "Stay local")
-        expectEqual(ConsentCopy.text, "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, any connected provider may receive the same data. Apps on your Never look at list are never sent.")
+        expectEqual(ConsentCopy.text, "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, Wingsuit may send the same data through any connected account. Apps on your Never look at list are never sent.")
         expectEqual(ConsentActions.answer(useClaude: true), .uiConsent(cloud: true))
         expectEqual(ConsentActions.answer(useClaude: false), .uiConsent(cloud: false))
         // The core's text wins; an empty one falls back to the spec's copy.

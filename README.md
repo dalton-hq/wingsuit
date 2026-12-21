@@ -122,7 +122,7 @@ wingsuit do "Read the current Safari page and put its three main points in a new
 
 **Wingsuit approves timed actions immediately.** Sending, deleting, paying and posting can happen without a countdown or spoken warning. Check the recipient, amount or file before asking. **Stop** cancels pending work and cannot undo an action already sent to an app. See [automatic approval](docs/guide.md#automatic-approval-on-this-branch) for details.
 
-When an app needs your mouse, Wingsuit asks first. You can decline. If you [build from source](docs/guide.md#automatic-approval-on-this-branch) after 0.1.5, **Settings → Safety → Always allow mouse and keyboard** lets Wingsuit bring apps forward, click and type without asking each time.
+Wingsuit tries background actions first. Starting in **0.1.6**, turn on [**Settings → Safety → Always allow mouse and keyboard**](docs/guide.md#automatic-approval-on-this-branch) to let Wingsuit bring apps forward, click and type when needed without asking each time. The switch is off by default. If you’re on 0.1.5, choose **Check for Updates…** in the Wingsuit menu.
 
 ## Models and privacy
 

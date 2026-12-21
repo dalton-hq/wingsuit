@@ -66,6 +66,8 @@ The disk image contains Wingsuit and an Applications shortcut. Always use the sa
 
 The compact ZIP reuses unchanged copies of the driver, Ollama, MLX and speech models. Developer ID builds include ONNX Runtime. Packaging reconstructs and verifies the app before release. Keep the runtime paths in `scripts/release_mac.py` and `shell/Sources/Updates/RuntimeReuse.swift` in sync.
 
+For local and legacy packages that omit ONNX Runtime, the compact ZIP carries the last 128 KiB of the library in `Wingsuit/ONNX.tail`. This lets the updater restore the publisher’s signature in staging if the Mac signed the library locally. The updater still checks the SHA-256 of the entire reconstructed file and downloads the full ZIP on a mismatch. Older updaters ignore the extra file. Older archives without it still require an exact local copy.
+
 After publication, open the public disk image, drag Wingsuit onto Applications and launch it there. Check Setup and **Check for Updates…**. Verify the previous version can update. Use a new version for subsequent changes.
 
 ## Local builds

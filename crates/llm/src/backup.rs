@@ -1,5 +1,5 @@
 //! Ordered failover before an answer reaches the caller.
-use crate::pool::{Candidate, Catalog};
+use crate::pool::{AccountClient, Candidate, Catalog};
 pub use crate::pool::{FIRST_REST, LONGEST_REST, Rests};
 use crate::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse};
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Routing {
     pub tracer: Tracer,
     pub catalog: Catalog,
-    pub providers: Vec<Arc<dyn LlmClient>>,
+    pub providers: Vec<AccountClient>,
     pub role: &'static str,
     pub utterance: Option<u64>,
     pub agent: Option<String>,
@@ -33,18 +33,23 @@ pub struct WithBackup {
     open_within: Duration,
     rests: Rests,
     routing: Option<Routing>,
+    /// The main model's account, the first half of its rest key: its provider unless told.
+    account: String,
 }
 
 impl WithBackup {
+    /// Use the provider as the default rate limit group for callers without named accounts.
     pub fn new(
         main: Arc<dyn LlmClient>,
         backup: Arc<dyn LlmClient>,
         backup_model: String,
         open_within: Duration,
     ) -> Self {
+        let backup_account = backup.provider().to_string();
         Self {
+            account: main.provider().to_string(),
             main,
-            alternatives: vec![Candidate::new(backup, backup_model)],
+            alternatives: vec![Candidate::new(backup, backup_model, backup_account)],
             open_within,
             rests: Rests::default(),
             routing: None,
@@ -57,14 +62,30 @@ impl WithBackup {
         self
     }
 
+    /// Rests the main model on `account` (`openrouter#<uuid>`) apart from the same model elsewhere.
+    #[must_use]
+    pub fn for_account(mut self, account: String) -> Self {
+        self.account = account;
+        self
+    }
+
+    pub(crate) fn for_backup_account(mut self, account: String) -> Self {
+        if let Some(backup) = self.alternatives.first_mut() {
+            backup.account = account;
+        }
+        self
+    }
+
     pub(crate) fn routed(
         main: Arc<dyn LlmClient>,
+        account: String,
         alternatives: Vec<Candidate>,
         routing: Routing,
         rests: Rests,
     ) -> Self {
         Self {
             main,
+            account,
             alternatives,
             open_within: OPEN_WITHIN,
             rests,
@@ -92,6 +113,7 @@ impl WithBackup {
             .attr("attempt", json!(number))
             .attr("role", json!(route.role))
             .attr("provider", json!(choice.provider()))
+            .attr("account", json!(choice.account))
             .attr("model", json!(choice.model))
             .attr("reason", json!(reason))
             .attr("stream", json!(stream))
@@ -111,7 +133,7 @@ impl WithBackup {
         req: &LlmRequest,
         tx: Option<Sender<LlmEvent>>,
     ) -> Result<LlmResponse, LlmError> {
-        let primary = Candidate::new(self.main.clone(), model.to_owned());
+        let primary = Candidate::new(self.main.clone(), model.to_owned(), self.account.clone());
         let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         let mut tried = HashSet::new();
         let mut previous = primary.provider();

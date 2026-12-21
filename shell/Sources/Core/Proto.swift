@@ -4,7 +4,7 @@ import Foundation
 // Wire conventions:
 // - ShellMsg / CoreMsg are internally tagged with "type", Mark with "kind".
 // - Unit enums are snake_case strings.
-// - Option fields are always present: nil encodes as an explicit null.
+// - Optional account metadata may be absent. Other nil fields encode as explicit null.
 // Field names are mapped with explicit coding keys (snake_case on the wire, lowerCamel in Swift).
 // Tests/ProtoTests.swift round-trips every file in proto/fixtures and every value in enums.json.
 
@@ -387,9 +387,13 @@ struct CloudProvider: Codable, Equatable {
     var state: ProviderState
     /// Sorted by id; empty unless `ready`.
     var models: [CloudModel]
+    /// Optional account label, separate from the stable model prefix.
+    var account: String? = nil
+    /// An environment variable owns this key.
+    var managed: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case name, label, state, models
+        case name, label, state, models, account, managed
         case keysURL = "keys_url"
     }
 }
@@ -603,15 +607,16 @@ enum ShellMsg: Codable, Equatable {
     case modelsRequest(id: UInt64)
     /// Switch both local jobs together if they still share the expected model.
     case modelsUseLocal(current: String, model: String)
-    /// A cloud provider's API key, typed in Settings; nil removes it. The core keeps it and never
-    /// sends it back.
-    case keysSet(provider: String, key: String?)
+    /// Older cores treat a null key as removal, so renaming needs its own message.
+    case keysRename(provider: String, label: String)
+    /// Save a key with its optional label, or remove the account with a null key.
+    case keysSet(provider: String, key: String?, label: String? = nil)
 
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
         "hotkey", "user.activity", "ui.answer",
         "ui.stop", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
-        "ui.intent", "mic.closed", "models.request", "models.use_local", "keys.set",
+        "ui.intent", "mic.closed", "models.request", "models.use_local", "keys.rename", "keys.set",
     ]
 
     var typeName: String {
@@ -637,6 +642,7 @@ enum ShellMsg: Codable, Equatable {
         case .micClosed: return "mic.closed"
         case .modelsRequest: return "models.request"
         case .modelsUseLocal: return "models.use_local"
+        case .keysRename: return "keys.rename"
         case .keysSet: return "keys.set"
         }
     }
@@ -708,9 +714,13 @@ enum ShellMsg: Codable, Equatable {
         case "models.use_local":
             self = .modelsUseLocal(current: try c.decode(String.self, forKey: "current"),
                                    model: try c.decode(String.self, forKey: "model"))
+        case "keys.rename":
+            self = .keysRename(provider: try c.decode(String.self, forKey: "provider"),
+                               label: try c.decode(String.self, forKey: "label"))
         case "keys.set":
             self = .keysSet(provider: try c.decode(String.self, forKey: "provider"),
-                            key: try c.decodeIfPresent(String.self, forKey: "key"))
+                            key: try c.decodeIfPresent(String.self, forKey: "key"),
+                            label: try c.decodeIfPresent(String.self, forKey: "label"))
         default:
             throw DecodingError.dataCorruptedError(forKey: "type", in: c, debugDescription: "unknown shell message \(type)")
         }
@@ -776,7 +786,11 @@ enum ShellMsg: Codable, Equatable {
         case let .modelsUseLocal(current, model):
             try c.encode(current, forKey: "current")
             try c.encode(model, forKey: "model")
-        case let .keysSet(provider, key):
+        case let .keysRename(provider, label):
+            try c.encode(provider, forKey: "provider")
+            try c.encode(label, forKey: "label")
+        case let .keysSet(provider, key, label):
+            try c.encodeIfPresent(label, forKey: "label")
             try c.encode(provider, forKey: "provider")
             try c.encodeNullable(key, forKey: "key")
         }

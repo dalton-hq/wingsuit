@@ -7,17 +7,31 @@ private final class FeedStub: URLProtocol {
     override func startLoading() {
         let url = request.url!
         let status = ["latest", "missing"].contains(url.lastPathComponent) ? 404 : 200
-        let size = ["sized": 8 * 1_048_576, "oversized": 536_870_913][url.lastPathComponent]
-        let headers = size.map { ["Content-Length": String($0)] }
+        let size = ["sized": 8 * 1_048_576, "stalled": 8 * 1_048_576, "oversized": 536_870_913][url.lastPathComponent]
+        let headers = url.lastPathComponent == "multipart"
+            ? ["Content-Type": "multipart/mixed; boundary=part"]
+            : size.map { ["Content-Length": String($0)] }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         if url.lastPathComponent == "sized", let size {
-            client?.urlProtocol(self, didLoad: Data(repeating: 42, count: size))
+            let chunk = Data(repeating: 42, count: 65_536)
+            for _ in 0..<(size / chunk.count) {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
             client?.urlProtocolDidFinishLoading(self)
             return
         }
+        if url.lastPathComponent == "stalled" {
+            client?.urlProtocol(self, didLoad: Data(repeating: 42, count: 1_048_576))
+            return // The task must cancel without waiting for another byte.
+        }
         if url.lastPathComponent == "partial" {
             client?.urlProtocol(self, didLoad: Data(repeating: 42, count: 65_536))
+        }
+        if url.lastPathComponent == "interrupted" {
+            client?.urlProtocol(self, didLoad: Data("partial".utf8))
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
         }
         client?.urlProtocol(self, didLoad: Data("bo".utf8))
         client?.urlProtocol(self, didLoad: Data("dy".utf8))
@@ -142,7 +156,7 @@ func releaseFeedTests() {
             config.protocolClasses = [FeedStub.self]
             let fs = FileManager.default
             for (name, limit, expected) in [("archive", 4, "body"), ("archive", 3, "larger"),
-                                             ("partial", 65_539, "larger"),
+                                             ("partial", 65_539, "larger"), ("multipart", 4, "Try again"),
                                              ("oversized", ReleaseFeed.archiveLimit, "larger"),
                                              ("missing", 4, "Try again")] {
                 let url = URL(string: path + "v1.10.0/" + name)!
@@ -176,31 +190,68 @@ func releaseFeedTests() {
         expect(done.wait(timeout: .now() + 5) == .success, "download timed out")
     }
 
-    test("update download reports bounded progress only when the size is known") {
+    test("update download reports real bytes with and without a content length") {
         withDownload("archive") { url, file, config in
-            try await ReleaseFeed.fetchArchive(url, to: file, limit: ReleaseFeed.archiveLimit, config: config) { _ in
-                expect(false, "no invented percentages for unknown sizes")
-            }
-        }
-        withDownload("sized") { url, file, config in
-            var values = [Double]()
+            var values = [DownloadProgress]()
             try await ReleaseFeed.fetchArchive(url, to: file, limit: ReleaseFeed.archiveLimit, config: config) {
                 values.append($0)
             }
-            expectEqual(values.first, 0)
-            expectEqual(values.last, 1)
-            expect(values.contains(0.5), "the midpoint is visible")
+            expectEqual(values.last?.received, 4)
+            expect(values.allSatisfy { $0.fraction == nil }, "no invented percentages for unknown sizes")
+            expectEqual(try Data(contentsOf: file), Data("body".utf8))
+        }
+        withDownload("sized") { url, file, config in
+            let size = 8 * 1_048_576
+            var values = [DownloadProgress]()
+            try await ReleaseFeed.fetchArchive(url, to: file, limit: ReleaseFeed.archiveLimit, config: config) {
+                values.append($0)
+            }
+            expectEqual(values.first?.fraction, 0)
+            expectEqual(values.last?.fraction, 1)
+            expectEqual(values.last?.received, size)
+            expect(values.allSatisfy { $0.total == size }, "consistent transfer size")
             expect(values.count <= 101, "coalesce fast chunks")
-            expect(zip(values, values.dropFirst()).allSatisfy { $0 < $1 }, "progress always advances")
+            expect(zip(values, values.dropFirst()).allSatisfy { $0.received < $1.received }, "progress always advances")
+            expectEqual(try Data(contentsOf: file), Data(repeating: 42, count: size))
+        }
+    }
+
+    test("update download measures speed over time and coalesces rapid chunks") {
+        var meter = DownloadMeter(total: 8_000_000, start: 0)
+        expectEqual(meter.record(1_000_000, at: 10_000_000)?.bytesPerSecond, nil)
+        expectEqual(meter.record(10_000, at: 20_000_000), nil)
+        let halfway = meter.record(2_990_000, at: 1_000_000_000)
+        expectEqual(halfway?.fraction, 0.5)
+        expectEqual(halfway?.bytesPerSecond, 4_000_000)
+        expectEqual(meter.record(4_000_000, at: 2_000_000_000), nil, "reserve 100% for a successful response")
+        expectEqual(meter.progress(at: 4_000_000_000).bytesPerSecond, 2_000_000, "include time through completion")
+    }
+
+    test("update download cleans up interrupted transfers and never overwrites an existing file") {
+        withDownload("interrupted") { url, file, config in
+            do {
+                try await ReleaseFeed.fetchArchive(url, to: file, limit: 1024, config: config)
+                expect(false, "lost connection reported success")
+            } catch {
+                expect(!FileManager.default.fileExists(atPath: file.path), "remove the truncated file")
+            }
+            let old = Data("existing".utf8)
+            try old.write(to: file)
+            do {
+                try await ReleaseFeed.fetchArchive(url, to: file, limit: 1024, config: config)
+                expect(false, "overwrote file")
+            } catch {
+                expectEqual(try Data(contentsOf: file), old)
+            }
         }
     }
 
     test("cancelling a download after the first progress report removes the partial update") {
-        withDownload("sized") { url, file, config in
+        withDownload("stalled") { url, file, config in
             do {
                 try await ReleaseFeed.fetchArchive(url, to: file, limit: ReleaseFeed.archiveLimit, config: config) {
-                    if $0 > 0 { withUnsafeCurrentTask { $0?.cancel() } }
-                    expect($0 < 1, "never report completion after cancellation")
+                    if $0.received > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+                    expect($0.fraction != 1, "never report completion after cancellation")
                 }
                 expect(false, "cancelled download completed")
             } catch {

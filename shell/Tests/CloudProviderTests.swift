@@ -77,17 +77,17 @@ func cloudProviderTests() {
         expectEqual(line(cloudValues(reason: "openrouter:google/gemini-3.5-flash"),
                          cloudReport(claude: .signedOut, providers: keyed)).text,
                     "Not signed in to Claude, so Fast and Sees the screen run on this Mac. Run ant auth login in Terminal, then Check again.")
-        expectEqual(line(cloudValues(), nil), StatusLine(tone: .plain, text: "Checking your Claude sign-in…", checkAgain: false))
+        expectEqual(line(cloudValues(), nil), StatusLine(tone: .plain, text: "Checking cloud accounts…", checkAgain: false))
     }
 
     test("cloud: a key goes to the core once, trimmed, and the page asks again") {
         let s = Sent()
         s.model.visible = true
-        s.model.saveKey("openrouter", "  sk-or-1\n")
+        s.model.connect("openrouter", "  sk-or-1\n")
         expectEqual(s.msgs.first, .keysSet(provider: "openrouter", key: "sk-or-1"))
         expect(s.msgs.contains { if case .modelsRequest = $0 { return true } else { return false } }, "asks again")
         s.msgs = []
-        s.model.saveKey("openrouter", "   ")
+        s.model.connect("openrouter", "   ")
         expectEqual(s.msgs, [])
         s.model.removeKey("openrouter")
         expectEqual(s.msgs.first, .keysSet(provider: "openrouter", key: nil))
@@ -108,8 +108,8 @@ func cloudProviderTests() {
     test("cloud: the switch says Cloud, and consent names the providers") {
         expectEqual(ProviderControl.options.map(\.label), ["On this Mac", "Cloud"])
         expectEqual(ConsentCopy.text,
-                    "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, any connected provider may receive the same data. Apps on your Never look at list are never sent.")
+                    "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, Wingsuit may send the same data through any connected account. Apps on your Never look at list are never sent.")
         expectEqual(ConsentCopy.useClaude, "Use cloud")
-        expectEqual(ConsentPrompt.signIn.text, "Add a provider key below, or sign in to Claude with ant auth login in Terminal.")
+        expectEqual(ConsentPrompt.signIn.text, "Connect a provider in Settings → Models to use cloud models.")
     }
 }

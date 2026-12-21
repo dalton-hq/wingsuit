@@ -9,8 +9,11 @@ pub const FIRST_REST: Duration = Duration::from_secs(30);
 pub const LONGEST_REST: Duration = Duration::from_secs(30 * 60);
 const CATALOG_TTL: Duration = Duration::from_secs(300);
 
+pub(crate) type AccountClient = (String, Arc<dyn LlmClient>);
+
 #[derive(Clone)]
 pub(crate) struct Candidate {
+    pub account: String,
     pub client: Arc<dyn LlmClient>,
     pub model: String,
     pub preferred: bool,
@@ -19,8 +22,9 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
-    pub fn new(client: Arc<dyn LlmClient>, model: String) -> Self {
+    pub fn new(client: Arc<dyn LlmClient>, model: String, account: String) -> Self {
         Self {
+            account,
             client,
             model,
             preferred: true,
@@ -41,7 +45,7 @@ impl Candidate {
     }
 
     pub fn key(&self) -> String {
-        format!("{}:{}", self.provider(), self.id())
+        format!("{}:{}", self.account, self.id())
     }
 
     fn canonical_key(&self) -> String {
@@ -97,10 +101,10 @@ impl Rests {
                 (candidate.key(), true, None)
             }
             LlmError::Status(502 | 504, _) | LlmError::Http(_) => {
-                (candidate.provider().to_owned(), true, None)
+                (format!("provider/{}", candidate.provider()), true, None)
             }
             LlmError::Status(401 | 403, _) | LlmError::NoCredentials => {
-                (candidate.provider().to_owned(), false, Some(CATALOG_TTL))
+                (candidate.account.clone(), false, Some(CATALOG_TTL))
             }
             LlmError::Status(400 | 404 | 422, _) | LlmError::Parse(_) => {
                 (candidate.key(), false, Some(CATALOG_TTL))
@@ -132,7 +136,8 @@ impl Rests {
         let now = Instant::now();
         let records = self.records();
         [
-            records.get(candidate.provider()),
+            records.get(&format!("provider/{}", candidate.provider())),
+            records.get(&candidate.account),
             records.get(&candidate.key()),
         ]
         .into_iter()
@@ -180,7 +185,7 @@ pub(crate) struct Catalog {
 impl Catalog {
     pub async fn candidates(
         &self,
-        providers: &[Arc<dyn LlmClient>],
+        providers: &[AccountClient],
         primary: &Candidate,
         mut selected: Vec<Candidate>,
         req: &LlmRequest,
@@ -188,17 +193,20 @@ impl Catalog {
         let mut cache = self.cache.lock().await;
         let cached = cache.get_or_insert_with(|| (Instant::now(), Vec::new()));
         if cached.0 <= Instant::now() {
-            let catalogs = futures::future::join_all(providers.iter().map(|client| async move {
-                let result = tokio::time::timeout(Duration::from_secs(2), client.models()).await;
-                (client, result)
-            }))
-            .await;
+            let catalogs =
+                futures::future::join_all(providers.iter().map(|(account, client)| async move {
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(2), client.models()).await;
+                    (account, client, result)
+                }))
+                .await;
             let mut refreshed = Vec::new();
             let mut ttl = CATALOG_TTL;
-            for (client, result) in catalogs {
+            for (account, client, result) in catalogs {
                 if let Ok(Ok(models)) = result {
                     for model in models {
                         refreshed.push(Candidate {
+                            account: account.clone(),
                             client: client.clone(),
                             model: model.id.clone(),
                             preferred: false,
@@ -212,11 +220,12 @@ impl Catalog {
                         cached
                             .1
                             .iter()
-                            .filter(|item| item.provider() == client.provider())
+                            .filter(|item| &item.account == account)
                             .cloned(),
                     );
                 }
             }
+            refreshed.sort_by(|a, b| a.account.cmp(&b.account));
             *cached = (Instant::now() + ttl, refreshed);
         }
         let mut primary = primary.clone();
@@ -224,7 +233,7 @@ impl Catalog {
             if let Some(found) = cached
                 .1
                 .iter()
-                .find(|item| item.provider() == choice.provider() && item.id() == choice.id())
+                .find(|item| item.account == choice.account && item.id() == choice.id())
             {
                 choice.capabilities = found.capabilities.clone();
             }
@@ -237,7 +246,8 @@ impl Catalog {
             .any(|part| matches!(part, Part::ImagePng(_)));
         let mut distinct = HashSet::from([primary.canonical_key()]);
         selected.retain(|choice| {
-            distinct.insert(choice.canonical_key())
+            let different_backup_account = choice.preferred && choice.account != primary.account;
+            (distinct.insert(choice.canonical_key()) || different_backup_account)
                 && choice.eligible(image, req.json_schema.is_some())
         });
         selected

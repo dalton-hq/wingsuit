@@ -27,8 +27,11 @@ REPO = "dalton-hq/wingsuit"
 URL = f"https://github.com/{REPO}"
 CONTENTS = "Wingsuit/Wingsuit.app/Contents/"
 REUSE = "Wingsuit/Reuse.json"
+ONNX_LIBRARY = "Frameworks/libonnxruntime.dylib"
+ONNX_TAIL = "Wingsuit/ONNX.tail"
+ONNX_TAIL_SIZE = 128 * 1024
 RUNTIME_FILES = (
-    "Frameworks/libonnxruntime.dylib",
+    ONNX_LIBRARY,
     "Frameworks/libmlx.dylib",
     "Frameworks/libmlxc.dylib",
     "Frameworks/libollama_xgrammar.dylib",
@@ -140,6 +143,14 @@ def check_compact(full, compact):
         mode, actual = original.pop(CONTENTS + path, (0, None))
         if not stat.S_ISREG(mode) or actual != expected:
             raise ValueError(f"Invalid runtime file or digest: {path}")
+    if ONNX_TAIL in reduced:
+        if ONNX_LIBRARY not in reuse or full.getinfo(CONTENTS + ONNX_LIBRARY).file_size <= ONNX_TAIL_SIZE:
+            raise ValueError("Unexpected ONNX Runtime tail.")
+        with full.open(CONTENTS + ONNX_LIBRARY) as library:
+            library.seek(-ONNX_TAIL_SIZE, os.SEEK_END)
+            if metadata(compact, ONNX_TAIL) != library.read(ONNX_TAIL_SIZE):
+                raise ValueError("ONNX Runtime tail does not match the full ZIP.")
+        del reduced[ONNX_TAIL]
     if original != reduced:
         raise ValueError("Compact update does not match the full ZIP.")
 

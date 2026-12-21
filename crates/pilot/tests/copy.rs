@@ -108,7 +108,7 @@ fn spoken_confirm_text() {
 fn consent_says_what_is_sent() {
     assert_eq!(
         CONSENT,
-        "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, any connected provider may receive the same data. Apps on your Never look at list are never sent."
+        "Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, Wingsuit may send the same data through any connected account. Apps on your Never look at list are never sent."
     );
 }
 

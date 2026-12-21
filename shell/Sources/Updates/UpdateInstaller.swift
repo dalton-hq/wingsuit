@@ -2,6 +2,11 @@ import CryptoKit
 import Foundation
 import Security
 
+enum UpdateStep: Equatable, Sendable {
+    case downloading(DownloadProgress?, full: Bool = false)
+    case preparing
+}
+
 /// Both updater ZIPs produce the same signed app. Never run a downloaded installer.
 enum UpdateInstaller {
     enum Problem: LocalizedError {
@@ -122,10 +127,10 @@ enum UpdateInstaller {
         return try matches(requirement)
     }
 
-    typealias Download = (URL, URL, (Double) -> Void) async throws -> Data
+    typealias Download = (URL, URL, (DownloadProgress) -> Void) async throws -> Data
 
     static func prepare(_ release: AppRelease,
-                        progress: @escaping @Sendable (Double?) -> Void = { _ in }) async throws -> StagedUpdate {
+                        progress: @escaping @Sendable (UpdateStep) -> Void = { _ in }) async throws -> StagedUpdate {
         try await prepare(release, app: Bundle.main.bundleURL,
                           runningBuild: Bundle.main.infoDictionary?["WingsuitBuildID"] as? String,
                           download: ReleaseFeed.download, progress: progress)
@@ -134,25 +139,30 @@ enum UpdateInstaller {
     /// Only a mismatch with the local runtime warrants another download. A signature or
     /// bundle verification failure stops the update, as does cancelling either attempt.
     static func prepare(_ release: AppRelease, app: URL, runningBuild: String?, download: Download,
-                        progress: @escaping @Sendable (Double?) -> Void = { _ in }) async throws -> StagedUpdate {
-        func attempt(compact: Bool) async throws -> StagedUpdate {
+                        progress: @escaping @Sendable (UpdateStep) -> Void = { _ in }) async throws -> StagedUpdate {
+        func attempt(compact: Bool, fallback: Bool = false) async throws -> StagedUpdate {
             try Task.checkCancellation()
             let stage = try StagedUpdate(app: app, runningBuild: runningBuild, version: release.version)
-            let signature = try await download(release.archiveURL(compact: compact), stage.archive) { progress($0) }
+            if fallback { progress(.downloading(nil, full: true)) }
+            let signature = try await download(release.archiveURL(compact: compact), stage.archive) {
+                progress(.downloading($0, full: fallback))
+            }
             try Task.checkCancellation()
-            try unpack(stage, signature: signature, compact: compact) { progress(nil) }
+            progress(.preparing)
+            try unpack(stage, signature: signature, compact: compact)
             return stage
         }
         let shader = app.appendingPathComponent("Contents/Resources/mlx.metallib")
         if release.hasCompact, FileManager.default.fileExists(atPath: shader.path) {
             do { return try await attempt(compact: true) }
-            catch RuntimeReuse.Mismatch.localFiles { /* Retry in a fresh staging directory. */ }
+            catch RuntimeReuse.Mismatch.localFiles {
+                return try await attempt(compact: false, fallback: true)
+            }
         }
         return try await attempt(compact: false)
     }
 
-    static func unpack(_ stage: StagedUpdate, signature: Data, compact: Bool = false,
-                       verifying: () -> Void = {}) throws {
+    static func unpack(_ stage: StagedUpdate, signature: Data, compact: Bool = false) throws {
         let app = stage.app
         let pin = try key(in: app)
         let zip = stage.archive
@@ -161,7 +171,6 @@ enum UpdateInstaller {
         try FileManager.default.removeItem(at: zip)
         if compact { try RuntimeReuse.restore(stage) }
         try Task.checkCancellation()
-        verifying()
         let next = stage.candidate
         let plist = next.appendingPathComponent("Contents/Info.plist")
         guard let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)

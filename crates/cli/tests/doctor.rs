@@ -220,6 +220,12 @@ fn with_the_app_not_running_the_doctor_says_so() {
 fn the_anthropic_line_says_where_ant_is_without_running_it() {
     let home = home();
     unreachable_models(home.path());
+    // The external login is optional on a fresh installation.
+    let enabled = wingsuit(
+        home.path(),
+        &["config", "set", "models.claude_enabled", "true"],
+    );
+    assert!(enabled.status.success());
     let profile = home.path().join(".config/anthropic");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("active_config"), "default").unwrap();

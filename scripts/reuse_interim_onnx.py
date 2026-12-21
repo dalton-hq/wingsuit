@@ -15,7 +15,7 @@ else:
     import release_mac as release
 
 
-LIBRARY = "Frameworks/libonnxruntime.dylib"
+LIBRARY = release.ONNX_LIBRARY
 MARKER = "Resources/InterimSigner.sha1"
 
 

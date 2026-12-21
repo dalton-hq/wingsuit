@@ -123,7 +123,7 @@ Relaunch once at the end, even if macOS didn't offer to, because the embedded cu
 
 Cloud models need a provider: a Claude sign-in (`ant auth login`) or a key pasted under Settings › Models › Providers. Before anything leaves this Mac, Wingsuit asks:
 
-> Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, any connected provider may receive the same data. Apps on your Never look at list are never sent.
+> Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, Wingsuit may send the same data through any connected account. Apps on your Never look at list are never sent.
 
 When Wingsuit finds your Claude sign-in, it asks in the Setup window's **Cloud models** row while that window is open, and otherwise in a card above the bar. If you close Setup without answering, the card comes back. With only a provider key, pick **Cloud** under Settings › Models › Runs on, and the question opens there.
 

@@ -14,7 +14,7 @@ All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded insi
 
 **Why.** So agents can act in other apps without taking your mouse: read a window's controls (buttons, fields, labels) and press, type and scroll in them in the background. This is how Wingsuit knows what is on screen, as a short list of elements, and how it clicks.
 
-**When an app needs focus (source builds after 0.1.5).** Wingsuit normally works in the background. If it needs your mouse or keyboard, it asks first. **Settings → Safety → Always allow mouse and keyboard** lets Wingsuit bring apps forward, click and type without asking each time. This can interrupt what you're doing. Turning the switch off restores the prompt. The switch leaves macOS permissions and the “Never look at” list unchanged.
+**When an app needs focus (0.1.6).** Wingsuit normally works in the background. If it needs your mouse or keyboard, it asks first. **Settings → Safety → Always allow mouse and keyboard** lets Wingsuit bring apps forward, click and type without asking each time. This can interrupt what you're doing. Turning the switch off restores the prompt. The switch leaves macOS permissions and the “Never look at” list unchanged.
 
 ## Input Monitoring
 

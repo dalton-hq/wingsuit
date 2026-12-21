@@ -1173,7 +1173,7 @@ async fn no_consent_request_without_credentials() {
         // A provider key is enough, so the bar names both ways in.
         Some(CoreMsg::Bar(b)) => assert_eq!(
             b.text,
-            "To use cloud models, add a provider key in Settings › Models, or sign in to Claude with ant auth login in Terminal."
+            "To use cloud models, connect a provider in Settings › Models."
         ),
         other => panic!("no waiting bar: {other:?}"),
     }
@@ -1271,6 +1271,7 @@ async fn a_provider_key_typed_in_settings_is_kept_privately() {
     shell.recv_until(is_settings, T).await.unwrap();
     shell
         .send(ShellMsg::KeysSet {
+            label: None,
             provider: "openrouter".into(),
             key: Some(Secret(" sk-or-test \n".into())),
         })
@@ -1293,6 +1294,7 @@ async fn a_provider_key_typed_in_settings_is_kept_privately() {
     );
     shell
         .send(ShellMsg::KeysSet {
+            label: None,
             provider: "openrouter".into(),
             key: None,
         })
@@ -1301,6 +1303,106 @@ async fn a_provider_key_typed_in_settings_is_kept_privately() {
     let report = models_report(&mut shell, 2).await;
     assert_eq!(state(&report, "openrouter"), Some(ProviderState::NoKey));
     assert!(!std::fs::read_to_string(&keys).unwrap().contains("sk-or"));
+    rt.shutdown().await;
+}
+
+/// Each saved account gets its own row without sending either secret to the shell.
+#[tokio::test]
+async fn account_reports_keep_independent_keys_private() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    // The primary account and its sibling may use the same model.
+    let mut cfg = ollama_at(NO_OLLAMA);
+    cfg.models.llm_plan = "openai:gpt".into();
+    cfg.models.llm_reason = "openai#abc:gpt".into();
+    cfg.models.llm_backup = "openai:gpt".into();
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    // Use two accounts of the same provider without cloud consent.
+    for (id, label) in [("openai", "Personal"), ("openai#abc", "Work")] {
+        shell
+            .send(ShellMsg::KeysSet {
+                provider: id.into(),
+                label: Some(label.into()),
+                key: Some(Secret(format!("secret-{label}"))),
+            })
+            .await
+            .unwrap();
+    }
+    let report = models_report(&mut shell, 1).await;
+    let accounts: Vec<_> = report
+        .providers
+        .iter()
+        .filter(|p| p.state == ProviderState::Unchecked)
+        .map(|p| (p.name.as_str(), p.account.as_deref()))
+        .collect();
+    assert_eq!(
+        accounts,
+        [("openai", Some("Personal")), ("openai#abc", Some("Work"))]
+    );
+    assert!(!format!("{report:?}").contains("secret-"));
+
+    // Renaming a primary account must leave its credential intact.
+    shell
+        .send(ShellMsg::KeysRename {
+            provider: "openai".into(),
+            label: "Home".into(),
+        })
+        .await
+        .unwrap();
+    let renamed = models_report(&mut shell, 2).await;
+    let home = renamed
+        .providers
+        .iter()
+        .find(|p| p.name == "openai")
+        .unwrap();
+    assert_eq!(home.account.as_deref(), Some("Home"));
+    assert_eq!(home.state, ProviderState::Unchecked);
+
+    // Removal clears the exact account in one snapshot, even without UI slot edits.
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "openai".into(),
+            key: None,
+            label: None,
+        })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    let saved = Config::load_or_default(&env.config_path()).unwrap();
+    assert!(saved.models.llm_plan.is_empty());
+    assert!(saved.models.llm_backup.is_empty());
+    assert_eq!(saved.models.llm_reason, "openai#abc:gpt");
+    rt.shutdown().await;
+}
+
+/// A failed account removal leaves the original model choices on disk.
+#[tokio::test]
+async fn failed_removal_preserves_model_choices() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let mut cfg = ollama_at(NO_OLLAMA);
+    cfg.models.llm_plan = "groq:llama".into();
+    cfg.save(&env.config_path()).unwrap();
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    // A broken file must leave both the key and its assignment untouched.
+    let file = env.home.path().join("keys.toml");
+    std::fs::write(&file, "groq = ").unwrap();
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "groq".into(),
+            key: None,
+            label: None,
+        })
+        .await
+        .unwrap();
+    models_report(&mut shell, 1).await;
+    let saved = Config::load_or_default(&env.config_path()).unwrap();
+    assert_eq!(saved.models.llm_plan, "groq:llama");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "groq = ");
     rt.shutdown().await;
 }
 
@@ -1314,6 +1416,7 @@ async fn consent_with_only_a_provider_key_is_taken() {
     shell.recv_until(is_settings, T).await.unwrap();
     shell
         .send(ShellMsg::KeysSet {
+            label: None,
             provider: "groq".into(),
             key: Some(Secret("gsk-test".into())),
         })
@@ -1448,6 +1551,24 @@ async fn check_again_after_consent_finds_a_new_sign_in() {
         ClaudeState::Ready
     );
     assert!(rt.llm().uses_cloud());
+
+    // A refresh must not bring back a disconnected login, even if the token still exists.
+    shell
+        .send(ShellMsg::SettingsSet {
+            key: "models.claude_enabled".into(),
+            value: serde_json::json!(false),
+        })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    assert_eq!(
+        models_report(&mut shell, 3).await.claude,
+        ClaudeState::SignedOut
+    );
+    assert!(!rt.llm().uses_cloud());
+    let saved = Config::load_or_default(&env.config_path()).unwrap();
+    assert!(!saved.models.claude_enabled);
+    assert!(saved.models.llm_plan.is_empty() && saved.models.llm_backup.is_empty());
     rt.shutdown().await;
 }
 
