@@ -43,3 +43,11 @@ pub enum DriverError {
     #[error("{0}")]
     Unavailable(String),
 }
+
+impl DriverError {
+    /// For a token-targeted text insertion this refusal precedes the first key.
+    /// Other protocol errors say nothing about how much text reached the app.
+    pub fn is_focus_refusal(&self) -> bool {
+        matches!(self, Self::Protocol(code) if code == "target_focus_unconfirmed")
+    }
+}

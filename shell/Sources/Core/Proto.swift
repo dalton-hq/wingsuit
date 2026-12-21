@@ -602,6 +602,8 @@ enum ShellMsg: Codable, Equatable {
     case micClosed(tNs: UInt64)
     /// Asks which models the settings page can offer; the `models.report` echoes `id`.
     case modelsRequest(id: UInt64)
+    /// Switch both local jobs together if they still share the expected model.
+    case modelsUseLocal(current: String, model: String)
     /// A label alone renames the account. Omit both fields to remove it.
     case keysSet(provider: String, key: String?, label: String? = nil)
 
@@ -609,7 +611,7 @@ enum ShellMsg: Codable, Equatable {
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
         "hotkey", "user.activity", "ui.answer",
         "ui.stop", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
-        "ui.intent", "mic.closed", "models.request", "keys.set",
+        "ui.intent", "mic.closed", "models.request", "models.use_local", "keys.set",
     ]
 
     var typeName: String {
@@ -633,6 +635,7 @@ enum ShellMsg: Codable, Equatable {
         case .uiIntent: return "ui.intent"
         case .micClosed: return "mic.closed"
         case .modelsRequest: return "models.request"
+        case .modelsUseLocal: return "models.use_local"
         case .keysSet: return "keys.set"
         }
     }
@@ -699,6 +702,9 @@ enum ShellMsg: Codable, Equatable {
             self = .micClosed(tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         case "models.request":
             self = .modelsRequest(id: try c.decode(UInt64.self, forKey: "id"))
+        case "models.use_local":
+            self = .modelsUseLocal(current: try c.decode(String.self, forKey: "current"),
+                                   model: try c.decode(String.self, forKey: "model"))
         case "keys.set":
             self = .keysSet(provider: try c.decode(String.self, forKey: "provider"),
                             key: try c.decodeIfPresent(String.self, forKey: "key"),
@@ -763,6 +769,9 @@ enum ShellMsg: Codable, Equatable {
             try c.encode(tNs, forKey: "t_ns")
         case let .modelsRequest(id):
             try c.encode(id, forKey: "id")
+        case let .modelsUseLocal(current, model):
+            try c.encode(current, forKey: "current")
+            try c.encode(model, forKey: "model")
         case let .keysSet(provider, key, label):
             try c.encodeIfPresent(label, forKey: "label")
             try c.encode(provider, forKey: "provider")

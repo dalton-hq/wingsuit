@@ -369,11 +369,13 @@ final class AppController: NSObject {
         }
         settingsModel.permissions = permissions
         configureUpdater()
+        LocalModels.shared.useModel = { [weak self] in self?.send($0) ?? false }
         LocalModels.shared.openSettings = { [weak self] in self?.showSettings(section: .models) }
         // Refresh the restart button even when the installer finishes in another window.
         KevModel.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
         LocalModels.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
         LocalModels.shared.onChange = { [weak self] in
+            self?.refreshSetupModel()
             if let model = self?.settingsModel, model.visible { model.requestModels() }
         }
         connection.onState = { [weak self] in self?.connectionChanged($0) }
@@ -452,6 +454,13 @@ final class AppController: NSObject {
         launcher.terminate()
     }
 
+    private func refreshSetupModel() {
+        guard let setupWindow else { return }
+        let local = LocalModels.shared
+        let ready = LocalPlan.readyForSetup(settings: state.settings, bundled: local.isBundled, phase: local.phase)
+        setupWindow.feed(.modelReady(ready))
+    }
+
     /// The setup window, in front. Only on first launch and from Setup… in the menu: both are the
     /// user's own action. Core messages only update it (`routeToSetup`).
     @objc func showSetup() {
@@ -474,6 +483,7 @@ final class AppController: NSObject {
         }
         // Everything it shows is current before `present()` (where it asks the doctor): the settings
         // with the consent, an answer given on the card, the pending question, the core link.
+        refreshSetupModel()
         route(consentRoute.setupOpened(settings: SetupActions.settingsEvent(state.settings)))
         if let coreUp { window.feed(.link(up: coreUp, nowNs: nowNs())) }
         window.present()
@@ -628,6 +638,7 @@ final class AppController: NSObject {
             switchStt(stt.set(engine))
         case .settings:
             LocalModels.shared.configure(settings: state.settings)
+            refreshSetupModel()
             // Follow the local Kev choice even when cloud models handle other tasks.
             KevModel.shared.configure(state.settings)
             settingsModel.updater.configure(settings: state.settings)

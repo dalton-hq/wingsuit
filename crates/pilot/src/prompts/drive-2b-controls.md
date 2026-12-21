@@ -1,0 +1,1 @@
+Work in the current window. Choose one next action. If the user asks for a button, click its number once with done false. If the goal is a question answered by the screen, return actions [] and the exact value, including decimals, in answer. Do not click to read a value.

@@ -1101,6 +1101,82 @@ fn pointer_asks(p: &P) -> Vec<wingsuit_proto::messages::BarState> {
         .collect()
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_mouse_request_on_another_desktop_needs_permission_and_a_fresh_plan() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let open = r#"{"note":"Opening details","actions":[{"do":"mouse_click","n":1},{"do":"key","keys":"tab"}],"done":false}"#;
+    for (allowed, still_closed) in [(false, true), (true, false), (true, true)] {
+        let mut page = guide_page();
+        page.info.focused = true;
+        let win = page.info.win;
+        let moved = r(270., 180.);
+        let mut status = el(33, "AXStaticText", "Details closed", r(150., 240.));
+        status.path = "AXWindow/AXWebArea/AXStaticText".into();
+        page.elements.push(status);
+        let checked = if allowed {
+            r#"{"note":"Checked","actions":[],"answer":"Details are open.","done":true}"#
+        } else {
+            r#"{"note":"Blocked","actions":[],"answer":"I couldn't reach Details.","done":true}"#
+        };
+        let click =
+            r#"{"note":"Opening details","actions":[{"do":"mouse_click","n":1}],"done":false}"#;
+        let needs_click = allowed && still_closed;
+        let replies = if needs_click {
+            vec![open, click, checked, VERDICT]
+        } else {
+            vec![open, checked, VERDICT]
+        };
+        let (p, opener, llm) = page_pilot_on(page, &replies);
+        let visible = Arc::new(AtomicBool::new(false));
+        let on_show = visible.clone();
+        *opener.on_show.lock().unwrap() = Some(Box::new(move || {
+            on_show.store(true, Ordering::Relaxed);
+        }));
+        p.fake.on_read(win, move |s| {
+            s.info.on_screen = visible.load(Ordering::Relaxed);
+            s.info.other_desktop = !s.info.on_screen;
+            if s.info.on_screen && still_closed {
+                s.elements[2].frame = moved;
+            } else if s.info.on_screen {
+                // The button is unchanged and still clickable, but clicking would close Details.
+                s.elements[3].label = "Details are already open".into();
+            }
+        });
+        p.fake
+            .on_click("m:32", |s| s.elements[3].label = "Details opened".into());
+        send(
+            &p,
+            PilotEvent::Config(Arc::new(PilotConfig {
+                always_allow_mouse_keyboard: allowed,
+                ..PilotConfig::default()
+            })),
+        )
+        .await;
+        panel(&p, "Open Details if still closed").await;
+        let plans = turns(&llm);
+        assert!(shown(&plans[0].1).contains("Details closed"));
+        assert_eq!(opener.shown.lock().unwrap().len(), usize::from(allowed));
+        let next = shown(&plans[1].1);
+        assert_eq!(
+            next.contains("Details are already open"),
+            !still_closed,
+            "{next}"
+        );
+        assert!(clicks(&p.fake).is_empty());
+        if needs_click {
+            let (x, y) = moved.center();
+            assert_eq!(point_clicks(&p), [(x, y, true)]);
+        } else {
+            assert!(point_clicks(&p).is_empty());
+        }
+        assert!(pressed(&p.fake).is_empty());
+        assert!(pointer_asks(&p).is_empty());
+        if !allowed {
+            assert!(foreground_calls(&p).is_empty());
+        }
+    }
+}
+
 fn label_now(p: &P, win: wingsuit_proto::screen::WindowRef, idx: u32) -> String {
     p.fake
         .snapshot_of(win)
@@ -1936,3 +2012,6 @@ async fn the_mouse_lent_for_a_window_serves_the_next_request_until_a_stop() {
         "the mouse was used after the Stop"
     );
 }
+
+#[path = "keyboard.rs"]
+mod keyboard;

@@ -1,0 +1,1 @@
+Only choose a named button or command as the first step when the user asks you to press it here now. Otherwise leave it empty. For advice, negation or pending approval choose explain. Mark risks for consequential changes, none for navigation.

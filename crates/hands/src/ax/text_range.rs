@@ -46,7 +46,7 @@ pub(crate) fn utf16_span(value: &str, text: &str) -> Option<(CFIndex, CFIndex)> 
 }
 
 /// The snapshot's frame and an AX frame are the same element, to within rounding.
-fn same_frame(snap: Rect, ax: Rect) -> bool {
+pub(super) fn same_frame(snap: Rect, ax: Rect) -> bool {
     snap.w > 0.0
         && snap.h > 0.0
         && [snap.x - ax.x, snap.y - ax.y, snap.w - ax.w, snap.h - ax.h]

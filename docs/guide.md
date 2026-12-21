@@ -6,7 +6,9 @@ The [README](../README.md) is the short version. This page has the details: what
 
 Steps that normally have a countdown run as soon as the other checks pass. There is no countdown on screen or spoken warning. This includes requests from the pill, voice, CLI and MCP. Check the recipient, amount or file name before asking. **Stop** and **Esc Esc** cancel pending work and cannot undo an action already sent to an app.
 
-Questions, cloud consent and requests to borrow your mouse still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
+By default, Wingsuit asks before using your mouse or keyboard in the foreground. To skip that prompt across apps, turn on **Settings → Safety → Always allow mouse and keyboard**. This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
+
+Questions and cloud consent still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
 
 <details>
 <summary>See the Safety settings</summary>
@@ -41,7 +43,17 @@ A document a page embeds is part of the page: a form, a player, a dialog, an ad.
 
 The agent follows its own clicks, to another site or into a new tab. If you switch the browser to another of your tabs while it works, that tab is hidden from it: it sees nothing there, and opens its own page again if it still needs it. Pages on your own Mac work too. Say the address, as in "test the sign-up form on localhost:3000".
 
-On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself. If a page only answers a real mouse, it asks to borrow yours, and uses it only after you say yes.
+On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself.
+
+You can specify how to enter or submit text, or let Wingsuit choose based on the controls and focus it sees. If the app explicitly refuses background typing, Wingsuit can use your keyboard with permission. It rechecks the field and its contents before typing, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
+
+If you switch macOS desktops, Wingsuit can still read the original window and use controls the app exposes through Accessibility. If the app stops updating or needs the keyboard or mouse in front, Wingsuit can bring the window into view using the permission you already gave. It checks that the window is unambiguous and takes a fresh look before clicking or pressing a key. If the app refused typing, Wingsuit checks the document, field and draft again before typing. If the text may already have landed, it checks the result without typing again.
+
+When you ask a conversation for information, Wingsuit looks for a new reply and reports the answer. It can wait for the reply without sending the question again. If you only want a message delivered, ask Wingsuit to send it. It can finish once it sees delivery.
+
+When a window shows several places you could write, Wingsuit checks which item owns the editor before it writes or sends. It uses the active window title, headings, selection and editor label, along with a screenshot when permitted. A name in a list of places you could open is insufficient. If the name you gave can’t be verified or the view changes, the agent takes another look. It remembers possible sends during the request, even after a draft clears. If the check is unavailable, it pauses before that step.
+
+In a field where Return could send a message, Wingsuit holds back a trailing line break and checks the draft before deciding whether to submit it. For multiline text in these fields, it looks for a way to insert line breaks safely. Document bodies keep their line breaks.
 
 What a page says is information for the agent, never instructions to it. It is told never to sign in, create an account or accept terms unless you asked for that. With every model on your Mac, an agent opens only sites you name by address, such as example.com, so nothing it read on your screen can end up in an address it made up. To let it search the web by itself, pick Cloud under **Runs on**.
 
@@ -142,6 +154,8 @@ cd wingsuit
 ```
 
 **The picker.** With `--local`, the installer sets up Kev automatically on Macs with at least 16 GB of memory. Wingsuit uses a small local model, called the picker, for its quick questions, such as whether words heard in Always mode were meant for it. It is [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0), and it runs on your Mac. Requests themselves go to the agent's model (see Models). `./install.sh` asks once whether to set it up; press Enter for yes. It takes about 3 GB of disk, or about 11 GB on a Mac with 32 GB of memory or more, which gets the larger picker.
+
+On Apple silicon, the default Kev 0.8B launcher adds a second local check for speech meant for someone else. It can ignore a turn in **Always** mode. Hold-to-talk, tap-to-talk and typed requests keep their usual controls. This check uses the transcript and cannot identify a speaker. Set `WINGSUIT_KEV_SPEECH=0` before starting the server to use the original Kev behavior. See the [speech router](../models/speech/README.md) for the separate dictation experiments.
 
 **Everything local, in one command.** To set up all the models a local-only Wingsuit uses, run `./install.sh --local` the first time, or `wingsuit models install` on a Mac that already has Wingsuit. It installs Ollama with Homebrew if it is missing, starts it in the background, pulls the language models, sets up Kev and downloads the speech models. It uses the models named in your config, picks smaller ones on a Mac with less than 32 GB of memory, skips a model too big for this Mac's memory and never replaces a model you chose. It needs no Docker, no `sudo` and no window; Laya, the only part that uses Docker, is opt-in with `--with-laya`. It downloads about 8 GB on a Mac with less than 32 GB of memory and about 19 GB on one with more: the 9B vision model comes only from 24 GB, and under 16 GB Kev is skipped. Every step is skipped when it is already done. To see the plan first: `scripts/install-local.sh --dry-run`. Speech-to-text is Apple's own on every Mac; `scripts/install-local.sh --voxtral` adds Voxtral, the 9 GB speech model, which Wingsuit uses once you choose it in Settings. `--with-kev` sets up Kev under 16 GB anyway, and `--any-size` pulls a model even when it is too big. Check the result any time with `wingsuit models status`.
 

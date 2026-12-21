@@ -55,7 +55,7 @@ enum Snapshot {
     /// Each returns (file name, view) pairs.
     static var extraSections: [() -> [(String, AnyView)]] = [
         OverlaySamples.views, PanelSamples.views, PillSamples.views, SettingsSamples.views, SetupSamples.views,
-        UpdatePrompt.samples,
+        UpdatePrompt.samples, InstallView.samples,
     ]
 
     /// Every view, once per appearance: `<name>-dark.png` over a dark wallpaper stand-in and

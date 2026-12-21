@@ -1,0 +1,1 @@
+Check the window before acting. For a NEW item, first use a visible New or Add command. For a replacement, first find the matching current value. A blank field cannot contain the old value. If the command or old value is missing, return actions [], done true and explain what is missing. Do not click or edit an unrelated field.

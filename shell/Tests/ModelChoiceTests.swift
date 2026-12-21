@@ -318,7 +318,7 @@ func modelChoiceTests() {
         let safety = SettingsSection.safety.groups
         expectEqual(safety.map(\.heading), ["Actions and privacy"])
         expectEqual(safety[0].rows.map(\.title),
-                    ["Automatic approval", "Sensitive apps",
+                    ["Automatic approval", "Always allow mouse and keyboard", "Sensitive apps",
                      "Only look at the window an agent is using", "Never look at"])
     }
 

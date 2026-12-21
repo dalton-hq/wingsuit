@@ -20,3 +20,5 @@ ONNX Runtime uses [Eigen](https://github.com/eigen-mirror/eigen/tree/bc3b39870ec
 ## Separate downloads
 
 Language and vision models such as Qwen are downloaded separately through Ollama. Each model has its own license. Optional setups for [Kev](https://github.com/jaredpalmer/kev), [Laya](https://huggingface.co/verdict-models/laya) with [Verdict](https://github.com/sgyaqing/verdict), and [Voxtral](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602) with [voxtral.c](https://github.com/antirez/voxtral.c) also fetch their own software or weights. Wingsuit excludes Cua’s optional perception extension.
+
+The speech filter includes a modified Kev 0.8B pointer head under Apache-2.0. The original Kev adapter, tokenizer and Qwen base weights download separately. See [speech model credits](models/speech/NOTICE.md) and [Kev license](models/speech/KEV-LICENSE). In the signed app both files are under `Contents/Resources/models/speech`.

@@ -29,6 +29,7 @@ private let coreConfigKeys = [
     "safety.confirm_delete",
     "safety.confirm_pay",
     "safety.confirm_post",
+    "safety.always_allow_mouse_keyboard",
     "safety.capture_only_leased",
     "safety.blackout",
     "safety.sensitive_apps",
@@ -398,7 +399,24 @@ func settingsTests() {
         let notice = SettingsSection.safety.rows.first { $0.title == "Automatic approval" }
         expectEqual(notice?.controls, [])
         expect(notice?.subtitle.contains("without a countdown") == true, "no timed prompt")
-        expect(notice?.subtitle.contains("permission") == true, "mouse loans still require permission")
+        expect(notice?.subtitle.contains("mouse") == false, "input permission has its own switch")
+    }
+
+    test("Safety lets you opt in to mouse and keyboard control and revoke it") {
+        let row = SettingsSection.safety.rows.first { $0.title == "Always allow mouse and keyboard" }
+        expect(row?.subtitle.contains("interrupt") == true, "warn about interrupting the user's work")
+        expectEqual(row?.controls.count, 1)
+        guard let control = row?.controls.first else { return }
+        expectEqual(control.kind, .toggle)
+        var sent: [ShellMsg] = []
+        let model = SettingsModel(values: SettingsSamples.values) { sent.append($0) }
+        expectEqual(model.value(control), .bool(false))
+        model.set(control, .bool(true))
+        model.set(control, .bool(false))
+        expectEqual(sent, [
+            .settingsSet(key: "safety.always_allow_mouse_keyboard", value: .bool(true)),
+            .settingsSet(key: "safety.always_allow_mouse_keyboard", value: .bool(false)),
+        ])
     }
 
     // Check the sidebar order users see when looking for Privacy.

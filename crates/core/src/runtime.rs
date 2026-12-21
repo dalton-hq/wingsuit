@@ -1628,6 +1628,11 @@ impl Core {
             ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest(_) => return self.doctor(DoctorAsker::Shell),
             ShellMsg::ModelsRequest { id } => return self.models(id),
+            ShellMsg::ModelsUseLocal { current, model } => {
+                return self
+                    .edit_settings(|cfg| cfg.use_local_model(&current, model))
+                    .await;
+            }
             // A label can change without sending the key back to Settings.
             ShellMsg::KeysSet {
                 provider,
@@ -1788,15 +1793,20 @@ impl Core {
     }
 
     async fn set(&mut self, key: &str, value: serde_json::Value) {
-        let mut next = self.cfg.clone();
-        let applied = next.set_key(key, value).and_then(|()| {
+        self.edit_settings(|next| {
+            next.set_key(key, value)?;
             // The General checkbox answers the consent question too.
             if key == "privacy.cloud_consent" {
                 next.privacy.cloud_consent_asked = true;
             }
-            next.save(&self.config_path)
-        });
-        match applied {
+            Ok(())
+        })
+        .await;
+    }
+
+    async fn edit_settings(&mut self, edit: impl FnOnce(&mut Config) -> Result<(), ConfigError>) {
+        let mut next = self.cfg.clone();
+        match edit(&mut next).and_then(|()| next.save(&self.config_path)) {
             Ok(()) => self.apply(next).await,
             Err(e) => {
                 self.snapshot();

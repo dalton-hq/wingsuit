@@ -93,6 +93,11 @@ impl Facts {
 
     /// The facts as the task loop reads them: a short `<this_mac>` block, one fact a line.
     pub fn block(&self) -> String {
+        self.planner_block(false)
+    }
+
+    /// Let the small planner report Wingsuit's actual memory budget instead of guessing one.
+    pub(crate) fn planner_block(&self, compact: bool) -> String {
         let mut lines = Vec::new();
         if let Some(os) = self.os() {
             lines.push(format!("System: {os}"));
@@ -101,7 +106,23 @@ impl Facts {
             lines.push(format!("Model: {model}"));
         }
         if let Some(gb) = self.memory_gb() {
-            lines.push(format!("Memory: {gb} GB"));
+            let mut memory = format!("Memory: {gb} GB");
+            if compact && let Some(bytes) = self.memory_bytes.filter(|b| *b > 0) {
+                let (fits, too_big): (Vec<_>, Vec<_>) = ["2B", "4B", "9B"]
+                    .into_iter()
+                    .partition(|model| wingsuit_llm::ollama::model_fits(model, bytes));
+                for (label, models) in [
+                    ("Fits Wingsuit models:", fits),
+                    ("Insufficient memory for", too_big),
+                ] {
+                    if !models.is_empty() {
+                        let sizes = models.join(if models.len() == 2 { " and " } else { ", " });
+                        memory.push_str(&format!(". {label} {sizes}"));
+                    }
+                }
+                memory.push('.');
+            }
+            lines.push(memory);
         }
         if let Some(free) = self.free_gb() {
             lines.push(format!("Free space: {free}"));
@@ -361,6 +382,25 @@ impl MacFacts for SystemFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_model_fit_uses_the_runtime_guard_only_with_known_memory() {
+        let mut facts = fake();
+        assert!(!facts.block().contains("Fits Wingsuit models"));
+        assert!(
+            facts
+                .planner_block(true)
+                .contains("Fits Wingsuit models: 2B and 4B. Insufficient memory for 9B.")
+        );
+        facts.memory_bytes = Some(32 << 30);
+        let large = facts.planner_block(true);
+        assert!(large.contains("Fits Wingsuit models: 2B, 4B, 9B."));
+        assert!(!large.contains("Insufficient memory"));
+        for unknown in [None, Some(0)] {
+            facts.memory_bytes = unknown;
+            assert_eq!(facts.block(), facts.planner_block(true));
+        }
+    }
 
     pub(crate) fn fake() -> Facts {
         Facts {

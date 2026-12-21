@@ -130,7 +130,7 @@ impl LlmClient for Clicker {
             .find(|a| lower == format!("open {}", a.to_lowercase()))
         {
             return reply(format!(
-                r#"{{"note":"Opening {app}","actions":[{{"do":"open","app":"{app}","front":false}}],"answer":null,"ask":null,"done":false,"show":null}}"#
+                r#"{{"action_app":"{app}","note":"Opening {app}","actions":[{{"do":"open","app":"{app}","front":false}}],"answer":null,"ask":null,"done":false,"show":null,"risky":[]}}"#
             ));
         }
         let label = LABELS
@@ -139,9 +139,20 @@ impl LlmClient for Clicker {
             .unwrap_or(self.target);
         let seen = text(req, req.messages.len() - 1);
         match number(&seen, label) {
-            Some(n) => reply(format!(
-                r#"{{"note":"Clicking {label}","actions":[{{"do":"click","n":{n}}}],"answer":null,"ask":null,"done":false,"show":null}}"#
-            )),
+            Some(n) => {
+                let app = seen
+                    .split_once("<window>App: ")
+                    .and_then(|(_, rest)| rest.split_once(" — "))
+                    .map(|(name, _)| name);
+                reply(
+                    serde_json::json!({
+                        "action_app": app, "note": format!("Clicking {label}"),
+                        "actions": [{"do":"click","n":n}], "answer":null, "ask":null,
+                        "done":false, "show":null, "risky":[]
+                    })
+                    .to_string(),
+                )
+            }
             None => reply(DONE.into()),
         }
     }

@@ -95,6 +95,7 @@ enum SettingsSamples {
         "safety.confirm_delete": .bool(true),
         "safety.confirm_pay": .bool(true),
         "safety.confirm_post": .bool(true),
+        "safety.always_allow_mouse_keyboard": .bool(false),
         "safety.capture_only_leased": .bool(true),
         "safety.blackout": .array(["com.1password.1password", "com.agilebits.onepassword7", "com.bitwarden.desktop", "com.apple.keychainaccess", "com.apple.Passwords"]
             .map(JSONValue.string)),

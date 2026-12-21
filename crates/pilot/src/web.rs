@@ -106,21 +106,51 @@ pub(crate) fn document_cut(snap: &WindowSnapshot) -> Result<Rect, String> {
                 && !views.iter().any(|v| under(e, &v.path))
         })
         .collect();
+    if views.is_empty() {
+        // Without a viewport the document may run under browser bars the tree only partly
+        // describes. A document filling the window can instead have just the Mac's window
+        // buttons over it. Check every overlap against the original area before cutting off
+        // that strip, including controls that would disappear with the first button.
+        let mut top = area.y;
+        for e in outside.iter().filter(|e| overlaps(e.frame, area)) {
+            if root.frame != window || !window_button(e, window) {
+                return Err(format!("outside_shows:{}", e.role));
+            }
+            top = top.max(e.frame.y + e.frame.h + EDGE);
+        }
+        let h = area.h - (top - area.y);
+        if h < area.h * MIN_PAGE_SHARE {
+            return Err("outside_shows:AXButton".into());
+        }
+        return Ok(Rect { y: top, h, ..area });
+    }
     // The browser's own controls over the page (a sidebar, a find bar): each one moves the
     // area's edge past it, on the side that keeps the most of the page.
     let whole = area.w * area.h;
     while let Some(e) = outside.iter().find(|e| overlaps(e.frame, area)) {
-        // Without a viewport the page may run under the browser's bars, which may show parts
-        // the tree doesn't list: nothing is cut, and there is no area.
-        if views.is_empty() {
-            return Err(format!("outside_shows:{}", e.role));
-        }
         area = past(area, e.frame).ok_or_else(|| format!("outside_shows:{}", e.role))?;
         if area.w * area.h < whole * MIN_PAGE_SHARE {
             return Err(format!("outside_shows:{}", e.role));
         }
     }
     Ok(area)
+}
+
+/// A traffic light is a small direct child of the window in its top-left corner.
+/// A similarly named button in a toolbar or sidebar cannot establish a safe crop.
+fn window_button(e: &Element, window: Rect) -> bool {
+    let f = e.frame;
+    e.role == "AXButton"
+        && e.path == "AXWindow/AXButton"
+        && wingsuit_hands::cua::WINDOW_BUTTONS
+            .iter()
+            .any(|(_, name)| e.label == *name)
+        && f.w <= 24.
+        && f.h <= 24.
+        && f.x >= window.x
+        && f.y >= window.y
+        && f.x + f.w <= window.x + 96.
+        && f.y + f.h <= window.y + 48.
 }
 
 /// The page's geometry for the trace, as numbers and roles only (no labels or addresses): the
@@ -1111,6 +1141,68 @@ mod tests {
             .filter(|e| e.role == "AXWebArea")
             .for_each(|e| e.frame = rect(0., 100., 800., 700.));
         assert_eq!(document_area(&snap), Some(rect(0., 100., 800., 500.)));
+    }
+
+    /// An app draws its document through the title bar. Only the native window buttons
+    /// are above it. Coordinates are global, including on a display to the left.
+    fn full_window_document() -> WindowSnapshot {
+        let window = rect(-900., 50., 800., 600.);
+        let mut root = node("AXWebArea", "AXWindow/AXGroup/AXWebArea", window);
+        root.value = Some("app://local/workspace".into());
+        let mut snap = page_window(vec![node("AXWindow", "AXWindow", window), root]);
+        snap.info.frame = window;
+        for (x, name) in [
+            (15., "close window"),
+            (61., "full screen"),
+            (38., "minimize window"),
+        ] {
+            let frame = rect(window.x + x, window.y + 20., 16., 16.);
+            let mut button = node("AXButton", "AXWindow/AXButton", frame);
+            button.label = name.into();
+            snap.elements.push(button);
+        }
+        snap
+    }
+
+    #[test]
+    fn a_full_window_document_is_cut_below_the_window_buttons() {
+        let snap = full_window_document();
+        assert_eq!(document_cut(&snap), Ok(rect(-900., 88., 800., 562.)));
+    }
+
+    #[test]
+    fn window_buttons_cannot_hide_other_browser_controls_even_in_the_strip() {
+        let snap = full_window_document();
+        let top = rect(-807., 66., 400., 18.);
+        for control in [
+            node("AXTextField", "AXWindow/AXToolbar/AXTextField", top),
+            node("AXButton", "AXWindow/AXButton", snap.elements[2].frame),
+            node(
+                "AXGroup",
+                "AXWindow/AXSidebar/AXGroup",
+                rect(-900., 90., 180., 520.),
+            ),
+        ] {
+            let mut covered = snap.clone();
+            covered.elements.push(control.clone());
+            assert_eq!(
+                document_cut(&covered),
+                Err(format!("outside_shows:{}", control.role))
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_button_label_alone_does_not_allow_a_crop() {
+        let mut snap = full_window_document();
+        snap.elements[2].path = "AXWindow/AXToolbar/AXButton".into();
+        assert_eq!(document_area(&snap), None);
+        let mut snap = full_window_document();
+        snap.elements[2].frame.y += 100.;
+        assert_eq!(document_area(&snap), None);
+        let mut snap = full_window_document();
+        snap.elements[1].frame.h += 100.;
+        assert_eq!(document_area(&snap), None);
     }
 
     /// Without the viewport that clips it, a scrolled document reaches up

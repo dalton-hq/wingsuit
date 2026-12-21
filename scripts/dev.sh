@@ -39,7 +39,7 @@ contents="$stage/Contents"
 res="$contents/Resources"
 mkdir -p "$res/models" "$res/scripts"
 # Bundle the download tools so users can choose when to install models.
-cp models/{kev.sh,compose.yaml} "$res/models/"
+cp models/compose.yaml "$res/models/"
 cp scripts/{fetch-models,fetch-voxtral}.sh "$res/scripts/"
 # Include the tools for speech, app control and local models.
 scripts/stage-speech-runtime.sh "$contents"

@@ -83,6 +83,8 @@ pub struct PilotConfig {
     pub max_agents: usize,
     /// Only capture windows an agent holds the lease on.
     pub capture_only_leased: bool,
+    /// Skip the mouse and keyboard loan prompt while the interactive app is attached.
+    pub always_allow_mouse_keyboard: bool,
     /// Bundle ids that are never captured or sent anywhere.
     pub blackout: Vec<String>,
     /// Bundle ids whose opening or first use in a run is risky.
@@ -131,6 +133,7 @@ impl Default for PilotConfig {
             loop_limit: 3,
             max_agents: 4,
             capture_only_leased: true,
+            always_allow_mouse_keyboard: false,
             blackout: Blackout::default_ids(),
             sensitive: default_sensitive(),
             listen_mode: ListenMode::Hold,

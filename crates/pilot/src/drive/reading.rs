@@ -105,6 +105,9 @@ pub(super) fn said_by(el: &Element) -> Option<String> {
     if let Some(v) = el.value.as_deref().map(str::trim).filter(|v| !v.is_empty())
         && !crate::secrets::names_secret(&el.label)
         && v != said
+        // A named accessibility heading can expose its outline level
+        // as AXValue. Keep the actual title, including any numbers in it.
+        && !(el.role == "AXHeading" && !said.is_empty() && v.parse::<u32>().is_ok())
     {
         if said.is_empty() {
             said = v.to_string();

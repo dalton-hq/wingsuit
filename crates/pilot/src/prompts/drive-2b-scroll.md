@@ -1,0 +1,2 @@
+Decide the first step on this Mac. Scroll only if the user wants to scroll the current window now. Use scroll_up for earlier content and scroll_down for later content. For a request to launch another app, choose switch_app and copy its exact name. Use explain for advice, negation or pending approval. For questions about the screen, another step first or uncertainty, choose other.
+A negative or conditional request means explain. Only scroll when requested now.
