@@ -305,18 +305,21 @@ enum SettingsSection: String, CaseIterable {
                     row("Ollama address", "Where local models run, on this Mac", .ollamaURL),
                 ], folded: true),
             ]
-        // Privacy displays the existing Models and Safety controls below its live checks.
-        case .privacy: return []
+        case .privacy:
+            return [
+                SettingsGroup(heading: "Screen privacy", rows: [
+                    row("Only look at the window an agent is using", "Never the whole desktop", .captureOnlyLeased),
+                    row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),
+                ]),
+            ]
         case .safety:
             return [
-                SettingsGroup(heading: "Actions and privacy", rows: [
+                SettingsGroup(heading: "Actions", rows: [
                     row("Automatic approval", "Send, delete, pay and post run without a countdown."),
                     row("Always allow mouse and keyboard",
                         "Wingsuit can bring apps forward, click and type without asking. This may interrupt your work.",
                         .alwaysAllowMouseKeyboard),
                     row("Sensitive apps", "Wingsuit must be open to launch or act in these apps", .sensitiveApps),
-                    row("Only look at the window an agent is using", "Never the whole desktop", .captureOnlyLeased),
-                    row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),
                 ]),
             ]
         case .bar:
@@ -340,6 +343,11 @@ enum SettingsSection: String, CaseIterable {
     }
 
     var rows: [SettingsRow] { groups.flatMap(\.rows) }
+
+    /// Only cloud consent is shared with Models.
+    static var privacyChoices: [SettingsRow] {
+        models.rows.filter { $0.controls == [.localOnly] } + privacy.rows
+    }
 }
 
 // MARK: - Pure helpers
@@ -1044,12 +1052,6 @@ private struct PrivacyPage: View {
     /// Use the same app chooser as Safety.
     var pickApp: (String) -> String?
 
-    /// Only the cloud choice and app rules belong beside the grants.
-    private var choices: [SettingsRow] {
-        SettingsSection.models.rows.filter { $0.controls == [.localOnly] } +
-            SettingsSection.safety.rows.filter { !$0.controls.isEmpty }
-    }
-
     /// Keep the affected permission in view even in a small window.
     var body: some View {
         // Skip the background driver and optional cloud check.
@@ -1090,8 +1092,7 @@ private struct PrivacyPage: View {
             Text("Wingsuit privacy choices").font(.system(size: Ramp.title, weight: .semibold))
             // Reuse the exact controls so consent and app lists have one owner.
             VStack(alignment: .leading, spacing: 18) {
-                // Render the same setting rows so edits also appear in Models and Safety.
-                ForEach(choices, id: \.title) { row in
+                ForEach(SettingsSection.privacyChoices, id: \.title) { row in
                     SettingsRowView(row: row, model: model, pickApp: pickApp)
                 }
             }.padding(.top, 6)

@@ -321,7 +321,7 @@ func modelChoiceTests() {
     }
 
     // Keep the Privacy destination visible alongside separate model and safety pages.
-    test("Models and Safety have separate settings") {
+    test("Models, Privacy and Safety show the right controls") {
         expectEqual(SettingsSection.allCases.map(\.title),
                     ["General", "Voice", "Models", "Privacy", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
         let models = SettingsSection.models.groups
@@ -330,11 +330,13 @@ func modelChoiceTests() {
         expectEqual(models[0].rows.map(\.title), ["Runs on", "Fast", "Think", "Sees the screen", "Backup"])
         expectEqual(models[1].rows, [])
         expectEqual(models[2].rows.map(\.title), ["Quick questions", "Quick questions model", "Picker server", "Picker model", "Picker timeout", "Ollama address"])
-        let safety = SettingsSection.safety.groups
-        expectEqual(safety.map(\.heading), ["Actions and privacy"])
-        expectEqual(safety[0].rows.map(\.title),
-                    ["Automatic approval", "Always allow mouse and keyboard", "Sensitive apps",
-                     "Only look at the window an agent is using", "Never look at"])
+        let privacy = SettingsSection.privacyChoices
+        expectEqual(privacy.map(\.title), ["Runs on", "Only look at the window an agent is using", "Never look at"])
+        expectEqual(privacy.flatMap(\.controls), [.localOnly, .captureOnlyLeased, .blackout])
+        let safety = SettingsSection.safety
+        expectEqual(safety.groups.map(\.heading), ["Actions"])
+        expectEqual(safety.rows.map(\.title), ["Automatic approval", "Always allow mouse and keyboard", "Sensitive apps"])
+        expectEqual(safety.rows.flatMap(\.controls), [.alwaysAllowMouseKeyboard, .sensitiveApps])
     }
 
     test("providers: every provider and Claude has a mark that draws") {
