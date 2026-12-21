@@ -7882,7 +7882,9 @@ async fn run(
         // Whether this turn was meant to see the window, so a turn that asked for a picture and
         // got none is never asked again for it.
         // Keep the recovery picture through a spoiled turn, then return to text.
-        let recover = escalations < MAX_ESCALATIONS && scratch.recover == Some(win.win);
+        // Local escalation already reads the screen as text for the current planner.
+        let recover =
+            !read_screen && escalations < MAX_ESCALATIONS && scratch.recover == Some(win.win);
         let seeing =
             !checking_batch && !hidden && (deep || scratch.pictures || came_in_front || recover);
         let image = if seeing {
