@@ -176,6 +176,8 @@ pub(super) async fn still_current(ctx: &AgentCtx, obs: &Observed) -> bool {
     }
     now.info.win == win.win
         && now.info.bundle_id == win.bundle_id
+        && now.info.on_screen == win.on_screen
+        && now.info.other_desktop == win.other_desktop
         && now.info.title == win.title
         && (!obs.page || web::page_address(&now, &now.info) == web::page_address(&obs.snap, win))
         && identity(&obs.snap).eq(identity(&now))

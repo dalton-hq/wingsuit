@@ -4,7 +4,7 @@ use wingsuit_proto::screen::Rect;
 
 /// A desktop app registered to open web links. Its editor lives in its own
 /// document, with no browser toolbar. Background typing is explicitly refused.
-fn editor(replies: &[&str]) -> (P, Arc<FakeLlm>) {
+fn editor_page() -> WindowSnapshot {
     let mut page = guide_page();
     page.info = info(
         page.info.win,
@@ -19,7 +19,11 @@ fn editor(replies: &[&str]) -> (P, Arc<FakeLlm>) {
     let mut field = el(31, "AXTextArea", "Message Project", r(200., 500.));
     field.path = "AXWindow/AXWebArea/AXTextArea".into();
     page.elements.push(field);
-    let (p, _, llm) = page_pilot_on(page, replies);
+    page
+}
+
+fn editor(replies: &[&str]) -> (P, Arc<FakeLlm>) {
+    let (p, _, llm) = page_pilot_on(editor_page(), replies);
     p.fake.set_web_apps(&[("Workbench", "test.workbench")]);
     p.fake.needs_foreground("type_text");
     (p, llm)
@@ -140,7 +144,159 @@ const PRESS_RETURN: &str =
     r#"{"note":"Confirming","actions":[{"do":"key","keys":"return"}],"done":false}"#;
 
 #[tokio::test(start_paused = true)]
-async fn a_desktop_switch_during_readback_never_retypes_or_follows_a_replacement_page() {
+async fn requesting_a_fresh_view_only_raises_the_unique_lent_window_and_discards_the_batch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let refresh = r#"{"note":"Checking the window","actions":[{"do":"open","app":"Workbench","front":true},{"do":"type","n":1,"text":"stale"}],"done":false}"#;
+    for (allowed, unique) in [(true, true), (false, true), (true, false)] {
+        let (p, opener, llm) = page_pilot_on(editor_page(), &[refresh, SOLVED, VERDICT]);
+        p.fake.set_web_apps(&[("Workbench", "test.workbench")]);
+        let shown = Arc::new(AtomicBool::new(false));
+        let visible = shown.clone();
+        *opener.on_show.lock().unwrap() = Some(Box::new(move || {
+            visible.store(true, Ordering::Relaxed);
+        }));
+        p.fake.on_read(guide_page().info.win, move |s| {
+            s.info.on_screen = shown.load(Ordering::Relaxed);
+            s.info.other_desktop = !s.info.on_screen;
+            if s.info.on_screen {
+                s.elements[1].label = "Message New project".into();
+            }
+        });
+        if !unique {
+            let mut peer = editor_page();
+            peer.info.win.window_id += 1;
+            peer.info.focused = false;
+            peer.info.on_screen = false;
+            peer.info.other_desktop = true;
+            p.fake.add_window(peer);
+        }
+        send(&p, input_policy(allowed)).await;
+        type_task(&p, "view", "Check the project in Workbench", None).await;
+        idle(&p).await;
+        let shown = allowed && unique;
+        assert_eq!(opener.shown.lock().unwrap().len(), usize::from(shown));
+        assert_eq!(observation(&llm, 1).contains("Message New project"), shown);
+        if !allowed {
+            assert!(observation(&llm, 1).contains("foreground access"));
+        } else if !unique {
+            assert!(observation(&llm, 1).contains("multiple windows"));
+        }
+        assert!(typed(&p.fake).is_empty() && pressed(&p.fake).is_empty());
+        assert!(pointer_asks(&p).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frozen_editor_can_be_refreshed_under_the_existing_loan_without_retyping() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (p, opener, llm) = page_pilot_on(editor_page(), &[DRAFT, SOLVED, VERDICT]);
+    p.fake.set_web_apps(&[("Workbench", "test.workbench")]);
+    p.fake.needs_foreground("type_text");
+    let visible = Arc::new(AtomicBool::new(false));
+    let shown = visible.clone();
+    *opener.on_show.lock().unwrap() = Some(Box::new(move || {
+        shown.store(true, Ordering::Relaxed);
+    }));
+    p.fake.on_read(guide_page().info.win, move |s| {
+        if visible.load(Ordering::Relaxed) {
+            s.info.on_screen = true;
+            s.info.other_desktop = false;
+            s.elements[1].value = Some("Look at café #3?".into());
+        } else if s.elements[1].value.take().is_some() {
+            s.info.on_screen = false;
+            s.info.other_desktop = true;
+        }
+    });
+    send(&p, input_policy(true)).await;
+    panel(&p, "Draft a question about the café").await;
+    assert_eq!(*opener.shown.lock().unwrap(), ["Workbench"]);
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert_eq!(typed(&p.fake).len(), 2);
+    assert!(observation(&llm, 1).contains("Look at café #3?"));
+    assert!(pressed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_draft_on_another_desktop_is_verified_without_another_write() {
+    let (p, llm) = editor(&[DRAFT, SOLVED, VERDICT]);
+    let win = guide_page().info.win;
+    let start = std::sync::OnceLock::new();
+    p.fake.on_read(win, move |s| {
+        if s.elements[1].value.is_some() {
+            start.get_or_init(tokio::time::Instant::now);
+        }
+        if let Some(sent) = start.get() {
+            s.info.on_screen = false;
+            s.info.other_desktop = true;
+            s.elements[1].value =
+                (sent.elapsed().as_millis() >= 1500).then(|| "Look at café #3?".to_owned());
+        }
+    });
+    send(&p, input_policy(true)).await;
+    panel(&p, "Draft a question about the café").await;
+    assert_eq!(typed(&p.fake).len(), 2, "one refusal, one accepted write");
+    assert!(pressed(&p.fake).is_empty());
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert!(
+        turns(&llm).len() >= 2,
+        "the agent should see the verified draft"
+    );
+    assert!(observation(&llm, 1).contains("Look at café #3?"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn off_desktop_text_cannot_confirm_a_changed_document_or_selection() {
+    for change_page in [true, false] {
+        let (p, llm) = editor(&[DRAFT, PRESS_RETURN]);
+        p.fake.on_read(guide_page().info.win, move |s| {
+            if s.elements[1].value.is_some() {
+                s.info.on_screen = false;
+                s.info.other_desktop = true;
+                if change_page {
+                    s.elements[0].value = Some("workbench://app/another".into());
+                } else {
+                    s.elements[0].selected = true;
+                }
+            }
+        });
+        send(&p, input_policy(true)).await;
+        panel(&p, "Draft a question about the café").await;
+        assert_eq!(typed(&p.fake).len(), 2);
+        assert_eq!(turns(&llm).len(), 1);
+        assert!(pressed(&p.fake).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verified_editor_on_another_desktop_can_use_background_controls_without_a_loan() {
+    let write = r#"{"note":"Drafting","actions":[{"do":"set","n":1,"text":"Look at café #3?"}],"done":false}"#;
+    let click = r#"{"note":"Previewing","actions":[{"do":"click","n":1}],"done":false}"#;
+    let (p, _) = editor(&[DRAFT, write, click, SOLVED, VERDICT]);
+    let win = guide_page().info.win;
+    p.fake.on_read(win, |s| {
+        s.info.on_screen = false;
+        s.info.other_desktop = true;
+        if s.elements.len() == 2 && s.elements[1].value.is_some() {
+            let mut btn = el(32, "AXButton", "Preview", r(400., 520.));
+            btn.path = "AXWindow/AXWebArea/AXButton".into();
+            s.elements.push(btn);
+        }
+    });
+    p.fake.on_click("m:32", |s| {
+        assert_eq!(s.elements[1].value.as_deref(), Some("Look at café #3?"));
+        s.elements[2].label = "Close preview".into();
+    });
+    send(&p, input_policy(true)).await;
+    panel(&p, "Preview a question about the café").await;
+    assert_eq!(typed(&p.fake).len(), 1, "one refused background write");
+    // Setting a page field focuses that exact control before writing it.
+    assert_eq!(clicks(&p.fake), ["m:31", "m:32"]);
+    assert!(pressed(&p.fake).is_empty());
+    assert!(foreground_calls(&p).is_empty() && point_clicks(&p).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unavailable_window_during_readback_never_retypes_or_follows_a_replacement_page() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     for (hidden_reads, replaced) in [(7, false), (1, true), (usize::MAX, false)] {
@@ -157,7 +313,7 @@ async fn a_desktop_switch_during_readback_never_retypes_or_follows_a_replacement
             if s.elements[1].value.as_deref() == Some("Look at café #3?") {
                 let hidden = reads.fetch_add(1, Ordering::Relaxed) < hidden_reads;
                 s.info.on_screen = !hidden;
-                s.info.other_desktop = hidden;
+                s.info.other_desktop = false;
                 if !hidden && replaced {
                     s.elements[0].value = Some("workbench://app/another".into());
                 }

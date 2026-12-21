@@ -3770,6 +3770,119 @@ impl drive::DriveHost for PanelHost<'_> {
         self.turn.reveal_app(&win.app_name, Some(win)).await;
     }
 
+    async fn refresh_window(&self, win: &WindowInfo) -> Result<(), &'static str> {
+        match self
+            .turn
+            .in_front(
+                win.win,
+                "Bringing the window into view",
+                self.refresh_lent_window(win),
+            )
+            .await
+        {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err("I couldn't start foreground control."),
+            None => Err("I don't have foreground access to this window."),
+        }
+    }
+
+    async fn refresh_lent_window(&self, win: &WindowInfo) -> Result<(), &'static str> {
+        let turn = self.turn;
+        let opener = turn
+            .shared
+            .opener
+            .as_ref()
+            .ok_or("This session cannot show windows.")?;
+        if !win.other_desktop
+            || turn.cfg.dry_run
+            || turn.cfg.headless
+            || turn.ui.group().is_some()
+            || win.bundle_id.is_empty()
+            || !turn.cfg.blackout_list().allows(&win.bundle_id)
+            || web::private_browser_window(win)
+            || !sysprompt::usable(win)
+        {
+            return Err("This window cannot be brought forward in this session.");
+        }
+        // App activation can pick a different window. Resolve identity again
+        // after waiting for the foreground and refuse ambiguity.
+        let driver = &turn.shared.driver;
+        let windows = driver
+            .list_windows()
+            .await
+            .map_err(|_| "I couldn't check the open windows.")?;
+        let mut candidates = windows.iter().filter(|w| {
+            w.workable()
+                && (w.bundle_id == win.bundle_id || w.app_name.eq_ignore_ascii_case(&win.app_name))
+        });
+        let current = candidates
+            .next()
+            .ok_or("The original window disappeared.")?;
+        if candidates.next().is_some() {
+            return Err(
+                "This app has multiple windows. I couldn't bring just the requested one forward.",
+            );
+        }
+        if current.win != win.win
+            || current.bundle_id != win.bundle_id
+            || current.app_name != win.app_name
+            || !sysprompt::usable(current)
+            || web::private_browser_window(current)
+        {
+            return Err("The app or window changed before I could bring it forward.");
+        }
+        if current.on_screen {
+            return Ok(());
+        }
+        // A navigation may have changed the title since the model's turn.
+        // Require two current sources to agree before presenting that view.
+        if current.title != win.title {
+            let fresh = driver
+                .snapshot(&turn.ctx.session, win.win)
+                .await
+                .map_err(|_| "I couldn't verify the new window title.")?;
+            if fresh.info.win != current.win
+                || fresh.info.bundle_id != current.bundle_id
+                || fresh.info.title != current.title
+                || !fresh.info.other_desktop
+            {
+                return Err(
+                    "The window and its contents still disagree. I couldn't verify the new title.",
+                );
+            }
+        }
+        if driver.screen_locked().await || !turn.input_allowed(win.win) {
+            return Err("I lost foreground access before the window could be shown.");
+        }
+        opener
+            .show_app(&current.app_name)
+            .await
+            .map_err(|_| "macOS couldn't bring this app forward.")?;
+        let shown = async {
+            loop {
+                if !turn.input_allowed(win.win) {
+                    return Err("I lost foreground access while checking the window.");
+                }
+                if let Ok(snap) = driver.snapshot(&turn.ctx.session, win.win).await
+                    && snap.info.win == win.win
+                    && snap.info.bundle_id == win.bundle_id
+                    && snap.info.on_screen
+                    && !snap.info.other_desktop
+                    && !web::private_browser_window(&snap.info)
+                    && sysprompt::usable(&snap.info)
+                {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            () = turn.cancel().cancelled() => Err("Stopped while checking the window."),
+            result = tokio::time::timeout(Duration::from_secs(3), shown) =>
+                result.unwrap_or(Err("macOS didn't show the original window in time.")),
+        }
+    }
+
     /// The web rule's own launch: the same opener, preview, window match and address check,
     /// always in the background, looking for no link.
     async fn go(

@@ -675,15 +675,24 @@ pub fn parse_window_state(structured: &Value) -> Result<WindowSnapshot, DriverEr
             .unwrap_or_default(),
     };
 
+    // get_window_state omits on_current_space on the current desktop.
+    // Elsewhere the AX tree can still be current while the pixels are stale.
+    let elsewhere = structured["on_current_space"] == false;
+    let minimized = structured["minimized"] == true;
+    let title = s(structured, "window_title");
     Ok(WindowSnapshot {
         info: WindowInfo {
             win,
             app_name: s(structured, "app_name"),
             bundle_id: String::new(),
-            title: s(structured, "window_title"),
+            on_screen: !minimized && !elsewhere && structured["is_on_screen"] != false,
+            other_desktop: elsewhere
+                && !minimized
+                && !title.trim().is_empty()
+                && window_frame.w > 0.
+                && window_frame.h > 0.,
+            title,
             frame: window_frame,
-            on_screen: true,
-            other_desktop: false,
             focused: false,
         },
         elements,

@@ -45,6 +45,18 @@ const TEXTEDIT: WindowRef = WindowRef {
 // ---------------------------------------------------------------- parsing
 
 #[test]
+fn a_fresh_window_read_reports_a_space_switch_without_trusting_driver_prose() {
+    let mut state = structured("get_window_state_elements.json");
+    state["off_space_staleness"] = json!("not a visibility flag");
+    assert!(cua::parse_window_state(&state).unwrap().info.on_screen);
+    state["on_current_space"] = json!(false);
+    let info = cua::parse_window_state(&state).unwrap().info;
+    assert!(!info.on_screen && info.other_desktop && info.workable());
+    state["minimized"] = json!(true);
+    assert!(!cua::parse_window_state(&state).unwrap().info.workable());
+}
+
+#[test]
 fn window_state_fixture_to_snapshot() {
     let snap = cua::parse_window_state(&structured("get_window_state_elements.json")).unwrap();
     assert_eq!(snap.info.win, TEXTEDIT);

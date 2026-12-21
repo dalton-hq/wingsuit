@@ -294,6 +294,15 @@ pub trait DriveHost: Send + Sync {
     /// The model opened `win`'s app for the person to see (`"front": true`): bring it to the
     /// front, when the request is the person's own and in view.
     async fn show(&self, _win: &WindowInfo) {}
+    /// A background app has stopped updating its document. A host with
+    /// foreground permission can present the same window for a fresh look.
+    async fn refresh_window(&self, _win: &WindowInfo) -> Result<(), &'static str> {
+        Err("This session cannot bring a window forward.")
+    }
+    /// As above, during an exclusive keyboard loan. Do not acquire it twice.
+    async fn refresh_lent_window(&self, _win: &WindowInfo) -> Result<(), &'static str> {
+        Err("This session cannot bring a window forward.")
+    }
     /// Opens `page` in the browser, behind the person's work unless `front` (the model said
     /// they asked to see it), and returns the browser window that shows it with the address
     /// verified there.
@@ -1555,7 +1564,9 @@ async fn observe(
     };
     let snap = match read {
         Ok(s) => {
-            span.attr("elements", json!(s.elements.len())).end();
+            span.attr("elements", json!(s.elements.len()))
+                .attr("other_desktop", json!(s.info.other_desktop))
+                .end();
             s
         }
         Err(e) => {
@@ -3323,6 +3334,8 @@ impl Reread {
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
+    /// Never keep bringing back a window the user has put aside.
+    presented: HashSet<WindowRef>,
     /// The page the agent worked on when its tab was hidden, so it can be opened again.
     left: Option<WebRequest>,
     /// The presses that changed nothing, each with the batch that planned it (the latest
@@ -4542,6 +4555,42 @@ async fn act_one(
     page: Option<&WebRequest>,
     ticket: &observation::Ticket,
 ) -> Did {
+    // A background control has a named target that the step rebinds on the
+    // verified document. Pixels, scroll positions and keyboard focus can
+    // be stale on another Space. Never redirect them to the current Space.
+    if win.other_desktop {
+        if wants_mouse(act) || act.at.is_some() || act.verb == Verb::Drag {
+            return Did::failed(copy::MOUSE_ON_ANOTHER_DESKTOP);
+        }
+        if let Some(page) = page {
+            // An app can register as a browser while using its own URL
+            // scheme for a toolbar-free editor. Keep ordinary web forms
+            // read-only on another Space, even with a collapsed toolbar.
+            let app_document = wingsuit_hands::driver::address_fields(&obs.snap.elements)
+                .is_empty()
+                && web::address_parts(&page.url).is_some_and(|(scheme, _, _)| {
+                    !matches!(
+                        scheme.to_ascii_lowercase().as_str(),
+                        "http://" | "https://" | "file://"
+                    )
+                });
+            let target = act.n.and_then(|n| element(obs, n));
+            let blind = match act.verb {
+                Verb::Click => {
+                    press_of(act).is_some()
+                        || !target.is_some_and(|e| e.role == "AXLink" || app_document)
+                }
+                Verb::Type | Verb::Set => {
+                    !app_document || !target.is_some_and(|e| commit::is_text_role(&e.role))
+                }
+                Verb::Key | Verb::Select | Verb::Scroll => true,
+                _ => false,
+            };
+            if blind {
+                return Did::failed(copy::PAGE_ON_ANOTHER_DESKTOP);
+            }
+        }
+    }
     // Only the action right after a click with the person's mouse (or keys after one) types in
     // front; anything else ends it.
     let front = scratch.front_keys.take();
@@ -4573,21 +4622,6 @@ async fn act_one(
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
     };
-    // A browser stops reporting a page nobody can see: a step there would be blind, but for a
-    // link, which loads a new page.
-    if page.is_some() && win.other_desktop {
-        let blind = match act.verb {
-            Verb::Click => !act
-                .n
-                .and_then(|n| element(obs, n))
-                .is_some_and(|el| el.role == "AXLink"),
-            Verb::Type | Verb::Key | Verb::Set | Verb::Select | Verb::Drag | Verb::Scroll => true,
-            _ => false,
-        };
-        if blind {
-            return Did::failed(copy::PAGE_ON_ANOTHER_DESKTOP);
-        }
-    }
     // What is in a hidden tab is not the agent's to use: it goes on elsewhere.
     if obs.unread
         && !matches!(
@@ -4700,9 +4734,6 @@ async fn act_one(
             }
             return go(ctx, llm, win, goal, act, host, scratch).await;
         }
-        Verb::Click if wants_mouse(act) && win.other_desktop => {
-            return Did::failed(copy::MOUSE_ON_ANOTHER_DESKTOP);
-        }
         // A drag goes through the step like a click: the blackout check, the commit rules, the
         // ghost cursor, the check and the undo log. A drop on a risky control is that control's
         // risk: a drop on the Trash is a delete.
@@ -4773,7 +4804,7 @@ async fn act_one(
                     .flatten()
             };
             let risky = crate::risk::both(marked, floor(&el.label));
-            let lent = mouse_lent(scratch, host, win);
+            let lent = !win.other_desktop && mouse_lent(scratch, host, win);
             // No picture shows what a page's closed drop-down holds.
             let drop_down = page.is_some() && el.role == DROP_DOWN;
             let asked = act.verb == Verb::Click
@@ -4824,6 +4855,9 @@ async fn act_one(
             // could land late and toggle twice. A risky control requires an attached shell.
             let risky = crate::risk::both(risky, floor(&label));
             let in_lent = lent && (page.is_some() || !commit::is_text_role(&el.role));
+            if repeat && win.other_desktop {
+                return Did::failed(NO_CHANGE_AGAIN);
+            }
             if repeat || asked || in_lent {
                 let cause = if repeat {
                     MouseCause::Repeat
@@ -4848,6 +4882,7 @@ async fn act_one(
             // The page takes clicks only at the point: a background click where that already
             // landed. No press first, which could land late and toggle twice.
             if let Some(page) = page
+                && !win.other_desktop
                 && scratch.point_lands == Some(win.win)
                 && risky.is_none()
             {
@@ -5202,6 +5237,33 @@ async fn act_one(
             let Some(app) = act.app.clone().filter(|a| !a.trim().is_empty()) else {
                 return Did::failed("it needs the app's name");
             };
+            if win.other_desktop && win.app_name.eq_ignore_ascii_case(app.trim()) {
+                // Opening the same window again would be a no-op. Only an
+                // explicit request for the foreground can change this view.
+                if act.front != Some(true) {
+                    return Did::guided(
+                        "This window is already open on another desktop. Opening it again in the background cannot refresh it.",
+                    );
+                }
+                if ctx.cfg.dry_run || ticket.current(ctx) != Ok(true) {
+                    return Did::failed("The current plan cannot change window visibility.");
+                }
+                if !scratch.presented.insert(win.win) {
+                    return Did::end(false, "window still out of view",
+                        DriveEnd::Stopped("The window is still on another desktop. I stopped before trying again.".into()));
+                }
+                if let Err(why) = host.refresh_window(&obs.snap.info).await {
+                    return Did::failed(why);
+                }
+                // The renderer can replace the document and all of its
+                // controls. Never continue this batch using the old tokens.
+                return Did {
+                    flow: Flow::Look,
+                    ..Did::ok(
+                        "The window is back in view. Recheck the active document, editor and draft.",
+                    )
+                };
+            }
             // A window as the windows block lists it (another document of this app, say), or the
             // app's own on a desktop that isn't showing: the agent works in it from the next
             // turn, with no launch, no menu and no focus taken.
@@ -7308,6 +7370,17 @@ async fn run(
                 }
                 Err(end) => return end,
             }
+        }
+        // A desktop switch leaves the window identity and lease intact.
+        // Use this observation's visibility for both input and capture.
+        win.on_screen = obs.snap.info.on_screen;
+        win.other_desktop = obs.snap.info.other_desktop;
+        if win.other_desktop
+            && !hidden
+            && host.pointer_still_lent(win.win)
+            && !scratch.presented.contains(&win.win)
+        {
+            obs.text.push_str("\nThis app may pause updates on another desktop. Foreground access is available for this window if the view is stale. To request a fresh view, use open with the same app and front true. Check the new observation before acting.\n");
         }
         // The page this turn works on: none while the tab is hidden.
         let here = page.clone().filter(|_| !hidden);

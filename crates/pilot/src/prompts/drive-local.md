@@ -19,7 +19,7 @@ When work remains, 1 to 12 actions in order:
 {"do":"key","keys":"return"}
 {"do":"menu","path":["Edit","Copy"]}
 {"do":"scroll_down"} the window, or an n; scroll_up too
-{"app":"Notes","do":"open","front":false} front if asked to see it
+{"app":"Notes","do":"open","front":false} front if asked or offered for a stale view
 {"do":"go","url":"https://example.com","front":false} open is for apps
 {"do":"wait"}
 {"do":"look"}

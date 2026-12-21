@@ -1711,6 +1711,18 @@ async fn changed_in_place(
         .then_some(after)
 }
 
+/// A persistent window can reuse a generically named editor when the user
+/// changes the active item. Check the surrounding context as well as the field.
+pub(crate) fn same_editor_context(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
+    fn context(snap: &WindowSnapshot) -> impl Iterator<Item = (&str, &str, bool)> {
+        snap.elements
+            .iter()
+            .filter(|e| e.role == "AXHeading" || e.selected)
+            .map(|e| (e.role.as_str(), e.label.as_str(), e.selected))
+    }
+    context(before).eq(context(after))
+}
+
 /// Editors can clear a draft a few frames after a submission. Recheck the field
 /// that held it, never treating unrelated updates as a late acknowledgement.
 async fn draft_cleared(
@@ -1733,14 +1745,6 @@ async fn draft_cleared(
     {
         return None;
     }
-    // A persistent window can reuse a generically named editor when the
-    // user changes the active item. An empty replacement proves nothing.
-    fn context(snap: &WindowSnapshot) -> impl Iterator<Item = (&str, &str, bool)> {
-        snap.elements
-            .iter()
-            .filter(|e| e.role == "AXHeading" || e.selected)
-            .map(|e| (e.role.as_str(), e.label.as_str(), e.selected))
-    }
     let selector = Selector::within(before, field);
     let poll = async {
         loop {
@@ -1756,7 +1760,7 @@ async fn draft_cleared(
                 || after.info.win != before.info.win
                 || after.info.bundle_id != before.info.bundle_id
                 || after.info.title != before.info.title
-                || !context(before).eq(context(&after))
+                || !same_editor_context(before, &after)
                 || address
                     .is_some_and(|url| crate::web::page_address(&after, &after.info) != Some(url))
                 || !sysprompt::usable(&after.info)

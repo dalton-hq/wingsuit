@@ -88,11 +88,12 @@ pub struct FieldInput<'a> {
     intent: &'a Intent,
 }
 
-/// Only a focus refusal proves no keys went out and can be replanned.
-/// An uncertain write ends the run, even when the app reported success.
+/// A focus refusal or a desktop switch before dispatch leaves the field
+/// untouched. An uncertain write ends the run, even on reported success.
 pub enum FieldResult {
     Verified(ActionKind),
     FocusRefused,
+    OffDesktop,
     Unverified(String),
     Failed(&'static str),
     Cancelled,
@@ -107,8 +108,6 @@ impl FieldInput<'_> {
         let info = &snap.info;
         if info.win != self.win.win
             || info.bundle_id != self.win.bundle_id
-            || !info.on_screen
-            || info.other_desktop
             || !sysprompt::usable(info)
             || web::private_browser_window(info)
             || !self.ctx.cfg.blackout_list().allows(&info.bundle_id)
@@ -152,6 +151,9 @@ impl FieldInput<'_> {
         else {
             return changed();
         };
+        if before.info.other_desktop || !before.info.on_screen {
+            return FieldResult::OffDesktop;
+        }
         let intent = self.intent;
         let keys = intent.keys.as_deref();
         if keys.is_some()
@@ -223,24 +225,32 @@ impl FieldInput<'_> {
         // An editor may render a frame after the driver replies. No second write,
         // even if the driver claims success but only part of the text arrived.
         let mut read_field = false;
-        let checked = async {
+        let mut checked = async || {
             if keys.is_some() && effect == wingsuit_hands::driver::Effect::Confirmed {
                 return true;
             }
-            let text_due = Instant::now() + step::PAGE_TEXT_WAIT;
             loop {
-                let Ok(Some(Ok(after))) = read().await else {
-                    return false;
+                let after = match read().await {
+                    Ok(Some(Ok(after))) => after,
+                    // The exact window can disappear from AX during a Space transition.
+                    // Only repeat the read, under the same ticket and deadline.
+                    Ok(Some(Err(DriverError::NotFound(_) | DriverError::Timeout))) => {
+                        sleep(step::TEXT_POLL).await;
+                        continue;
+                    }
+                    _ => return false,
                 };
-                // A Space switch can hide the window between dispatch and readback.
-                // Wait only for visibility. Never repeat input or accept hidden data.
-                // Once visible, recheck the original document and field as usual.
+                // New text in the same editor is positive evidence even on another
+                // desktop. Missing text or a stale caret there proves nothing.
                 if after.info.win == self.win.win
                     && after.info.bundle_id == self.win.bundle_id
-                    && (!after.info.on_screen || after.info.other_desktop)
+                    && (!after.info.workable() || (after.info.other_desktop && keys.is_some()))
                 {
                     sleep(Duration::from_millis(150)).await;
                     continue;
+                }
+                if !step::same_editor_context(&before, &after) {
+                    return false;
                 }
                 let Some(now) = self.target(&after) else {
                     return false;
@@ -264,16 +274,34 @@ impl FieldInput<'_> {
                     }
                     None => value.is_some_and(|v| v != was),
                 };
-                if verified || Instant::now() >= text_due {
-                    return verified;
+                if verified {
+                    return true;
                 }
                 sleep(step::TEXT_POLL).await;
             }
         };
-        if !timeout(Duration::from_secs(3), checked)
-            .await
-            .unwrap_or(false)
-        {
+        // A renderer can freeze on the pre-write value for as long as the
+        // window is away. Recheck the original field after the deadline.
+        // Only repeat readback, never the dispatched input.
+        let verified = match timeout(Duration::from_secs(3), checked()).await {
+            Ok(verified) => verified,
+            Err(_) if intent.dictation.is_some() => {
+                if let Ok(Some(Ok(stale))) = read().await
+                    && stale.info.other_desktop
+                    && step::same_editor_context(&before, &stale)
+                    && self.target(&stale).is_some_and(|e| e.value == el.value)
+                    && self.host.refresh_lent_window(&stale.info).await.is_ok()
+                {
+                    timeout(step::PAGE_TEXT_WAIT, checked())
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !verified {
             if keys.is_some_and(is_bare_return) {
                 return FieldResult::Unverified(copy::return_unverified(read_field).into());
             }
@@ -303,7 +331,10 @@ pub(super) async fn input_in_front(
             DriveEnd::Stopped(why.into()),
         )
     };
-    if !win.on_screen || win.other_desktop || step::nobody_there(ctx) {
+    if win.other_desktop {
+        return background_only(scratch, win, intent);
+    }
+    if !win.on_screen || step::nobody_there(ctx) {
         return stop(copy::BACKGROUND_TYPING);
     }
     let epoch = match crate::confirm::begin(ctx) {
@@ -332,6 +363,7 @@ pub(super) async fn input_in_front(
         return Did::end(false, "stopped", DriveEnd::Cancelled);
     }
     match out {
+        FieldResult::OffDesktop => background_only(scratch, win, intent),
         FieldResult::Verified(action) => {
             if let Some(text) = &intent.dictation {
                 scratch.blocked_return.remove(&win.win);
@@ -377,4 +409,16 @@ pub(super) async fn input_in_front(
             )
         }
     }
+}
+
+// The driver explicitly refused background input, or the window moved
+// before the loan. No input went out. Let the agent reassess the controls.
+fn background_only(scratch: &mut Scratch, win: &WindowInfo, intent: &Intent) -> Did {
+    scratch.unsent = true;
+    if intent.dictation.is_some() {
+        scratch
+            .blocked_return
+            .insert(win.win, copy::OFF_DESKTOP_INPUT);
+    }
+    Did::failed(copy::OFF_DESKTOP_INPUT)
 }
