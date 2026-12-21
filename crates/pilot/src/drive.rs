@@ -36,6 +36,7 @@ use tokio::time::{Instant, sleep, timeout};
 use wingsuit_eyes::candidates::{self, CandidateList};
 use wingsuit_eyes::sparse;
 use wingsuit_hands::driver::{App, Press};
+use wingsuit_llm::ollama::{COMPACT_MODEL, SMALL_MODEL};
 use wingsuit_llm::router::{LlmRole, LlmRouter};
 use wingsuit_llm::{Effort, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -60,6 +61,7 @@ use crate::vision::{PressMark, press_mark};
 use crate::web::{self, WebRequest};
 use observation::Standing;
 
+mod compact;
 pub(crate) mod edit;
 mod embedded;
 mod file_tool;
@@ -212,12 +214,14 @@ impl Drop for Unheard<'_> {
     }
 }
 
+const ADDITION: &str = "\nThey added: ";
+
 /// `text` with `words` the user added while the loop worked, oldest first, each on a line of
 /// its own.
 fn with_added(text: &str, words: &[String]) -> String {
     let mut text = text.to_string();
     for said in words {
-        text.push_str("\nThey added: ");
+        text.push_str(ADDITION);
         text.push_str(said.trim());
     }
     text
@@ -588,6 +592,15 @@ impl Act {
 /// One model turn.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TurnAnswer {
+    /// Set by the planner after validating a 4B action. Never taken from model output.
+    #[serde(skip)]
+    check_after: Option<compact::Check>,
+    /// The app the 4B expects to act in. This never opens or selects a window.
+    #[serde(default)]
+    action_app: Option<String>,
+    /// Requested only when double-checking a compact planner's first document write.
+    #[serde(default)]
+    action_kind: Option<String>,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
@@ -855,6 +868,8 @@ struct Observed {
     /// The `<text>` lines `show` can mark, by t-number, with their frames. t-numbers go on
     /// from the last element number, so a t-number used as an element names none.
     text_frames: Vec<(u32, Rect)>,
+    /// Short, complete, redacted evidence without the synthetic t-numbers.
+    reading: Option<String>,
     /// Read as a page: `show` reads it again the same way.
     page: bool,
     /// `<text>` leaves out lines, or ends some short.
@@ -887,6 +902,17 @@ impl Observed {
         } else {
             self.state
         }
+    }
+
+    /// A caret placed on an earlier turn may have moved or lost its field.
+    /// Only carry over a line break the current observation still shows.
+    fn recheck_break(&self, field: Selector) -> Option<(u32, Selector)> {
+        let el = field.find_unique(&self.snap)?;
+        let (_, caret) = self
+            .carets
+            .iter()
+            .find(|(n, _)| element(self, *n).is_some_and(|e| e.idx == el.idx))?;
+        before_line_break(el.value.as_deref()?, Some(*caret)).then_some((el.idx, field))
     }
 }
 
@@ -949,6 +975,13 @@ fn byte_at_utf16(s: &str, units: usize) -> Option<usize> {
         count += ch.len_utf16();
     }
     (count >= units).then_some(s.len())
+}
+
+fn before_line_break(value: &str, caret: Option<(usize, usize)>) -> bool {
+    caret
+        .filter(|(_, len)| *len == 0)
+        .and_then(|(at, _)| byte_at_utf16(value, at))
+        .is_some_and(|b| value[b..].starts_with(['\n', '\r']))
 }
 
 /// `value` with the caret drawn in it, or the selection marked, when `caret` lands in it.
@@ -1727,6 +1760,9 @@ async fn observe(
     // What the window says first: a small model answers from what it reads first.
     let room = if cloud { MAX_TEXT_CHARS } else { 0 };
     let (other, cut) = other_text(visible, &list, &typed, max_text, room);
+    let reading = (!cloud && !page && !cut && goal.text.len() <= 512 && goal.text.contains('?'))
+        .then(|| compact::reading(&goal.text, &other))
+        .flatten();
     let mut text_frames = Vec::new();
     if !other.is_empty() {
         // A line `show` can mark leads with its t-number, after every element number.
@@ -1778,10 +1814,6 @@ async fn observe(
     if !others.is_empty() {
         text.push_str(&format!("<windows>\n{}\n</windows>\n", others.join("\n")));
     }
-    // What this Mac is: a question about it ends in one turn.
-    if let Some(facts) = &ctx.facts {
-        text.push_str(&facts.read().await.block());
-    }
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
     // apart from the browser's.
@@ -1822,6 +1854,7 @@ async fn observe(
         menus,
         unlisted,
         text_frames,
+        reading,
         page,
         cut,
         unread: hidden,
@@ -2828,37 +2861,113 @@ struct TurnCost {
     output_tokens: u64,
 }
 
-/// One model turn, with one retry when the answer does not parse.
+struct PlanInput<'a> {
+    text: String,
+    obs: &'a Observed,
+    untouched: bool,
+    /// Short goal to repeat when checking which app to act in.
+    check_goal: Option<&'a str>,
+    /// New instructions that have not been seen by the planner yet.
+    steered: bool,
+    /// A click or an independently verified edit in another field.
+    after_form_step: bool,
+    /// The switch succeeded and the request names a menu in the destination.
+    menu_after_switch: bool,
+    /// Check a successful control without reusing its name as an app or field value.
+    used_control: bool,
+    /// A verified plan for a blank field ran on the preceding turn.
+    confirm_field: Option<(&'a str, u32)>,
+}
+
+/// One model turn, with one retry for a malformed answer or a compact document check.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
     ctx: &AgentCtx,
     host: &dyn DriveHost,
     llm: &LlmRouter,
-    text: String,
+    input: PlanInput<'_>,
     first: bool,
-    (mind, careful): (Mind, bool),
+    (mind, careful, role): (Mind, bool, LlmRole),
     cost: &mut TurnCost,
     ticket: &observation::Ticket,
     image: Option<(Vec<u8>, Picture)>,
 ) -> (Result<TurnAnswer, NoPlan>, String, u64) {
-    // A picture of the window goes to the thinking model when it can see; one that reads only
-    // text hands that turn to the model that sees the screen.
-    let role = if image.is_some() && !(mind.role() == LlmRole::Reason && llm.reason_sees()) {
-        LlmRole::Deep
-    } else {
-        mind.role()
-    };
     let (client, model) = llm.pick(role);
     let started = Instant::now();
-    let (prompt, schema) = if llm.uses_cloud_for(role) {
+    let cloud = llm.uses_cloud_for(role);
+    let compact = !cloud && compact::supports(&model);
+    // Observe the result before choosing another control or entering more text.
+    let single_step = compact && image.is_none();
+    let four_b = single_step && model == SMALL_MODEL;
+    let (prompt, schema) = if cloud {
         (DRIVE_PROMPT, drive_schema())
+    } else if compact {
+        (compact::PROMPT, LOCAL_SCHEMA.clone())
     } else {
         (LOCAL_DRIVE_PROMPT, LOCAL_SCHEMA.clone())
+    };
+    let PlanInput {
+        mut text,
+        obs,
+        untouched,
+        check_goal,
+        steered,
+        after_form_step,
+        menu_after_switch,
+        used_control,
+        confirm_field,
+    } = input;
+    let check_goal =
+        check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
+    let app_goal = check_goal.filter(|_| four_b);
+    let local_menu = check_goal.filter(|_| menu_after_switch && !four_b && !steered);
+    let stay_here = single_step && (used_control || local_menu.is_some());
+    let occupied = if compact && untouched {
+        compact::document(obs, &mut text)
+    } else {
+        None
     };
     let schema = if image.is_some() {
         schema
     } else {
-        without_spots(schema)
+        let mut schema = without_spots(schema);
+        if single_step {
+            schema["properties"]["actions"]["maxItems"] = json!(1);
+            if !four_b && !obs.theirs && !obs.unread {
+                compact::ground_controls(&mut schema, obs);
+            }
+            if stay_here {
+                compact::without_open(&mut schema);
+            }
+        }
+        if let Some(goal) = app_goal {
+            compact::name_app(&mut schema, &mut text, goal, obs);
+        } else if let Some(goal) = local_menu {
+            compact::stay_here(&mut text, goal);
+        }
+        schema
+    };
+    // Both presets can plan a quoted write to a named blank field here.
+    let mut app_probe = if let Some((goal, n)) = confirm_field
+        && four_b
+        && !steered
+        && !obs.theirs
+        && !obs.unread
+    {
+        compact::AppProbe::confirm(goal, obs, &ctx.cfg.instructions, n)
+    } else {
+        check_goal
+            .filter(|_| first || steered || (single_step && after_form_step))
+            .and_then(|goal| {
+                compact::AppProbe::prepare(
+                    goal,
+                    obs,
+                    &ctx.cfg.instructions,
+                    &model,
+                    first || steered,
+                    &mut text,
+                )
+            })
     };
     let (effort, max_tokens) = match mind {
         Mind::Quick => (Effort::Low, TURN_MAX_TOKENS),
@@ -2876,6 +2985,10 @@ async fn decide(
         ],
         None => vec![Part::Text(text)],
     };
+    // Only shorten the first direct 4B plan. Probes, retries and document
+    // reviews edit the ordinary schema and retain all its fields.
+    let short = (mind == Mind::Quick && app_goal.is_some() && app_probe.is_none() && !stay_here)
+        .then(|| compact::step_or_answer(schema.clone()));
     let mut req = LlmRequest {
         system: system_prompt(prompt, &ctx.cfg.instructions),
         messages: vec![LlmMessage {
@@ -2886,22 +2999,39 @@ async fn decide(
         effort: Some(effort),
         json_schema: Some(schema),
     };
+    let mut full_schema = short.and_then(|step| req.json_schema.replace(step));
     // The deadline is for the first words; a turn that keeps writing may go on.
     let gap = deadline(ctx, llm, first, role);
-    let expires = started + gap;
+    let mut expires = started + gap;
     let cap = started + TURN_CAP.max(gap);
     // A first answer that did not work: a retry that then runs out of time is a planner that
     // could not answer, not merely a slow one.
     let mut garbled = false;
+    let mut review = None;
     // A quick answer that came to nothing for its length goes to the reasoning model at once:
     // the same model asked again takes as long to say as little.
     let hands_over = mind == Mind::Quick && can_escalate(llm);
-    for attempt in 0..2 {
+    let mut app_decision = if stay_here {
+        compact::AppDecision::Here
+    } else {
+        compact::AppDecision::Observe
+    };
+    let mut retried = false;
+    loop {
         cost.attempts += 1;
+        let request = app_probe.as_ref().map_or(&req, |probe| &probe.request);
         let res = match ticket
             .planning(
                 ctx,
-                while_writing(client.as_ref(), &model, &req, expires, gap, cap, hands_over),
+                while_writing(
+                    client.as_ref(),
+                    &model,
+                    request,
+                    expires,
+                    gap,
+                    cap,
+                    hands_over,
+                ),
             )
             .await
         {
@@ -2909,7 +3039,10 @@ async fn decide(
             Ok(None) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         };
-        let res = match res {
+        if let Some(schema) = full_schema.take() {
+            req.json_schema = Some(schema);
+        }
+        let mut res = match res {
             Err(Unanswered::Slow) if !garbled => {
                 return (Err(NoPlan::Slow), model, ms_since(started));
             }
@@ -2927,8 +3060,38 @@ async fn decide(
         cost.output_tokens += u64::from(res.output_tokens);
         // A backup's answer is traced as its own.
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
+        if let Some(probe) = app_probe.take() {
+            if res.stop != StopReason::EndTurn {
+                // Ignore partial output while preserving read-only fallbacks.
+                res.text.clear();
+            }
+            app_decision = probe.resolve(&mut res.text, &mut req, obs);
+            if app_decision != compact::AppDecision::Ready {
+                // The full window plan still has its normal document check or
+                // malformed-answer retry. Keep the same ticket and turn cap.
+                expires = (Instant::now() + gap).min(cap);
+                continue;
+            }
+        }
         let parsed = match res.stop {
-            StopReason::EndTurn => parse_turn(&res.text),
+            StopReason::EndTurn => parse_turn(&res.text).and_then(|mut turn| {
+                if !app_decision.allows(&turn) {
+                    Err("follow the current app decision and use only the allowed actions".into())
+                } else if single_step && turn.actions.len() > 1
+                    // A proposed batch that writes an occupied document must go
+                    // to document review, never to a generic retry or execution.
+                    && (four_b || occupied.and_then(|doc| doc.proposed_write(&turn)).is_none())
+                {
+                    Err("choose only the next action, then observe its result".into())
+                } else if app_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
+                    Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
+                } else {
+                    if let (Some(goal), Some(action)) = (check_goal, turn.actions.first()) {
+                        turn.check_after = app_decision.check_after(goal, action);
+                    }
+                    Ok(turn)
+                }
+            }),
             StopReason::MaxTokens if hands_over => {
                 return (Err(NoPlan::Confused), model, ms_since(started));
             }
@@ -2944,8 +3107,27 @@ async fn decide(
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         }
         match parsed {
-            Ok(turn) => return (Ok(turn), model, ms_since(started)),
-            Err(why) if attempt == 0 => {
+            Ok(turn) => {
+                if let Some(check) = review {
+                    if compact::confirmed(check, &turn) {
+                        return (Ok(turn), model, ms_since(started));
+                    }
+                    break;
+                }
+                let Some(check) = occupied.and_then(|doc| doc.proposed_write(&turn)) else {
+                    return (Ok(turn), model, ms_since(started));
+                };
+                if retried {
+                    break;
+                }
+                // Ask from the original observation, without anchoring on the proposed write.
+                compact::reconsider(&mut req, &ctx.cfg.instructions);
+                review = Some(check);
+                // A valid first plan can stream past its first-token deadline.
+                // The original turn cap and overall goal deadline still apply.
+                expires = (Instant::now() + gap).min(cap);
+            }
+            Err(why) if !retried => {
                 garbled = true;
                 host.progress(Progress::RetryPlan);
                 req.messages.push(LlmMessage {
@@ -2961,6 +3143,7 @@ async fn decide(
             }
             Err(_) => break,
         }
+        retried = true;
     }
     (Err(NoPlan::Confused), model, ms_since(started))
 }
@@ -3267,6 +3450,9 @@ struct Scratch {
     cant_tell: Option<String>,
     /// The text field this batch last clicked or typed into: where a `type` with no number goes.
     field: Option<u32>,
+    /// Last verified local document write. A digest binds it to the window, goal, prior
+    /// contents and exact input without keeping a copy of the document.
+    last_append: Option<(Selector, u64)>,
     /// Windows already written to. Only the first write into existing text adds risk.
     added_to: std::collections::HashSet<wingsuit_proto::screen::WindowRef>,
     /// Sensitive apps (lowercase bundle ids) already approved in this run.
@@ -3312,9 +3498,9 @@ struct Scratch {
     /// A step of this batch wrote text (type, set, a key): the turn's field values are out of
     /// date.
     wrote: bool,
-    /// The field (snapshot index) whose caret this batch put right before a line break: text
-    /// typed there needs no new line of its own at its end.
-    break_after: Option<u32>,
+    /// The field whose caret we put right before a line break. The index is valid
+    /// in this batch only. A separate typing turn must find the field again.
+    break_after: Option<(u32, Selector)>,
     /// This attempt reached the step that acts on the app. One turned down before it (no field
     /// with the focus, a password, a number not in the list) sent nothing. Consumed with
     /// `delivered`.
@@ -4300,11 +4486,8 @@ async fn select_text(
             }
             .unwrap_or_else(|| el.value.clone().unwrap_or_default());
             let caret = ctx.driver.text_caret(win, el).await;
-            scratch.break_after = caret
-                .filter(|(_, len)| *len == 0)
-                .and_then(|(at, _)| byte_at_utf16(&value, at))
-                .filter(|&b| value[b..].starts_with(['\n', '\r']))
-                .map(|_| el.idx);
+            scratch.break_after =
+                before_line_break(&value, caret).then(|| (el.idx, Selector::within(&obs.snap, el)));
             let at = caret_said(&value, caret, &ctx.typed_secrets());
             Did::ok(format!("done: {at}; a key or typing with no n acts there"))
         }
@@ -4407,6 +4590,9 @@ async fn act_one(
     page: Option<&WebRequest>,
     ticket: &observation::Ticket,
 ) -> Did {
+    // Only consecutive actions qualify. A selection, edit or new document starts afresh.
+    let last_append = scratch.last_append.take();
+    let mut append = None;
     // Only the action right after a click with the person's mouse (or keys after one) types in
     // front; anything else ends it.
     let front = scratch.front_keys.take();
@@ -4820,6 +5006,37 @@ async fn act_one(
             if verify::is_secure(el) || crate::secrets::names_secret(&el.label) {
                 return Did::failed(copy::DRIVE_NO_PASSWORDS);
             }
+            let selector = Selector::within(&obs.snap, el);
+            // Each successful append changes the screen, defeating the unchanged-screen
+            // loop check. Require a fresh turn showing exactly the previous text plus
+            // the proposed input. Repetitions planned together still run as requested.
+            if !scratch.wrote
+                && !obs.page
+                && is_document_body(win, el)
+                && !llm.uses_cloud_for(LlmRole::Plan)
+                && let Some(value) = el.value.as_deref()
+            {
+                let key = |before: &str| {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    (win.win, &goal.text, before, &text).hash(&mut h);
+                    h.finish()
+                };
+                if let Some((field, prior)) = last_append
+                    && let Some(before) = value.strip_suffix(&text)
+                    && prior == key(before)
+                    && field
+                        .find_unique(&obs.snap)
+                        .is_some_and(|e| e.idx == el.idx)
+                {
+                    return Did::end(
+                        false,
+                        "stopped: the same text was just added to this document",
+                        DriveEnd::Stopped(copy::DRIVE_LOOPED.into()),
+                    );
+                }
+                append = Some((selector.clone(), key(value)));
+            }
             // A numbered field takes the words at the end of its text: a selection left in it
             // (an earlier run's, or the person's) is never typed over. With no number, they go
             // where the caret is.
@@ -4840,7 +5057,12 @@ async fn act_one(
             // At a caret already before a line break, a new line at the text's end would only
             // leave an empty line under the one filled in.
             let mut text = text;
-            if act.n.is_none() && scratch.break_after.take() == Some(el.idx) {
+            if act.n.is_none()
+                && scratch
+                    .break_after
+                    .take()
+                    .is_some_and(|(idx, _)| idx == el.idx)
+            {
                 let line = text.trim_end_matches(['\n', '\r']);
                 if !line.is_empty() && line.len() < text.len() {
                     text = line.to_owned();
@@ -4859,11 +5081,7 @@ async fn act_one(
             first_write = is_document_body(win, el) && !scratch.added_to.contains(&win.win);
             let mut i = intent(el.label.clone());
             i.dictation = Some(text);
-            (
-                ActionKind::Type,
-                Aim::Element(Selector::within(&obs.snap, el)),
-                i,
-            )
+            (ActionKind::Type, Aim::Element(selector), i)
         }
         Verb::Key => {
             // It changes the text: what the turn read of it is out of date, and the caret moves.
@@ -5075,6 +5293,9 @@ async fn act_one(
     }
     if first_write && matches!(acted.stepped.out, StepOutcome::Done { .. }) {
         scratch.added_to.insert(win.win);
+    }
+    if acted.stepped.verified {
+        scratch.last_append = append;
     }
     // The same action met the same screen once too often. Keys that move a selection or the
     // caret change nothing the window's text shows, so the first time is a failed action: the
@@ -6711,6 +6932,10 @@ async fn run(
         .chain([win.win])
         .collect();
     let mut history: Vec<String> = seed;
+    // Bind a result hint to the step that produced it. Steering or changing
+    // windows must not attach the hint to a different history entry.
+    let mut last_success = None;
+    let mut prior_entry: Option<compact::PriorEntry> = None;
     let mut scratch = Scratch::default();
     // What the agent's own steps can have done to the browser tab it works in.
     let mut moves = tab::Moves::default();
@@ -7049,15 +7274,6 @@ async fn run(
         }
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
-        let text = turn_text(
-            goal,
-            checklist.as_deref(),
-            recent,
-            &obs,
-            actions.made,
-            turn,
-            limits.max_turns,
-        );
         let span = ctx
             .tracer
             .start(names::DRIVE_TURN)
@@ -7093,6 +7309,71 @@ async fn run(
         } else {
             None
         };
+        // A picture of the window goes to the thinking model when it can see; one that reads only
+        // text hands that turn to the model that sees the screen.
+        let role = if image.is_some() && !(mind.role() == LlmRole::Reason && llm.reason_sees()) {
+            LlmRole::Deep
+        } else {
+            mind.role()
+        };
+        // Choose hints for the model receiving this observation, including after
+        // escalation. Keep the history used by audits and other models unchanged.
+        let local = (!llm.uses_cloud_for(role)).then(|| llm.pick(role).1);
+        if let Some(facts) = &ctx.facts {
+            let guided = local.as_deref().is_some_and(compact::supports);
+            obs.text.push_str(&facts.read().await.planner_block(guided));
+        }
+        let mut planner_history = std::borrow::Cow::Borrowed(recent);
+        let mut confirm_field = None;
+        let mut after_form_step = false;
+        let mut menu_after_switch = false;
+        let mut used_control = false;
+        let follow_up = match last_success {
+            Some((n, window, verb, check))
+                if n == history.len()
+                    && window == win.win
+                    && local.as_deref().is_some_and(compact::supports) =>
+            {
+                let four_b = local.as_deref() == Some(SMALL_MODEL);
+                if let Some(compact::Check::Field(number)) = check {
+                    confirm_field = Some((goal.text.as_str(), number));
+                }
+                menu_after_switch = verb == Verb::Open
+                    && goal.text.len() <= 512
+                    && compact::named_menu(&goal.text, &obs);
+                used_control = check == Some(compact::Check::UsedControl);
+                if n == 1 && check.is_none() {
+                    after_form_step = (four_b && verb == Verb::Click)
+                        || (verb == Verb::Type
+                            && goal.text.len() <= 512
+                            && prior_entry
+                                .take()
+                                .is_some_and(|prior| prior.can_continue(&goal.text, &obs)));
+                }
+                compact::follow_up(
+                    verb,
+                    scratch.last_append.is_some(),
+                    local.as_deref() == Some(COMPACT_MODEL),
+                    goal.text.contains(ADDITION),
+                    check,
+                )
+            }
+            _ => None,
+        };
+        if let Some(hint) = follow_up
+            && let Some(last) = planner_history.to_mut().last_mut()
+        {
+            last.push_str(hint);
+        }
+        let text = turn_text(
+            goal,
+            checklist.as_deref(),
+            &planner_history,
+            &obs,
+            actions.made,
+            turn,
+            limits.max_turns,
+        );
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
         if let Some((png, picture)) = &image {
             measure_tree(ctx, win, &obs, png, picture.area);
@@ -7120,7 +7401,17 @@ async fn run(
             Some(plan) => (Ok(plan), String::new(), 0),
             None => tokio::select! {
                 biased;
-                d = decide(ctx, host, llm, text, turn == 1, (mind, careful), &mut cost, &ticket, image) => d,
+                d = decide(ctx, host, llm, PlanInput {
+                    text,
+                    obs: &obs,
+                    untouched: !scratch.added_to.contains(&win.win),
+                    check_goal: ((follow_up.is_none() || after_form_step || menu_after_switch) && goal.text.len() <= 512).then_some(&goal.text),
+                    steered: !unheard.words.is_empty(),
+                    after_form_step,
+                    menu_after_switch,
+                    used_control,
+                    confirm_field,
+                }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
                     span.attr("outcome", json!("too long")).end();
                     return too_long();
@@ -7551,7 +7842,20 @@ async fn run(
         scratch.field = None;
         scratch.spot = None;
         scratch.wrote = false;
-        scratch.break_after = None;
+        // A single-step plan separates caret placement and typing.
+        scratch.break_after = match plan.actions.first() {
+            Some(act)
+                if local.as_deref().is_some_and(compact::supports)
+                    && act.verb == Verb::Type
+                    && act.n.is_none() =>
+            {
+                scratch
+                    .break_after
+                    .take()
+                    .and_then(|(_, field)| obs.recheck_break(field))
+            }
+            _ => None,
+        };
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
@@ -7805,6 +8109,18 @@ async fn run(
                 rejected = None;
             }
             history.push(format!("{hist} → {}", did.said));
+            if history.len() == 1
+                && did.ok
+                && act.verb == Verb::Type
+                && plan.check_after.is_none()
+                && was == win.win
+                && local.as_deref().is_some_and(compact::supports)
+            {
+                prior_entry = compact::PriorEntry::record(&obs, act);
+            }
+            last_success = did
+                .ok
+                .then_some((history.len(), win.win, act.verb, plan.check_after));
             // Any step that acted can take the page elsewhere (a click, a return in a search
             // field, a spot in the picture), not only the batch's last one.
             if did.ok {

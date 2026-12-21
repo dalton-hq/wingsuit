@@ -4,6 +4,8 @@
 
 Drag **Wingsuit.app** to Applications and open it. In Setup, download the local model or choose a provider in Settings → Models. Grant [the four permissions](permissions.md), then relaunch when prompted. The download includes the desktop driver and speech tools. You can skip the Terminal steps below. See [first launch](../README.md#quick-start) for details.
 
+For **Always** listening, use the Kev card in Setup or Settings → Voice. You can skip Kev if you hold or tap ⌥ Space or type your requests. Let any model downloads finish before relaunching.
+
 If you switch from an older download to an interim release, macOS may ask you to approve access again. Interim updates and reinstalls use the same certificate, so those grants should carry over. Switching to the first Developer ID release may trigger one more round of approvals. Open **Setup…** from the Wingsuit menu to check access. See [If something asks again](#if-something-asks-again).
 
 ## Building from source
@@ -113,7 +115,7 @@ These anchors were checked against this Mac's System Settings (macOS 26.5).
 
 **Not needed by Wingsuit.app: Full Disk Access, Automation for any app, or an admin password.** The only Automation prompts are for developers running `make eval`: see [Only for `make eval`](#only-for-make-eval).
 
-Only these **Allow…** buttons ask macOS. Pressing ⌥Space (or the panel's mic) before the Microphone is granted never raises a prompt: the bar says "Microphone is off" and points to **Setup…**.
+Only the **Allow…** buttons in Setup and Settings → Privacy ask macOS for access. If you press ⌥ Space or the panel’s mic before granting access, the bar shows a microphone warning. Open it to check the permission in Privacy.
 
 Relaunch once at the end, even if macOS didn't offer to, because the embedded cua-driver reads its grants only at start. The Setup window offers **Relaunch Wingsuit** when Input Monitoring or Screen Recording is still off after you asked, and when Accessibility turned on while the window was open. The new copy starts only after the old one has quit. If the old core is still shutting down, the new copy's core waits up to 3 seconds for it to finish, and the app uses whichever core answers. After the relaunch, every row in the Setup window is green, and the window doesn't open on its own again. It stays available as **Setup…** in the menu-bar menu.
 

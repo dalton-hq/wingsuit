@@ -45,13 +45,13 @@ Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the
 **Apple silicon · macOS 26+ · No Homebrew or Terminal required.**
 
 1. Open **Wingsuit.dmg**. Drag **Wingsuit** onto **Applications**, then open it there.
-2. In **Setup**, click **Download** for the local model. A fresh install needs several GB. Already have the model? Wingsuit reuses it. You can also choose a provider in **Settings → Models**.
+2. In **Setup**, choose a local model and click **Download**. Keep the suggested model for everyday use, or try [Qwen 2B (experimental)](docs/research/2026-12-20-compact-model.md) for a smaller download of about 1.9 GB. It can miss steps or write in the wrong place. Wingsuit reuses installed models. You can switch models or providers in **Settings → Models**.
 3. Grant the [four permissions](docs/permissions.md) and relaunch when prompted. You can [pick a microphone](docs/guide.md#choose-a-microphone) just for Wingsuit.
 4. Hold <kbd>⌥ Space</kbd>, say **“Open example.com in Safari and tell me the page title”**, then release. You should hear or see **Example Domain**.
 
 **Before your first task** · Wingsuit [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the [example files](docs/demo/) first. Press **Esc twice** to stop pending work.
 
-**Apple signing** · The 0.1.3 download is ad-hoc signed. Interim builds use a consistent Wingsuit certificate to help [keep permissions across updates](docs/onboarding.md#why-rebuilds-stop-asking). Apple hasn’t notarized these builds, so macOS may block them. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open them. You can also build Wingsuit yourself.
+**Apple signing** · The current interim builds use a consistent Wingsuit certificate to help [keep permissions across updates](docs/onboarding.md#why-rebuilds-stop-asking). Apple hasn’t notarized these builds, so macOS may block them. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open them. You can also build Wingsuit yourself.
 
 <details>
 <summary><strong>Build from source</strong></summary>

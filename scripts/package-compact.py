@@ -9,6 +9,7 @@ import tempfile
 import zipfile
 
 from release_mac import CONTENTS, REUSE, RUNTIME_FILES, check_compact, digest
+from reuse_interim_onnx import LIBRARY, can_omit
 
 
 def main():
@@ -25,10 +26,9 @@ def main():
         subprocess.run(["ditto", "-x", "-k", args.full, root], check=True)
         files = {}
         for name in RUNTIME_FILES:
-            # Signing the ONNX library with a certificate can change its signature on each build.
-            if (args.notarize or args.interim) and name == "Frameworks/libonnxruntime.dylib":
-                continue
             source = root / CONTENTS / name
+            if name == LIBRARY and not can_omit(source, interim=args.interim, notarize=args.notarize):
+                continue
             files[name] = digest(source)
             source.rename(root / source.name)
         (root / REUSE).write_text(json.dumps(files, sort_keys=True))

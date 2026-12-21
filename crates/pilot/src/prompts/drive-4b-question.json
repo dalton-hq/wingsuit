@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "properties": {
+    "intent": {"type": "string", "enum": ["explain", "other"]}
+  },
+  "required": ["intent"],
+  "additionalProperties": false
+}

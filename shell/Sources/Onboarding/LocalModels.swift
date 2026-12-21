@@ -1,6 +1,35 @@
 import Foundation
 import SwiftUI
 
+enum LocalPreset: String, CaseIterable {
+    // The unqualified 2b tag can resolve to a substantially larger build.
+    case compact = "qwen3.5:2b-q4_K_M"
+    case standard = "qwen3.5:4b"
+    case large = "qwen3.5:9b"
+
+    var name: String {
+        switch self {
+        case .compact: return "Qwen 2B (experimental)"
+        case .standard: return "Qwen 4B"
+        case .large: return "Qwen 9B"
+        }
+    }
+
+    var estimatedGB: Double {
+        switch self {
+        case .compact: return 1.946
+        case .standard: return 4
+        case .large: return 8
+        }
+    }
+
+    var size: String { String(format: "about %.2g GB", estimatedGB) }
+
+    func options(ram: UInt64) -> [LocalPreset] {
+        Self.allCases.filter { $0 != .large || self == .large || ram >= 32 << 30 }
+    }
+}
+
 /// Start only our own loopback service, and only for the default local configuration.
 /// A source install, a custom server and a cloud-only setup manage their own models.
 struct LocalPlan: Equatable {
@@ -21,12 +50,33 @@ struct LocalPlan: Equatable {
         }
     }
 
-    static func size(_ names: [String]) -> String {
-        switch names {
-        case ["qwen3.5:4b"]: return "about 4 GB"
-        case ["qwen3.5:9b"]: return "about 8 GB"
-        default: return "size varies by model"
+    static func readyForSetup(settings: [String: JSONValue], bundled: Bool, phase: LocalModels.Phase) -> Bool {
+        guard bundled else { return true }
+        guard settings["privacy.local_only"] != nil else { return false }
+        return LocalPlan(settings) == nil || phase == .ready
+    }
+
+    var preset: LocalPreset? {
+        models.count == 1 ? LocalPreset(rawValue: models[0]) : nil
+    }
+
+    enum Step: Equatable {
+        case download([String]), use(ShellMsg), ready
+    }
+
+    /// Keep the saved model working until the selected replacement is on disk.
+    func step(choosing choice: LocalPreset?, installed tags: [String]) -> Step {
+        if let current = preset, let choice, current != choice {
+            guard tags.contains(choice.rawValue) else { return .download([choice.rawValue]) }
+            return .use(.modelsUseLocal(current: current.rawValue, model: choice.rawValue))
         }
+        let missing = missing(from: tags)
+        return missing.isEmpty ? .ready : .download(missing)
+    }
+
+    static func size(_ names: [String]) -> String {
+        guard names.count == 1, let preset = LocalPreset(rawValue: names[0]) else { return "size varies by model" }
+        return preset.size
     }
 }
 
@@ -46,6 +96,10 @@ final class LocalModels: ObservableObject {
     enum Phase: Equatable {
         case hidden, starting, missing([String]), pulling(String, Double?), ready, failed(String)
     }
+
+    init(phase: Phase = .hidden) {
+        self.phase = phase
+    }
     @Published private(set) var phase: Phase = .hidden {
         didSet {
             if phase.isPulling != oldValue.isPulling { onDownloadChange() }
@@ -55,7 +109,16 @@ final class LocalModels: ObservableObject {
     var onDownloadChange: () -> Void = {}
     var onChange: () -> Void = {}
     var openSettings: () -> Void = {}
+    var useModel: (ShellMsg) -> Bool = { _ in false }
+    @Published var choice: LocalPreset?
+    private(set) var tags: [String] = []
     private var plan: LocalPlan?
+    var preset: LocalPreset? { plan?.preset }
+    var step: LocalPlan.Step {
+        if let plan { return plan.step(choosing: choice, installed: tags) }
+        if case let .missing(names) = phase { return .download(names) }
+        return .ready
+    }
     private var work: Task<Void, Never>?
     private var server: Process?
     private let session: URLSession = {
@@ -72,6 +135,7 @@ final class LocalModels: ObservableObject {
         guard next != plan else { return }
         guard let next else { stop(); return }
         plan = next
+        choice = nil
         refresh()
     }
 
@@ -79,6 +143,8 @@ final class LocalModels: ObservableObject {
         work?.cancel()
         work = nil
         plan = nil
+        choice = nil
+        tags = []
         phase = .hidden
         if let server, server.isRunning { server.terminate() }
         server = nil
@@ -128,6 +194,13 @@ final class LocalModels: ObservableObject {
         if !downloading && phase != .starting { refresh() }
     }
 
+    private func showInstalled(_ tags: [String], for plan: LocalPlan) {
+        self.tags = tags
+        let missing = plan.missing(from: tags)
+        phase = missing.isEmpty ? .ready : .missing(missing)
+        onChange()
+    }
+
     func refresh() {
         guard let plan else { return }
         work?.cancel()
@@ -146,9 +219,7 @@ final class LocalModels: ObservableObject {
                 }
                 try Task.checkCancellation()
                 guard let tags else { throw URLError(.cannotConnectToHost) }
-                let missing = plan.missing(from: tags)
-                phase = missing.isEmpty ? .ready : .missing(missing)
-                onChange()
+                showInstalled(tags, for: plan)
             } catch {
                 if !Task.isCancelled { phase = .failed("Couldn’t start local models. Check that port 11434 is available.") }
             }
@@ -160,9 +231,31 @@ final class LocalModels: ObservableObject {
         let error: String?
         let total: Int64?
         let completed: Int64?
+        var digest: String?
         var fraction: Double? {
             guard let total, total > 0, let completed else { return nil }
             return min(1, max(0, Double(completed) / Double(total)))
+        }
+    }
+
+    /// Ollama reports cumulative bytes for one layer at a time. The projector
+    /// can finish before the weights even start. Reserve 100% for verification.
+    struct Transfer {
+        let model: String
+        private var layers: [String: Double] = [:]
+        private var bytes: Double = 0
+
+        init(model: String) { self.model = model }
+
+        mutating func record(_ row: Pull) -> Double? {
+            guard let preset = LocalPreset(rawValue: model) else { return row.fraction }
+            if let id = row.digest, let done = row.completed, let total = row.total {
+                let previous = layers[id] ?? 0
+                let next = max(previous, Double(min(done, total)))
+                layers[id] = next
+                bytes += next - previous
+            }
+            return bytes > 0 ? min(0.99, bytes / (preset.estimatedGB * 1e9)) : nil
         }
     }
 
@@ -173,10 +266,17 @@ final class LocalModels: ObservableObject {
 
     /// Only this explicit button action can send a pull. Never pull a newly edited model
     /// in response to a previous click. A settings change cancels the entire operation.
-    func download() {
-        guard let plan, case let .missing(names) = phase, let first = names.first else { return }
+    func installOrUse() {
+        guard let plan, isAwaitingDownload || phase == .ready else { return }
+        let choice = self.choice
+        let names: [String]
+        switch step {
+        case .ready: return
+        case let .download(missing): names = missing
+        case .use: names = []
+        }
         work?.cancel()
-        phase = .pulling(first, nil)
+        phase = names.first.map { .pulling($0, nil) } ?? .starting
         work = Task { @MainActor in
             do {
                 for model in names {
@@ -189,23 +289,29 @@ final class LocalModels: ObservableObject {
                     let (bytes, response) = try await session.bytes(for: request)
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                     var done = false
+                    var transfer = Transfer(model: model)
                     for try await line in bytes.lines {
                         try Task.checkCancellation()
                         let row = try JSONDecoder().decode(Pull.self, from: Data(line.utf8))
                         if let problem = row.error { throw DownloadError(message: String(problem.prefix(200))) }
                         if row.status == "success" { done = true; break }
-                        let next = Phase.pulling(model, row.fraction)
+                        let next = Phase.pulling(model, transfer.record(row))
                         if phase != next { phase = next }
                     }
                     guard done else { throw URLError(.networkConnectionLost) }
                 }
                 let tags = try await installed()
                 try Task.checkCancellation()
-                guard plan.missing(from: tags).isEmpty else { throw URLError(.resourceUnavailable) }
-                phase = .ready
-                onChange()
+                switch plan.step(choosing: choice, installed: tags) {
+                case .download: throw URLError(.resourceUnavailable)
+                case let .use(message):
+                    guard useModel(message) else { throw URLError(.cannotConnectToHost) }
+                case .ready: break
+                }
+                // Only the core's settings echo can mark a replacement as active.
+                showInstalled(tags, for: plan)
             } catch {
-                if !Task.isCancelled { phase = .failed("Download interrupted. " + error.localizedDescription) }
+                if !Task.isCancelled { phase = .failed("Couldn’t set up the model. " + error.localizedDescription) }
             }
         }
     }
@@ -221,12 +327,52 @@ private extension LocalModels.Phase {
 struct LocalModelCard: View {
     @ObservedObject var local = LocalModels.shared
     var setup = false
+    @Environment(\.snapshot) private var snapshot
+
+    private var current: LocalPreset? {
+        switch local.phase {
+        case let .missing(names):
+            if snapshot, names.count == 1 { return LocalPreset(rawValue: names[0]) }
+            return local.preset
+        case .ready where !setup: return local.preset
+        default: return nil
+        }
+    }
+
+    private func label(_ item: LocalPreset) -> String {
+        let size = local.tags.contains(item.rawValue) ? "installed" : item.size
+        return "\(item.name) · \(size)"
+    }
+
+    @ViewBuilder private func picker(_ current: LocalPreset) -> some View {
+        let selected = local.choice ?? current
+        let options = current.options(ram: ProcessInfo.processInfo.physicalMemory).map {
+            SettingsOption(label: label($0), value: .string($0.rawValue))
+        }
+        Dropdown(label: label(selected), options: options, selected: .string(selected.rawValue)) { value in
+            local.choice = value.stringValue.flatMap(LocalPreset.init(rawValue:))
+        }
+        .accessibilityLabel("Local model from Ollama")
+        .accessibilityValue(label(selected))
+        .help("Ollama · \(selected.rawValue)")
+        if selected == .compact {
+            Text("May miss steps or type the same text repeatedly.")
+                .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 
     @ViewBuilder private var action: some View {
         switch local.phase {
-        case .hidden, .ready: EmptyView()
+        case .hidden: EmptyView()
+        case .ready where setup: EmptyView()
+        case .missing, .ready:
+            switch local.step {
+            case .ready: EmptyView()
+            case .use: PillButton.primary("Use model") { local.installOrUse() }
+            case .download: PillButton.primary("Download") { local.installOrUse() }
+            }
         case .starting: Spinner().frame(width: 14, height: 14)
-        case .missing: PillButton.primary("Download") { local.download() }
         case .pulling: PillButton.secondary("Cancel") { local.refresh() }
         case .failed: PillButton.secondary("Try again") { local.refresh() }
         }
@@ -237,7 +383,8 @@ struct LocalModelCard: View {
         case .hidden: return ""
         case .starting: return "Checking what’s already on this Mac…"
         case .ready: return "Ready to work on this Mac."
-        case let .missing(models): return "Download \(models.joined(separator: " and ")) from Ollama (\(LocalPlan.size(models))) to run locally."
+        case let .missing(models):
+            return "\(models.joined(separator: " and ")) · \(LocalPlan.size(models)) from Ollama"
         case let .pulling(name, progress):
             return "Downloading \(name)" + (progress.map { " · \(Int($0 * 100))%" } ?? "…")
         case let .failed(reason): return reason
@@ -248,7 +395,9 @@ struct LocalModelCard: View {
     var body: some View {
         // Hide the download controls when local models are outside the current plan.
         if local.phase != .hidden {
-            ModelDownloadCard(title: "Local models", detail: detail, ready: local.phase == .ready) {
+            ModelDownloadCard(title: setup ? "Run AI on this Mac" : "Local models",
+                              detail: current == nil ? detail : nil, ready: local.phase == .ready) {
+                if let current { picker(current) }
                 // Only show a percentage when the server reports progress.
                 if case let .pulling(_, progress) = local.phase, let progress {
                     ProgressView(value: progress).progressViewStyle(.linear)
@@ -268,7 +417,7 @@ struct ModelDownloadCard<Extra: View, Action: View>: View {
     /// Name the feature that needs this download.
     let title: String
     /// Explain what is missing or running.
-    let detail: String
+    let detail: String?
     /// Use the checkmark only after the model passes its check.
     let ready: Bool
     /// Reserve space for progress or an alternative provider link.
@@ -283,8 +432,10 @@ struct ModelDownloadCard<Extra: View, Action: View>: View {
                 .font(.system(size: 14)).foregroundStyle(Theme.accentInk)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
-                Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let detail {
+                    Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 extra
             }.frame(maxWidth: .infinity, alignment: .leading)
             action

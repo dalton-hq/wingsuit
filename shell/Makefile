@@ -52,6 +52,12 @@ OVERLAY_DEPS := $(OVERLAY)
 SWIFT_FLAGS  += -vfsoverlay $(OVERLAY) -Xcc -ivfsoverlay -Xcc $(OVERLAY)
 endif
 
+APP_FLAGS := $(SWIFT_FLAGS)
+ifeq ($(WINGSUIT_PACKAGED),1)
+# Omit local symbols at link time, before the app is fingerprinted and signed.
+APP_FLAGS := $(filter-out -O,$(SWIFT_FLAGS)) -Osize -whole-module-optimization -Xlinker -x
+endif
+
 APP_MAIN     := Sources/App/main.swift
 # Sources/Tools/ holds the e2e tools (see the tools block below), never the app.
 SOURCES      := $(shell find Sources -path Sources/Tools -prune -o -name '*.swift' -print | sort)
@@ -61,11 +67,19 @@ TEST_SOURCES := $(filter-out $(APP_MAIN),$(SOURCES)) $(sort $(wildcard Tests/*.s
 
 build: $(BUILD)/Wingsuit
 
+# A separate, file-free helper for opt-in conversational routing. No model download.
+.PHONY: speech-embed
+speech-embed: $(BUILD)/speech-embed
+
+$(BUILD)/speech-embed: ../models/speech/Embed.swift $(OVERLAY_DEPS) Makefile
+	@mkdir -p $(BUILD)
+	$(SWIFTC) $(APP_FLAGS) $< -o $@
+
 # App/main.swift holds an @main type, so the app build is -parse-as-library.
 # The test build is not: Tests/main.swift is top-level code.
 $(BUILD)/Wingsuit: $(SOURCES) $(OVERLAY_DEPS) Makefile
 	@mkdir -p $(BUILD)
-	$(SWIFTC) $(SWIFT_FLAGS) -parse-as-library $(SOURCES) -o $@
+	$(SWIFTC) $(APP_FLAGS) -parse-as-library $(SOURCES) -o $@
 
 $(BUILD)/shell-tests: $(TEST_SOURCES) $(OVERLAY_DEPS) Makefile
 	@mkdir -p $(BUILD)
@@ -92,6 +106,7 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/Upda
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	if [[ -n "$(EXTRA_RESOURCES)" ]]; then ditto "$(EXTRA_RESOURCES)" "$(APP)/Contents/Resources"; fi
+	"$(REPO_ROOT)/scripts/stage-kev.sh" "$(abspath $(APP))/Contents"
 	cp Resources/UpdateKey.pub $(APP)/Contents/Resources/
 	mkdir -p $(APP)/Contents/Resources/UpdateSigning
 	# Local installs reuse these on every update. Their core still needs the local

@@ -31,6 +31,8 @@ Follow the version, commit, tag and draft review steps below. Use the interim mo
 
 ```sh
 scripts/sign-interim.sh --check
+# Optional for a smaller update. Point this at the previous published full ZIP.
+export WINGSUIT_PREVIOUS_INTERIM_ZIP="$PWD/build/download/interim/v0.1.4/Wingsuit-0.1.4-macOS-arm64.zip"
 scripts/package-mac.sh --interim
 ```
 
@@ -80,7 +82,7 @@ The disk image contains Wingsuit and an Applications shortcut. Always use the sa
 - `Wingsuit-X.Y.Z-macOS-arm64.zip` contains the complete `Wingsuit/Wingsuit.app`. Older versions and source builds need this archive.
 - `Wingsuit-X.Y.Z-macOS-arm64-compact.zip` is for the updater only. It replaces large runtime files with their SHA-256 hashes in `Wingsuit/Reuse.json`. The updater authenticates the ZIP, copies matching files from the installed app into a private staging folder, then checks the complete app signature. A missing or changed runtime triggers a fresh download of the full ZIP. A signature failure stops the update.
 
-The compact ZIP reuses the driver, Ollama, MLX and the speech models. It also reuses ONNX Runtime on ad-hoc builds. Interim and Developer ID builds include that library because its signature can change with each build. Packaging reconstructs and verifies the app before release. Keep the runtime paths in `scripts/release_mac.py` and `shell/Sources/Updates/RuntimeReuse.swift` in sync.
+The compact ZIP reuses the driver, Ollama, MLX and the speech models. It also reuses ONNX Runtime on ad-hoc builds. To reuse ONNX Runtime for an interim update, set `WINGSUIT_PREVIOUS_INTERIM_ZIP` to the absolute path of the previous full ZIP. The packager checks the pinned publisher and library identifier on both copies, strips signatures from temporary copies and compares their bytes. It carries forward the previous signed library only on an exact match, then checks its final hash again before omitting it. Invalid inputs fail the build. Leave the variable unset to include a fresh copy. Changed libraries and Developer ID builds always include the library. Packaging reconstructs and verifies the app before release. Keep the runtime paths in `scripts/release_mac.py` and `shell/Sources/Updates/RuntimeReuse.swift` in sync.
 
 After publication, open the public disk image, drag Wingsuit onto Applications and launch it there. Check Setup and **Check for Updates…**. Verify the previous version can update. Use a new version for subsequent changes.
 

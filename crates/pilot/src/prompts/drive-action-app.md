@@ -1,0 +1,1 @@
+Decide action_app first. Write the name of the Mac app needed for the NEXT action. For an answer, a control, a tab or text in the current window, copy the app name from <window>. If the user asks for a different app, write its name and use only {"app":"App Name","do":"open","front":false}. Never use a similar control from the wrong app. Never reopen the current app.

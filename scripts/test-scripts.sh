@@ -110,6 +110,13 @@ cmp -s "$ROOT/shell/Resources/Wingsuit.entitlements" \
   || fail "a locally signed update lost its entitlements for the following update"
 ok "the distribution executable and local update helper use separate entitlements"
 
+# Kev setup uses the same launcher in source, development and release apps.
+models="$dist/Wingsuit.app/Contents/Resources/models"
+cmp -s "$ROOT/models/kev.sh" "$models/kev.sh" || fail "app missing the Kev launcher"
+cmp -s "$ROOT/models/speech/speech_server.py" "$models/speech/speech_server.py" || fail "missing Kev speech server"
+PYTHONPATH="$models/speech" python3 -B -c 'import assets; [assets.verified(k) for k in assets.FILES]'
+ok "the signed app includes the Kev launcher, speech server and verified model assets"
+
 # --- a hang in `security` stops the scripts; it never mints a second identity -
 # A fake `security` stands in for the real one (WINGSUIT_SECURITY_BIN), so this
 # touches no keychain. find-identity hangs, as it would behind a GUI prompt.

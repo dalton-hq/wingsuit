@@ -199,6 +199,11 @@ func protoTests() {
         let models = try ProtoCoding.decode(
             ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/models.request.json")))
         expectEqual(models, .modelsRequest(id: 3))
+        let local = try ProtoCoding.decode(
+            ShellMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("shell/models.use_local.json")))
+        expectEqual(local, .modelsUseLocal(current: "qwen3.5:4b", model: "qwen3.5:2b-q4_K_M"))
+        expectEqual(ConnectionNotice.bar(after: local, delivered: false, userInitiated: true)?.text,
+                    ConnectionNotice.notConnected)
         let modelsWire = jsonDict(try ProtoCoding.encode(ShellMsg.modelsRequest(id: 9)))
         expect(modelsWire == ["type": "models.request", "id": 9] as NSDictionary,
                "\(String(describing: modelsWire))")

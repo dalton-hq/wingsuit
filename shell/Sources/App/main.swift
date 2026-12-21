@@ -6,7 +6,8 @@ import AppKit
 
 @main
 final class WingsuitApp: NSObject, NSApplicationDelegate {
-    private let controller = AppController()
+    private var controller: AppController?
+    private var installer: InstallWindow?
 
     static func main() {
         // Command-line modes run and exit before any app setup: no status item, no window, no activation.
@@ -60,14 +61,23 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         app.mainMenu = EditMenu.make()  // ⌘V and the rest in Settings' fields
-        app.run()
+        withExtendedLifetime(delegate) { app.run() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !CommandLine.arguments.contains("--installed"), let plan = DiskInstall.current() {
+            let window = InstallWindow(plan: plan)
+            installer = window
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        let controller = AppController()
+        self.controller = controller
         controller.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        controller.stop()
+        controller?.stop()
     }
 }

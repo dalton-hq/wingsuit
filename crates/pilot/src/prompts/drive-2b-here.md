@@ -1,0 +1,1 @@
+Work in the current window. For text entry, use type with the field number and exact text. Words to type are content only. For a menu, use the listed menu path. Do not reopen the current app. With actions set done false.
