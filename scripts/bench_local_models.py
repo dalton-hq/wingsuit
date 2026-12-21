@@ -7,6 +7,7 @@ python3 scripts/bench_local_models.py --live --modes local vision --model qwen3.
 python3 scripts/bench_local_models.py --live --modes typing_validation --model qwen3.5:2b-q4_K_M
 python3 scripts/bench_local_models.py --live --modes switches switch_validation --model qwen3.5:2b-q4_K_M --previous-2b
 python3 scripts/bench_local_models.py --live --modes local transfer holdout validation switches --model qwen3.5:4b
+python3 scripts/bench_local_models.py --live --modes local routing_checks --model qwen3.5:4b --no-fast-4b
 python3 scripts/bench_local_models.py --live --modes typing_validation field_checks --model qwen3.5:4b --previous-4b
 python3 scripts/bench_local_models.py --live --modes switches --model qwen3.5:4b --previous-app-check
 python3 scripts/bench_local_models.py --live --modes holdout --model qwen3.5:4b --prompt-only
@@ -317,10 +318,12 @@ def switch_check(latest, earlier):
         bool(earlier) or ("?" in latest and not latest.rstrip().endswith("?")))
 
 
-def app_probe_body(current, latest, earlier="", field=None, model=COMPACT):
+def app_probe_body(current, latest, earlier="", field=None, model=COMPACT, fast_4b=False):
     # Preserve schema key order. Choose intent, then the app on 4B, then actions.
     if field:
         stem = "drive-4b-field" if model == SMALL else "drive-2b-field"
+        if fast_4b:
+            stem = "drive-4b-entry"
     elif model == SMALL and switch_check(latest, earlier):
         stem = "drive-4b-switch-update" if earlier else "drive-4b-switch"
     else:
@@ -337,7 +340,12 @@ def app_probe_body(current, latest, earlier="", field=None, model=COMPACT):
         write = schema["anyOf"][0]
         props = write["properties"]
         props["actions"]["items"]["properties"]["text"]["enum"] = [value]
-        if model == SMALL:
+        if fast_4b:
+            fields = props["actions"]["items"]["properties"]
+            write["properties"] = dict(intent=props["intent"], action_app={"type": "string"},
+                                       n=fields["n"], text=fields["text"])
+            write["required"] = list(write["properties"])
+        elif model == SMALL:
             write["properties"] = dict(intent=props["intent"], action_app={"type": "string"}, actions=props["actions"])
             write["required"].insert(1, "action_app")
         text = f'Current app: {current}\nBlank field:\n{n}. "{label}"\nUser request: {latest}'
@@ -368,20 +376,22 @@ def relevant_line(task, line):
                for word in re.findall(r"[^\W_]{4,}", line.lower()))
 
 
-def first_offer(task, screen):
+def first_offer(task, screen, update=False):
     """Offer at most one native target, without putting other controls in the prompt."""
+    if update and "?" in task:
+        return None
     evidence = screen.partition("<text>")[2].partition("</text>")[0].strip()
     if ("?" in task and len(evidence.encode()) <= 1024
             and any(re.search("[0-9]", line) and relevant_line(task, line) for line in evidence.splitlines())
             and "(hidden)" not in evidence and not re.search(r"[\[\]]", evidence)):
         return "read", evidence, None
-    if re.search(r"[.!?\n]", task.rstrip(".!?")):
+    if not update and re.search(r"[.!?\n]", task.rstrip(".!?")):
         return None
 
     def mentions(words, label):
         return bool(label) and re.search(r"(?<!\w)" + re.escape(label.lower()) + r"(?!\w)", words.lower())
 
-    clause = re.split(r'[.,!?;:\n]', task, 1)[0]
+    clause = task if update else re.split(r'[.,!?;:\n]', task, 1)[0]
     elements = screen.partition("<elements>")[2].partition("</elements>")[0]
     menus = screen.partition("<menus>")[2].partition("</menus>")[0]
     if named_menu(task, screen):
@@ -406,15 +416,35 @@ def first_offer(task, screen):
                      label) or (choices[0][0] == "command" and " [" in menus):
             return "app", None, None
         return choices[0]
+    if update and not choices and not named_menu(task, screen):
+        return None
     if not choices and not named_menu(task, screen) and "?" not in task and len(
             re.findall(r'^\d+\. scroll(?: area)? ', elements, re.M)) == 1:
         return "scroll", None, None
     return "app", None, None
 
 
+def control_schema(formats, kind, name, check_app=False):
+    control = formats["control"]
+    props = control["properties"]
+    props["button"]["enum"].append(name)
+    fields = {"intent": props["intent"]}
+    if check_app:
+        fields["action_app"] = {"type": "string"}
+    fields.update({kind: props["button"], "risk": props["risk"]})
+    control.update(properties=fields, required=list(fields))
+    return control
+
+
 def first_probe(body, current, task, offer):
     kind, name, _ = offer
     formats = json.loads((PROMPTS / "drive-2b-first.json").read_text())
+    if body["model"] == SMALL and kind != "read":
+        if kind in ("button", "command"):
+            body["format"]["anyOf"][0] = control_schema(formats, kind, name, check_app=True)
+        body["messages"][0]["content"] = (PROMPTS / "drive-4b-control.md").read_text().strip()
+        body["messages"][1]["content"] = f"Current app: {current}\n" + body["messages"][1]["content"]
+        return
     stem = "read" if kind == "read" else "first"
     instructions = ""
     if kind in ("button", "command"):
@@ -427,17 +457,13 @@ def first_probe(body, current, task, offer):
         body["format"] = formats["read"]
         body["messages"][1]["content"] = f"Current app: {current}\n<text>\n{name}\n</text>\nUser request: {task}"
     elif kind in ("button", "command"):
-        control = variants[0] = formats["control"]
-        props = control["properties"]
-        props["button"]["enum"].append(name)
-        control["properties"] = {"intent": props["intent"], kind: props["button"], "risk": props["risk"]}
-        control["required"][1] = kind
+        variants[0] = control_schema(formats, kind, name)
     elif kind == "scroll":
         body["format"] = {"anyOf": [formats["scroll"], variants[1]]}
         body["messages"][0]["content"] = (PROMPTS / "drive-2b-scroll.md").read_text().strip()
 
 
-def first_result(content, offer, task):
+def first_result(content, offer, task, current=None):
     """Return a grounded plan or a classification for the usual fallback."""
     kind, name, action = offer
     try:
@@ -455,19 +481,28 @@ def first_result(content, offer, task):
                         for token in re.split(r"[^\w.,+−:/-]+", line))):
             return dict(actions=[], answer=value, done=True), None
         return None, json.dumps(dict(intent="explain" if choice == dict(intent="explain") else "other"))
+    if current is not None and (intent != "use_controls" or kind == "app"):
+        # Keep the complete 4B launch proposal for the normal source and app checks.
+        return None, json.dumps(dict(intent=intent)) if intent == "use_controls" else content
     if choice.keys() == {"intent", "app"} and intent == "switch_app":
         action = dict(app=choice["app"], do="open", front=False)
         return None, json.dumps(dict(intent=intent, actions=[action]))
     if kind in ("button", "command") and intent == "use_controls":
+        plan = dict(actions=[action], done=False)
+        if current is not None:
+            app = choice.pop("action_app", None)
+            if not isinstance(app, str) or not app.strip() or app.strip().lower() != current.lower():
+                return None, json.dumps(dict(intent=intent))
+            plan["action_app"] = app
         if choice == {"intent": intent, kind: name, "risk": "none"}:
-            return dict(actions=[action], done=False), None
+            return plan, None
         return None, json.dumps(dict(intent=intent))
     if kind == "scroll" and intent in ("scroll_up", "scroll_down") and choice.keys() == {"intent"}:
         return dict(actions=[dict(do=intent)], done=False), None
     return None, content if choice.keys() == {"intent"} else "{}"
 
 
-def app_probe_result(content, current, latest, earlier="", field=None, model=COMPACT):
+def app_probe_result(content, current, latest, earlier="", field=None, model=COMPACT, fast_4b=False):
     """Return one verified open or write, or guidance for the full planner."""
     try:
         choice = json.loads(content.strip().rstrip(";"))
@@ -477,8 +512,10 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
         return None, None
     if choice.keys() == {"intent"}:
         intent = choice["intent"]
-        if model == COMPACT and field and intent == "prerequisite":
-            return None, "explain"
+        if (model == COMPACT or fast_4b) and field and intent == "prerequisite":
+            return None, "prerequisite"
+        if fast_4b and field and intent in ("create", "replace"):
+            return None, "existing"
         if model == SMALL and intent != "explain" and (field or not switch_check(latest, earlier)):
             return None, None
         return None, intent if intent in ("use_controls", "type_text", "explain") else None
@@ -491,6 +528,10 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
             if not isinstance(app, str) or not app.strip() or app.strip().lower() != current.lower():
                 return None, None
             expected["action_app"] = app
+            if fast_4b:
+                if choice == dict(intent="type_text", action_app=app, n=n, text=value) and type(choice["n"]) is int:
+                    return dict(expected, done=False), None
+                return None, "type_text" if choice.get("intent") == "type_text" else None
         if choice == expected and type(choice["actions"][0]["n"]) is int:
             return dict(choice, done=False), None
         return None, "type_text" if choice.get("intent") == "type_text" else None
@@ -548,8 +589,6 @@ def two_b_hint(content, task, screen, field, offer=None):
         return None if quotes else "controls"
     if intent == "type_text" and (quotes > 2 or "\n" in task):
         return "lines"
-    if field and intent == "prerequisite":
-        return "prerequisite"
     if intent == "type_text" or (intent == "other" and quotes):
         return "edit"
     if intent == "other" and offer and offer[0] in ("command", "button"):
@@ -631,9 +670,18 @@ def action_summary(action):
     return result
 
 
+def step_or_answer(schema):
+    """Mirror the 4B driver's first direct request, including grammar order."""
+    props = schema["properties"]
+    fields = dict(action_app=props["action_app"], actions=dict(props["actions"], minItems=1), risky=props["risky"])
+    props["actions"] = {"const": []}
+    step = dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+    return {"anyOf": [step, schema]}
+
+
 def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAMA_PORT,
             prompt_only=False, no_app_reminder=False, previous_app_check=False, previous_2b=False, previous_4b=False,
-            no_fast_2b=False):
+            no_fast_2b=False, no_fast_4b=False):
     row = {"task": case[0], "correct": False}
     clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
     start = time.clock_gettime_ns(clock)
@@ -643,12 +691,15 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                              previous_app_check, previous_4b, previous_2b)
             task, history, screen, want = case
             current = screen.partition("<window>App: ")[2].partition(" — ")[0]
-            plan = guidance = None
+            plan = guidance = hint = None
             eligible = mode in LOCAL_MODES and not original_prompt and len(task.encode()) <= 512
             probe_2b = eligible and model == COMPACT and not previous_2b
-            probe_4b = (eligible and model == SMALL and not previous_4b and not previous_app_check
-                        and "action_app" in body["format"]["properties"])
+            check_app = "action_app" in body["format"]["properties"]
+            probe_4b = eligible and model == SMALL and not previous_4b and not previous_app_check and check_app
+            fast_4b = probe_4b and not no_fast_4b
             field = literal_field(task, screen) if probe_2b or probe_4b else None
+            if fast_4b and task.rstrip().endswith("?"):
+                field = None
             initial = history == "(nothing yet)" or re.fullmatch(r"click .+ → done", history)
             after_entry = follows_other_entry(history, screen, field)
             question = probe_4b and initial and task.rstrip().endswith("?") and "\nThey added: " not in task
@@ -656,31 +707,41 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
             check_switch = (probe_4b and "\nThey added: " not in earlier and switch_check(latest, earlier)
                             and (bool(earlier) or history == "(nothing yet)"))
             if after_entry and probe_4b:
-                hint = (PROMPTS / "drive-4b-typed.md").read_text().strip()
+                typed = (PROMPTS / "drive-4b-typed.md").read_text().strip()
                 body["messages"][1]["content"] = body["messages"][1]["content"].replace(
-                    f"<history>\n{history}\n", f"<history>\n{history} {hint}\n", 1)
+                    f"<history>\n{history}\n", f"<history>\n{history} {typed}\n", 1)
             if field and (probe_2b or initial or after_entry) and mentions_other_field(task, screen, field):
                 body["messages"][1]["content"] += "\n" + (PROMPTS / "drive-4b-fields.md").read_text().strip()
                 if probe_2b and after_entry:
                     body["messages"][1]["content"] += " " + (PROMPTS / "drive-2b-next-field.md").read_text().strip()
             elif probe_2b or check_switch or question or (field and (initial or after_entry)):
                 earlier = earlier.rsplit("\nThey added: ", 1)[-1]
-                probe = app_probe_body(current, latest, earlier, field, model)
+                probe = app_probe_body(current, latest, earlier, field, model, fast_4b)
                 offer = None
                 if (probe_2b and not no_fast_2b and not field
                         and "\nThey added: " not in task and not re.search(r'["“”]', task)):
                     offer = first_offer(task, screen)
+                elif fast_4b and not field and not re.search(r'["“”]', task):
+                    if earlier:
+                        offer = first_offer(latest, screen, update=True)
+                    elif history == "(nothing yet)":
+                        target = first_offer(task, screen)
+                        if target and target[0] == "read":
+                            offer = target
                 if offer:
                     first_probe(probe, current, task, offer)
                 if check_switch:
                     row["switch_check"] = True
                 content = planner_content(row, ollama_port, probe, timeout)
                 if offer:
-                    plan, content = first_result(content, offer, task)
+                    plan, content = first_result(content, offer, task, current if fast_4b else None)
                 if plan is None:
-                    plan, guidance = app_probe_result(content, current, latest, earlier, field, model)
-                hint = None
-                if probe_2b and plan is None and guidance != "already_here":
+                    plan, guidance = app_probe_result(content, current, latest, earlier, field, model, fast_4b)
+                if guidance == "prerequisite":
+                    hint, guidance = "prerequisite", "explain"
+                elif guidance == "existing":
+                    hint, guidance = "existing", None
+                elif probe_2b and plan is None and guidance != "already_here":
                     hint = two_b_hint(content, task, screen, field, offer)
                 if guidance == "explain" and not hint:
                     hint = "explain"
@@ -688,7 +749,7 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                     reminder = (PROMPTS / "drive-2b-here.md").read_text().strip()
                     body["messages"][1]["content"] += f"\n{reminder}\n<goal>{latest}</goal>"
                 if hint:
-                    preset = "4b" if model == SMALL else "2b"
+                    preset = "4b" if model == SMALL and hint != "prerequisite" else "2b"
                     reminder = (PROMPTS / f"drive-{preset}-{hint}.md").read_text().strip()
                     if hint == "edit" and not guidance:
                         reminder += " Finish only when the change is visible."
@@ -701,12 +762,21 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                     variants = body["format"]["properties"]["actions"]["items"]["anyOf"]
                     variants[:] = [kind for kind in variants if "open" not in kind["properties"]["do"]["enum"]]
             if plan is None:
+                short = fast_4b and not row.get("calls")
+                if short:
+                    body["format"] = step_or_answer(body["format"])
                 content = planner_content(row, ollama_port, body, timeout)
                 plan = json.loads(content.strip().rstrip(";"))
-            check_app = "action_app" in body["format"]["properties"]
+                if (short and plan.keys() == {"action_app", "actions", "risky"}
+                        and isinstance(plan["risky"], list) and len(plan["actions"]) == 1):
+                    plan["done"] = False
             failure = failure_reason(plan, want, current if check_app else None)
             if guidance == "explain" and plan["actions"]:
                 failure = "unexpected_actions"
+            elif hint == "existing" and any(
+                    field[0] in (act.get("n"), act.get("to")) or act.get("do") in ("type", "set", "key")
+                    for act in plan["actions"]):
+                failure = "wrong_target"
             elif guidance and any(act.get("do") == "open" for act in plan["actions"]):
                 failure = "wrong_app"
             row["answered"] = bool(plan.get("answer"))
@@ -783,10 +853,13 @@ def main(argv=None):
                           help="Keep the 2B app and field checks from c27e6d5a without the shorter first decisions")
     variants.add_argument("--previous-4b", action="store_true",
                           help="Use the app-first 4B planner without the blank-field shortcut")
+    variants.add_argument("--no-fast-4b", action="store_true",
+                          help="Keep the 4B planner from ca57d008 without the shorter first decisions")
     args = parser.parse_args(argv)
     if not 1 <= args.ollama_port <= 65535:
         parser.error("--ollama-port must be between 1 and 65535")
-    if (args.prompt_only or args.no_app_reminder or args.previous_app_check or args.previous_4b) and args.model != SMALL:
+    if (args.prompt_only or args.no_app_reminder or args.previous_app_check or args.previous_4b
+            or args.no_fast_4b) and args.model != SMALL:
         parser.error("The 4B controls require --model " + SMALL)
     if args.previous_2b and args.model != COMPACT:
         parser.error("--previous-2b requires --model " + COMPACT)
@@ -801,7 +874,8 @@ def main(argv=None):
             rows.append(measure(mode, case, model, timeout, original_prompt=args.original_prompt,
                                 ollama_port=args.ollama_port, prompt_only=args.prompt_only,
                                 no_app_reminder=args.no_app_reminder, previous_app_check=args.previous_app_check,
-                                previous_2b=args.previous_2b, previous_4b=args.previous_4b, no_fast_2b=args.no_fast_2b))
+                                previous_2b=args.previous_2b, previous_4b=args.previous_4b,
+                                no_fast_2b=args.no_fast_2b, no_fast_4b=args.no_fast_4b))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
         scheduled = len(MODES[mode])
@@ -819,6 +893,7 @@ def main(argv=None):
             report["app_first"] = report["app_reminder"] and not args.previous_app_check
             report["app_probe"] = model == COMPACT and not (args.original_prompt or args.previous_2b)
             report["fast_2b"] = report["app_probe"] and not args.no_fast_2b
+            report["fast_4b"] = report["app_first"] and not args.previous_4b and not args.no_fast_4b
             report["switch_checks_4b"] = sum(bool(row.get("switch_check")) for row in rows)
             report["field_probe"] = report["app_probe"] or (report["app_first"] and not args.previous_4b)
             typing = [isinstance(case[-1], dict) and case[-1]["do"] == "type" for case in MODES[mode]]

@@ -4,6 +4,32 @@ In the packaged Mac app, choose **Qwen 2B (experimental)** in Setup or Settings 
 
 The 2B preset remains experimental. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
 
+## Faster first decisions with Qwen 4B · 21 December
+
+The same **3.97 GB** preset used **24% less time** to choose the next step on 151 simulated screens. It made **10 fewer model calls** and generated **41% fewer tokens**. No screen needed more calls than before.
+
+| First decision | 4B at `ca57d008` | Updated 4B |
+| --- | ---: | ---: |
+| Correct | 151/151 | 151/151 |
+| Correct in one call | 136/151 | 146/151 |
+| Model calls | 166 | 156 |
+| Generated tokens | 6,761 | 3,982 |
+| Total time | 355.1 s | 268.9 s |
+| Median | 1,759 ms | 1,230 ms |
+| 95th percentile | 5,377 ms | 4,489 ms |
+
+Most decisions already took a single call. For a routine step, 4B can now return the intended app, one action and its risk flags. Wingsuit checks the result before continuing. Answers, clarification questions, retries and document reviews keep the full response format.
+
+Four clicks, one menu command, three numeric answers and two field entries saved a second call. A correction can directly select one safe control named in the update. The driver checks the current app and resolves the target from the window. An ambiguous control still gets a permission check. A numeric answer must appear in full on a relevant line of redacted text. A blank-field write must match the app, field number and exact requested text.
+
+All 38 typing decisions now took one call. Both planners got all 47 requested app launches right and proposed no unwanted launches. Five decisions still used two calls. Two were questions that could be requests for advice, and three mentioned a blank field while asking for a different operation.
+
+The final 4B run passed all 18 complete tasks on simulated windows plus two new permission tests covering four requests. Earlier runs exposed errors that the screen scores missed. The model typed an example from a how-to question, mistook a blank heading for a new item and attempted another action after a successful launch. An update that mentioned two possible buttons also revived a canceled launch. The driver now routes field questions ending in a question mark through the advice check and keeps the permission check for ambiguous controls. Approval and intent still rely on model judgment. The permission tests check that no action lands. They leave the quality of the explanation unscored.
+
+We used the same local `qwen3.5:4b` weights (`7f3251fa6878`) at temperature zero on a 16 GB M2 Pro with Ollama 0.40.25. We warmed the server, alternated which version ran first in blocks of four and repeated both sides of changed cases. We repeated the last seven field pairs separately because another model test overlapped them. We checked the recorded requests against both settings of the final benchmark.
+
+These examples informed tuning. The benchmark times one decision per screen, including extra checks. It treats a screen with supplied history as an independent decision. A running task can use a different follow-up after a successful action. System load varied during the run, so these timings describe this comparison only. They do not measure full desktop tasks or support a speed comparison with the separate 2B run.
+
 ## Faster first decisions with Qwen 2B · 21 December
 
 The same **1.95 GB** model made **30 fewer calls** (13%) and spent **22% less time** choosing the first step across 151 synthetic screens. We timed both versions on the same 16 GB M2 Pro.
@@ -285,7 +311,14 @@ done
 
 The `typing_validation` mode adds 16 screens. The `field_checks` mode adds six exact writes and six controls for navigation, reading, replacement and clicking. For each mode, `text_entry` reports exact typing scores, single-call counts and median time. The harness represents known blank fields with no displayed value. The live driver requires an explicit empty value. For 4B the harness allows the short check on a fresh screen, after a single successful click or after a single successful entry in another field. The synthetic screens have stable field numbers, so the harness checks the recorded number and value against the screen. The 2B comparison treats each fixture as an initial decision, even when history is present.
 
-To repeat the 2B speed comparison, run the Python command above with the 2B preset twice, adding `--no-fast-2b` on one pass. That flag keeps the app and field checks from `c27e6d5a`. For each planning set, compare `model_calls`, `correct_in_one_call` and `total_ms` alongside accuracy. The timings in the table above come from interleaved blocks. Two sequential runs may see different load.
+To repeat a speed comparison, run the Python command above twice with the same model. Add `--no-fast-2b` on one pass for the 2B planner at `c27e6d5a`, or `--no-fast-4b` for the 4B planner at `ca57d008`. For each planning set, compare `model_calls`, `correct_in_one_call` and `total_ms` alongside accuracy. The timings above come from interleaved blocks. Two sequential runs may see different load.
+
+To check the additional 4B permission cases on simulated windows, use the same local server.
+
+```sh
+WINGSUIT_EVAL_OLLAMA_PORT="$port" WINGSUIT_EVAL_LOCAL_PLAN=qwen3.5:4b \
+  cargo test -p wingsuit-pilot --test drive live_4b_guard_ -- --ignored --nocapture --test-threads=1
+```
 
 The text-entry baseline uses the prompt files and planner from `1434403b` with the extra validation cases registered. The older `--previous-2b` option reproduces the planner from before the app check was added. The 2B run reports `app_probe`. The 4B run counts the initial launch checks in `switch_checks_4b`. Each decision records the number of model calls in `calls`. Elapsed time and token counts include both calls when needed.
 
@@ -298,6 +331,7 @@ To reproduce the 4B controls, add one of the following flags to the Python run.
 | `--no-app-reminder` | Compact | 1 | Off |
 | `--previous-app-check` | Compact | 1 | Previous reminder from `84c84a8f` |
 | `--previous-4b` | Compact | 1 | Name the intended app first, as at `c5337c3a` |
-| None | Compact | 1 | App check plus blank-field, correction, question and menu handling |
+| `--no-fast-4b` | Compact | 1 | Previous app, field, correction, question and menu checks |
+| None | Compact | 1 | Shorter action replies, verified fields, controls and visible numbers |
 
 The `switches` mode covers 24 cases. The `switch_validation` mode adds 16 more. Each mode emits a JSON line. For local decisions, `app_switches` reports how many switches were requested, how many were correct and how often the model proposed an unrequested switch. Check `complete` and `errors` before comparing. Two consecutive errors stop a mode. Unattempted cases count as misses. The planner report includes the synthetic task, action types, target numbers and failure categories. It omits generated text and image data. Run `python3 -B -m unittest scripts.test_bench_local_models` for offline tests of the harness.

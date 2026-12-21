@@ -1,9 +1,13 @@
-//! A fresh, unquoted request on a native window can sometimes be resolved by
-//! the 2B app check. Never let a reply supply an element number or a menu path.
+//! Resolve a native control or a visible number during the app check.
+//! Never let a reply supply an element number or a menu path.
 use super::{Observed, mentions, names_path};
 use crate::{risk, secrets, verify};
 use serde_json::{Value, json};
 use wingsuit_eyes::candidates::HIDDEN;
+
+static FORMATS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../prompts/drive-2b-first.json")).unwrap()
+});
 
 // Ignore incidental numbers on unrelated screens. In table rows, [n] is
 // an element reference supplied by the driver, never evidence for an answer.
@@ -60,6 +64,30 @@ impl<'a> Offer<'a> {
             .split(['.', ',', '!', ';', ':', '\n'])
             .next()
             .unwrap_or("");
+        Self::for_target(goal, clause, obs)
+    }
+
+    /// An update can begin by canceling the previous request. Only the
+    /// update itself may identify a replacement control.
+    pub(super) fn updated_control(latest: &str, obs: &'a Observed) -> Option<Self> {
+        if obs.page || latest.contains('?') {
+            return None;
+        }
+        // Ambiguous or unavailable buttons still need the permission check.
+        // In that case for_target returns App, which offers no direct press.
+        if super::named_menu(latest, obs)
+            || obs
+                .snap
+                .elements
+                .iter()
+                .any(|el| el.role == "AXButton" && mentions(latest, &el.label.to_lowercase()))
+        {
+            return Some(Self::for_target(latest, latest, obs));
+        }
+        None
+    }
+
+    fn for_target(goal: &str, clause: &str, obs: &'a Observed) -> Self {
         if super::named_menu(goal, obs) {
             let mut named = obs.menus.iter().chain(&obs.unlisted).filter_map(|m| {
                 let label = m.path.last()?.trim_end_matches('…');
@@ -131,10 +159,19 @@ impl<'a> Offer<'a> {
         Self::App
     }
 
+    pub(super) fn control_schema(&self) -> Option<Value> {
+        let Self::Control { key, label, .. } = self else {
+            return None;
+        };
+        let mut control = FORMATS["control"].clone();
+        let props = &mut control["properties"];
+        props["button"]["enum"] = json!(["", label]);
+        *props = json!({"intent":props["intent"], (*key):props["button"], "risk":props["risk"]});
+        control["required"][1] = json!(key);
+        Some(control)
+    }
+
     pub(super) fn request(&self, current: &str, goal: &str) -> (Value, String, String) {
-        static FORMATS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-            serde_json::from_str(include_str!("../../prompts/drive-2b-first.json")).unwrap()
-        });
         if let Self::Read(lines) = self {
             return (
                 FORMATS["read"].clone(),
@@ -157,13 +194,7 @@ impl<'a> Offer<'a> {
             .trim()
             .replace("{{control}}", &instructions);
         let mut schema = FORMATS["app"].clone();
-        if let Self::Control { key, label, .. } = self {
-            let mut control = FORMATS["control"].clone();
-            let props = &mut control["properties"];
-            props["button"]["enum"] = json!(["", label]);
-            *props =
-                json!({"intent":props["intent"], (*key):props["button"], "risk":props["risk"]});
-            control["required"][1] = json!(key);
+        if let Some(control) = self.control_schema() {
             schema["anyOf"][0] = control;
         } else if matches!(self, Self::Scroll) {
             schema = json!({"anyOf":[FORMATS["scroll"],schema["anyOf"][1]]});

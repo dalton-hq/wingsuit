@@ -2873,8 +2873,8 @@ struct PlanInput<'a> {
     after_form_step: bool,
     /// The switch succeeded and the request names a menu in the destination.
     menu_after_switch: bool,
-    /// Check the result of a replacement click without reviving the old launch.
-    replacement_click: bool,
+    /// Check the result of a replacement control without reviving the old launch.
+    replacement_control: bool,
     /// A verified plan for a blank field ran on the preceding turn.
     confirm_field: Option<(&'a str, u32)>,
 }
@@ -2914,14 +2914,14 @@ async fn decide(
         steered,
         after_form_step,
         menu_after_switch,
-        replacement_click,
+        replacement_control,
         confirm_field,
     } = input;
     let check_goal =
         check_goal.filter(|_| compact && image.is_none() && !obs.theirs && !obs.unread);
     let app_goal = check_goal.filter(|_| four_b);
     let local_menu = check_goal.filter(|_| menu_after_switch && !four_b && !steered);
-    let stay_here = single_step && (replacement_click || local_menu.is_some());
+    let stay_here = single_step && (replacement_control || local_menu.is_some());
     let occupied = if compact && untouched {
         compact::document(obs, &mut text)
     } else {
@@ -2985,6 +2985,10 @@ async fn decide(
         ],
         None => vec![Part::Text(text)],
     };
+    // Only shorten the first direct 4B plan. Probes, retries and document
+    // reviews edit the ordinary schema and retain all its fields.
+    let short = (mind == Mind::Quick && app_goal.is_some() && app_probe.is_none() && !stay_here)
+        .then(|| compact::step_or_answer(schema.clone()));
     let mut req = LlmRequest {
         system: system_prompt(prompt, &ctx.cfg.instructions),
         messages: vec![LlmMessage {
@@ -2995,6 +2999,7 @@ async fn decide(
         effort: Some(effort),
         json_schema: Some(schema),
     };
+    let mut full_schema = short.and_then(|step| req.json_schema.replace(step));
     // The deadline is for the first words; a turn that keeps writing may go on.
     let gap = deadline(ctx, llm, first, role);
     let mut expires = started + gap;
@@ -3034,6 +3039,9 @@ async fn decide(
             Ok(None) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         };
+        if let Some(schema) = full_schema.take() {
+            req.json_schema = Some(schema);
+        }
         let mut res = match res {
             Err(Unanswered::Slow) if !garbled => {
                 return (Err(NoPlan::Slow), model, ms_since(started));
@@ -7317,7 +7325,7 @@ async fn run(
         let mut confirm_field = None;
         let mut after_form_step = false;
         let mut menu_after_switch = false;
-        let mut replacement_click = false;
+        let mut replacement_control = false;
         let follow_up = match last_success {
             Some((n, window, verb, check))
                 if n == history.len()
@@ -7331,7 +7339,7 @@ async fn run(
                 menu_after_switch = verb == Verb::Open
                     && goal.text.len() <= 512
                     && compact::named_menu(&goal.text, &obs);
-                replacement_click = check == Some(compact::Check::ReplacementClick);
+                replacement_control = check == Some(compact::Check::ReplacementControl);
                 if n == 1 && check.is_none() {
                     after_form_step = (four_b && verb == Verb::Click)
                         || (verb == Verb::Type
@@ -7399,7 +7407,7 @@ async fn run(
                     steered: !unheard.words.is_empty(),
                     after_form_step,
                     menu_after_switch,
-                    replacement_click,
+                    replacement_control,
                     confirm_field,
                 }, turn == 1, (mind, careful, role), &mut cost, &ticket, image) => d,
                 () = ends.wait() => {
