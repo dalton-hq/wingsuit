@@ -213,4 +213,12 @@ It prints what it is about to do before each prompt. Allow your terminal for eve
 
 ## Rebuild the same app
 
-Quit Wingsuit and run `make dev` from the checkout you want to use. This builds, signs and replaces `/Applications/Wingsuit.app`, then opens it. All branches use the same settings, traces and logs in `~/Library/Application Support/Wingsuit`. Keep the Wingsuit Dev keychain so macOS can recognize future builds. The first switch from an ad-hoc build may require permission again.
+Use `make dev` when you want to try code from another branch or test local edits. To use the installed version again without rebuilding, open `/Applications/Wingsuit.app` as usual.
+
+Quit Wingsuit, switch to the branch you want to try, then run `make dev` from the repository root. This runs [the local build script](../scripts/dev.sh). **It replaces the app in Applications.** To switch back, repeat these steps on the original branch.
+
+- The script checks that Wingsuit is closed and that the destination belongs to Wingsuit.
+- It builds the app in a temporary folder and checks its signing identity before moving the installed copy.
+- It keeps a backup during the move. If the move fails, it tries to restore that backup. If the move succeeds, it removes the backup and opens Wingsuit.
+
+All branches use the same settings, traces and logs in `~/Library/Application Support/Wingsuit`. Keep the Wingsuit Dev keychain so macOS can recognize future builds. The first switch from an ad-hoc build may require permission again.

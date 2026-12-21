@@ -18,6 +18,7 @@ enum ShellAction: Equatable {
     case openSettings(SettingsSection?)
 }
 
+/// Describe the action a user can take from a notice.
 enum ToastAction: Equatable {
     /// Opens Settings at the page with the fix.
     case fixIt(SettingsSection)

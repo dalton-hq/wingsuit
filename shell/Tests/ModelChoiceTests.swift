@@ -264,6 +264,7 @@ func modelChoiceTests() {
                     StatusLine(tone: .plain, text: "Checking…", checkAgain: false))
     }
 
+    // Keep the Privacy destination visible alongside separate model and safety pages.
     test("Models and Safety have separate settings") {
         expectEqual(SettingsSection.allCases.map(\.title),
                     ["General", "Voice", "Models", "Privacy", "Safety", "Bar and overlay", "Custom instructions", "Latency"])

@@ -128,6 +128,7 @@ struct PanelReadout: Equatable {
     let projectsCards: Bool
     let isReceipt: Bool
 
+    /// Turn a visible bar message into panel text and an optional permission link.
     init?(_ bar: BarState, tone: PillTone = .normal, projectsCards: Bool = false, idle: Bool = false) {
         guard bar.kind != .listening, !bar.text.isEmpty else { return nil }
         permission = SetupActions.permission(for: bar)
@@ -331,6 +332,7 @@ extension PanelText {
     static let hints: [(key: String, word: String)] = [("⌥ Space", "talk"), ("Esc Esc", "stop all")]
 }
 
+/// Keep the current agent message and its available actions together.
 struct PanelView: View {
     var panel: PanelState?
     /// Each confirming agent's countdown (`confirmCountdowns`): the ring uses the mark's countdown_ms.
@@ -365,6 +367,7 @@ struct PanelView: View {
         return readout
     }
 
+    /// Show the relevant fix next to a permission warning.
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 10)
@@ -465,6 +468,7 @@ struct PanelView: View {
         .accessibilityHidden(true)
     }
 
+    /// Offer general settings access even when no permission is missing.
     private var header: some View {
         let n = StatusTitle.activeAgents(panel)
         return HStack(spacing: 8) {
@@ -492,6 +496,7 @@ struct PanelView: View {
                     showActivity.toggle()
                 }
             }
+            // A gear click leaves the choice of page to Settings.
             iconButton("gearshape", label: "Settings", on: false, action: { openSettings(nil) })
         }
         .frame(height: PanelMetrics.headerHeight)

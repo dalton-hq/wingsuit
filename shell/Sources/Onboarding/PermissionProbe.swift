@@ -7,7 +7,7 @@ import CoreGraphics
 // test checks that no other source file makes a prompting call. `snapshot()` makes only the silent
 // checks and is safe to call every second. `perform` makes the prompt calls, and only ever runs
 // because the user pressed a button in Setup or Privacy: ⌥Space and the panel's mic never ask, they
-// put a note on the bar (MicGate). Tests, snapshots and dev runs never call either.
+// put a note on the bar (MicGate). The local app built by make dev uses the same permission checks.
 
 enum PermissionProbe {
     /// The silent checks: none of these prompts.

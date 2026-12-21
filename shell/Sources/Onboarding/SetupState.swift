@@ -28,10 +28,15 @@ struct PermissionSnapshot: Equatable {
     func allows(_ item: SetupItem) -> Bool {
         // Keep core checks and cloud consent outside the macOS list.
         switch item {
+        // Only explicit approval lets Wingsuit hear commands.
         case .microphone: return mic == .authorized
+        // App control depends on the Accessibility grant.
         case .accessibility: return accessibility
+        // Global stop keys need permission to observe input.
         case .inputMonitoring: return inputMonitoring
+        // Reading screen pixels needs a separate grant.
         case .screenRecording: return screenRecording
+        // Neither item has a macOS permission switch.
         case .cloud, .cuaDriver: return false
         }
     }
@@ -78,6 +83,7 @@ struct SetupState: Equatable {
     /// Both checklists need the same relaunch history.
     mutating func observe(_ snapshot: PermissionSnapshot) {
         perms = snapshot
+        // Remember if access was ever off so we can offer a relaunch.
         accessibilitySeenOff = accessibilitySeenOff || !snapshot.accessibility
     }
 
@@ -124,7 +130,9 @@ enum SetupEffect: Equatable {
 enum SetupPanes {
     /// The same destinations serve Allow, Manage and warning links.
     static let permissions: [SetupItem: String] = [
+        // Link voice and app control warnings to their own macOS panes.
         .microphone: microphone, .accessibility: accessibility,
+        // Keep keyboard monitoring separate from screen capture.
         .inputMonitoring: inputMonitoring, .screenRecording: screenRecording,
     ]
 
@@ -140,6 +148,7 @@ enum SetupCopy {
     static let heading = "Wingsuit needs a few things once."
     static let intro = "Work down the list. Each button asks macOS or opens the right pane in System Settings."
     static let grant = "Allow…"
+    /// Use this label when macOS requires a manual change.
     static let openSettings = "Open System Settings"
     static let checkAgain = "Check again"
     static let relaunchHint = "Turned it on? Relaunch to finish."
@@ -177,14 +186,19 @@ enum SetupCopy {
         }
     }
 
+    /// Explain what each permission lets Wingsuit do in everyday terms.
     static func why(_ item: SetupItem) -> String {
         switch item {
+        // All listening modes share the same microphone grant.
         case .microphone:
             return "to hear voice commands and use Always listening on this Mac"
+        // Explain how access affects other apps.
         case .accessibility:
             return "to read controls, click buttons and type in other apps"
+        // Name the safety shortcuts that depend on global input.
         case .inputMonitoring:
             return "to stop all agents when you press Esc twice and pause an agent when you take over"
+        // Explain when the agent needs a picture of the window.
         case .screenRecording:
             return "to read text in windows that Accessibility cannot read"
         case .cuaDriver:
@@ -218,6 +232,7 @@ let setupDoctorIdleIntervalNs: UInt64 = 30_000_000_000
 
 // MARK: - Reducer
 
+/// Update the checklist and return the actions the app should perform.
 func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
     var out: [SetupEffect] = []
     switch e {
@@ -226,6 +241,7 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         s.awaitingSinceNs = now
         s.doctorOverdue = false  // an earlier opening's wait says nothing about this one
         out.append(.sendDoctorRequest)
+    // Keep restart history consistent with checks made in Privacy.
     case let .polled(snapshot, now):
         let changed = snapshot != s.perms
         s.observe(snapshot)

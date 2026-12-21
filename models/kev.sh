@@ -72,6 +72,7 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 
 command -v git >/dev/null || { echo "kev.sh: git is required" >&2; exit 1; }
+# Only the app installer opts in to installing uv through Homebrew when both lookup paths fail.
 if [ "${WINGSUIT_INSTALL_UV:-0}" = 1 ] && ! command -v uv >/dev/null && [ ! -x "$HOME/.local/bin/uv" ]; then
   brew install uv
 fi

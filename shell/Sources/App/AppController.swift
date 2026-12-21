@@ -330,6 +330,7 @@ final class AppController: NSObject {
         overlay = OverlayController(send: { [weak self] in self?.sendFromUI($0) })
         panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) },
                             sendTyped: { [weak self] in self?.send($0) ?? false })
+        // Pass the warning destination through the same route as the Settings gear.
         panel.onOpenSettings = { [weak self] in self?.perform(.openSettings($0)) }
         panel.onLayout = { [weak self] in self?.layoutAttached(animated: false) }
         consent = ConsentWindow(send: { [weak self] msg in
@@ -352,6 +353,7 @@ final class AppController: NSObject {
         let permissions: SetupModel = SetupModel(state: SetupState(completed: setupStore.completed),
                                      perform: PermissionProbe.perform)
         permissions.snapshot = PermissionProbe.snapshot
+        // Compare consecutive checks so each permission change takes effect once.
         permissions.checked = { [weak self] previous, snapshot in
             // The timer must not retain the app controller.
             guard let self else { return }
@@ -368,6 +370,7 @@ final class AppController: NSObject {
         settingsModel.permissions = permissions
         configureUpdater()
         LocalModels.shared.openSettings = { [weak self] in self?.showSettings(section: .models) }
+        // Refresh the restart button even when the installer finishes in another window.
         KevModel.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
         LocalModels.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
         LocalModels.shared.onChange = { [weak self] in
@@ -456,6 +459,7 @@ final class AppController: NSObject {
         if let setupWindow {
             window = setupWindow
         } else {
+            // Reuse the permission history collected while Privacy was open.
             window = SetupWindow(model: settingsModel.permissions, store: setupStore,
                                  send: { [weak self] in self?.send($0) },
                                  onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
@@ -605,6 +609,7 @@ final class AppController: NSObject {
         render()
     }
 
+    /// Apply core messages to the app and keep the settings pages in sync.
     private func handle(_ msg: CoreMsg) {
         let now = nowNs()
         reduce(&state, msg, nowNs: now)
@@ -623,6 +628,7 @@ final class AppController: NSObject {
             switchStt(stt.set(engine))
         case .settings:
             LocalModels.shared.configure(settings: state.settings)
+            // Follow the local Kev choice even when cloud models handle other tasks.
             KevModel.shared.configure(state.settings)
             settingsModel.updater.configure(settings: state.settings)
             // The socket may connect before the driver starts. The initial settings
@@ -874,7 +880,9 @@ final class AppController: NSObject {
         }
     }
 
+    /// Explain why the user may need to wait before relaunching.
     private func updateRestartAvailability() {
+        // Give the active Kev installer priority over the local model download message.
         let reason = KevModel.shared.busy ? "Wait for Kev to finish before restarting." : LocalModels.shared.downloading
             ? "Finish or cancel the model download before restarting."
             : AppUpdater.restartBlocker(state, session: session, hasDraft: hasDraft)

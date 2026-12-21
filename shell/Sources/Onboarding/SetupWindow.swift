@@ -7,6 +7,7 @@ final class SetupModel: ObservableObject {
     /// Runs one effect (the window: the probe, the core, the store, closing).
     var perform: (SetupEffect) -> Void
 
+    /// Allow previews to display saved state without contacting macOS.
     init(state: SetupState, perform: @escaping (SetupEffect) -> Void = { _ in }) {
         self.state = state
         self.perform = perform
@@ -43,6 +44,7 @@ final class SetupModel: ObservableObject {
             send(.polled(snapshot, nowNs: nowNs()))
         // Privacy skips the doctor's checks and completion rules.
         } else {
+            // Update a copy so unchanged checks do not publish a view update.
             var next: SetupState = state
             next.observe(snapshot)
             // Avoid redrawing the cards on every timer tick.
@@ -89,6 +91,7 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
         self.store = store
         self.send = send
         self.onConsent = onConsent
+        // Use the same request history when users move between the two windows.
         self.model = model
         super.init(contentRect: NSRect(origin: .zero, size: SetupView.size),
                    styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
@@ -112,6 +115,7 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
         makeKeyAndOrderFront(nil)
         NSApp.activate()
         guard !wasOpen else { return }
+        // Include the background control check while Setup is visible.
         model.setupVisible = true
         model.send(.opened(nowNs: nowNs()))
     }

@@ -247,6 +247,7 @@ private func slotRow(_ slot: ModelSlot) -> SettingsRow {
 /// The sidebar pages, in the PDF's order.
 /// Sidebar destinations shared by menu actions and in-app warnings.
 enum SettingsSection: String, CaseIterable {
+    // Declaration order sets the order of pages in the sidebar.
     case general, voice, models, privacy, safety, bar, instructions, latency
 
     static let modelsAndSafety = SettingsSection.models
@@ -714,6 +715,7 @@ final class SettingsModel: ObservableObject {
     /// Closing Settings ends live checks and clears temporary edits.
     func closed() {
         visible = false
+        // Stop polling even if the window keeps its last page alive.
         permissions.privacyVisible = false
         permissionFocus = nil
         editing = nil
@@ -726,6 +728,7 @@ final class SettingsModel: ObservableObject {
             adding = nil
         }
         section = s
+        // Poll only while the user can see the permission rows.
         permissions.privacyVisible = visible && s == .privacy
         // A later sidebar visit should start with the whole list.
         if s != .privacy { permissionFocus = nil }
@@ -855,6 +858,7 @@ struct SettingsView: View {
     static let sidebarWidth: CGFloat = 220
     static let titleColumn: CGFloat = 250
 
+    /// Show the selected page beside the settings sidebar.
     var body: some View {
         HStack(spacing: 0) {
             sidebar
@@ -863,6 +867,7 @@ struct SettingsView: View {
                 page.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 ScrollView { page.frame(maxWidth: .infinity, alignment: .topLeading) }
+                    // Reset the scroll position when a warning points to a different row.
                     .id(model.permissionFocus)
             }
         }
@@ -898,13 +903,16 @@ struct SettingsView: View {
         .background(Theme.fieldFill.opacity(0.5))
     }
 
+    /// Choose a custom page or build the controls from the section's groups.
     @ViewBuilder private var page: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Keep the system grants above Wingsuit's own preferences.
             if section == .privacy {
                 PrivacyPage(model: model, setup: model.permissions, pickApp: pickApp)
+            // Keep timing data in its own table.
             } else if section == .latency {
                 LatencyTable(rows: model.latency)
+            // Other pages use the standard grouped controls.
             } else {
                 ForEach(Array(section.groups.enumerated()), id: \.offset) { i, group in
                     if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24) }
@@ -928,6 +936,7 @@ struct SettingsView: View {
                     }
                     if open {
                         switch group.kind {
+                        // Keep Kev visible beside model choices even in cloud mode.
                         case .model:
                             KevCard().padding(.bottom, 12)
                             ModelGroupView(group: group, model: model, pickApp: pickApp)
@@ -935,6 +944,7 @@ struct SettingsView: View {
                             ProvidersView(model: model)
                         case .rows:
                             VStack(alignment: .leading, spacing: 18) {
+                                // Show setup beside the listening mode that depends on Kev.
                                 if section == .voice { KevCard() }
                                 ForEach(group.rows, id: \.title) { row in
                                     SettingsRowView(row: row, model: model, pickApp: pickApp)
@@ -1013,6 +1023,7 @@ private struct PrivacyPage: View {
             Text("Wingsuit privacy choices").font(.system(size: Ramp.title, weight: .semibold))
             // Reuse the exact controls so consent and app lists have one owner.
             VStack(alignment: .leading, spacing: 18) {
+                // Render the same setting rows so edits also appear in Models and Safety.
                 ForEach(choices, id: \.title) { row in
                     SettingsRowView(row: row, model: model, pickApp: pickApp)
                 }
@@ -1028,6 +1039,7 @@ struct SettingsRowView: View {
     @ObservedObject var model: SettingsModel
     var pickApp: (String) -> String?
 
+    /// Display the current choice beside the control that changes it.
     var body: some View {
         let shown = row.visible(model.values)
         let hint = row.controls == [.microphone] ? model.microphone.hint
@@ -1050,6 +1062,7 @@ struct SettingsRowView: View {
                 }
                 if row.controls == [.pickerEndpoint],
                    let chip = SettingsOptions.modelChip(model.value(.pickerModel)?.stringValue ?? "") {
+                    // Distinguish the saved choice from a model suggestion.
                     Text("Selected · " + chip)
                         .font(.system(size: Ramp.footnote, weight: .semibold))
                         .foregroundStyle(Theme.text)
@@ -1279,6 +1292,7 @@ struct ModelGroupView: View {
         }
     }
 
+    /// Show the saved model and any suggested alternative for this role.
     private func slotRow(_ slot: ModelSlot) -> some View {
         let current = model.current(slot)
         let best = model.suggestion(slot)
@@ -1286,8 +1300,10 @@ struct ModelGroupView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ModelButton(label: ModelCatalog.title(current, report: model.report), current: current, slot: slot,
                             model: model) { model.choose(slot, $0) }
+                // Avoid suggesting the model the user already selected.
                 if let best, best.id != current {
                     Button { model.choose(slot, best.id) } label: {
+                        // Look up the model label so users can compare it with the current choice.
                         let title = ModelCatalog.title(best.id, report: model.report)
                         Text("Suggested: \(Text(title).foregroundStyle(Theme.accentInk))")
                             .foregroundStyle(Theme.secondary)

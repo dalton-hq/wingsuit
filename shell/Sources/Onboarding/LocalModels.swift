@@ -30,7 +30,9 @@ struct LocalPlan: Equatable {
     }
 }
 
+/// Keep Kev and Ollama requests on this Mac by refusing HTTP redirects.
 final class LoopbackOnly: NSObject, URLSessionTaskDelegate {
+    /// Decline the proposed URL before the session can contact another server.
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -242,12 +244,16 @@ struct LocalModelCard: View {
         }
     }
 
+    /// Show the local model status and any setup alternatives.
     var body: some View {
+        // Hide the download controls when local models are outside the current plan.
         if local.phase != .hidden {
             ModelDownloadCard(title: "Local models", detail: detail, ready: local.phase == .ready) {
+                // Only show a percentage when the server reports progress.
                 if case let .pulling(_, progress) = local.phase, let progress {
                     ProgressView(value: progress).progressViewStyle(.linear)
                 }
+                // Let users finish Setup with a different provider if a download is impractical.
                 if setup && local.phase != .ready {
                     Button("Choose a different model or provider…", action: local.openSettings)
                         .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.accentInk)
@@ -257,13 +263,20 @@ struct LocalModelCard: View {
     }
 }
 
+/// Give Kev and Ollama a common layout while each controls its own actions.
 struct ModelDownloadCard<Extra: View, Action: View>: View {
+    /// Name the feature that needs this download.
     let title: String
+    /// Explain what is missing or running.
     let detail: String
+    /// Use the checkmark only after the model passes its check.
     let ready: Bool
+    /// Reserve space for progress or an alternative provider link.
     @ViewBuilder var extra: Extra
+    /// Let each installer supply its own button or activity indicator.
     @ViewBuilder var action: Action
 
+    /// Keep the action visible beside long status messages.
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: ready ? "checkmark.circle.fill" : "arrow.down.circle")

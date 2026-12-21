@@ -25,6 +25,7 @@ final class PanelModel: ObservableObject {
     @Published var status: String?
 }
 
+/// Connect the floating panel to the app's navigation and input handlers.
 private struct PanelRoot: View {
     @ObservedObject var model: PanelModel
     var send: (ShellMsg) -> Void
@@ -47,6 +48,7 @@ private struct PanelRoot: View {
     }
 }
 
+/// Host agent controls without taking focus from the target app on every update.
 final class PanelWindow: NSPanel, PillAttached {
     let model = PanelModel()
     /// The app stacks the attached cards again: the panel opened, closed or changed size.
@@ -65,6 +67,7 @@ final class PanelWindow: NSPanel, PillAttached {
     /// Closing: still on screen while it animates out.
     private(set) var closing = false
 
+    /// Connect panel actions to the app while keeping the window free to close.
     init(send: @escaping (ShellMsg) -> Void, sendTyped: ((ShellMsg) -> Bool)? = nil) {
         self.send = send
         super.init(contentRect: NSRect(x: 0, y: 0, width: PanelView.width, height: 400),
@@ -101,6 +104,7 @@ final class PanelWindow: NSPanel, PillAttached {
                 model.jumpProblem = WindowJump.raise(win) ? nil : win
                 onLayout()
             },
+            // Forward the page selected by the gear or permission link.
             openSettings: { [weak self] in self?.onOpenSettings($0) },
             dismissQuestion: { [weak self] in self?.dismissQuestion($0) },
             relayout: { [weak self] in DispatchQueue.main.async { self?.onLayout() } }))

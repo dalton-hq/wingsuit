@@ -153,11 +153,13 @@ func hotkeyTests() {
         expectEqual(ListenMode(setting: nil), .hold)
     }
 
+    // Verify that a voice shortcut cannot trigger a permission prompt.
     test("the mic opens only when granted, and never asks macOS itself") {
         expectEqual(MicGate.decide(.authorized, userInitiated: false), .open)
         expectEqual(MicGate.decide(.authorized, userInitiated: true), .open)
         // Not asked yet, denied or restricted: the user's own press gets the bar note naming the
         // Microphone and pointing to Privacy. Only Allow asks macOS.
+        // Use the same warning as the panel so its Privacy link can be recognized.
         let note = SetupActions.offNote(.microphone)
         for status in [AVAuthorizationStatus.notDetermined, .denied, .restricted] {
             expectEqual(MicGate.decide(status, userInitiated: true), .note(note), "\(status.rawValue), pressed")

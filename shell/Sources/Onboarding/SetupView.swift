@@ -86,6 +86,7 @@ enum SetupStatus: Equatable {
     }
 }
 
+/// Guide first launch through permissions and model setup.
 struct SetupView: View {
     var state: SetupState
     @ObservedObject var local = LocalModels.shared
@@ -125,6 +126,7 @@ struct SetupView: View {
         .frame(width: SetupView.size.width, height: snapshot ? nil : SetupView.size.height)
     }
 
+    /// Keep required access and model downloads together in the checklist.
     private var list: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(SetupCopy.heading).font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.text)
@@ -141,6 +143,7 @@ struct SetupView: View {
             }
             VStack(spacing: 6) {
                 LocalModelCard(setup: true)
+                // Share the installer with Settings so leaving Setup keeps its progress.
                 KevCard()
                 ForEach(rows(state), id: \.item) { row in
                     SetupRowView(row: row, primary: row.item == SetupActions.primaryItem(rows(state)),
@@ -153,6 +156,7 @@ struct SetupView: View {
         .padding(.bottom, 14)
     }
 
+    /// Explain what must finish before a relaunch.
     private var footerNote: String {
         // Relaunch would interrupt either download.
         if local.downloading || kev.busy { return "Let the download finish before relaunching." }
@@ -162,6 +166,7 @@ struct SetupView: View {
         return SetupCopy.footer(state) ?? ""
     }
 
+    /// Keep the completion controls available below the scrollable list.
     private var footer: some View {
         HStack(spacing: 8) {
             Text(footerNote).font(.system(size: 12)).foregroundStyle(Theme.secondary)
@@ -169,6 +174,7 @@ struct SetupView: View {
             Spacer(minLength: 8)
             if relaunchOffered(state) {
                 PillButton.secondary(SetupCopy.relaunch) { onEvent(.relaunchTapped) }
+                    // Protect downloads even when started from another page.
                     .disabled(local.downloading || kev.busy)
             }
             if allRequiredGreen(state) {
@@ -189,6 +195,7 @@ struct SetupRowView: View {
     var primary = false
     var onEvent: (SetupEvent) -> Void
 
+    /// Pair each permission with its current status and next action.
     var body: some View {
         let status = SetupStatus.of(row)
         HStack(alignment: .firstTextBaseline, spacing: 10) {
