@@ -182,26 +182,50 @@ def local_prompt(model, original_prompt):
     return "compact" if model in (COMPACT, SMALL) and not original_prompt else "original"
 
 
-def local_schema(model, original_prompt, prompt_only):
+def local_schema(model, original_prompt, prompt_only, previous_2b=False):
     schema = json.loads((PROMPTS / "drive-local.json").read_text())
     # Match drive.rs::without_spots for a turn with no screenshot.
     actions = schema["properties"]["actions"]
     variants = actions["items"]["anyOf"]
     variants[:] = [kind for kind in variants if not {"at", "to_at"}.intersection(kind["properties"])]
-    if model == SMALL and not (original_prompt or prompt_only):
+    if model in (COMPACT, SMALL) and not (original_prompt or prompt_only or previous_2b):
         actions["maxItems"] = 1
     return schema
 
 
+def ground_controls(schema, screen):
+    """Mirror compact::ground_controls for a synthetic native window."""
+    menus = screen.partition("<menus>")[2].partition("</menus>")[0]
+    paths = [re.sub(r" \[[^\]]+\]$", "", line).split(" > ") for line in menus.splitlines() if " > " in line]
+    elements = screen.partition("<elements>")[2].partition("</elements>")[0]
+    areas = [int(n) for n in re.findall(r"^(\d+)\. (?:scroll(?: area)?|(?:text )?area|list|table|outline) ", elements, re.M)]
+    variants = schema["properties"]["actions"]["items"]["anyOf"]
+    for kind in variants:
+        if paths and "path" in kind["properties"]:
+            kind["properties"]["path"]["enum"] = paths
+    directions = ["scroll_up", "scroll_down"]
+    for index, kind in enumerate(variants):
+        props = kind["properties"]
+        if "n" in props and "scroll_up" in props["do"]["enum"]:
+            props["do"]["enum"] = [v for v in props["do"]["enum"] if v not in directions]
+            if areas:
+                scroll = dict(kind, properties={"do": {"type": "string", "enum": directions},
+                                                "n": {"type": "integer", "enum": areas}})
+                variants.insert(index + 1, scroll)
+            break
+
+
 def plan_body(mode, model, case, original_prompt=False, prompt_only=False, no_app_reminder=False,
-              previous_app_check=False, previous_4b=False):
+              previous_app_check=False, previous_4b=False, previous_2b=False):
     task, history, screen, _ = case
     local = mode in LOCAL_MODES
     prompt = (PROMPTS / ("drive-local.md" if local else "drive.md")).read_text()
     if local:
         if local_prompt(model, original_prompt) == "compact":
             prompt += "\n" + (PROMPTS / "drive-compact.md").read_text()
-        schema = local_schema(model, original_prompt, prompt_only)
+        schema = local_schema(model, original_prompt, prompt_only, previous_2b)
+        if model == COMPACT and not (original_prompt or previous_2b):
+            ground_controls(schema, screen)
     else:
         schema = baseline_schema()
     past = f"<history>\n{history}\n</history>\n"
@@ -319,6 +343,8 @@ def app_probe_body(current, latest, earlier="", field=None, model=COMPACT):
         text = f'Current app: {current}\nBlank field:\n{n}. "{label}"\nUser request: {latest}'
     elif stem != "drive-4b-question":
         switch = next(v for v in schema["anyOf"] if v["properties"]["intent"]["enum"] == ["switch_app"])
+        if model == COMPACT:
+            switch["properties"]["actions"]["items"]["properties"]["front"] = {"const": False}
         if model == SMALL:
             props = switch["properties"]
             switch["properties"] = dict(intent=props["intent"], action_app={"type": "string"}, actions=props["actions"])
@@ -346,6 +372,8 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
         return None, None
     if choice.keys() == {"intent"}:
         intent = choice["intent"]
+        if model == COMPACT and field and intent == "prerequisite":
+            return None, "explain"
         if model == SMALL and intent != "explain" and (field or not switch_check(latest, earlier)):
             return None, None
         return None, intent if intent in ("use_controls", "type_text", "explain") else None
@@ -378,20 +406,48 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
         return None, None
     target = action["app"].strip().lower()
     name = r"(?<!\w)" + re.escape(target) + r"(?!\w)"
+    source = earlier if choice.get("source") == "original" else latest
+    if not target or not re.search(name, source.lower()):
+        return None, None
     if model == SMALL:
         app = choice["action_app"]
-        source = earlier if choice.get("source") == "original" else latest
-        if not target or not isinstance(app, str) or app.strip().lower() != target or not re.search(name, source.lower()):
+        if not isinstance(app, str) or app.strip().lower() != target:
             return None, None
-        if target == current.lower():
-            return None, "already_here"
-        return dict(choice, done=False), None
-    if target and target == current.lower():
+    if target == current.lower():
         return None, "already_here"
-    confirmed = choice.get("source") == "original" and re.search(name, earlier.lower())
-    if not target or not (confirmed or re.search(name, latest.lower())):
-        return None, None
-    return {"actions": actions, "done": False}, None
+    return dict(choice, done=False), None
+
+
+def two_b_hint(content, task, screen, field):
+    """Extra guidance for a one-key classification. Never authorize an action here."""
+    try:
+        choice = json.loads(content.strip().rstrip(";"))
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(choice, dict):
+        return None
+    if ("\nThey added: " in task and choice.get("intent") == "switch_app"
+            and choice.get("source") in ("original", "latest")):
+        return "revised"
+    if choice.keys() != {"intent"}:
+        return None
+    intent = choice["intent"]
+    if field and intent == "other":
+        return None
+    quotes = len(re.findall(r'["“”]', task))
+    if "\nThey added: " in task:
+        return "correction" if intent == "type_text" and quotes else None
+    if intent == "use_controls":
+        return None if named_menu(task, screen) else "controls"
+    if intent in ("other", "type_text") and "?" in task:
+        return None if quotes else "controls"
+    if intent == "type_text" and (quotes > 2 or "\n" in task):
+        return "lines"
+    if field and intent == "prerequisite":
+        return "prerequisite"
+    if intent == "type_text" or (intent == "other" and quotes):
+        return "edit"
+    return "action" if intent in ("other", "elsewhere") else None
 
 
 def planner_content(row, port, body, timeout):
@@ -435,7 +491,8 @@ def failure_reason(plan, want, current_app=None):
         return "extra_actions" if actions else "missing_action"
     action = actions[0]
     if want["do"] == "scroll":
-        if action.get("n") not in (1, None):
+        allowed = (want["n"],) if "n" in want else (1, None)
+        if action.get("n") not in allowed:
             return "wrong_target"
         # The compact prompt combines the verb and direction, as in drive.rs.
         if action["do"] in ("scroll_up", "scroll_down"):
@@ -475,7 +532,7 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
     try:
         if mode == "baseline" or mode in LOCAL_MODES:
             body = plan_body(mode, model, case, original_prompt, prompt_only, no_app_reminder,
-                             previous_app_check, previous_4b)
+                             previous_app_check, previous_4b, previous_2b)
             task, history, screen, want = case
             current = screen.partition("<window>App: ")[2].partition(" — ")[0]
             plan = guidance = None
@@ -485,17 +542,19 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                         and "action_app" in body["format"]["properties"])
             field = literal_field(task, screen) if probe_2b or probe_4b else None
             initial = history == "(nothing yet)" or re.fullmatch(r"click .+ → done", history)
-            after_entry = probe_4b and follows_other_entry(history, screen, field)
+            after_entry = follows_other_entry(history, screen, field)
             question = probe_4b and initial and task.rstrip().endswith("?") and "\nThey added: " not in task
             earlier, _, latest = task.rpartition("\nThey added: ")
             check_switch = (probe_4b and "\nThey added: " not in earlier and switch_check(latest, earlier)
                             and (bool(earlier) or history == "(nothing yet)"))
-            if after_entry:
+            if after_entry and probe_4b:
                 hint = (PROMPTS / "drive-4b-typed.md").read_text().strip()
                 body["messages"][1]["content"] = body["messages"][1]["content"].replace(
                     f"<history>\n{history}\n", f"<history>\n{history} {hint}\n", 1)
-            if probe_4b and field and (initial or after_entry) and mentions_other_field(task, screen, field):
+            if field and (probe_2b or initial or after_entry) and mentions_other_field(task, screen, field):
                 body["messages"][1]["content"] += "\n" + (PROMPTS / "drive-4b-fields.md").read_text().strip()
+                if probe_2b and after_entry:
+                    body["messages"][1]["content"] += " " + (PROMPTS / "drive-2b-next-field.md").read_text().strip()
             elif probe_2b or check_switch or question or (field and (initial or after_entry)):
                 earlier = earlier.rsplit("\nThey added: ", 1)[-1]
                 probe = app_probe_body(current, latest, earlier, field, model)
@@ -503,12 +562,21 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
                     row["switch_check"] = True
                 content = planner_content(row, ollama_port, probe, timeout)
                 plan, guidance = app_probe_result(content, current, latest, earlier, field, model)
-                if guidance:
-                    filename = "drive-2b-explain.md" if guidance == "explain" else "drive-2b-here.md"
-                    if model == SMALL and guidance == "explain":
-                        filename = "drive-4b-explain.md"
-                    reminder = (PROMPTS / filename).read_text().strip()
+                hint = None
+                if probe_2b and plan is None and guidance != "already_here":
+                    hint = two_b_hint(content, task, screen, field)
+                if guidance == "explain" and not hint:
+                    hint = "explain"
+                if guidance and (not hint or hint in ("edit", "lines", "correction")):
+                    reminder = (PROMPTS / "drive-2b-here.md").read_text().strip()
                     body["messages"][1]["content"] += f"\n{reminder}\n<goal>{latest}</goal>"
+                if hint:
+                    preset = "4b" if model == SMALL else "2b"
+                    reminder = (PROMPTS / f"drive-{preset}-{hint}.md").read_text().strip()
+                    if hint == "edit" and not guidance:
+                        reminder += " Finish only when the change is visible."
+                    words = task if hint == "correction" else latest
+                    body["messages"][1]["content"] += f"\n{reminder}\n<goal>{words}</goal>"
                 if guidance == "explain":
                     body["format"]["properties"].update(actions={"const": []}, answer={"type": "string"},
                                                          ask={"type": "null"}, done={"const": True})
@@ -621,9 +689,9 @@ def main(argv=None):
             report["accuracy_with_followup"] = sum(r["correct"] or "followup" in r for r in rows) / scheduled
         if mode in LOCAL_MODES:
             report["prompt"] = local_prompt(model, args.original_prompt)
-            schema = local_schema(model, args.original_prompt, args.prompt_only)
+            schema = local_schema(model, args.original_prompt, args.prompt_only, args.previous_2b)
             report["max_actions"] = schema["properties"]["actions"]["maxItems"]
-            report["app_reminder"] = report["max_actions"] == 1 and not args.no_app_reminder
+            report["app_reminder"] = model == SMALL and report["max_actions"] == 1 and not args.no_app_reminder
             report["app_first"] = report["app_reminder"] and not args.previous_app_check
             report["app_probe"] = model == COMPACT and not (args.original_prompt or args.previous_2b)
             report["switch_checks_4b"] = sum(bool(row.get("switch_check")) for row in rows)

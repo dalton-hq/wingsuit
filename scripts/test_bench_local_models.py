@@ -143,6 +143,70 @@ class BenchTests(unittest.TestCase):
                 row = bench.measure("local", case, bench.COMPACT, 1)
             self.assertEqual(row["correct"], accepted)
 
+    def test_2b_honors_the_named_source_and_limits_each_text_step(self):
+        wrong = '{"intent":"switch_app","source":"original","actions":[{"do":"open","app":"Notes","front":false}]}'
+        self.assertEqual(bench.app_probe_result(wrong, "Mail", "Open Notes.", "Wait."), (None, None))
+        body = bench.plan_body("local", bench.COMPACT, bench.PLANS[0])
+        self.assertEqual(body["format"]["properties"]["actions"]["maxItems"], 1)
+        self.assertNotIn("action_app", body["format"]["properties"])
+
+    def test_2b_offers_only_visible_scroll_targets_and_complete_menu_paths(self):
+        screen = ('<window>App: Reader — window "Document"</window>\n<elements>\n1. button "Back"\n'
+                  '2. scroll area "Document"\n3. button "Next"\n4. scroll "Contents"\n</elements>\n'
+                  '<menus>\nView > Zoom > Reset\nFile > Print… [cmd+p]\n</menus>')
+        case = ("Scroll down.", "(nothing yet)", screen, {"do": "scroll", "n": 4, "dir": "down"})
+        for model, previous, expected in [(bench.COMPACT, False, True), (bench.COMPACT, True, False),
+                                           (bench.SMALL, False, False)]:
+            body = bench.plan_body("local", model, case, previous_2b=previous)
+            variants = body["format"]["properties"]["actions"]["items"]["anyOf"]
+            props = [v["properties"] for v in variants]
+            numbered = [p["n"].get("enum") for p in props if "n" in p and "scroll_up" in p["do"]["enum"]]
+            self.assertEqual(numbered, [[2, 4]] if expected else [None])
+            paths = next(p["path"] for p in props if "path" in p)
+            self.assertEqual(paths.get("enum"), [["View", "Zoom", "Reset"], ["File", "Print…"]] if expected else None)
+        self.assertTrue(bench.correct({"actions": [{"do": "scroll_down", "n": 4}], "done": False}, case[-1]))
+        self.assertFalse(bench.correct({"actions": [{"do": "scroll_down", "n": 1}], "done": False}, case[-1]))
+
+    def test_2b_fallback_guidance_preserves_corrections_and_separates_control_requests(self):
+        cases = [
+            ("type_text", 'Enter "April" in Title.\nThey added: Put it in Subject instead.', "final destination"),
+            ("type_text", 'Enter "first" then "last" on the next line.', "between lines"),
+            ("type_text", "Enter the number.", "blank field"),
+            ("other", 'Replace the label with "New".', "Finish only when the change is visible."),
+            ("use_controls", "Choose the next track.", "click its number"),
+            ("other", "What is the balance?", "including decimals"),
+            ("other", "Bring up the other app.", "Copy a requested app name"),
+        ]
+        for intent, task, expected in cases:
+            replies = [{"intent": intent}, {"actions": [], "done": True}]
+            with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(x)}} for x in replies]) as send:
+                bench.measure("local", (task, *bench.PLANS[0][1:]), bench.COMPACT, 1)
+            prompt = send.call_args.args[2]["messages"][1]["content"]
+            self.assertIn(expected, prompt)
+            self.assertTrue(prompt.endswith(f"<goal>{task}</goal>"))
+            schema = send.call_args_list[0].args[2]["format"]
+            self.assertEqual(schema["anyOf"][1]["properties"]["actions"]["items"]["properties"]["front"], {"const": False})
+
+    def test_2b_reconsiders_the_latest_words_when_the_switch_source_is_wrong(self):
+        case = ("Check the time.\nThey added: Open Notes instead.", *bench.PLANS[4][1:])
+        choice = {"intent": "switch_app", "source": "original", "actions": [dict(case[-1], front=False)]}
+        replies = [choice, {"actions": [case[-1]], "done": False}]
+        with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(x)}} for x in replies]) as send:
+            row = bench.measure("local", case, bench.COMPACT, 1)
+        self.assertEqual(row["calls"], 2)
+        self.assertTrue(row["correct"])
+        self.assertTrue(send.call_args.args[2]["messages"][1]["content"].endswith("<goal>Open Notes instead.</goal>"))
+
+    def test_2b_field_approval_does_not_permit_a_click_or_write(self):
+        case = ('After approval, type "Red" in Color.', "(nothing yet)",
+                '<window>App: Lab — window "Lot"</window>\n<elements>\n1. text field "Color"\n</elements>',
+                {"do": "type", "n": 1, "text": "Red"})
+        replies = [{"intent": "prerequisite"}, {"actions": [case[-1]], "done": False}]
+        with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(x)}} for x in replies]) as send:
+            row = bench.measure("local", case, bench.COMPACT, 1)
+        self.assertEqual(row.get("failure"), "unexpected_actions")
+        self.assertEqual(send.call_args.args[2]["format"]["properties"]["actions"], {"const": []})
+
     def test_2b_exact_form_entry_uses_one_call_and_rejects_changes(self):
         case = ('Put "Green" in the color field.', "(nothing yet)",
                 '<window>App: Lab — window "Lot"</window>\n<elements>\n'
@@ -241,7 +305,7 @@ class BenchTests(unittest.TestCase):
         self.assertIn(history + " The typed words are content", second["messages"][1]["content"])
         self.assertEqual(second["format"]["required"][0], "action_app")
 
-    def test_4b_keeps_an_earlier_named_field_in_view(self):
+    def test_compact_keeps_an_earlier_named_field_in_view(self):
         task, history, screen, action = next(case for case in bench.MODES["holdout"] if "final_v2.pdf" in case[0])
         task = "First type draft.pdf in Find. " + task
         for past, observed, expected in [
@@ -249,13 +313,14 @@ class BenchTests(unittest.TestCase):
             (history, screen, action),
         ]:
             plan = {"action_app": "Renamer", "actions": [expected], "done": False}
-            with patch.object(bench, "request", return_value={"message": {"content": json.dumps(plan)}}) as send:
-                row = bench.measure("holdout", (task, past, observed, expected), bench.SMALL, 1)
-                self.assertTrue(row["correct"])
-                send.assert_called_once()
-                prompt = send.call_args.args[2]["messages"][1]["content"]
-                self.assertIn("Never combine values.", prompt)
-                self.assertIn(observed, prompt)
+            for model in (bench.SMALL, bench.COMPACT):
+                with patch.object(bench, "request", return_value={"message": {"content": json.dumps(plan)}}) as send:
+                    row = bench.measure("holdout", (task, past, observed, expected), model, 1)
+                    self.assertTrue(row["correct"])
+                    send.assert_called_once()
+                    prompt = send.call_args.args[2]["messages"][1]["content"]
+                    self.assertIn("Never combine values.", prompt)
+                    self.assertIn(observed, prompt)
 
     def test_4b_quoted_correction_keeps_the_previous_planner_reproducible(self):
         task = 'Put "Blue" in Name.\nThey added: Use Color instead.'
@@ -373,7 +438,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(row["failure"], "unexpected_actions")
         body = send.call_args.args[2]
         self.assertEqual(body["format"]["properties"]["actions"], {"const": []})
-        self.assertIn("Explain", body["messages"][1]["content"])
+        self.assertIn("explain how", body["messages"][1]["content"].lower())
 
     def test_2b_already_in_destination_omits_open_for_this_decision_only(self):
         here = {"do": "open", "app": "nOtes", "front": False}
@@ -486,7 +551,13 @@ class BenchTests(unittest.TestCase):
         for mode in ("local", "transfer", "holdout", "validation"):
             for original in (True, False):
                 body = bench.plan_body(mode, "qwen3.5:2b-q4_K_M", bench.PLANS[0], original_prompt=original)
-                self.assertEqual(body["format"]["properties"]["actions"]["items"]["anyOf"], allowed)
+                variants = body["format"]["properties"]["actions"]["items"]["anyOf"]
+                if original:
+                    self.assertEqual(variants, allowed)
+                else:
+                    self.assertFalse(any({"at", "to_at"}.intersection(v["properties"]) for v in variants))
+                    self.assertFalse(any("n" in v["properties"] and "scroll_up" in v["properties"]["do"]["enum"]
+                                         for v in variants))
 
     def test_explicit_opt_in_and_loopback(self):
         with patch.object(bench, "request") as send:

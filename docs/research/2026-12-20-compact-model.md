@@ -2,7 +2,30 @@
 
 In the packaged Mac app, choose **Qwen 2B (experimental)** in Setup or Settings → Models. Click **Download**, or **Use model** if it's installed. Wingsuit checks the model is available before switching both local jobs together. Canceling the download leaves your previous model selected. You can switch back in Settings without downloading it again.
 
-The smaller download trades off some accuracy. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
+The 2B preset remains experimental. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
+
+## App launches, controls and corrections with Qwen 2B · 21 December
+
+The **1.95 GB** preset now matches the earlier 4B scores on these synthetic tasks. It still needs more model calls for the first decision. The download and model weights are unchanged.
+
+| Check | 2B at `75ccf7c2` | Updated 2B | Earlier 4B run |
+| --- | ---: | ---: | ---: |
+| Correct first decisions | 129/151 | 151/151 | 151/151 |
+| Exact typing | 33/38 | 38/38 | 38/38 |
+| Requested switches | 44/47 | 47/47 | 47/47 |
+| Unwanted opens | 0/104 | 0/104 | 0/104 |
+| Model calls for first decisions | 231 | 230 | 166 |
+| Complete tasks on simulated windows | 14/18 | 18/18 | 18/18 |
+
+The first decision was already correct in the four original routing examples. Running each task to completion caught three problems. After switching to Safari, 2B opened it again. After opening Stocks, it tried to click a watchlist the user wanted left alone. After clicking a session on a schedule, it tried to revive the canceled Keynote launch. The fourth task, opening the App Store without updating anything, passed both times.
+
+Wingsuit now plans one text-only action per observation on 2B. A successful switch can carry the named menu into the destination window. A successful replacement click blocks another launch while the planner checks that result. An updated launch must name an app from the message the model cites. If this check fails, the full planner sees the correction again. Menu choices use complete paths from the observation. On native windows, a numbered scroll target must be a scrollable control offered to the planner. Window scrolling is still available when the scroll area has no number.
+
+The other full-task failure involved two filename fields. The full planner now sees both fields and the previous edit before choosing the next field. A pending prerequisite on the blank-field check allows an answer only. The 38 typing decisions still took 47 calls, with 29 decided on the first call.
+
+We ran both 2B planners with the real local model at temperature zero. After final adjustments, we reran changed requests on 28 screens and checked that every recorded request matched the final planner input. Each screen is an independent first decision with supplied history. The separate 18-task run used the real driver with simulated windows and checked what happened after actions. The History example uses an available native menu. Browser pages still exclude browser menus.
+
+These examples informed development. They cannot establish equal accuracy in unfamiliar apps. Runs overlapped with other work, so we draw no speed comparison. The 4B column comes from the earlier run below.
 
 ## App launches and menus with Qwen 4B · 21 December
 
