@@ -199,7 +199,10 @@ impl Rests {
         let mut groups = BTreeMap::<u64, Vec<&Candidate>>::new();
         for choice in choices {
             if !tried.contains(&choice.key()) && self.blocked(choice).is_none() {
-                groups.entry(choice.retry_weight()).or_default().push(choice);
+                groups
+                    .entry(choice.retry_weight())
+                    .or_default()
+                    .push(choice);
             }
         }
         let random = RandomState::new();

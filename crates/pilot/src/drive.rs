@@ -7882,7 +7882,7 @@ async fn run(
         // Whether this turn was meant to see the window, so a turn that asked for a picture and
         // got none is never asked again for it.
         // Keep the recovery picture through a spoiled turn, then return to text.
-        let recover = scratch.recover == Some(win.win);
+        let recover = escalations < MAX_ESCALATIONS && scratch.recover == Some(win.win);
         let seeing =
             !checking_batch && !hidden && (deep || scratch.pictures || came_in_front || recover);
         let image = if seeing {
@@ -7971,7 +7971,7 @@ async fn run(
                 span = span.attr("page_geometry", json!(web::page_geometry(&obs.snap)));
             }
         }
-        if escalate {
+        if escalate || (recover && image.is_some()) {
             escalations += 1;
         }
         let span = span.attr("claim", json!(checking_batch));
