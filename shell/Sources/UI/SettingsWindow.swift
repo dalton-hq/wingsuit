@@ -33,6 +33,13 @@ final class SettingsWindow: NSWindow {
         NSApp.activate()
     }
 
+    /// Show changes immediately when returning from System Settings.
+    override func becomeKey() {
+        super.becomeKey()
+        // Other sections never need macOS permission checks.
+        if model.section == .privacy { model.permissions.refresh() }
+    }
+
     /// The close button or ⌘W: the page stops asking the core until it opens again.
     override func close() {
         model.closed()

@@ -24,6 +24,18 @@ struct PermissionSnapshot: Equatable {
     var inputMonitoring: Bool
     var screenRecording: Bool
 
+    /// Only an actual grant can dismiss a permission warning.
+    func allows(_ item: SetupItem) -> Bool {
+        // Keep core checks and cloud consent outside the macOS list.
+        switch item {
+        case .microphone: return mic == .authorized
+        case .accessibility: return accessibility
+        case .inputMonitoring: return inputMonitoring
+        case .screenRecording: return screenRecording
+        case .cloud, .cuaDriver: return false
+        }
+    }
+
     static let none = PermissionSnapshot(mic: .notDetermined, accessibility: false, inputMonitoring: false,
                                          screenRecording: false)
 }
@@ -62,6 +74,12 @@ struct SetupState: Equatable {
     var accessibilitySeenOff = false
     /// Every required row was green once. Kept in UserDefaults as `setup.completed`.
     var completed = false
+
+    /// Both checklists need the same relaunch history.
+    mutating func observe(_ snapshot: PermissionSnapshot) {
+        perms = snapshot
+        accessibilitySeenOff = accessibilitySeenOff || !snapshot.accessibility
+    }
 
     init(completed: Bool = false) {
         self.completed = completed
@@ -104,6 +122,12 @@ enum SetupEffect: Equatable {
 
 /// System Settings › Privacy & Security panes, exactly as docs/onboarding.md step 5 lists them.
 enum SetupPanes {
+    /// The same destinations serve Allow, Manage and warning links.
+    static let permissions: [SetupItem: String] = [
+        .microphone: microphone, .accessibility: accessibility,
+        .inputMonitoring: inputMonitoring, .screenRecording: screenRecording,
+    ]
+
     static let microphone = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
     static let accessibility = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
     static let inputMonitoring = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
@@ -116,7 +140,7 @@ enum SetupCopy {
     static let heading = "Wingsuit needs a few things once."
     static let intro = "Work down the list. Each button asks macOS or opens the right pane in System Settings."
     static let grant = "Allow…"
-    static let openSettings = "Open Settings"
+    static let openSettings = "Open System Settings"
     static let checkAgain = "Check again"
     static let relaunchHint = "Turned it on? Relaunch to finish."
     static let checking = "Checking…"
@@ -156,13 +180,13 @@ enum SetupCopy {
     static func why(_ item: SetupItem) -> String {
         switch item {
         case .microphone:
-            return "to hear you; audio goes to the core on this Mac"
+            return "to hear voice commands and use Always listening on this Mac"
         case .accessibility:
-            return "for agents (through embedded cua-driver) to read windows and press buttons in the background"
+            return "to read controls, click buttons and type in other apps"
         case .inputMonitoring:
-            return "for Esc Esc (stop everything), and to notice when you type in a window an agent is using, so the agent steps back"
+            return "to stop all agents when you press Esc twice and pause an agent when you take over"
         case .screenRecording:
-            return "to capture the window an agent works in, for cua-driver and text recognition; never apps on the \"Never look at\" list"
+            return "to read text in windows that Accessibility cannot read"
         case .cuaDriver:
             return "how agents click and type in other apps without taking your cursor or focus; nothing to grant"
         case .cloud:
@@ -204,8 +228,7 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         out.append(.sendDoctorRequest)
     case let .polled(snapshot, now):
         let changed = snapshot != s.perms
-        s.perms = snapshot
-        if !snapshot.accessibility { s.accessibilitySeenOff = true }
+        s.observe(snapshot)
         if s.doctor == nil, let since = s.awaitingSinceNs, now >= since &+ setupDoctorIntervalNs {
             s.doctorOverdue = true
         }

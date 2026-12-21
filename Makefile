@@ -187,3 +187,7 @@ eval-agent-real:
 e2e: all
 	$(MAKE) -C shell tools
 	$(CARGO) test -p wingsuit-core -- --ignored e2e_
+
+.PHONY: dev
+dev:
+	./scripts/dev.sh

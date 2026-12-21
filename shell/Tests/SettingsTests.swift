@@ -402,7 +402,7 @@ func settingsTests() {
 
     test("settings pages: Models splits from Safety") {
         expectEqual(SettingsSection.allCases.map(\.title),
-                    ["General", "Voice", "Models", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
+                    ["General", "Voice", "Models", "Privacy", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
         // One provider switch, then a row per model slot, then the folded Advanced knobs.
         let rows = SettingsSection.models.rows.map(\.title)
         expectEqual(Array(rows.prefix(7)), [
@@ -428,6 +428,27 @@ func settingsTests() {
         expectEqual(model.values["bar.mark_ttl_ms"], .int(2000))  // shown right away
         model.set(.markTtl, .int(2000))
         expectEqual(sent.count, 4)  // no change, nothing sent
+    }
+
+    test("Kev setup works in cloud mode and leaves custom servers alone") {
+        var settings: [String: JSONValue] = [
+            "privacy.local_only": .bool(false),
+            "models.quick_endpoint": .string("http://127.0.0.1:8080/v1/systemone"),
+            "models.quick_model": .string("jaredpalmer/kev-0.8b"),
+        ]
+        expectEqual(KevModel.selected(settings), "jaredpalmer/kev-0.8b")
+        settings["models.quick_endpoint"] = .string("http://localhost:8090/v1/systemone")
+        expectEqual(KevModel.selected(settings), nil)
+        settings["models.picker_endpoint"] = .string("http://127.0.0.1:8080/v1/systemone")
+        settings["models.picker_model"] = .string("jaredpalmer/kev-4b")
+        expectEqual(KevModel.selected(settings), "jaredpalmer/kev-4b")
+    }
+
+    test("Kev must report the selected model before it is ready") {
+        let data = Data(#"{"models":[{"name":"kev-latest","run":"jaredpalmer/kev-0.8b"}]}"#.utf8)
+        expect(KevModel.serving("jaredpalmer/kev-0.8b", data: data), "matching Kev")
+        expect(!KevModel.serving("jaredpalmer/kev-4b", data: data), "wrong model")
+        expect(!KevModel.serving("jaredpalmer/kev-0.8b", data: Data()), "no response")
     }
 
     test("the detected model chip names the picker model") {

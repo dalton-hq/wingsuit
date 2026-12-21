@@ -113,6 +113,8 @@ enum PanelText {
 /// into activity. A short result and a question use the same waiting bar on the wire.
 struct PanelReadout: Equatable {
     let text: String
+    /// Permission notices offer a direct route to the affected row.
+    let permission: SetupItem?
     let detail: String?
     let agent: String?
     let unscoped: Bool
@@ -128,6 +130,7 @@ struct PanelReadout: Equatable {
 
     init?(_ bar: BarState, tone: PillTone = .normal, projectsCards: Bool = false, idle: Bool = false) {
         guard bar.kind != .listening, !bar.text.isEmpty else { return nil }
+        permission = SetupActions.permission(for: bar)
         text = bar.text
         self.projectsCards = projectsCards
         problem = tone == .problem || PillTone.of(bar, failedAgents: []) == .problem
@@ -336,8 +339,8 @@ struct PanelView: View {
     var sendTyped: ((ShellMsg) -> Bool)? = nil
     /// Brings an agent's window forward (the user clicked "Jump to window").
     var jump: (WindowRef) -> Void = { _ in }
-    /// The header's gear.
-    var openSettings: () -> Void = {}
+    /// The gear reopens Settings and a warning selects Privacy.
+    var openSettings: (SettingsSection?) -> Void = { _ in }
     var dismissQuestion: (PanelReadout) -> Void = { _ in }
     /// The tallest the panel may be (the screen's room); the activity scrolls past it. nil: no cap.
     var maxHeight: CGFloat? = nil
@@ -409,6 +412,11 @@ struct PanelView: View {
                             .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
                         if let detail = readout.detail {
                             Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                        }
+                        // Keep the fix reachable when the panel covers the compact bar.
+                        if readout.permission != nil {
+                            Button(ToastAction.fixIt(.privacy).title) { openSettings(.privacy) }
+                                .buttonStyle(.link).font(.system(size: 12, weight: .medium))
                         }
                     }
                 }
@@ -484,7 +492,7 @@ struct PanelView: View {
                     showActivity.toggle()
                 }
             }
-            iconButton("gearshape", label: "Settings", on: false, action: openSettings)
+            iconButton("gearshape", label: "Settings", on: false, action: { openSettings(nil) })
         }
         .frame(height: PanelMetrics.headerHeight)
     }

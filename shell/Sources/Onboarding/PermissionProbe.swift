@@ -6,7 +6,7 @@ import CoreGraphics
 // The only place the shell asks macOS for a permission (docs/reference/apple-shell-apis.md §6); a
 // test checks that no other source file makes a prompting call. `snapshot()` makes only the silent
 // checks and is safe to call every second. `perform` makes the prompt calls, and only ever runs
-// because the user pressed a button in the setup window: ⌥Space and the panel's mic never ask, they
+// because the user pressed a button in Setup or Privacy: ⌥Space and the panel's mic never ask, they
 // put a note on the bar (MicGate). Tests, snapshots and dev runs never call either.
 
 enum PermissionProbe {

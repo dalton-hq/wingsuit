@@ -169,12 +169,12 @@ struct ListenSink {
 }
 
 /// Whether opening the mic may go ahead. It never asks macOS: the microphone prompt comes only from
-/// the Grant button in Setup (SetupState's `.requestMicrophone`).
+/// the Allow button in Setup or Privacy (SetupState's `.requestMicrophone`).
 enum MicGate {
     enum Decision: Equatable {
         case open
         /// Not granted (not asked yet, denied or restricted) and the user pressed: put this on the bar.
-        /// It names the Microphone and points to Setup….
+        /// It names the Microphone and points to Privacy.
         case note(BarState)
         /// Not granted, and nobody pressed (launch, a settings snapshot): stay quiet.
         case wait
@@ -302,6 +302,7 @@ final class AppController: NSObject {
     private var linkTimer: Timer?
     private var barActions = BarActions()
 
+    /// Connect the shell, its shared settings and the core.
     func start() {
         buildStatusItem()
 
@@ -329,7 +330,7 @@ final class AppController: NSObject {
         overlay = OverlayController(send: { [weak self] in self?.sendFromUI($0) })
         panel = PanelWindow(send: { [weak self] in self?.sendFromUI($0) },
                             sendTyped: { [weak self] in self?.send($0) ?? false })
-        panel.onOpenSettings = { [weak self] in self?.perform(.openSettings(nil)) }
+        panel.onOpenSettings = { [weak self] in self?.perform(.openSettings($0)) }
         panel.onLayout = { [weak self] in self?.layoutAttached(animated: false) }
         consent = ConsentWindow(send: { [weak self] msg in
             guard let self else { return }
@@ -347,8 +348,27 @@ final class AppController: NSObject {
             }
         })
 
+        // Privacy works even when Setup has never opened in this process.
+        let permissions: SetupModel = SetupModel(state: SetupState(completed: setupStore.completed),
+                                     perform: PermissionProbe.perform)
+        permissions.snapshot = PermissionProbe.snapshot
+        permissions.checked = { [weak self] previous, snapshot in
+            // The timer must not retain the app controller.
+            guard let self else { return }
+            // Always listening may already be waiting for the first grant.
+            if previous.mic != .authorized, snapshot.mic == .authorized, session.micOpen, !mic.isRunning {
+                openMic(userInitiated: false)
+            }
+            // Clear only the notice whose grant has been confirmed.
+            if let item = SetupActions.permission(for: state.bar), snapshot.allows(item) {
+                state.bar = SetupActions.missingNote(snapshot) ?? BarState(kind: .idle, text: "")
+                render()
+            }
+        }
+        settingsModel.permissions = permissions
         configureUpdater()
         LocalModels.shared.openSettings = { [weak self] in self?.showSettings(section: .models) }
+        KevModel.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
         LocalModels.shared.onDownloadChange = { [weak self] in self?.updateRestartAvailability() }
         LocalModels.shared.onChange = { [weak self] in
             if let model = self?.settingsModel, model.visible { model.requestModels() }
@@ -436,7 +456,8 @@ final class AppController: NSObject {
         if let setupWindow {
             window = setupWindow
         } else {
-            window = SetupWindow(store: setupStore, send: { [weak self] in self?.send($0) },
+            window = SetupWindow(model: settingsModel.permissions, store: setupStore,
+                                 send: { [weak self] in self?.send($0) },
                                  onConsent: { [weak self] cloud in self?.answerConsent(cloud) })
             window.onClose = { [weak self] in
                 guard let self else { return }
@@ -499,6 +520,8 @@ final class AppController: NSObject {
     /// bringing it forward, and activating Wingsuit for it, is theirs to ask.
     private func showSettings(section: SettingsSection?) {
         if settingsWindow == nil { settingsWindow = SettingsWindow(model: settingsModel) }
+        // A warning targets its own row even when several permissions are missing.
+        settingsModel.permissionFocus = section == .privacy ? SetupActions.permission(for: state.bar) : nil
         settingsWindow?.show(section: section)
     }
 
@@ -600,6 +623,7 @@ final class AppController: NSObject {
             switchStt(stt.set(engine))
         case .settings:
             LocalModels.shared.configure(settings: state.settings)
+            KevModel.shared.configure(state.settings)
             settingsModel.updater.configure(settings: state.settings)
             // The socket may connect before the driver starts. The initial settings
             // snapshot arrives after startup, including on a core restart.
@@ -851,7 +875,7 @@ final class AppController: NSObject {
     }
 
     private func updateRestartAvailability() {
-        let reason = LocalModels.shared.downloading
+        let reason = KevModel.shared.busy ? "Wait for Kev to finish before restarting." : LocalModels.shared.downloading
             ? "Finish or cancel the model download before restarting."
             : AppUpdater.restartBlocker(state, session: session, hasDraft: hasDraft)
         if settingsModel.updater.blocker != reason { settingsModel.updater.blocker = reason }

@@ -30,7 +30,7 @@ struct LocalPlan: Equatable {
     }
 }
 
-private final class LoopbackOnly: NSObject, URLSessionTaskDelegate {
+final class LoopbackOnly: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -244,26 +244,40 @@ struct LocalModelCard: View {
 
     var body: some View {
         if local.phase != .hidden {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: local.phase == .ready ? "checkmark.circle.fill" : "arrow.down.circle")
-                    .font(.system(size: 14)).foregroundStyle(Theme.accentInk)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Local models").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
-                    Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if case let .pulling(_, progress) = local.phase, let progress {
-                        ProgressView(value: progress).progressViewStyle(.linear)
-                    }
-                    if setup && local.phase != .ready {
-                        Button("Choose a different model or provider…", action: local.openSettings)
-                            .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.accentInk)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                action
-            }
-            .padding(.horizontal, 13).padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 11).fill(Theme.fieldFill))
-            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            ModelDownloadCard(title: "Local models", detail: detail, ready: local.phase == .ready) {
+                if case let .pulling(_, progress) = local.phase, let progress {
+                    ProgressView(value: progress).progressViewStyle(.linear)
+                }
+                if setup && local.phase != .ready {
+                    Button("Choose a different model or provider…", action: local.openSettings)
+                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.accentInk)
+                }
+            } action: { action }
         }
+    }
+}
+
+struct ModelDownloadCard<Extra: View, Action: View>: View {
+    let title: String
+    let detail: String
+    let ready: Bool
+    @ViewBuilder var extra: Extra
+    @ViewBuilder var action: Action
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: ready ? "checkmark.circle.fill" : "arrow.down.circle")
+                .font(.system(size: 14)).foregroundStyle(Theme.accentInk)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(detail).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                extra
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            action
+        }
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 11).fill(Theme.fieldFill))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Theme.fieldBorder, lineWidth: 1))
     }
 }

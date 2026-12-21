@@ -93,10 +93,10 @@ Build and open the app (`make app && open shell/build/Wingsuit.app`). On first l
 
 | Order | Permission | Why Wingsuit needs it | How macOS asks | Pane |
 |---|---|---|---|---|
-| 1 | **Microphone** | to hear you; audio goes to the core on this Mac | a dialog: click **Allow** | Privacy & Security › Microphone |
-| 2 | **Accessibility** | for agents (through embedded cua-driver) to read windows and press buttons in the background | a dialog, then turn on **Wingsuit** in Settings | Privacy & Security › Accessibility |
-| 3 | **Input Monitoring** | for Esc Esc (stop everything), and to notice when you type in a window an agent is using, so the agent steps back | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
-| 4 | **Screen & System Audio Recording** | to capture the window an agent works in, for cua-driver and text recognition; never apps on the "Never look at" list | turn on **Wingsuit** in Settings, then **Quit & Reopen** (or quit and reopen it from the menu) | Privacy & Security › Screen & System Audio Recording |
+| 1 | **Microphone** | to hear voice commands and use Always listening on this Mac | a dialog: click **Allow** | Privacy & Security › Microphone |
+| 2 | **Accessibility** | to read controls, click buttons and type in other apps | a dialog, then turn on **Wingsuit** in Settings | Privacy & Security › Accessibility |
+| 3 | **Input Monitoring** | to stop all agents when you press Esc twice and pause an agent when you take over | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
+| 4 | **Screen & System Audio Recording** | to read text in windows that Accessibility cannot read | turn on **Wingsuit** in Settings, then **Quit & Reopen** (or quit and reopen it from the menu) | Privacy & Security › Screen & System Audio Recording |
 
 To open a pane yourself:
 
@@ -210,3 +210,7 @@ make setup-evals         # asks for each permission; stay at the keyboard
 ```
 
 It prints what it is about to do before each prompt. Allow your terminal for every app it lists, and turn your terminal on under Privacy & Security › Accessibility if it asks. On success it records `~/Library/Application Support/Wingsuit/evals-setup-ok`, and `make eval` refuses to start without that file.
+
+## Rebuild the same app
+
+Quit Wingsuit and run `make dev` from the checkout you want to use. This builds, signs and replaces `/Applications/Wingsuit.app`, then opens it. All branches use the same settings, traces and logs in `~/Library/Application Support/Wingsuit`. Keep the Wingsuit Dev keychain so macOS can recognize future builds. The first switch from an ad-hoc build may require permission again.

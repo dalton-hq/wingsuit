@@ -72,6 +72,9 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 
 command -v git >/dev/null || { echo "kev.sh: git is required" >&2; exit 1; }
+if [ "${WINGSUIT_INSTALL_UV:-0}" = 1 ] && ! command -v uv >/dev/null && [ ! -x "$HOME/.local/bin/uv" ]; then
+  brew install uv
+fi
 UV="$(command -v uv || true)"
 [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
 [ -z "$UV" ] && { echo "kev.sh: uv is required (https://docs.astral.sh/uv/)" >&2; exit 1; }

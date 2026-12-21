@@ -1,8 +1,8 @@
 import SwiftUI
 
 // Toasts (glass doc § Sizes): a 30 pt glass capsule with a dot, the message and an optional action
-// link. They open from the pill (the first card in its stack) and follow it. The only one today is
-// Always listening being down: the core's `copy::ALWAYS_DOWN` waiting bar. Its "Fix it" opens
+// link. They open from the pill (the first card in its stack) and follow it. Permission notices open Privacy.
+// Always listening uses the core's `copy::ALWAYS_DOWN` waiting bar. Its "Fix it" opens
 // Settings › Voice, where Hold or Tap work without it; it never starts a process.
 
 enum ToastMetrics {
@@ -22,8 +22,11 @@ enum ToastAction: Equatable {
     /// Opens Settings at the page with the fix.
     case fixIt(SettingsSection)
 
+    /// Name the destination when a permission needs attention.
     var title: String {
         switch self {
+        // Distinguish Wingsuit settings from the macOS pane on the next screen.
+        case .fixIt(.privacy): return "Open Privacy Settings"
         case .fixIt: return "Fix it"
         }
     }
@@ -49,7 +52,12 @@ enum ToastRules {
     static let alwaysDown =
         "Always listening isn't working right now, so I let that go. Switch to Hold or Tap in Settings \u{203a} Voice."
 
+    /// Offer fixes only for known Wingsuit warnings.
     static func from(bar: BarState) -> Toast? {
+        // The pill has little room for instructions, so offer the fix beside it.
+        if SetupActions.permission(for: bar) != nil {
+            return Toast(message: bar.text, level: .warning, action: .fixIt(.privacy))
+        }
         guard bar.kind == .waiting, bar.text == alwaysDown else { return nil }
         return Toast(message: "Always listening isn't working", level: .warning, action: .fixIt(.voice))
     }

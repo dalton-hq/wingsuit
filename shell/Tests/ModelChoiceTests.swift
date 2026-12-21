@@ -266,7 +266,7 @@ func modelChoiceTests() {
 
     test("Models and Safety have separate settings") {
         expectEqual(SettingsSection.allCases.map(\.title),
-                    ["General", "Voice", "Models", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
+                    ["General", "Voice", "Models", "Privacy", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
         let models = SettingsSection.models.groups
         expectEqual(models.map(\.heading), ["Model", "Providers", "Advanced"])
         expectEqual(models.map(\.kind), [.model, .providers, .rows])

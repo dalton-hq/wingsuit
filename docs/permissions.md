@@ -1,6 +1,6 @@
 # Permissions
 
-Use **Setup…** in the Wingsuit menu to grant the four permissions below. macOS may ask again after an update to an ad-hoc signed build. See [onboarding](onboarding.md#if-something-asks-again) for help with repeated prompts.
+Open **Wingsuit → Settings → Privacy** to review the four permissions below at any time. Choose **Allow…** to ask macOS for access. If access is off, choose **Open System Settings** and turn on **Wingsuit**. Return to Privacy to check again and relaunch if prompted. macOS may ask again after an update to an ad-hoc signed build. See [onboarding](onboarding.md#if-something-asks-again) for help with repeated prompts.
 
 All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded inside it, so macOS charges cua-driver's use of Accessibility and Screen Recording to Wingsuit.app too. You never grant anything to "Cua Driver" separately.
 
