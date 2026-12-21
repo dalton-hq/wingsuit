@@ -142,9 +142,16 @@ done
 mkdir "$check/bin" "$check/home"
 ln -s "$PWD/Wingsuit.app/Contents/MacOS/wingsuit-core" "$check/bin/wingsuit"
 (
-  export PATH=/usr/bin:/bin HOME="$check/home"
+  export PATH=/usr/bin:/bin HOME="$check/home" WINGSUIT_HOME="$check/home/Wingsuit"
   "$check/bin/wingsuit" --version | grep -Fx "wingsuit $version"
   "$check/bin/wingsuit" models install --dry-run | grep -i 'Settings'
+  # Check the extracted core with a fresh profile, including persistence across launches.
+  key=safety.always_allow_mouse_keyboard
+  "$check/bin/wingsuit" config get "$key" | grep -Fx false
+  for allowed in true false; do
+    "$check/bin/wingsuit" config set "$key" "$allowed"
+    "$check/bin/wingsuit" config get "$key" | grep -Fx "$allowed"
+  done
 )
 cd "$stage"
 compact="$name-compact.zip"

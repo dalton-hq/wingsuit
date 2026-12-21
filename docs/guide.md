@@ -6,14 +6,14 @@ The [README](../README.md) is the short version. This page has the details: what
 
 Steps that normally have a countdown run as soon as the other checks pass. There is no countdown on screen or spoken warning. This includes requests from the pill, voice, CLI and MCP. Check the recipient, amount or file name before asking. **Stop** and **Esc Esc** cancel pending work and cannot undo an action already sent to an app.
 
-In the 0.1.5 download, Wingsuit asks before borrowing your mouse.
+**Mouse and keyboard access.** Wingsuit tries background actions first. By default, it asks before using your mouse or keyboard in the foreground. Starting in 0.1.6, turn on **Settings → Safety → Always allow mouse and keyboard** to skip that prompt across apps while Wingsuit is open. The 0.1.5 download asks before borrowing your mouse and has no switch.
 
-**Source builds after 0.1.5** also support foreground keyboard input. By default, Wingsuit asks before using your mouse or keyboard in the foreground. To skip that prompt across apps, turn on **Settings → Safety → Always allow mouse and keyboard**. This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
+This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
 
 Questions and cloud consent still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
 
 <details>
-<summary>See the Safety settings in the source build</summary>
+<summary>See the Safety settings in 0.1.6</summary>
 
 ![Safety settings explain automatic approval, mouse permission and which apps are hidden from agents](media/settings-safety-dark.png)
 
@@ -47,7 +47,7 @@ The agent follows its own clicks, to another site or into a new tab. If you swit
 
 On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself.
 
-**Text entry and replies in source builds after 0.1.5**
+**Text entry and replies in 0.1.6**
 
 You can specify how to enter or submit text, or let Wingsuit choose based on the controls and focus it sees. If the app explicitly refuses background typing, Wingsuit can use your keyboard with permission. It rechecks the field and its contents before typing, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
 
