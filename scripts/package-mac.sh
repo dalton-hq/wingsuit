@@ -54,7 +54,6 @@ if [[ $1 == --interim ]]; then cp shell/Resources/InterimSigner.sha1 "$res/"; fi
 cp models/compose.yaml "$res/models/"
 cp scripts/{fetch-models,fetch-voxtral}.sh "$res/scripts/"
 scripts/stage-speech-runtime.sh "$contents"
-scripts/stage-cua-driver.sh "$contents"
 scripts/stage-ollama.sh "$contents"
 cp LICENSE THIRD_PARTY.md "$res/Notices/"
 python3 scripts/release-notices.py > "$res/Notices/Third-party notices.txt"
@@ -133,7 +132,7 @@ cmp "$root/shell/Resources/UpdateKey.pub" Wingsuit.app/Contents/Resources/Update
 if [[ $1 == --interim ]]; then
   cmp "$root/shell/Resources/InterimSigner.sha1" Wingsuit.app/Contents/Resources/InterimSigner.sha1
 fi
-for exe in Wingsuit.app/Contents/{MacOS/{Wingsuit,wingsuit-core},Helpers/{ollama,llama-server,cua-driver,speech-embed},Frameworks/*.dylib}; do
+for exe in Wingsuit.app/Contents/{MacOS/{Wingsuit,wingsuit-core},Helpers/{ollama,llama-server,wingsuit-cua-driver,speech-embed},Frameworks/*.dylib}; do
   lipo "$exe" -verify_arch arm64
   if LC_ALL=C grep -aFq "$HOME/" "$exe"; then echo "Build path in $exe" >&2; exit 1; fi
   if otool -L "$exe" | grep -Eq '/(opt/homebrew|usr/local|Users)/'; then echo "External dependency in $exe" >&2; exit 1; fi

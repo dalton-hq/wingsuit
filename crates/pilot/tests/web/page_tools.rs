@@ -1504,6 +1504,37 @@ fn submit_form() -> WindowSnapshot {
 }
 
 #[tokio::test(start_paused = true)]
+async fn losing_the_document_does_not_confirm_a_pointer_click() {
+    let (probe, _, llm) = page_pilot_on(submit_form(), &[SOLVED]);
+    panel(&probe, "submit the order").await;
+    let n = numbers(&observation(&llm, 0), "Submit order")[0];
+    let press = format!(
+        r#"{{"note":"Submitting","actions":[{{"do":"click","n":{n}}}],"answer":null,"ask":null,"done":false}}"#
+    );
+    let page = submit_form();
+    let win = page.info.win;
+    let (p, _, _) = page_pilot_on(page, &[&press, SOLVED]);
+    p.fake.pointer_only(win);
+    p.fake.points_land(win);
+    p.fake.presses_noop(win);
+    p.fake.on_click("m:40", |s| {
+        s.elements.retain(|e| e.idx == 31);
+    });
+    panel(&p, "submit the order").await;
+    assert_eq!(point_clicks(&p).len(), 1);
+    assert!(pointer_asks(&p).is_empty());
+    let spans = p.sink.spans();
+    let click = spans
+        .iter()
+        .find(|s| s.name == names::DRIVE_ACTION && s.attrs["do"] == "click")
+        .unwrap();
+    assert_eq!(
+        click.attrs["outcome"],
+        "failed: the page disappeared. Check the result before trying again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_submit_the_page_ignored_goes_once_more_by_the_pointer() {
     let (probe, _, probe_llm) = page_pilot_on(submit_form(), &[SOLVED]);
     panel(&probe, "submit the order").await;

@@ -43,7 +43,6 @@ cp models/compose.yaml "$res/models/"
 cp scripts/{fetch-models,fetch-voxtral}.sh "$res/scripts/"
 # Include the tools for speech, app control and local models.
 scripts/stage-speech-runtime.sh "$contents"
-scripts/stage-cua-driver.sh "$contents"
 scripts/stage-ollama.sh "$contents"
 
 # Build the Rust core with the dependency versions recorded in the repository.

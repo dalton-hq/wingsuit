@@ -1,0 +1,30 @@
+--- a/crates/platform-macos/src/input/skylight.rs
++++ b/crates/platform-macos/src/input/skylight.rs
+@@ -752,1 +752,5 @@
+ pub(super) fn set_integer_field(event_ptr: *mut c_void, field: u32, value: i64) -> bool {
++    // Field 58 is the macOS event timestamp. Keep the time set by Core Graphics.
++    if field == 58 {
++        return false;
++    }
+@@ -762,1 +766,21 @@
++#[test]
++fn wingsuit_preserves_mouse_event_time() {
++    use core_graphics::event::{CGEvent, CGEventType, CGMouseButton};
++    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
++    use core_graphics::geometry::CGPoint;
++    use foreign_types::ForeignType;
++    extern "C" {
++        fn CGEventGetTimestamp(event: *mut c_void) -> u64;
++    }
++    let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
++    let event = CGEvent::new_mouse_event(
++        source, CGEventType::LeftMouseDown, CGPoint::new(1.0, 1.0), CGMouseButton::Left,
++    ).unwrap();
++    let ptr = event.as_ptr().cast();
++    // The event stays in memory and is never posted.
++    let before = unsafe { CGEventGetTimestamp(ptr) };
++    assert!(!set_integer_field(ptr, 58, 123_456_789));
++    assert_eq!(unsafe { CGEventGetTimestamp(ptr) }, before);
++}
++
+ /// Return the Skylight main connection ID for the current process.

@@ -6,7 +6,7 @@ Wingsuit is distributed under the [MIT license](LICENSE). Each bundled component
 
 | Component | License and attribution | Files in `Notices` |
 |---|---|---|
-| [Cua Driver 0.76.3](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.76.3) embedded CLI | MIT · Cua AI, Inc. | `Cua Driver LICENSE.txt`, `Cua Driver THIRD_PARTY_NOTICES.md` |
+| [Cua Driver 0.76.3](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.76.3) embedded CLI with [macOS timestamp patch](scripts/cua-event-time.patch) | MIT · Cua AI, Inc. | `Cua Driver LICENSE.txt`, `Cua Driver THIRD_PARTY_NOTICES.md` |
 | [Ollama 0.40.25](https://github.com/ollama/ollama/releases/tag/v0.40.25) | MIT · Ollama | `Ollama/GO_LICENSE` includes the Go dependencies |
 | llama.cpp, MLX Metal 3 and MLX-C | MIT · ggml authors, Apple Inc. and ml-explore | `Ollama/` contains the component licenses and additional credits |
 | XGrammar | Apache-2.0 · XGrammar contributors | `Ollama/XGRAMMAR_LICENSE`, `Ollama/XGRAMMAR_NOTICE` |

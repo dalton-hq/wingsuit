@@ -109,12 +109,13 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/Upda
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	if [[ -n "$(EXTRA_RESOURCES)" ]]; then ditto "$(EXTRA_RESOURCES)" "$(APP)/Contents/Resources"; fi
+	"$(REPO_ROOT)/scripts/stage-cua-driver.sh" "$(abspath $(APP))/Contents"
 	"$(REPO_ROOT)/scripts/stage-kev.sh" "$(abspath $(APP))/Contents"
 	cp Resources/UpdateKey.pub $(APP)/Contents/Resources/
 	mkdir -p $(APP)/Contents/Resources/UpdateSigning
 	# Local installs reuse these on every update. Their core still needs the local
 	# library entitlement even when the downloaded app was signed with Developer ID.
-	cp scripts/sign.sh scripts/_signing-common.sh Resources/Wingsuit.entitlements $(APP)/Contents/Resources/UpdateSigning/
+	cp scripts/sign.sh scripts/_signing-common.sh Resources/Wingsuit.entitlements Resources/CuaDriver.entitlements $(APP)/Contents/Resources/UpdateSigning/
 	plutil -lint $(APP)/Contents/Info.plist
 	cp $(BUILD)/Wingsuit $(APP)/Contents/MacOS/Wingsuit
 	if [[ -f "$(CORE)" ]]; then \
@@ -124,7 +125,7 @@ app: $(BUILD)/Wingsuit $(BUILD)/AppIcon.icns Resources/Info.plist Resources/Upda
 	fi
 	# Hash the binaries before signing. Paths, checkout state and signing time do not enter the fingerprint.
 	cd $(APP)/Contents/MacOS; \
-	  files=(Wingsuit); if [[ -f $(CORE_NAME) ]]; then files+=($(CORE_NAME)); fi; \
+	  files=(Wingsuit ../Helpers/wingsuit-cua-driver); if [[ -f $(CORE_NAME) ]]; then files+=($(CORE_NAME)); fi; \
 	  build_id="$$(shasum -a 256 "$${files[@]}" | awk '{print $$1}' | shasum -a 256 | cut -c1-10)"; \
 	  plutil -insert WingsuitBuildID -string "$$build_id" ../Info.plist
 	if [[ -f "$(ORT_DYLIB)" ]]; then \

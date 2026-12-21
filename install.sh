@@ -244,9 +244,9 @@ cua_is_pinned() {   # the cua-driver we can find reports exactly the pinned vers
   bin="$(find_cua)" || return 1
   "$bin" --version 2>/dev/null | grep -Eq "(^|[^0-9.])${CUA_VERSION//./\\.}($|[^0-9.])"
 }
-cua_ok=0
-if cua_is_pinned; then cua_ok=1; fi
-if [[ $cua_ok == 1 ]]; then
+if [[ -x "$app_dest/Contents/Helpers/wingsuit-cua-driver" ]]; then
+  say ok "Using the driver bundled with Wingsuit"
+elif cua_is_pinned; then
   say ok "already installed: $("$(find_cua)" --version 2>/dev/null | head -1)"
 elif [[ $dry == 1 ]]; then
   say would "download $CUA_INSTALL_URL to install.sh, then run:"

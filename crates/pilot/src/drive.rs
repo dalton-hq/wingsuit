@@ -3527,6 +3527,14 @@ struct Did {
 }
 
 impl Did {
+    fn page_disappeared(scratch: &mut Scratch) -> Self {
+        scratch.point_lands = None;
+        Self {
+            flow: Flow::Look,
+            ..Self::guided("the page disappeared. Check the result before trying again")
+        }
+    }
+
     fn presented(opened: bool) -> Self {
         Self {
             ok: opened,
@@ -5845,6 +5853,13 @@ async fn act_one(
         }
         _ => {}
     }
+    if matches!(act.verb, Verb::Click | Verb::Select)
+        && let Some(after) = &acted.page_after
+        && tab::lost_document(after, win)
+        && acted.stepped.cant_tell.is_none()
+    {
+        return Did::page_disappeared(scratch);
+    }
     if let Some(t) = acted.stepped.cant_tell.clone() {
         // The driver says the press did nothing, and the page showed no change: it did not go
         // through. A page control that takes no press in the background (Dia's buttons) takes a
@@ -7222,6 +7237,9 @@ async fn by_pointer(
     if let Some(png) = shot {
         scratch.shot = Some((win.win, scratch.batch, png));
     }
+    if tab::lost_document(&before, win) {
+        return Err(Did::page_disappeared(scratch));
+    }
     let before_state = request.state(&before);
     if earlier.is_some_and(|e| e.state != before_state) {
         return Ok(Pointed::Late);
@@ -7321,6 +7339,9 @@ async fn by_pointer(
             () = sleep(POINTER_POLL) => {}
         }
         let after = read().await?;
+        if tab::lost_document(&after, win) {
+            return Err(Did::page_disappeared(scratch));
+        }
         let moved = request.state(&after) != before_state;
         if moved || started.elapsed() >= how.wait {
             scratch.after = Some(Reread {

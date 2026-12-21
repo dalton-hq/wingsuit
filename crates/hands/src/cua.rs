@@ -109,7 +109,7 @@ fn install_locations(exe: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
         && macos.ends_with("Contents/MacOS")
         && let Some(contents) = macos.parent()
     {
-        locations.push(contents.join("Helpers/cua-driver"));
+        locations.push(contents.join("Helpers/wingsuit-cua-driver"));
     }
     locations.push(PathBuf::from(APP_BINARY));
     if let Some(home) = home {
@@ -2779,7 +2779,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let contents = root.join("My Apps/Wingsuit.app/Contents");
         let core = contents.join("MacOS/wingsuit-core");
-        let helper = contents.join("Helpers/cua-driver");
+        let helper = contents.join("Helpers/wingsuit-cua-driver");
         let cli = root.join("wingsuit");
         std::fs::create_dir_all(core.parent().unwrap()).unwrap();
         std::fs::write(&core, b"").unwrap();
