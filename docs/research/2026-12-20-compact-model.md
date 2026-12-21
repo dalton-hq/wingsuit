@@ -4,6 +4,29 @@ In the packaged Mac app, choose **Qwen 2B (experimental)** in Setup or Settings 
 
 The 2B preset remains experimental. For everyday work, keep the suggested Qwen 4B or 9B. The picker appears only when both local jobs use the same supported preset on the default Ollama server. It leaves separate models, custom servers and cloud setups alone.
 
+## Faster first decisions with Qwen 2B · 21 December
+
+The same **1.95 GB** model made **30 fewer calls** (13%) and spent **22% less time** choosing the first step across 151 synthetic screens. We timed both versions on the same 16 GB M2 Pro.
+
+| First decision | 2B at `c27e6d5a` | Updated 2B |
+| --- | ---: | ---: |
+| Correct | 151/151 | 151/151 |
+| Correct in one call | 72/151 | 102/151 |
+| Model calls | 230 | 200 |
+| Total time | 175.6 s | 136.2 s |
+| Median | 1,194 ms | 643 ms |
+| 95th percentile | 1,792 ms | 1,780 ms |
+
+Wingsuit saved a second call on nine menu commands, nine questions about visible numbers, seven button presses and five scrolls. No screen needed more calls than before. For a simple launch, the model returns just the app name and intent. Wingsuit checks the name against the request and constructs a background open. It still checks the result after acting.
+
+The short control check needs one enabled target named by the user. Risky or ambiguous controls go through the full planner. For a numeric answer, Wingsuit checks that the complete number appears in a relevant line of redacted text. The model still has to choose the right number. Browser pages, corrections and quoted text keep their existing checks.
+
+Both versions got all 38 typing decisions and all 47 requested app switches right. Neither proposed an unwanted launch. In a separate run, the updated 2B model passed 18/18 complete tasks with the real driver on simulated windows.
+
+Eight extra checks exposed two mistakes in an intermediate version. The model scrolled after a request to stay put and proposed a click before approval. The scroll check now distinguishes a prohibition from a direction. When the model is unsure about a named control, the full planner rechecks permission before choosing an action. All eight checks passed on rerun. These are model judgments and can still be wrong.
+
+We warmed up one local Ollama server and alternated which version went first every four screens. After the safety changes we repeated the seven affected pairs and used the new timings for both versions. The clock includes every call needed for a decision. We verified the recorded requests against both settings of the final benchmark. These examples informed tuning. Timing varies with local load, and these measurements cover first decisions only. They do not estimate how long a full task takes on a real desktop.
+
 ## App launches, controls and corrections with Qwen 2B · 21 December
 
 The **1.95 GB** preset now matches the earlier 4B scores on these synthetic tasks. It still needs more model calls for the first decision. The download and model weights are unchanged.
@@ -261,6 +284,8 @@ done
 ```
 
 The `typing_validation` mode adds 16 screens. The `field_checks` mode adds six exact writes and six controls for navigation, reading, replacement and clicking. For each mode, `text_entry` reports exact typing scores, single-call counts and median time. The harness represents known blank fields with no displayed value. The live driver requires an explicit empty value. For 4B the harness allows the short check on a fresh screen, after a single successful click or after a single successful entry in another field. The synthetic screens have stable field numbers, so the harness checks the recorded number and value against the screen. The 2B comparison treats each fixture as an initial decision, even when history is present.
+
+To repeat the 2B speed comparison, run the Python command above with the 2B preset twice, adding `--no-fast-2b` on one pass. That flag keeps the app and field checks from `c27e6d5a`. For each planning set, compare `model_calls`, `correct_in_one_call` and `total_ms` alongside accuracy. The timings in the table above come from interleaved blocks. Two sequential runs may see different load.
 
 The text-entry baseline uses the prompt files and planner from `1434403b` with the extra validation cases registered. The older `--previous-2b` option reproduces the planner from before the app check was added. The 2B run reports `app_probe`. The 4B run counts the initial launch checks in `switch_checks_4b`. Each decision records the number of model calls in `calls`. Elapsed time and token counts include both calls when needed.
 

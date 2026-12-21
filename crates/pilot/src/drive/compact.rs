@@ -9,6 +9,10 @@ use crate::{commit, secrets, skills::Selector, verify};
 use serde_json::json;
 use wingsuit_llm::ollama::{COMPACT_MODEL, SMALL_MODEL};
 
+mod first;
+use first::Offer;
+pub(super) use first::reading;
+
 /// Use the tested preset tags only. A custom tag can have different weights or instructions.
 pub(super) fn supports(model: &str) -> bool {
     matches!(model, COMPACT_MODEL | SMALL_MODEL)
@@ -178,8 +182,8 @@ fn require_app(choice: &mut serde_json::Value) {
         .insert(1, json!("action_app"));
 }
 
-/// Only one background open or one exact write to a known blank field can
-/// act directly. A verified write can also finish without another action.
+/// A short decision can supply one independently grounded step. Unresolved
+/// requests go through the window planner on the same observation ticket.
 pub(super) struct AppProbe<'a> {
     pub request: LlmRequest,
     goal: &'a str,
@@ -192,6 +196,7 @@ pub(super) struct AppProbe<'a> {
 
 enum ProbeKind<'a> {
     App,
+    First(Offer<'a>),
     Question,
     Write(Literal<'a>),
     Confirm,
@@ -245,6 +250,19 @@ impl<'a> AppProbe<'a> {
                 ),
                 ProbeKind::Write(field),
             )
+        } else if model == COMPACT_MODEL
+            && new_request
+            && !obs.page
+            && !goal.contains(super::ADDITION)
+            && !goal.contains(['"', '“', '”'])
+            && (obs.reading.is_some()
+                || !goal
+                    .trim_end_matches(['.', '?', '!'])
+                    .contains(['.', '?', '!', '\n']))
+        {
+            let offer = Offer::for_window(goal, obs);
+            let (schema, prompt, text) = offer.request(current, goal);
+            (schema, prompt, text, ProbeKind::First(offer))
         } else if four_b
             && new_request
             && !goal.contains(['"', '“', '”'])
@@ -416,6 +434,9 @@ impl<'a> AppProbe<'a> {
             "prerequisite" if matches!(self.kind, ProbeKind::Write(_)) => {
                 Some(include_str!("../prompts/drive-2b-prerequisite.md"))
             }
+            "other" if matches!(self.kind, ProbeKind::First(Offer::Control { .. })) => {
+                Some(include_str!("../prompts/drive-2b-permission.md"))
+            }
             "other" | "elsewhere" => Some(include_str!("../prompts/drive-2b-action.md")),
             _ => None,
         }
@@ -428,9 +449,22 @@ impl<'a> AppProbe<'a> {
         plan: &mut LlmRequest,
         obs: &Observed,
     ) -> AppDecision {
-        let Some(choice) = parse_json(text) else {
+        let Some(mut choice) = parse_json(text) else {
             return AppDecision::Observe;
         };
+        if let ProbeKind::First(offer) = &self.kind {
+            match offer.resolve(self.goal, choice) {
+                first::Reply::Plan(turn) => {
+                    *text = turn.to_string();
+                    return AppDecision::Ready;
+                }
+                first::Reply::Intent(intent) => {
+                    // A short app name still needs all the normal launch checks.
+                    choice = intent;
+                    *text = choice.to_string();
+                }
+            }
+        }
         if matches!(self.kind, ProbeKind::Confirm) {
             if choice == json!({"remaining":"nothing"}) {
                 *text = r#"{"done":true}"#.into();
@@ -525,7 +559,7 @@ impl<'a> AppProbe<'a> {
         }
         // A question check cannot authorize an action, even on servers
         // that ignore the schema.
-        if !matches!(self.kind, ProbeKind::App) {
+        if !matches!(self.kind, ProbeKind::App | ProbeKind::First(_)) {
             return None;
         }
         let updated_switch = self.earlier.is_some() && choice["intent"] == "switch_app";

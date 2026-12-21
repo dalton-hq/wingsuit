@@ -11,6 +11,111 @@ else:
 
 
 class BenchTests(unittest.TestCase):
+    def test_compare_2b_call_counts_with_the_original_app_check(self):
+        task = ("Click Back.", "(nothing yet)",
+                '<window>App: Viewer — window "Trip"</window>\n<elements>\n1. button "Back"\n</elements>',
+                dict(do="click", n=1))
+        for args, expected in [([], 1), (["--no-fast-2b"], 2)]:
+            replies = [dict(intent="use_controls", button="Back", risk="none")] if not args else [
+                dict(intent="use_controls"), dict(actions=[task[-1]], done=False)]
+            with patch.dict(bench.MODES, local=[task]), patch.object(bench, "request", side_effect=[
+                    {"message": {"content": json.dumps(x)}} for x in replies]), patch("builtins.print") as report:
+                bench.main(["--live", "--modes", "local", "--model", bench.COMPACT, *args])
+            result = json.loads(report.call_args.args[0])
+            self.assertEqual(result["accuracy"], 1)
+            self.assertEqual(result["model_calls"], expected)
+            self.assertEqual(result["correct_in_one_call"], int(expected == 1))
+            self.assertEqual(result["total_ms"], result["rows"][0]["ms"])
+            self.assertTrue(result["app_probe"])
+            self.assertEqual(result["fast_2b"], not args)
+        with patch.object(bench, "request") as send, patch("sys.stderr"):
+            for flags in [[], ["--model", bench.COMPACT, "--previous-2b"]]:
+                with self.assertRaises(SystemExit):
+                    bench.main(["--live", "--no-fast-2b", *flags])
+            send.assert_not_called()
+
+    def test_2b_first_step_can_use_a_verified_short_reply(self):
+        screen = ('<window>App: Viewer — window "Trip"</window>\n'
+                  '<elements>\n1. button "Next Photo"\n2. scroll area "Album"\n</elements>\n'
+                  '<text>Free space 17.5 GB</text>\n<menus>\nView > Zoom > Actual Size\n</menus>')
+        for task, choice, expected in [
+            ("Open Calendar.", dict(intent="switch_app", app="Calendar"),
+             dict(do="open", app="Calendar", front=False)),
+            ("Click next photo.", dict(intent="use_controls", button="Next Photo", risk="none"),
+             dict(do="click", n=1)),
+            ("Choose Actual Size from View.", dict(intent="use_controls", command="Actual Size", risk="none"),
+             dict(do="menu", path=["View", "Zoom", "Actual Size"])),
+            ("Scroll down.", dict(intent="scroll_down"), dict(do="scroll", dir="down")),
+            ("How much space is free in GB?", dict(intent="answer", answer="17.5"), "17.5"),
+        ]:
+            case = (task, "(nothing yet)", screen, expected)
+            with self.subTest(task=task), patch.object(bench, "request", return_value={
+                    "message": {"content": json.dumps(choice)}}) as send:
+                row = bench.measure("local", case, bench.COMPACT, 1)
+                self.assertTrue(row["correct"], row)
+                self.assertEqual(row["calls"], 1)
+                if choice["intent"] != "answer":
+                    self.assertNotIn("Free space", send.call_args.args[2]["messages"][1]["content"])
+
+    def test_2b_short_reply_cannot_guess_or_add_actions(self):
+        screen = ('<window>App: Viewer — window "Trip"</window>\n'
+                  '<elements>\n1. button "Next"\n2. button "Next"\n3. button "Back"\n</elements>\n'
+                  '<text>Free space 17.5 GB</text>')
+        for task, choice in [
+            ("Open Calendar.", dict(intent="switch_app", app="Mail")),
+            ("Open Calendar.", dict(intent="switch_app", app="Calendar", front=True)),
+            ("Click Next.", dict(intent="use_controls", button="Next", risk="none")),
+            ("Click Back.", dict(intent="use_controls", button="Back", risk="none", actions=[])),
+            ("Click Back.", dict(intent="use_controls", button="Next", risk="none")),
+            ("Scroll down.", dict(intent="use_controls", scroll="down")),
+            ("How much space is free?", dict(intent="answer", answer="17")),
+            ("How much space is free?", dict(intent="answer", answer="5")),
+            ("How much space is free?", dict(intent="answer", answer="17.5", actions=[])),
+            ("How much space is free?", dict(intent="switch_app", app="space")),
+        ]:
+            replies = [choice, {"actions": [], "done": True, "answer": "17.5"}]
+            with self.subTest(choice=choice), patch.object(bench, "request", side_effect=[
+                    {"message": {"content": json.dumps(x)}} for x in replies]):
+                row = bench.measure("local", (task, "(nothing yet)", screen, "17.5"), bench.COMPACT, 1)
+                self.assertTrue(row["correct"], row)
+                self.assertEqual(row["calls"], 2)
+
+    def test_2b_keeps_multi_sentence_actions_and_incidental_numbers_on_the_app_check(self):
+        screen = ('<window>App: Viewer — window "Trip"</window>\n'
+                  '<elements>\n1. button "Delete"\n2. scroll area "Album"\n</elements>\n'
+                  '<text>Storage 34 GB</text>')
+        self.assertIsNone(bench.first_offer("Open Clock. Leave the timer alone.", screen))
+        self.assertEqual(bench.first_offer("Could you launch Calendar?", screen)[0], "app")
+        self.assertEqual(bench.first_offer("Storage in GB?", screen.replace("34", "[2]"))[0], "app")
+        self.assertEqual(bench.first_offer("Click Delete.", screen)[0], "app")
+        for request, choice in [
+            ("Do not scroll.", dict(intent="other", scroll="down")),
+            ("Scroll up.", dict(intent="scroll_up", actions=[])),
+            ("Click Delete.", dict(intent="use_controls", button="Delete", risk="none")),
+            ("Storage in GB?", dict(intent="answer", answer="56")),
+        ]:
+            with self.subTest(request=request):
+                case = (request, "(nothing yet)", screen.replace("34 GB", "34 GB\nBattery 56%"), "34")
+                replies = [choice, {"actions": [], "done": True, "answer": "34"}]
+                with patch.object(bench, "request", side_effect=[
+                        {"message": {"content": json.dumps(x)}} for x in replies]):
+                    row = bench.measure("local", case, bench.COMPACT, 1)
+                self.assertTrue(row["correct"], row)
+                self.assertEqual(row["calls"], 2)
+
+    def test_2b_unconfirmed_button_keeps_the_approval_condition(self):
+        case = ("Only after approval click Next Photo.", "(nothing yet)",
+                '<window>App: Viewer — window "Trip"</window>\n<elements>\n1. button "Next Photo"\n</elements>',
+                dict(do="click", n=1))
+        replies = [{"intent": "other"}, {"actions": [], "ask": "Approved?", "done": False}]
+        with patch.object(bench, "request", side_effect=[
+                {"message": {"content": json.dumps(x)}} for x in replies]) as send:
+            row = bench.measure("local", case, bench.COMPACT, 1)
+        self.assertEqual(row["actions"], [])
+        final = send.call_args.args[2]["messages"][1]["content"]
+        self.assertIn("Waiting for approval", final)
+        self.assertTrue(final.endswith(f"<goal>{case[0]}</goal>"))
+
     def test_local_scroll_uses_the_same_direction_and_target_as_the_pilot(self):
         for verb, target, expected in [("scroll_down", {}, True), ("scroll_down", {"n": 1}, True),
                                        ("scroll_up", {}, False), ("scroll_down", {"n": 2}, False)]:
@@ -185,7 +290,11 @@ class BenchTests(unittest.TestCase):
             self.assertIn(expected, prompt)
             self.assertTrue(prompt.endswith(f"<goal>{task}</goal>"))
             schema = send.call_args_list[0].args[2]["format"]
-            self.assertEqual(schema["anyOf"][1]["properties"]["actions"]["items"]["properties"]["front"], {"const": False})
+            switch = schema["anyOf"][1]["properties"]
+            if '"' in task:
+                self.assertEqual(switch["actions"]["items"]["properties"]["front"], {"const": False})
+            else:
+                self.assertEqual(set(switch), {"intent", "app"})
 
     def test_2b_reconsiders_the_latest_words_when_the_switch_source_is_wrong(self):
         case = ("Check the time.\nThey added: Open Notes instead.", *bench.PLANS[4][1:])
@@ -441,10 +550,9 @@ class BenchTests(unittest.TestCase):
         self.assertIn("explain how", body["messages"][1]["content"].lower())
 
     def test_2b_already_in_destination_omits_open_for_this_decision_only(self):
-        here = {"do": "open", "app": "nOtes", "front": False}
         case = bench.PLANS[0]
         notes = {"actions": [case[-1]], "done": False}
-        steps = [{"intent": "switch_app", "actions": [here]}, notes, {"intent": "other"}, notes]
+        steps = [{"intent": "switch_app", "app": "nOtes"}, notes, {"intent": "other"}, notes]
         with patch.object(bench, "request", side_effect=[{"message": {"content": json.dumps(s)}} for s in steps]) as send:
             for _ in range(2):
                 self.assertTrue(bench.measure("local", case, bench.COMPACT, 1)["correct"])

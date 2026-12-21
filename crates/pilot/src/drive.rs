@@ -868,6 +868,8 @@ struct Observed {
     /// The `<text>` lines `show` can mark, by t-number, with their frames. t-numbers go on
     /// from the last element number, so a t-number used as an element names none.
     text_frames: Vec<(u32, Rect)>,
+    /// Short, complete, redacted evidence without the synthetic t-numbers.
+    reading: Option<String>,
     /// Read as a page: `show` reads it again the same way.
     page: bool,
     /// `<text>` leaves out lines, or ends some short.
@@ -1758,6 +1760,9 @@ async fn observe(
     // What the window says first: a small model answers from what it reads first.
     let room = if cloud { MAX_TEXT_CHARS } else { 0 };
     let (other, cut) = other_text(visible, &list, &typed, max_text, room);
+    let reading = (!cloud && !page && !cut && goal.text.len() <= 512 && goal.text.contains('?'))
+        .then(|| compact::reading(&goal.text, &other))
+        .flatten();
     let mut text_frames = Vec::new();
     if !other.is_empty() {
         // A line `show` can mark leads with its t-number, after every element number.
@@ -1849,6 +1854,7 @@ async fn observe(
         menus,
         unlisted,
         text_frames,
+        reading,
         page,
         cut,
         unread: hidden,

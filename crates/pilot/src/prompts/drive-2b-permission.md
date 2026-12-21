@@ -1,0 +1,1 @@
+Check whether the user authorizes any action NOW. Waiting for approval or a future condition means actions [], done true. Do not act on a prohibition or a request for advice. If the user requests a button in the current window now, click its exact number once with done false.

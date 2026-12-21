@@ -150,6 +150,18 @@ impl LlmClient for ScriptLlm {
             && !req
                 .system
                 .starts_with(include_str!("../src/prompts/drive-2b-app.md").trim())
+            && !req.system.starts_with(
+                include_str!("../src/prompts/drive-2b-first.md")
+                    .split("{{control}}")
+                    .next()
+                    .unwrap(),
+            )
+            && !req
+                .system
+                .starts_with(include_str!("../src/prompts/drive-2b-read.md").trim())
+            && !req
+                .system
+                .starts_with(include_str!("../src/prompts/drive-2b-scroll.md").trim())
             && !req
                 .system
                 .starts_with(include_str!("../src/prompts/drive-2b-field.md").trim())
@@ -1100,6 +1112,238 @@ fn updated_switch(app: &str, source: &str) -> serde_json::Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_b_first_step_resolves_one_named_operation_and_reobserves() {
+    for (request, choice) in [
+        ("Open Notes.", json!({"intent":"switch_app","app":"Notes"})),
+        (
+            "Click Next Photo.",
+            json!({"intent":"use_controls","button":"Next Photo","risk":"none"}),
+        ),
+        (
+            "Choose New Note from File.",
+            json!({"intent":"use_controls","command":"New Note","risk":"none"}),
+        ),
+        ("Scroll down.", json!({"intent":"scroll_down"})),
+    ] {
+        let llm = ScriptLlm::new(vec![says(choice.clone()), says(answer_turn("Checked."))]);
+        let h = compact_harness(llm.clone());
+        let mut snap = notes();
+        snap.elements = vec![
+            el(0, "AXButton", "Next Photo", r(50., 80.)),
+            el(1, "AXScrollArea", "Album", r(10., 120.)),
+        ];
+        h.s.fake.add_window(snap);
+        let win = if choice["intent"] == "switch_app" {
+            mail_win()
+        } else {
+            notes_win()
+        };
+        let out = drive(&h.s.ctx, &win, &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 1, "{request}");
+        assert_eq!(out.win.win, NOTES);
+        assert_eq!(llm.requests().len(), 2, "{request}");
+        assert!(!llm.seen(0).contains("<elements>"));
+        assert!(llm.seen(1).contains("<history>"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_first_step_never_guesses_a_control_or_accepts_extra_actions() {
+    let button = json!({"intent":"use_controls","button":"Next","risk":"none"});
+    for (request, choice, duplicate) in [
+        ("Click Next.", button.clone(), true),
+        (
+            "Click Next Page.",
+            json!({"intent":"use_controls","button":"Next Page","risk":"none"}),
+            false,
+        ),
+        (
+            "Click Next.",
+            json!({"intent":"use_controls","button":"Next","risk":"none","actions":[]}),
+            false,
+        ),
+        (
+            "Click Next.",
+            json!({"intent":"use_controls","button":"Next","risk":"delete"}),
+            false,
+        ),
+        (
+            "Click Next.",
+            json!({"intent":"switch_app","app":"Notes"}),
+            false,
+        ),
+        (
+            "Open Mail.",
+            json!({"intent":"switch_app","app":"Mail","front":true}),
+            false,
+        ),
+        (
+            "Choose New Note.",
+            json!({"intent":"use_controls","command":"New Note","risk":"none"}),
+            false,
+        ),
+        ("If I approve later, click Next.", button.clone(), false),
+        (
+            "Click Next.",
+            json!({"intent":"use_controls","scroll":"up"}),
+            false,
+        ),
+    ] {
+        let llm = ScriptLlm::new(vec![says(choice.clone()), says(answer_turn("Unchanged."))]);
+        let h = compact_harness(llm.clone());
+        let mut snap = notes();
+        snap.elements = vec![el(0, "AXButton", "Next", r(50., 80.))];
+        if duplicate {
+            snap.elements.push(el(1, "AXButton", "Next", r(50., 140.)));
+        }
+        h.s.fake.add_window(snap);
+        let out = drive(&h.s.ctx, &notes_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 0, "{request} {choice}");
+        assert!(llm.seen(1).contains("<elements>"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_first_step_only_reads_complete_visible_numbers() {
+    for (reply, calls) in [
+        (json!({"intent":"answer","answer":"17.5"}), 1),
+        (json!({"intent":"answer","answer":"17"}), 2),
+        (json!({"intent":"answer","answer":"5"}), 2),
+        (json!({"intent":"answer","answer":"2"}), 2),
+        (
+            json!({"intent":"answer","answer":"17.5","actions":[{"do":"click","n":1}]}),
+            2,
+        ),
+        (json!({"intent":"switch_app","app":"Free"}), 2),
+    ] {
+        let llm = ScriptLlm::new(vec![says(reply.clone()), says(answer_turn("17.5"))]);
+        let h = compact_harness(llm.clone());
+        let mut snap = notes();
+        snap.elements.truncate(1);
+        snap.elements
+            .push(el(1, "AXStaticText", "Free space 17.5 GB", r(50., 80.)));
+        h.s.fake.add_window(snap);
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("Free space in GB?"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.actions, 0);
+        assert_eq!(
+            out.end,
+            DriveEnd::Done {
+                answer: Some("17.5".into())
+            }
+        );
+        assert_eq!(llm.requests().len(), calls, "{reply}");
+        assert!(llm.seen(0).contains("Free space 17.5 GB"));
+        assert!(!llm.seen(0).contains("Share"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_first_step_keeps_advice_read_only_and_ignores_unrelated_numbers() {
+    for (request, short_read) in [
+        ("How do I change the limit in Storage?", true),
+        ("How do I open Calendar?", false),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(json!({"intent":"explain"})),
+            says(json!({"actions":[{"do":"click","n":1}]})),
+            says(answer_turn("Use the toolbar.")),
+        ]);
+        let h = compact_harness(llm.clone());
+        let mut snap = notes();
+        snap.elements = vec![
+            el(0, "AXButton", "Help", r(50., 80.)),
+            el(1, "AXStaticText", "Storage 34 GB", r(50., 120.)),
+        ];
+        h.s.fake.add_window(snap);
+        let out = drive(&h.s.ctx, &notes_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 0);
+        assert_eq!(llm.seen(0).contains("Storage 34 GB"), short_read);
+        let requests = llm.requests();
+        assert_eq!(
+            requests[1].1.json_schema.as_ref().unwrap()["properties"]["actions"],
+            json!({"const":[]})
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_rechecks_permission_when_a_named_button_was_not_requested_now() {
+    let llm = ScriptLlm::new(vec![
+        says(json!({"intent":"other"})),
+        says(answer_turn("Waiting for approval.")),
+    ]);
+    let h = compact_harness(llm.clone());
+    let mut snap = notes();
+    snap.elements = vec![el(0, "AXButton", "Next Photo", r(50., 80.))];
+    h.s.fake.add_window(snap);
+    let request = "Only after approval click Next Photo.";
+    let out = drive(&h.s.ctx, &notes_win(), &goal(request), h.host.as_ref()).await;
+    assert_eq!(out.actions, 0);
+    assert!(llm.seen(1).contains("Waiting for approval"));
+    assert!(llm.seen(1).ends_with(&format!("<goal>{request}</goal>")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_b_first_step_requires_one_safe_target_and_an_affirmative_decision() {
+    for (request, choice, extra) in [
+        (
+            "Don't scroll.",
+            json!({"intent":"other","scroll":"down"}),
+            None,
+        ),
+        (
+            "Scroll down.",
+            json!({"intent":"scroll_down","actions":[]}),
+            None,
+        ),
+        (
+            "Scroll down.",
+            json!({"intent":"scroll_down"}),
+            Some("AXScrollArea"),
+        ),
+        (
+            "Click Send.",
+            json!({"intent":"use_controls","button":"Send","risk":"none"}),
+            None,
+        ),
+        (
+            "Click Back.",
+            json!({"intent":"use_controls","button":"Back","risk":"none"}),
+            Some("AXButton"),
+        ),
+        (
+            "Click Back. Wait for approval.",
+            json!({"intent":"use_controls","button":"Back","risk":"none"}),
+            None,
+        ),
+    ] {
+        let llm = ScriptLlm::new(vec![says(choice.clone()), says(answer_turn("Unchanged."))]);
+        let h = compact_harness(llm.clone());
+        let mut snap = notes();
+        snap.elements = vec![
+            el(0, "AXButton", "Send", r(50., 80.)),
+            el(1, "AXScrollArea", "Album", r(10., 120.)),
+            el(2, "AXButton", "Back", r(50., 160.)),
+        ];
+        if let Some(role) = extra {
+            let mut disabled = el(3, role, "Back", r(50., 200.));
+            disabled.enabled = false;
+            snap.elements.push(disabled);
+        }
+        h.s.fake.add_window(snap);
+        let out = drive(&h.s.ctx, &notes_win(), &goal(request), h.host.as_ref()).await;
+        assert_eq!(out.actions, 0, "{request} {choice}");
+        assert!(llm.seen(1).contains("<elements>"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_b_can_switch_before_seeing_a_distracting_control() {
     let llm = ScriptLlm::new(vec![
         says(updated_switch("Notes", "latest")),
@@ -1213,7 +1457,7 @@ async fn two_b_cannot_act_when_explaining_how_to_switch() {
 
 #[tokio::test(start_paused = true)]
 async fn two_b_cannot_use_the_app_decision_to_bypass_a_blackout() {
-    let llm = ScriptLlm::new(vec![says(switch_to("Bitwarden"))]);
+    let llm = ScriptLlm::new(vec![says(json!({"intent":"switch_app","app":"Bitwarden"}))]);
     let h = compact_harness(llm);
     h.s.fake
         .set_installed(&[("Bitwarden", "com.bitwarden.desktop")]);
@@ -1232,7 +1476,7 @@ async fn two_b_cannot_use_the_app_decision_to_bypass_a_blackout() {
 #[tokio::test(start_paused = true)]
 async fn two_b_skips_reopening_the_current_app_for_only_one_observation() {
     let llm = ScriptLlm::new(vec![
-        says(switch_to("mAIL")),
+        says(json!({"intent":"switch_app","app":"mAIL"})),
         says(json!({"actions":[{"do":"wait"}]})),
         says(answer_turn("Lunch")),
     ]);
@@ -1981,7 +2225,7 @@ async fn two_b_offers_only_visible_scroll_targets_and_menu_paths() {
 #[tokio::test(start_paused = true)]
 async fn two_b_uses_the_destination_menu_without_reopening_the_app() {
     let llm = ScriptLlm::new(vec![
-        says(switch_to("Notes")),
+        says(json!({"intent":"switch_app","app":"Notes"})),
         says(switch_to("Notes")),
         says(answer_turn("Read.")),
     ]);

@@ -362,6 +362,111 @@ def app_probe_body(current, latest, earlier="", field=None, model=COMPACT):
                 keep_alive="2m", format=schema)
 
 
+def relevant_line(task, line):
+    question = task.partition("?")[0].lower()
+    return any(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", question)
+               for word in re.findall(r"[^\W_]{4,}", line.lower()))
+
+
+def first_offer(task, screen):
+    """Offer at most one native target, without putting other controls in the prompt."""
+    evidence = screen.partition("<text>")[2].partition("</text>")[0].strip()
+    if ("?" in task and len(evidence.encode()) <= 1024
+            and any(re.search("[0-9]", line) and relevant_line(task, line) for line in evidence.splitlines())
+            and "(hidden)" not in evidence and not re.search(r"[\[\]]", evidence)):
+        return "read", evidence, None
+    if re.search(r"[.!?\n]", task.rstrip(".!?")):
+        return None
+
+    def mentions(words, label):
+        return bool(label) and re.search(r"(?<!\w)" + re.escape(label.lower()) + r"(?!\w)", words.lower())
+
+    clause = re.split(r'[.,!?;:\n]', task, 1)[0]
+    elements = screen.partition("<elements>")[2].partition("</elements>")[0]
+    menus = screen.partition("<menus>")[2].partition("</menus>")[0]
+    if named_menu(task, screen):
+        choices = []
+        for line in menus.splitlines():
+            path = re.sub(r" \[[^\]]+\]$", "", line).split(" > ")
+            name = path[-1].rstrip("…")
+            if len(path) > 1 and mentions(task, path[0]) and mentions(task, name):
+                choices.append(("command", name, dict(do="menu", path=path)))
+    else:
+        choices = [("button", label, dict(do="click", n=int(n)))
+                   for n, label in re.findall(r'^(\d+)\. button "([^"]+)"', elements, re.M)
+                   if mentions(task, label)]
+    if (len(choices) == 1 and mentions(clause, choices[0][1]) and "(hidden)" not in choices[0][1]
+            and "?" not in task):
+        # Conservative fixture filter. The driver checks the actual shortcut
+        # and rule floor as well as visibility, secure fields and redaction.
+        label = re.sub(r"[\W_]+", " ", choices[0][1].lower())
+        if re.search(r"\b(send|reply all|forward|delete|remove|trash|bin|erase|pay|buy|purchase|order|checkout|"
+                     r"post|publish|tweet|submit|transfer|unsubscribe|sign out|log out|discard|overwrite|replace all|"
+                     r"don t save|decline|quit|leave|block|restart|shut down|turn off|disable|revert|reset|close)\b",
+                     label) or (choices[0][0] == "command" and " [" in menus):
+            return "app", None, None
+        return choices[0]
+    if not choices and not named_menu(task, screen) and "?" not in task and len(
+            re.findall(r'^\d+\. scroll(?: area)? ', elements, re.M)) == 1:
+        return "scroll", None, None
+    return "app", None, None
+
+
+def first_probe(body, current, task, offer):
+    kind, name, _ = offer
+    formats = json.loads((PROMPTS / "drive-2b-first.json").read_text())
+    stem = "read" if kind == "read" else "first"
+    instructions = ""
+    if kind in ("button", "command"):
+        instructions = (PROMPTS / "drive-2b-press.md").read_text().strip() + " "
+    prompt = (PROMPTS / f"drive-2b-{stem}.md").read_text().strip()
+    body["messages"][0]["content"] = prompt.replace("{{control}}", instructions)
+    body["format"] = formats["app"]
+    variants = body["format"]["anyOf"]
+    if kind == "read":
+        body["format"] = formats["read"]
+        body["messages"][1]["content"] = f"Current app: {current}\n<text>\n{name}\n</text>\nUser request: {task}"
+    elif kind in ("button", "command"):
+        control = variants[0] = formats["control"]
+        props = control["properties"]
+        props["button"]["enum"].append(name)
+        control["properties"] = {"intent": props["intent"], kind: props["button"], "risk": props["risk"]}
+        control["required"][1] = kind
+    elif kind == "scroll":
+        body["format"] = {"anyOf": [formats["scroll"], variants[1]]}
+        body["messages"][0]["content"] = (PROMPTS / "drive-2b-scroll.md").read_text().strip()
+
+
+def first_result(content, offer, task):
+    """Return a grounded plan or a classification for the usual fallback."""
+    kind, name, action = offer
+    try:
+        choice = json.loads(content.strip().rstrip(";"))
+    except (ValueError, AttributeError):
+        return None, content
+    if not isinstance(choice, dict):
+        return None, content
+    intent = choice.get("intent")
+    if kind == "read":
+        value = choice.get("answer")
+        if (isinstance(value, str) and choice == dict(intent="answer", answer=value)
+                and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value)
+                and any(token.rstrip(",.") == value for line in name.splitlines() if relevant_line(task, line)
+                        for token in re.split(r"[^\w.,+−:/-]+", line))):
+            return dict(actions=[], answer=value, done=True), None
+        return None, json.dumps(dict(intent="explain" if choice == dict(intent="explain") else "other"))
+    if choice.keys() == {"intent", "app"} and intent == "switch_app":
+        action = dict(app=choice["app"], do="open", front=False)
+        return None, json.dumps(dict(intent=intent, actions=[action]))
+    if kind in ("button", "command") and intent == "use_controls":
+        if choice == {"intent": intent, kind: name, "risk": "none"}:
+            return dict(actions=[action], done=False), None
+        return None, json.dumps(dict(intent=intent))
+    if kind == "scroll" and intent in ("scroll_up", "scroll_down") and choice.keys() == {"intent"}:
+        return dict(actions=[dict(do=intent)], done=False), None
+    return None, content if choice.keys() == {"intent"} else "{}"
+
+
 def app_probe_result(content, current, latest, earlier="", field=None, model=COMPACT):
     """Return one verified open or write, or guidance for the full planner."""
     try:
@@ -418,7 +523,7 @@ def app_probe_result(content, current, latest, earlier="", field=None, model=COM
     return dict(choice, done=False), None
 
 
-def two_b_hint(content, task, screen, field):
+def two_b_hint(content, task, screen, field, offer=None):
     """Extra guidance for a one-key classification. Never authorize an action here."""
     try:
         choice = json.loads(content.strip().rstrip(";"))
@@ -447,6 +552,8 @@ def two_b_hint(content, task, screen, field):
         return "prerequisite"
     if intent == "type_text" or (intent == "other" and quotes):
         return "edit"
+    if intent == "other" and offer and offer[0] in ("command", "button"):
+        return "permission"
     return "action" if intent in ("other", "elsewhere") else None
 
 
@@ -525,7 +632,8 @@ def action_summary(action):
 
 
 def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAMA_PORT,
-            prompt_only=False, no_app_reminder=False, previous_app_check=False, previous_2b=False, previous_4b=False):
+            prompt_only=False, no_app_reminder=False, previous_app_check=False, previous_2b=False, previous_4b=False,
+            no_fast_2b=False):
     row = {"task": case[0], "correct": False}
     clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
     start = time.clock_gettime_ns(clock)
@@ -558,13 +666,22 @@ def measure(mode, case, model, timeout, original_prompt=False, ollama_port=OLLAM
             elif probe_2b or check_switch or question or (field and (initial or after_entry)):
                 earlier = earlier.rsplit("\nThey added: ", 1)[-1]
                 probe = app_probe_body(current, latest, earlier, field, model)
+                offer = None
+                if (probe_2b and not no_fast_2b and not field
+                        and "\nThey added: " not in task and not re.search(r'["“”]', task)):
+                    offer = first_offer(task, screen)
+                if offer:
+                    first_probe(probe, current, task, offer)
                 if check_switch:
                     row["switch_check"] = True
                 content = planner_content(row, ollama_port, probe, timeout)
-                plan, guidance = app_probe_result(content, current, latest, earlier, field, model)
+                if offer:
+                    plan, content = first_result(content, offer, task)
+                if plan is None:
+                    plan, guidance = app_probe_result(content, current, latest, earlier, field, model)
                 hint = None
                 if probe_2b and plan is None and guidance != "already_here":
-                    hint = two_b_hint(content, task, screen, field)
+                    hint = two_b_hint(content, task, screen, field, offer)
                 if guidance == "explain" and not hint:
                     hint = "explain"
                 if guidance and (not hint or hint in ("edit", "lines", "correction")):
@@ -662,6 +779,8 @@ def main(argv=None):
                           help="Use the previous 4B reminder without asking for the target app first")
     variants.add_argument("--previous-2b", action="store_true",
                           help="Use the previous 2B planner without its initial app decision")
+    variants.add_argument("--no-fast-2b", action="store_true",
+                          help="Keep the 2B app and field checks from c27e6d5a without the shorter first decisions")
     variants.add_argument("--previous-4b", action="store_true",
                           help="Use the app-first 4B planner without the blank-field shortcut")
     args = parser.parse_args(argv)
@@ -671,6 +790,8 @@ def main(argv=None):
         parser.error("The 4B controls require --model " + SMALL)
     if args.previous_2b and args.model != COMPACT:
         parser.error("--previous-2b requires --model " + COMPACT)
+    if args.no_fast_2b and args.model != COMPACT:
+        parser.error("--no-fast-2b requires --model " + COMPACT)
     for mode in args.modes:
         ollama = mode in ("baseline", "vision") or mode in LOCAL_MODES
         model = args.model if ollama else KEV
@@ -680,13 +801,16 @@ def main(argv=None):
             rows.append(measure(mode, case, model, timeout, original_prompt=args.original_prompt,
                                 ollama_port=args.ollama_port, prompt_only=args.prompt_only,
                                 no_app_reminder=args.no_app_reminder, previous_app_check=args.previous_app_check,
-                                previous_2b=args.previous_2b, previous_4b=args.previous_4b))
+                                previous_2b=args.previous_2b, previous_4b=args.previous_4b, no_fast_2b=args.no_fast_2b))
             if len(rows) >= 2 and all("error" in r for r in rows[-2:]):
                 break
         scheduled = len(MODES[mode])
         report = dict(mode=mode, model=model, scheduled=scheduled, **summary(rows, scheduled), rows=rows)
         if mode == "baseline" or mode in LOCAL_MODES:
             report["accuracy_with_followup"] = sum(r["correct"] or "followup" in r for r in rows) / scheduled
+            report["model_calls"] = sum(row.get("calls", 0) for row in rows)
+            report["correct_in_one_call"] = sum(row["correct"] and row.get("calls") == 1 for row in rows)
+            report["total_ms"] = round(sum(row["ms"] for row in rows), 1)
         if mode in LOCAL_MODES:
             report["prompt"] = local_prompt(model, args.original_prompt)
             schema = local_schema(model, args.original_prompt, args.prompt_only, args.previous_2b)
@@ -694,6 +818,7 @@ def main(argv=None):
             report["app_reminder"] = model == SMALL and report["max_actions"] == 1 and not args.no_app_reminder
             report["app_first"] = report["app_reminder"] and not args.previous_app_check
             report["app_probe"] = model == COMPACT and not (args.original_prompt or args.previous_2b)
+            report["fast_2b"] = report["app_probe"] and not args.no_fast_2b
             report["switch_checks_4b"] = sum(bool(row.get("switch_check")) for row in rows)
             report["field_probe"] = report["app_probe"] or (report["app_first"] and not args.previous_4b)
             typing = [isinstance(case[-1], dict) and case[-1]["do"] == "type" for case in MODES[mode]]

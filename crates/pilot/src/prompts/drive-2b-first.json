@@ -1,0 +1,68 @@
+{
+  "app": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {"intent": {"type": "string", "enum": ["use_controls"]}},
+        "required": ["intent"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {"intent": {"type": "string", "enum": ["switch_app"]}, "app": {"type": "string"}},
+        "required": ["intent", "app"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {"intent": {"type": "string", "enum": ["type_text"]}},
+        "required": ["intent"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {"intent": {"type": "string", "enum": ["other"]}},
+        "required": ["intent"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {"intent": {"type": "string", "enum": ["explain"]}},
+        "required": ["intent"],
+        "additionalProperties": false
+      }
+    ]
+  },
+  "control": {
+    "type": "object",
+    "properties": {
+      "intent": {"type": "string", "enum": ["use_controls"]},
+      "button": {"type": "string", "enum": [""]},
+      "risk": {"type": "string", "enum": ["none", "send", "delete", "pay", "post", "other"]}
+    },
+    "required": ["intent", "button", "risk"],
+    "additionalProperties": false
+  },
+  "scroll": {
+    "type": "object",
+    "properties": {"intent": {"type": "string", "enum": ["scroll_up", "scroll_down", "other", "explain"]}},
+    "required": ["intent"],
+    "additionalProperties": false
+  },
+  "read": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {"intent": {"type": "string", "enum": ["answer"]}, "answer": {"type": "string"}},
+        "required": ["intent", "answer"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {"intent": {"type": "string", "enum": ["other", "explain"]}},
+        "required": ["intent"],
+        "additionalProperties": false
+      }
+    ]
+  }
+}
