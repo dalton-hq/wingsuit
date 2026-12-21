@@ -30,7 +30,7 @@ class DemoSetupTest(unittest.TestCase):
         page = (self.dest / "offsite.html").read_text()
         self.assertIn("Option 1", page)
         self.assertIn("Option 2", page)
-        self.assertIn(">Send</button>", page)  # the risky word, so the countdown shows
+        self.assertIn(">Send</button>", page)
         self.assertIn("return false", page)  # the form goes nowhere, even if pressed
         self.assertNotIn("http", page)  # no network requests
         self.assertEqual((self.dest / "dates.txt").read_text(), "")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The launch shoot's fake demo files (docs/launch/shoot-plan.md section 3).
+# The launch shoot's fake demo files (docs/launch/README.md).
 #
 #   scripts/launch/demo-setup.sh [--dry-run] [DIR]     DIR defaults to ~/WingsuitTests/launch
 #

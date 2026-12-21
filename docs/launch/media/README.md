@@ -10,7 +10,6 @@ Everything here is made by the scripts in `scripts/launch/`. Large renders are n
 | `wingsuit-launch-1x1.mp4` | no | the same command |
 | `wingsuit-launch.srt` | no | the same command |
 | `test/` | no | the placeholder rehearsal (below) |
-| `stills/` | yes | frames from the placeholder rehearsal, to judge the look |
 
 ## The soundtrack
 
@@ -22,15 +21,15 @@ Everything here is made by the scripts in `scripts/launch/`. Large renders are n
 - **28.125 s:** one hit (kick, crash, the A minor chord), then the tail fades to silence by 29.9 s.
 - **Level:** −14.0 LUFS integrated, true peak −2.0 dBTP.
 
-`make test-launch` checks all of that (`scripts/launch/tests/test_music.py`). Nobody has listened to it yet: it was made at night with no audio playback allowed. **Listen before you use it.** If it isn't good enough, `music.md` lists the fallbacks.
+`make test-launch` checks all of that (`scripts/launch/tests/test_music.py`). Listen to the rendered file before sharing it.
 
 ## Cutting the video
 
 ```sh
-scripts/launch/cut-video.sh docs/launch/edit-list.json --var repo_url=github.com/<github-user>/wingsuit
+scripts/launch/cut-video.sh docs/launch/edit-list.json --var repo_url=github.com/dalton-hq/wingsuit
 ```
 
-The edit list (`docs/launch/edit-list.json`) is the storyboard as data. Each shot lasts a whole number of beats, and the shots must add up to exactly 16 bars, so every cut lands on the music's grid (one bar is 1.875 s). A shot fills its slot one of four ways:
+Use the [full edit list](../edit-list.json) or the [simple edit list](../edit-list-simple.json) for the corresponding take set. Each shot lasts a whole number of beats, and the shots must add up to exactly 16 bars, so every cut lands on the music's grid (one bar is 1.875 s). A shot fills its slot one of four ways:
 
 | `fit` | What happens |
 |---|---|
@@ -46,19 +45,17 @@ What the script does:
 2. Draws the stills with Pillow in **Mona Sans** (from `~/Library/Fonts`; SF Pro if it's missing): the dark "wall" background from the design, the window with rounded corners and a soft shadow, the captions as dark glass pills like Wingsuit's own, and the cards with the glide mark.
 3. Renders each shot to its exact frame count, in 16:9 (1920×1080) and 1:1 (1080×1080). The square puts the window in the middle, a small mark and wordmark above it, and the captions in a band under it.
 4. Joins the shots, burns in the captions (sound-off friendly), and lays the music under it, normalized to −14 LUFS with true peaks at or under −1 dBTP (two-pass `loudnorm`).
-5. Writes H.264 High, yuv420p, 60 fps, AAC 256 kbps with `+faststart`, plus an `.srt` of the captions for X's caption upload.
-6. Prints which shots were sped up. If any were, the alt text says so, and the post never says "real time".
+5. Writes H.264 High, yuv420p, 60 fps, AAC 256 kbps with `+faststart`, plus an `.srt` subtitle file.
+6. Prints which shots were sped up. Note these changes when describing the footage.
 
 Options: `--formats 16x9` (one format only), `--preset veryfast` (a fast draft), `--keep-work` (keep per-shot renders, stills and `plan.json`), `--out-dir DIR`.
 
-## The placeholder rehearsal
+## Testing with generated footage
 
-Before the shoot, the whole pipeline was run on footage made by ffmpeg (`scripts/launch/make-placeholder-footage.sh`): three 1440×900 takes with a clock block that encodes the source time. The end-to-end test (`scripts/launch/tests/test_cut.py`) checks the outputs:
+`scripts/launch/make-placeholder-footage.sh` generates three 1440×900 takes with a clock block encoding the source time. The end-to-end test in `scripts/launch/tests/test_cut.py` checks the following.
 - the size, codec, 60 fps and exactly 1800 frames (30.000 s);
 - every cut within 1.5 frames of its bar line;
 - that trim, speed, ramp and hold each show the right source moments;
 - that the captions are burned in;
 - the SRT;
 - the loudness.
-
-The stills in `stills/` come from a render of the real edit list with placeholder footage in place of the takes.

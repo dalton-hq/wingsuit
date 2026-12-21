@@ -1,23 +1,25 @@
-# The launch kit
+# Recording tools
 
-## Morning quick start (under 10 minutes)
+For an example you can try on your Mac, use the [sample files and requests](../demo/). For a release, use the [macOS release checklist](release-checklist.md).
 
-1. Answer any macOS alert on screen yourself, put on Do Not Disturb, and hide every app that isn't in the shot.
-2. `scripts/launch/shoot.sh --preflight`: fix any line marked `fix` (it says how), until it prints `ready`.
-3. `scripts/launch/shoot.sh --rehearse`: every request as a dry run; anything flagged would ask or fail. If the full set flags, use `--set simple` below.
-4. `scripts/launch/shoot.sh --repo-url github.com/<github-user>/wingsuit` (add `--set simple` for the safer set): follow its prompts: press Enter on each cue, and type the word a cue asks for (`1`, `stop`, `just do it`) in the pill.
-5. Watch `docs/launch/media/wingsuit-launch-16x9.mp4` and `-1x1.mp4` with the sound on and off, then confirm the posts' **[confirm after shoot]** lines against `docs/launch/shoot-log.md`.
+The tools in [scripts/launch](../../scripts/launch/) record a set of tasks and cut the footage into a 30-second video. Keep the original recordings if you want to show elapsed time. The edited video can omit waits, hold a frame or change playback speed.
 
-## What's here
+## Test the tools
 
-| File | What |
-|---|---|
-| `shoot-plan.md` | The shots, the exact wording, the setup, and the one command (§0) |
-| `../../scripts/launch/takes.toml` | The takes as data: windows, requests, keys, cues, which shot each step starts |
-| `edit-list.json`, `edit-list-simple.json` | The cuts on the 128 BPM grid; `shoot.sh` fills `src`, `in` and captions from the run |
-| `shoot-log.md` | Written by `shoot.sh` after the shoot: every event's time and every line Wingsuit printed |
-| `x-post.md`, `reddit-post.md` | The posts; the user posts them |
-| `storyboard.md`, `hooks.md`, `music.md`, `screen-studio.md` | Background: the beat grid, hooks, the soundtrack, the recorder |
-| `media/` | `music.mp3` (`make launch-music` rebuilds `music.wav`), stills, and the cut's outputs (gitignored) |
+`make test-launch` uses fake apps, test patterns and temporary files. It never drives your Mac. Install Python 3.11 or later with NumPy and Pillow, plus FFmpeg with ffprobe and libx264, to run the media tests.
 
-`make test-launch` runs the kit's tests (posts, music, edit list, the cut, the shoot runner with a stub Wingsuit).
+## Record a set of tasks
+
+Use a separate test account with Wingsuit running and the `wingsuit` command on your path. Close unrelated windows and silence notifications. **Both rehearsal and recording replace the contents of `~/WingsuitTests/launch`** and open the sample files. Use only fictional data. Wingsuit can send, delete or purchase immediately. Pressing Esc twice cancels pending work only.
+
+1. Run `make launch-music` to generate the soundtrack and `scripts/launch/shoot.sh --preflight` to check prerequisites.
+2. Run `scripts/launch/shoot.sh --set simple --rehearse`. This sends dry-run requests with the sample windows open.
+3. Run `scripts/launch/shoot.sh --set simple` and follow the prompts. The recorder captures the main display by default. Use `--region x,y,w,h` to limit the recording area.
+
+The [take definitions](../../scripts/launch/takes.toml) specify the windows, requests and keyboard cues. The simple set uses six individual requests. The full set also includes a choice between dates, a manual stop, teach mode and a separate Claude Code session with Wingsuit configured as an MCP server. Skip a cue with **s** followed by **Enter** if the expected event never occurs.
+
+## Review the recording
+
+The script saves raw footage and timestamps to `~/Movies/WingsuitLaunch/raw`, writes `docs/launch/shoot-log.md`, and updates the selected edit list in place. The log and updated list can contain local paths and captured text. Keep them private. Review any footage for personal information before sharing it.
+
+See the [rendering guide](media/) for formats, captions, soundtrack and timing.

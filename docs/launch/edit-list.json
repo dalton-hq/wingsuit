@@ -1,12 +1,12 @@
 {
-  "_note": "The launch cut (shoot-plan.md section 5). After the shoot, set each shot's src, in and (for speed or ramp) out from shoot-log.md, then run: scripts/launch/cut-video.sh docs/launch/edit-list.json --var repo_url=<repo-url>. Caption text must match what the pill showed in the take [confirm after shoot].",
+  "_note": "Template for the full set in scripts/launch/takes.toml. shoot.sh fills sources, timing and captions from recorded events.",
   "bpm": 128,
   "bars": 16,
   "fps": 60,
   "music": "media/music.wav",
   "out": "media/wingsuit-launch",
   "max_speed": 2.0,
-  "vars": {"repo_url": "<repo-url>"},
+  "vars": {"repo_url": "github.com/dalton-hq/wingsuit"},
   "shots": [
     {
       "name": "1 hook: two agents launch, your caret keeps typing",
@@ -14,7 +14,7 @@
       "src": "~/Movies/WingsuitLaunch/raw/take-1.mp4",
       "in": 0.0,
       "captions": [
-        {"text": "put the offsite dates in dates.txt, RSVP me, and archive my old drafts", "label": "Typed", "at": 0}
+        {"text": "put offsite dates in dates.txt and archive both drafts in WingsuitTests/launch", "label": "Typed", "at": 0}
       ]
     },
     {
@@ -23,7 +23,7 @@
       "src": "~/Movies/WingsuitLaunch/raw/take-1.mp4",
       "in": 1.875,
       "captions": [
-        {"text": "put the offsite dates in dates.txt, RSVP me, and archive my old drafts", "label": "Typed", "at": 0}
+        {"text": "put offsite dates in dates.txt and archive both drafts in WingsuitTests/launch", "label": "Typed", "at": 0}
       ]
     },
     {
@@ -37,12 +37,11 @@
       ]
     },
     {
-      "name": "4 the countdown on Send, stopped",
+      "name": "4 stop pending work",
       "bars": 2,
       "src": "~/Movies/WingsuitLaunch/raw/take-1.mp4",
       "in": 9.375,
       "captions": [
-        {"text": "Sending in 3 s · Say stop to cancel", "label": "Wingsuit", "at": 0},
         {"text": "stop", "label": "Typed", "at": 4}
       ]
     },
@@ -88,7 +87,7 @@
         "mark": true,
         "lines": [
           {"text": "Wingsuit", "style": "title", "at": 0},
-          {"text": "The open-source computer-use fleet for your Mac", "style": "body", "at": 1},
+          {"text": "Run AI agents side by side in your Mac apps", "style": "body", "at": 1},
           {"text": "{repo_url}", "style": "url", "at": 2}
         ]
       }

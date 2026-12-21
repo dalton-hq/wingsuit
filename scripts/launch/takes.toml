@@ -1,5 +1,5 @@
 # The launch video's takes, as data: what `scripts/launch/shoot.sh` sets up, says, presses and
-# stamps. docs/launch/shoot-plan.md explains the shots; scripts/launch/shoot.py reads this file.
+# stamps. See docs/launch/README.md for setup.
 #
 # A set is one way to shoot the video, with its own edit list (the cut on the beat grid). Pick it
 # with `shoot.sh --set NAME`.
@@ -23,7 +23,7 @@
 #                      `background = true` doesn't wait for it to finish.
 #   pause_s = N        just wait.
 #   cue = "..."        print this and wait for Enter before the step runs, for moments whose timing
-#                      depends on Wingsuit (badges are up, the countdown is showing). With no say or
+#                      depends on Wingsuit (badges appear, a document changes). With no say or
 #                      keys, the Enter press itself is the stamped moment. Type s and Enter to skip
 #                      the step (the moment never came); its shot then continues the one before.
 #
@@ -48,7 +48,7 @@
 lead_s = 0.25
 
 [set.full]
-about = "The shoot plan's three takes: a fleet with an ask and a countdown, teach mode, Claude over MCP."
+about = "Three takes covering multiple windows, teach mode and Claude over MCP."
 edit_list = "docs/launch/edit-list.json"
 takes = ["full-1", "full-2", "full-3"]
 
@@ -61,7 +61,7 @@ takes = ["simple-1"]
 
 [take.full-1]
 src = "take-1"
-about = "One request, two agents, an ask, a countdown stopped, Esc Esc stops all (shots 1-5)."
+about = "Copy the offsite dates and file demo drafts. Try stopping pending work (shots 1–5)."
 windows = [
   { app = "Safari", path = "offsite.html" },
   { app = "TextEdit", path = "dates.txt" },
@@ -79,7 +79,7 @@ background = true
 caption = false
 
 [[take.full-1.step]]
-say = "put the offsite dates in dates.txt, RSVP me, and archive my old drafts"
+say = "put offsite dates in dates.txt and archive both drafts in WingsuitTests/launch"
 shot = 1
 expect = ["asked"]
 wait_s = 1.0
@@ -92,7 +92,7 @@ beat = 4
 wait_s = 0.5
 
 [[take.full-1.step]]
-cue = "When the countdown shows on Send, press Enter here, then type stop in the pill."
+cue = "If work is still pending after you pick a date, press Enter here and type stop in the pill. Otherwise skip this cue with s and Enter."
 you_type = "stop"
 shot = 4
 beat = 4

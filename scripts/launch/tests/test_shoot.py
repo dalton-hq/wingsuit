@@ -29,12 +29,12 @@ STUB = FIX / "stub-wingsuit"
 FAKE_KP = FIX / "fake-key-poster"
 BEAT = 60 / 128
 
-FULL_REQUEST = "put the offsite dates in dates.txt, RSVP me, and archive my old drafts"
+FULL_REQUEST = "put offsite dates in dates.txt and archive both drafts in WingsuitTests/launch"
 CANNED = {
     FULL_REQUEST: [
         {"task": "put the offsite dates in dates.txt", "outcome": "asked", "reason": "answered"},
         {"task": "archive my old drafts", "outcome": "done", "action": "click", "label": "New Folder", "n": 1, "changed": True},
-        {"task": "RSVP me", "outcome": "cancelled"},
+        {"task": "move the old drafts", "outcome": "cancelled"},
     ],
     "1": [{"task": "1", "outcome": "done", "action": "type", "label": "dates.txt", "n": 1, "changed": True}],
     "stop": [{"task": "stop", "outcome": "stopped"}],
@@ -121,10 +121,18 @@ class TakesFileTest(unittest.TestCase):
             shots = shoot.check_set(takes, name)
             self.assertTrue(shots, name)
 
-    def test_the_full_set_uses_the_shoot_plans_exact_wording(self):
+    def test_the_full_set_uses_the_sample_folder(self):
         takes = shoot.load_takes()
         words = [s.say or s.you_type for tid in takes.sets["full"].takes for s in takes.takes[tid].steps if s.say or s.you_type]
         self.assertEqual(words, [FULL_REQUEST, "1", "stop", "how do I make this a PDF?", "just do it"])
+
+    def test_stop_cues_only_rely_on_pending_work(self):
+        takes = shoot.load_takes()
+        for t in takes.takes.values():
+            for step in t.steps:
+                if step.you_type == "stop":
+                    self.assertIn("pending", step.cue)
+        self.assertIn("immediately", shoot.PRIVACY)
 
     def test_answers_and_stops_are_typed_in_the_pill_by_you(self):
         # wingsuit do sends a tagged task: it never answers an open ask, and its "stop" is refused
@@ -383,7 +391,7 @@ class FullFakeRunTest(unittest.TestCase):
         with mock.patch.dict(os.environ, cls.f.environ):
             cls.code = shoot.main(
                 ["--set", "full", "--edit-list", str(cls.work / "edit.json"), "--log", str(cls.work / "shoot-log.md"),
-                 "--preset", "ultrafast", "--repo-url", "github.com/<github-user>/wingsuit"],
+                 "--preset", "ultrafast", "--repo-url", "github.com/dalton-hq/wingsuit"],
                 env=env,
                 recorder=cls.recorder,
             )
@@ -487,7 +495,7 @@ class FullFakeRunTest(unittest.TestCase):
                 for word in c["text"].lower().split():
                     self.assertIn(word, printed, c)
         texts = [c["text"] for c in caps]
-        for planned in ("Which one?", "Sending in 3 s · Say stop to cancel"):
+        for planned in ("Which one?", "Stopped"):
             self.assertNotIn(planned, texts, "a planned caption the run never produced")
         self.assertIn(FULL_REQUEST, texts)
         self.assertIn("Cancelled", texts)  # the request's own line
@@ -519,7 +527,7 @@ class FullFakeRunTest(unittest.TestCase):
         self.assertIn("## full-1", log)
         self.assertIn('you typed "1" in the pill', log)
         self.assertIn("An ask happened: yes", log)
-        self.assertIn("[confirm after shoot]", log)
+        self.assertIn("## Review the recording", log)
         self.assertIn("## The cut", log)
         self.assertIn("pill-montage.mp4", log)
         self.assertIn("not a recording of this shoot", log)
@@ -745,10 +753,11 @@ class FillTest(unittest.TestCase):
         self.assertTrue(any("only 2.00 s" in w for w in warnings))
 
     def test_the_planned_captions_are_gone(self):
+        self.edit["shots"][3]["captions"] = [{"label": "Wingsuit", "text": "Unrecorded action", "at": 0}]
         filled, _ = shoot.fill_edit_list(self.edit, self.takes, "full", self.results())
         texts = {c["text"] for s in filled["shots"] for c in s.get("captions", [])}
         self.assertNotIn("Which one?", texts)
-        self.assertNotIn("Sending in 3 s · Say stop to cancel", texts)
+        self.assertNotIn("Unrecorded action", texts)
 
 
 class ShootShTest(unittest.TestCase):

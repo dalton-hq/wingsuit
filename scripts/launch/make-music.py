@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The launch video's soundtrack, made in code (docs/launch/music.md, option A).
+"""The launch video's soundtrack, made in code (docs/launch/media/README.md).
 
     python3 scripts/launch/make-music.py                       # docs/launch/media/music.wav
     python3 scripts/launch/make-music.py --mp3                 # ...and music.mp3 at 320 kbps
@@ -9,7 +9,7 @@
 or seeded noise rendered here: no samples, no loops, no third-party audio. The output is the same
 bytes on every run. It needs Python 3 and numpy; the mp3 needs lame (or ffmpeg).
 
-The arrangement follows the storyboard's grid (docs/launch/storyboard.md section 2):
+The arrangement follows the edit list’s 16 bars.
 
     bar 1        full kit from the first sample, a short riser into bar 2
     bars 2-4     four-on-the-floor kick, offbeat hats, claps, a pumping pad, a plucked arpeggio

@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
-# The order tells the story: idle, you talk, it thinks, acts, runs two agents, asks, counts down, done.
+# The order tells the story: idle, you talk, it thinks, acts, runs two agents, asks, pauses, done.
 STATES = [
     ("pill-idle", 1),
     ("pill-listening", 2),
@@ -32,7 +32,7 @@ STATES = [
     ("pill-acting", 1),
     ("pill-agents", 2),
     ("pill-waiting", 1),
-    ("pill-confirm", 2),
+    ("pill-paused", 2),
     ("pill-done", 2),
 ]
 # Where the capsule sits in a bar snapshot (2x pixels): 58 px in from each side, rows 59..122.

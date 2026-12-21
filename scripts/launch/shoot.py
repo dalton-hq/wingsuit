@@ -527,7 +527,7 @@ def rehearse(takes: Takes, set_name: str, env: Env) -> list[str]:
                     env.say(f"   {want}, as the take plans" if want != "asked" else "   asks, as the take plans")
                 else:
                     flags.append(f'{tid}: "{step.say}" didn\'t {"ask" if want == "asked" else want}; '
-                                 "the take plans it (shoot-plan.md §2 says what to do instead)")
+                                 "check the planned cues in takes.toml or try --set simple")
             if asks and "asked" not in step.expect and "stuck" not in step.expect:
                 flags.append(f'{tid}: "{step.say}" would ask')
             # A dry run ends at a planned ask, so its exit code says nothing then.
@@ -953,7 +953,7 @@ def shoot_log(set_name: str, takes: Takes, results: dict[str, TakeResult], edit:
         "",
         "Times are seconds from the start of each recording. Every Wingsuit line is what `wingsuit do --json` "
         "printed, stamped when it arrived (Wingsuit prints a request's lines when that request finishes). "
-        "This log is where the posts' **[confirm after shoot]** lines get confirmed.",
+        "Check the recording before describing what happened.",
         "",
     ]
     for tid in takes.sets[set_name].takes:
@@ -992,15 +992,14 @@ def shoot_log(set_name: str, takes: Takes, results: dict[str, TakeResult], edit:
     seen = [e.line for r in results.values() for e in r.events if e.kind == "line"]
     outcomes = sorted({str(ln.get("outcome")) for ln in seen if isinstance(ln, dict)})
     lines += [
-        "## To confirm in the posts",
+        "## Review the recording",
         "",
         f"- Outcomes Wingsuit reported: {', '.join(outcomes) or 'none'}.",
         f"- An ask happened: {'yes' if 'asked' in outcomes else 'no'}. A stop or cancel happened: "
         f"{'yes' if {'stopped', 'cancelled'} & set(outcomes) else 'no'}.",
-        "- How many agents the first request split into, the exact countdown words and whether every card read "
-        "\"Stopped\": watch the take and write it here.",
+        "- Check how many agents ran and whether Stop interrupted any pending work.",
         "- Whether any shot was sped up: cut-video.sh prints it at the end of the cut.",
-        "- If the video or a post uses `docs/launch/media/pill-montage.mp4` (`make launch-montage`): it is the app's "
+        "- If the video uses `docs/launch/media/pill-montage.mp4` (`make launch-montage`): it is the app's "
         "own UI as `make -C shell snapshots` renders it, not a recording of this shoot. Say so wherever it's shown.",
         "",
     ]
@@ -1015,11 +1014,11 @@ def shoot_log(set_name: str, takes: Takes, results: dict[str, TakeResult], edit:
 PRIVACY = """Before we record, make the screen safe to show:
   1. Quit or hide every app that isn't in the shot (Cmd-Option-H from Finder hides the rest).
   2. Turn on Do Not Disturb; hide desktop icons; auto-hide the Dock.
-  3. Put the pill at the bottom centre. Countdown 3 s.
+  3. Use only the demo files. Actions can run immediately. Stop only cancels pending work.
   4. Check the menu bar and any browser tab for anything personal.
   5. Keep this terminal out of the shot: on a second display (the main one is recorded), or
      in a corner outside --region. After each Enter the take's app is brought back to the front.
-Nothing is sent: every file is made up and lives in ~/WingsuitTests."""
+The script rebuilds ~/WingsuitTests/launch before each take. Keep your own files elsewhere."""
 
 
 def run_shoot(

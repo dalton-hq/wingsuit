@@ -238,7 +238,7 @@ class LaunchEditListTest(unittest.TestCase):
         self.assertEqual(p.shots[-1].kind, "card")
         self.assertAlmostEqual(p.shots[-1].start, 28.125)  # the music's last hit
         self.assertEqual(p.music, path.parent / "media" / "music.wav")
-        self.assertIn("<repo-url>", p.shots[-1].card["lines"][-1]["text"])
+        self.assertEqual("github.com/dalton-hq/wingsuit", p.shots[-1].card["lines"][-1]["text"])
         for c in p.captions:
             self.assertLessEqual(len(c.text), 80, c.text)  # readable at phone width
 

@@ -58,6 +58,11 @@ class PlanTest(unittest.TestCase):
         for name, _ in m.STATES:
             self.assertRegex(name, r"^pill-[a-z-]+$")
 
+    def test_montage_shows_window_takeover_instead_of_the_retired_confirmation(self):
+        states = [name for name, _ in load().STATES]
+        self.assertIn("pill-paused", states)
+        self.assertFalse(any(name.startswith("pill-confirm") for name in states))
+
     def test_the_capsule_is_found(self):
         m = load()
         tmp = Path(tempfile.mkdtemp())

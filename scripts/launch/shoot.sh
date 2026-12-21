@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The launch video in one command (docs/launch/shoot-plan.md, "The one command").
+# The launch video in one command (docs/launch/README.md).
 #
 #   scripts/launch/shoot.sh --preflight          read-only: Wingsuit, doctor, alerts, disk, music, recorder
 #   scripts/launch/shoot.sh --rehearse           every request as a dry run; flags any that would ask or fail
