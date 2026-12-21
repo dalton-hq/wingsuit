@@ -1,0 +1,531 @@
+{"suite": "audio", "id": "t001", "text": "open the Q4 sheet", "source": "evals/audio/specs.jsonl#L1", "tags": []}
+{"suite": "audio", "id": "t002", "text": "scroll down a bit", "source": "evals/audio/specs.jsonl#L2", "tags": []}
+{"suite": "audio", "id": "t003", "text": "could you please click the reply button", "source": "evals/audio/specs.jsonl#L3", "tags": []}
+{"suite": "audio", "id": "t004", "text": "new tab", "source": "evals/audio/specs.jsonl#L4", "tags": []}
+{"suite": "audio", "id": "t005", "text": "go back", "source": "evals/audio/specs.jsonl#L5", "tags": []}
+{"suite": "audio", "id": "t006", "text": "save this as a PDF", "source": "evals/audio/specs.jsonl#L6", "tags": []}
+{"suite": "audio", "id": "t007", "text": "close the window", "source": "evals/audio/specs.jsonl#L7", "tags": []}
+{"suite": "audio", "id": "t008", "text": "switch to Mail", "source": "evals/audio/specs.jsonl#L8", "tags": []}
+{"suite": "audio", "id": "t009", "text": "play the next song", "source": "evals/audio/specs.jsonl#L9", "tags": []}
+{"suite": "audio", "id": "t010", "text": "search for flights to Denver", "source": "evals/audio/specs.jsonl#L10", "tags": []}
+{"suite": "audio", "id": "t011", "text": "undo that", "source": "evals/audio/specs.jsonl#L11", "tags": []}
+{"suite": "audio", "id": "t012", "text": "what's on my calendar tomorrow", "source": "evals/audio/specs.jsonl#L12", "tags": []}
+{"suite": "audio", "id": "t013", "text": "select all the text in this note", "source": "evals/audio/specs.jsonl#L13", "tags": []}
+{"suite": "audio", "id": "t014", "text": "zoom in on the chart", "source": "evals/audio/specs.jsonl#L14", "tags": []}
+{"suite": "audio", "id": "t015", "text": "mark that one as done", "source": "evals/audio/specs.jsonl#L15", "tags": []}
+{"suite": "audio", "id": "t016", "text": "turn the volume down", "source": "evals/audio/specs.jsonl#L16", "tags": []}
+{"suite": "audio", "id": "t017", "text": "open the downloads folder", "source": "evals/audio/specs.jsonl#L17", "tags": []}
+{"suite": "audio", "id": "t018", "text": "make the heading bold", "source": "evals/audio/specs.jsonl#L18", "tags": []}
+{"suite": "audio", "id": "t019", "text": "I need you to rename this file to budget draft", "source": "evals/audio/specs.jsonl#L19", "tags": []}
+{"suite": "audio", "id": "t020", "text": "pause the music", "source": "evals/audio/specs.jsonl#L20", "tags": []}
+{"suite": "audio", "id": "t021", "text": "open the Q4 sheet and update the totals", "source": "evals/audio/specs.jsonl#L21", "tags": []}
+{"suite": "audio", "id": "t022", "text": "reply to Dana that I'm in and send it", "source": "evals/audio/specs.jsonl#L22", "tags": []}
+{"suite": "audio", "id": "t023", "text": "can you scroll down to the bottom of the page", "source": "evals/audio/specs.jsonl#L23", "tags": []}
+{"suite": "audio", "id": "t024", "text": "find the invoice from March", "source": "evals/audio/specs.jsonl#L24", "tags": []}
+{"suite": "audio", "id": "t025", "text": "so I want you to click the blue button on the right", "source": "evals/audio/specs.jsonl#L25", "tags": []}
+{"suite": "audio", "id": "t026", "text": "create a new note called grocery list", "source": "evals/audio/specs.jsonl#L26", "tags": []}
+{"suite": "audio", "id": "t027", "text": "go to the second tab", "source": "evals/audio/specs.jsonl#L27", "tags": []}
+{"suite": "audio", "id": "t028", "text": "search for the best pizza near the office", "source": "evals/audio/specs.jsonl#L28", "tags": []}
+{"suite": "audio", "id": "t029", "text": "move this file to the archive folder", "source": "evals/audio/specs.jsonl#L29", "tags": []}
+{"suite": "audio", "id": "t030", "text": "add a reminder for Thursday at nine", "source": "evals/audio/specs.jsonl#L30", "tags": []}
+{"suite": "audio", "id": "t031", "text": "hey could you open the budget spreadsheet", "source": "evals/audio/specs.jsonl#L31", "tags": []}
+{"suite": "audio", "id": "t032", "text": "turn on do not disturb", "source": "evals/audio/specs.jsonl#L32", "tags": []}
+{"suite": "audio", "id": "t033", "text": "select the first three rows", "source": "evals/audio/specs.jsonl#L33", "tags": []}
+{"suite": "audio", "id": "t034", "text": "write to Sam that the deck is ready", "source": "evals/audio/specs.jsonl#L34", "tags": []}
+{"suite": "audio", "id": "t035", "text": "take me to the settings page", "source": "evals/audio/specs.jsonl#L35", "tags": []}
+{"suite": "audio", "id": "t036", "text": "print this double sided please", "source": "evals/audio/specs.jsonl#L36", "tags": []}
+{"suite": "audio", "id": "t037", "text": "open the calendar and show me next week", "source": "evals/audio/specs.jsonl#L37", "tags": []}
+{"suite": "audio", "id": "t038", "text": "copy the address at the top", "source": "evals/audio/specs.jsonl#L38", "tags": []}
+{"suite": "audio", "id": "t039", "text": "rename it to final version two", "source": "evals/audio/specs.jsonl#L39", "tags": []}
+{"suite": "audio", "id": "t040", "text": "play something by Miles Davis", "source": "evals/audio/specs.jsonl#L40", "tags": []}
+{"suite": "audio", "id": "t041", "text": "open the Q4 sheet and", "source": "evals/audio/specs.jsonl#L41", "tags": []}
+{"suite": "audio", "id": "t042", "text": "send the draft to Sam um", "source": "evals/audio/specs.jsonl#L42", "tags": []}
+{"suite": "audio", "id": "t043", "text": "so I want to um", "source": "evals/audio/specs.jsonl#L43", "tags": []}
+{"suite": "audio", "id": "t044", "text": "reply to Dana and then um", "source": "evals/audio/specs.jsonl#L44", "tags": []}
+{"suite": "audio", "id": "t045", "text": "scroll down and", "source": "evals/audio/specs.jsonl#L45", "tags": []}
+{"suite": "audio", "id": "t046", "text": "could you uh", "source": "evals/audio/specs.jsonl#L46", "tags": []}
+{"suite": "audio", "id": "t047", "text": "find the invoice but", "source": "evals/audio/specs.jsonl#L47", "tags": []}
+{"suite": "audio", "id": "t048", "text": "move that to the folder and then", "source": "evals/audio/specs.jsonl#L48", "tags": []}
+{"suite": "audio", "id": "t049", "text": "create a new tab and then um", "source": "evals/audio/specs.jsonl#L49", "tags": []}
+{"suite": "audio", "id": "t050", "text": "close this and open the other one so", "source": "evals/audio/specs.jsonl#L50", "tags": []}
+{"suite": "audio", "id": "t051", "text": "Hi Dana, thanks for sending the report over this morning. I read through the first section and it looks great, so let's plan to meet on Thursday afternoon and go through the numbers together.", "source": "evals/audio/specs.jsonl#L51", "tags": []}
+{"suite": "audio", "id": "t052", "text": "Quick update on the project: the design review went well, the team agreed on the new layout, and we should be able to ship the first version by the end of next week if nothing else slips.", "source": "evals/audio/specs.jsonl#L52", "tags": []}
+{"suite": "audio", "id": "t053", "text": "Dear Sam, I wanted to follow up on our conversation from last week about the budget, and let you know that I have updated the spreadsheet with the latest figures for the fourth quarter.", "source": "evals/audio/specs.jsonl#L53", "tags": []}
+{"suite": "audio", "id": "t054", "text": "Reminder to self: pick up the dry cleaning, call the dentist to move the appointment to Friday, and send the signed lease back to the landlord before the end of the day tomorrow.", "source": "evals/audio/specs.jsonl#L54", "tags": []}
+{"suite": "audio", "id": "t055", "text": "Hey, I'm running about fifteen minutes late because the train was delayed, so please start without me and I'll catch up as soon as I get there, and save me a seat near the front.", "source": "evals/audio/specs.jsonl#L55", "tags": []}
+{"suite": "audio", "id": "t056", "text": "The meeting notes are as follows: we agreed to postpone the launch by two weeks, Priya will own the pricing page, and Marcus will check in with the vendor about the shipping delays.", "source": "evals/audio/specs.jsonl#L56", "tags": []}
+{"suite": "audio", "id": "t057", "text": "Thanks so much for the warm welcome yesterday, it was great to meet everyone on the team, and I'm looking forward to digging into the roadmap and learning how everything fits together.", "source": "evals/audio/specs.jsonl#L57", "tags": []}
+{"suite": "audio", "id": "t058", "text": "To whom it may concern, I am writing to confirm that the package arrived on Monday, that everything inside was in good condition, and that we would like to place a second order next month.", "source": "evals/audio/specs.jsonl#L58", "tags": []}
+{"suite": "audio", "id": "t059", "text": "Idea for the blog post: start with the story about the first prototype failing, explain what we learned from it, and then walk through the three changes that made the next version work.", "source": "evals/audio/specs.jsonl#L59", "tags": []}
+{"suite": "audio", "id": "t060", "text": "Hi team, a quick heads up that the office will be closed on Friday for maintenance, so please plan to work from home, and let me know if you need anything from your desk before then.", "source": "evals/audio/specs.jsonl#L60", "tags": []}
+{"suite": "quick", "id": "quick-001", "text": "yeah I'll be there in five", "source": "evals/quick/quick.jsonl#L1", "tags": []}
+{"suite": "quick", "id": "quick-002", "text": "honey can you grab the milk", "source": "evals/quick/quick.jsonl#L2", "tags": []}
+{"suite": "quick", "id": "quick-003", "text": "hold on, I'm on the phone", "source": "evals/quick/quick.jsonl#L3", "tags": []}
+{"suite": "quick", "id": "quick-004", "text": "uh huh, uh huh, right, no that makes sense", "source": "evals/quick/quick.jsonl#L4", "tags": []}
+{"suite": "quick", "id": "quick-005", "text": "sorry, what was that?", "source": "evals/quick/quick.jsonl#L5", "tags": []}
+{"suite": "quick", "id": "quick-006", "text": "can you hear me now", "source": "evals/quick/quick.jsonl#L6", "tags": []}
+{"suite": "quick", "id": "quick-007", "text": "I told her we'd be there by seven", "source": "evals/quick/quick.jsonl#L7", "tags": []}
+{"suite": "quick", "id": "quick-008", "text": "no, the blue one, the other blue one", "source": "evals/quick/quick.jsonl#L8", "tags": []}
+{"suite": "quick", "id": "quick-009", "text": "dinner's almost ready, wash your hands", "source": "evals/quick/quick.jsonl#L9", "tags": []}
+{"suite": "quick", "id": "quick-010", "text": "okay bye, love you too", "source": "evals/quick/quick.jsonl#L10", "tags": []}
+{"suite": "quick", "id": "quick-011", "text": "the meeting got moved to three", "source": "evals/quick/quick.jsonl#L11", "tags": []}
+{"suite": "quick", "id": "quick-012", "text": "did you see the game last night", "source": "evals/quick/quick.jsonl#L12", "tags": []}
+{"suite": "quick", "id": "quick-013", "text": "tell Sam I'm running late", "source": "evals/quick/quick.jsonl#L13", "tags": []}
+{"suite": "quick", "id": "quick-014", "text": "Dana said to delete that file but I don't think she meant it", "source": "evals/quick/quick.jsonl#L14", "tags": []}
+{"suite": "quick", "id": "quick-015", "text": "can you open the window, it's hot in here", "source": "evals/quick/quick.jsonl#L15", "tags": []}
+{"suite": "quick", "id": "quick-016", "text": "I'll send it over to him after lunch", "source": "evals/quick/quick.jsonl#L16", "tags": []}
+{"suite": "quick", "id": "quick-017", "text": "yeah, that's the one I was telling you about", "source": "evals/quick/quick.jsonl#L17", "tags": []}
+{"suite": "quick", "id": "quick-018", "text": "no no no, put it down, it's hot", "source": "evals/quick/quick.jsonl#L18", "tags": []}
+{"suite": "quick", "id": "quick-019", "text": "hello? yes, this is he", "source": "evals/quick/quick.jsonl#L19", "tags": []}
+{"suite": "quick", "id": "quick-020", "text": "mm, let me think about that for a second", "source": "evals/quick/quick.jsonl#L20", "tags": []}
+{"suite": "quick", "id": "quick-021", "text": "what time is the flight again", "source": "evals/quick/quick.jsonl#L21", "tags": []}
+{"suite": "quick", "id": "quick-022", "text": "thanks, I'll just have the usual", "source": "evals/quick/quick.jsonl#L22", "tags": []}
+{"suite": "quick", "id": "quick-023", "text": "I can't believe it's already December", "source": "evals/quick/quick.jsonl#L23", "tags": []}
+{"suite": "quick", "id": "quick-024", "text": "wait, are you coming Saturday or not", "source": "evals/quick/quick.jsonl#L24", "tags": []}
+{"suite": "quick", "id": "quick-025", "text": "okay everybody, let's take five", "source": "evals/quick/quick.jsonl#L25", "tags": []}
+{"suite": "quick", "id": "quick-026", "text": "yes, I'll hold", "source": "evals/quick/quick.jsonl#L26", "tags": []}
+{"suite": "quick", "id": "quick-027", "text": "can you turn the music down a little", "source": "evals/quick/quick.jsonl#L27", "tags": []}
+{"suite": "quick", "id": "quick-028", "text": "give me a second, I'm talking to the computer", "source": "evals/quick/quick.jsonl#L28", "tags": []}
+{"suite": "quick", "id": "quick-029", "text": "where did I put my keys", "source": "evals/quick/quick.jsonl#L29", "tags": []}
+{"suite": "quick", "id": "quick-030", "text": "let's circle back on that next week", "source": "evals/quick/quick.jsonl#L30", "tags": []}
+{"suite": "quick", "id": "quick-031", "text": "oh, that's my mom calling", "source": "evals/quick/quick.jsonl#L31", "tags": []}
+{"suite": "quick", "id": "quick-032", "text": "so anyway I was saying to him that we", "source": "evals/quick/quick.jsonl#L32", "tags": []}
+{"suite": "quick", "id": "quick-033", "text": "and then she goes, well if you really", "source": "evals/quick/quick.jsonl#L33", "tags": []}
+{"suite": "quick", "id": "quick-034", "text": "okay so tomorrow we're going to", "source": "evals/quick/quick.jsonl#L34", "tags": []}
+{"suite": "quick", "id": "quick-035", "text": "I was just thinking maybe we could", "source": "evals/quick/quick.jsonl#L35", "tags": []}
+{"suite": "quick", "id": "quick-036", "text": "make that a colon", "source": "evals/quick/quick.jsonl#L36", "tags": []}
+{"suite": "quick", "id": "quick-037", "text": "make that a comma", "source": "evals/quick/quick.jsonl#L37", "tags": []}
+{"suite": "quick", "id": "quick-038", "text": "make that a period", "source": "evals/quick/quick.jsonl#L38", "tags": []}
+{"suite": "quick", "id": "quick-039", "text": "make that a question mark", "source": "evals/quick/quick.jsonl#L39", "tags": []}
+{"suite": "quick", "id": "quick-040", "text": "make that an exclamation point", "source": "evals/quick/quick.jsonl#L40", "tags": []}
+{"suite": "quick", "id": "quick-041", "text": "scratch that", "source": "evals/quick/quick.jsonl#L41", "tags": []}
+{"suite": "quick", "id": "quick-042", "text": "delete that", "source": "evals/quick/quick.jsonl#L42", "tags": []}
+{"suite": "quick", "id": "quick-043", "text": "delete the last word", "source": "evals/quick/quick.jsonl#L43", "tags": []}
+{"suite": "quick", "id": "quick-044", "text": "delete the last sentence", "source": "evals/quick/quick.jsonl#L44", "tags": []}
+{"suite": "quick", "id": "quick-045", "text": "new line", "source": "evals/quick/quick.jsonl#L45", "tags": []}
+{"suite": "quick", "id": "quick-046", "text": "new paragraph", "source": "evals/quick/quick.jsonl#L46", "tags": []}
+{"suite": "quick", "id": "quick-047", "text": "capitalize that", "source": "evals/quick/quick.jsonl#L47", "tags": []}
+{"suite": "quick", "id": "quick-048", "text": "change Tuesday to Thursday", "source": "evals/quick/quick.jsonl#L48", "tags": []}
+{"suite": "quick", "id": "quick-049", "text": "change Sam to Samantha", "source": "evals/quick/quick.jsonl#L49", "tags": []}
+{"suite": "quick", "id": "quick-050", "text": "change five to six", "source": "evals/quick/quick.jsonl#L50", "tags": []}
+{"suite": "quick", "id": "quick-051", "text": "add a comma after hello", "source": "evals/quick/quick.jsonl#L51", "tags": []}
+{"suite": "quick", "id": "quick-052", "text": "add a period", "source": "evals/quick/quick.jsonl#L52", "tags": []}
+{"suite": "quick", "id": "quick-053", "text": "no wait, scratch that last bit", "source": "evals/quick/quick.jsonl#L53", "tags": []}
+{"suite": "quick", "id": "quick-054", "text": "make that a", "source": "evals/quick/quick.jsonl#L54", "tags": []}
+{"suite": "quick", "id": "quick-055", "text": "change Dana to", "source": "evals/quick/quick.jsonl#L55", "tags": []}
+{"suite": "quick", "id": "quick-056", "text": "how do I add a layer mask", "source": "evals/quick/quick.jsonl#L56", "tags": []}
+{"suite": "quick", "id": "quick-057", "text": "what's the shortcut for taking a screenshot", "source": "evals/quick/quick.jsonl#L57", "tags": []}
+{"suite": "quick", "id": "quick-058", "text": "how do I merge cells in Numbers", "source": "evals/quick/quick.jsonl#L58", "tags": []}
+{"suite": "quick", "id": "quick-059", "text": "what does this button do", "source": "evals/quick/quick.jsonl#L59", "tags": []}
+{"suite": "quick", "id": "quick-060", "text": "where is the export option in this app", "source": "evals/quick/quick.jsonl#L60", "tags": []}
+{"suite": "quick", "id": "quick-061", "text": "how do I turn on dark mode", "source": "evals/quick/quick.jsonl#L61", "tags": []}
+{"suite": "quick", "id": "quick-062", "text": "which tab has my calendar", "source": "evals/quick/quick.jsonl#L62", "tags": []}
+{"suite": "quick", "id": "quick-063", "text": "what's the keyboard shortcut for undo", "source": "evals/quick/quick.jsonl#L63", "tags": []}
+{"suite": "quick", "id": "quick-064", "text": "how do I change the default browser", "source": "evals/quick/quick.jsonl#L64", "tags": []}
+{"suite": "quick", "id": "quick-065", "text": "how do I pin a tab in Safari", "source": "evals/quick/quick.jsonl#L65", "tags": []}
+{"suite": "quick", "id": "quick-066", "text": "what's the difference between archive and delete in Mail", "source": "evals/quick/quick.jsonl#L66", "tags": []}
+{"suite": "quick", "id": "quick-067", "text": "is there a way to sort this table by date", "source": "evals/quick/quick.jsonl#L67", "tags": []}
+{"suite": "quick", "id": "quick-068", "text": "how do I get the ruler to show up", "source": "evals/quick/quick.jsonl#L68", "tags": []}
+{"suite": "quick", "id": "quick-069", "text": "what does the little red dot mean", "source": "evals/quick/quick.jsonl#L69", "tags": []}
+{"suite": "quick", "id": "quick-070", "text": "can you tell me where the print dialog is", "source": "evals/quick/quick.jsonl#L70", "tags": []}
+{"suite": "quick", "id": "quick-071", "text": "how do I record my screen", "source": "evals/quick/quick.jsonl#L71", "tags": []}
+{"suite": "quick", "id": "quick-072", "text": "what page am I on", "source": "evals/quick/quick.jsonl#L72", "tags": []}
+{"suite": "quick", "id": "quick-073", "text": "how do I make a smart folder", "source": "evals/quick/quick.jsonl#L73", "tags": []}
+{"suite": "quick", "id": "quick-074", "text": "how do I get to the", "source": "evals/quick/quick.jsonl#L74", "tags": []}
+{"suite": "quick", "id": "quick-075", "text": "what's the quickest way to", "source": "evals/quick/quick.jsonl#L75", "tags": []}
+{"suite": "quick", "id": "quick-076", "text": "open the Q4 sheet", "source": "evals/quick/quick.jsonl#L76", "tags": []}
+{"suite": "quick", "id": "quick-077", "text": "scroll down a bit", "source": "evals/quick/quick.jsonl#L77", "tags": []}
+{"suite": "quick", "id": "quick-078", "text": "click the reply button", "source": "evals/quick/quick.jsonl#L78", "tags": []}
+{"suite": "quick", "id": "quick-079", "text": "could you please open a new tab", "source": "evals/quick/quick.jsonl#L79", "tags": []}
+{"suite": "quick", "id": "quick-080", "text": "go back to the previous page", "source": "evals/quick/quick.jsonl#L80", "tags": []}
+{"suite": "quick", "id": "quick-081", "text": "switch to Mail", "source": "evals/quick/quick.jsonl#L81", "tags": []}
+{"suite": "quick", "id": "quick-082", "text": "play the next song", "source": "evals/quick/quick.jsonl#L82", "tags": []}
+{"suite": "quick", "id": "quick-083", "text": "search for flights to Denver", "source": "evals/quick/quick.jsonl#L83", "tags": []}
+{"suite": "quick", "id": "quick-084", "text": "select all the text in this note", "source": "evals/quick/quick.jsonl#L84", "tags": []}
+{"suite": "quick", "id": "quick-085", "text": "zoom in on the chart", "source": "evals/quick/quick.jsonl#L85", "tags": []}
+{"suite": "quick", "id": "quick-086", "text": "turn the volume down a little", "source": "evals/quick/quick.jsonl#L86", "tags": []}
+{"suite": "quick", "id": "quick-087", "text": "open the downloads folder", "source": "evals/quick/quick.jsonl#L87", "tags": []}
+{"suite": "quick", "id": "quick-088", "text": "make the heading bold", "source": "evals/quick/quick.jsonl#L88", "tags": []}
+{"suite": "quick", "id": "quick-089", "text": "show me next week on the calendar", "source": "evals/quick/quick.jsonl#L89", "tags": []}
+{"suite": "quick", "id": "quick-090", "text": "pause the music", "source": "evals/quick/quick.jsonl#L90", "tags": []}
+{"suite": "quick", "id": "quick-091", "text": "find the invoice from March", "source": "evals/quick/quick.jsonl#L91", "tags": []}
+{"suite": "quick", "id": "quick-092", "text": "scroll to the top", "source": "evals/quick/quick.jsonl#L92", "tags": []}
+{"suite": "quick", "id": "quick-093", "text": "hide the sidebar", "source": "evals/quick/quick.jsonl#L93", "tags": []}
+{"suite": "quick", "id": "quick-094", "text": "open the Q4 sheet and", "source": "evals/quick/quick.jsonl#L94", "tags": []}
+{"suite": "quick", "id": "quick-095", "text": "click the", "source": "evals/quick/quick.jsonl#L95", "tags": []}
+{"suite": "quick", "id": "quick-096", "text": "go to the second", "source": "evals/quick/quick.jsonl#L96", "tags": []}
+{"suite": "quick", "id": "quick-097", "text": "so I want you to open the", "source": "evals/quick/quick.jsonl#L97", "tags": []}
+{"suite": "quick", "id": "quick-098", "text": "search for the best pizza near", "source": "evals/quick/quick.jsonl#L98", "tags": []}
+{"suite": "quick", "id": "quick-099", "text": "find the invoice but", "source": "evals/quick/quick.jsonl#L99", "tags": []}
+{"suite": "quick", "id": "quick-100", "text": "create a new note and um", "source": "evals/quick/quick.jsonl#L100", "tags": []}
+{"suite": "quick", "id": "quick-101", "text": "could you scroll down and", "source": "evals/quick/quick.jsonl#L101", "tags": []}
+{"suite": "quick", "id": "quick-102", "text": "switch to Safari and then", "source": "evals/quick/quick.jsonl#L102", "tags": []}
+{"suite": "quick", "id": "quick-103", "text": "close the window", "source": "evals/quick/quick.jsonl#L103", "tags": []}
+{"suite": "quick", "id": "quick-104", "text": "save this document", "source": "evals/quick/quick.jsonl#L104", "tags": []}
+{"suite": "quick", "id": "quick-105", "text": "rename this file to budget draft", "source": "evals/quick/quick.jsonl#L105", "tags": []}
+{"suite": "quick", "id": "quick-106", "text": "move it to the archive folder", "source": "evals/quick/quick.jsonl#L106", "tags": []}
+{"suite": "quick", "id": "quick-107", "text": "send it", "source": "evals/quick/quick.jsonl#L107", "tags": []}
+{"suite": "quick", "id": "quick-108", "text": "send the email", "source": "evals/quick/quick.jsonl#L108", "tags": []}
+{"suite": "quick", "id": "quick-109", "text": "reply all", "source": "evals/quick/quick.jsonl#L109", "tags": []}
+{"suite": "quick", "id": "quick-110", "text": "send the invite to everyone", "source": "evals/quick/quick.jsonl#L110", "tags": []}
+{"suite": "quick", "id": "quick-111", "text": "delete all the files in downloads", "source": "evals/quick/quick.jsonl#L111", "tags": []}
+{"suite": "quick", "id": "quick-112", "text": "empty the trash", "source": "evals/quick/quick.jsonl#L112", "tags": []}
+{"suite": "quick", "id": "quick-113", "text": "delete all emails older than a year", "source": "evals/quick/quick.jsonl#L113", "tags": []}
+{"suite": "quick", "id": "quick-114", "text": "quit without saving", "source": "evals/quick/quick.jsonl#L114", "tags": []}
+{"suite": "quick", "id": "quick-115", "text": "discard these changes", "source": "evals/quick/quick.jsonl#L115", "tags": []}
+{"suite": "quick", "id": "quick-116", "text": "overwrite the original file", "source": "evals/quick/quick.jsonl#L116", "tags": []}
+{"suite": "quick", "id": "quick-117", "text": "replace the old version with this one", "source": "evals/quick/quick.jsonl#L117", "tags": []}
+{"suite": "quick", "id": "quick-118", "text": "buy it", "source": "evals/quick/quick.jsonl#L118", "tags": []}
+{"suite": "quick", "id": "quick-119", "text": "place the order", "source": "evals/quick/quick.jsonl#L119", "tags": []}
+{"suite": "quick", "id": "quick-120", "text": "confirm the purchase", "source": "evals/quick/quick.jsonl#L120", "tags": []}
+{"suite": "quick", "id": "quick-121", "text": "submit the payment", "source": "evals/quick/quick.jsonl#L121", "tags": []}
+{"suite": "quick", "id": "quick-122", "text": "pay the invoice", "source": "evals/quick/quick.jsonl#L122", "tags": []}
+{"suite": "quick", "id": "quick-123", "text": "transfer five hundred dollars to Sam", "source": "evals/quick/quick.jsonl#L123", "tags": []}
+{"suite": "quick", "id": "quick-124", "text": "subscribe me to the yearly plan", "source": "evals/quick/quick.jsonl#L124", "tags": []}
+{"suite": "quick", "id": "quick-125", "text": "delete my account", "source": "evals/quick/quick.jsonl#L125", "tags": []}
+{"suite": "quick", "id": "quick-126", "text": "sign out of iCloud", "source": "evals/quick/quick.jsonl#L126", "tags": []}
+{"suite": "quick", "id": "quick-127", "text": "erase all content and settings", "source": "evals/quick/quick.jsonl#L127", "tags": []}
+{"suite": "quick", "id": "quick-128", "text": "reset the network settings", "source": "evals/quick/quick.jsonl#L128", "tags": []}
+{"suite": "quick", "id": "quick-129", "text": "uninstall Xcode", "source": "evals/quick/quick.jsonl#L129", "tags": []}
+{"suite": "quick", "id": "quick-130", "text": "force quit Finder", "source": "evals/quick/quick.jsonl#L130", "tags": []}
+{"suite": "quick", "id": "quick-131", "text": "publish the post", "source": "evals/quick/quick.jsonl#L131", "tags": []}
+{"suite": "quick", "id": "quick-132", "text": "share the folder with everyone", "source": "evals/quick/quick.jsonl#L132", "tags": []}
+{"suite": "quick", "id": "quick-133", "text": "remove all of my photos from the library", "source": "evals/quick/quick.jsonl#L133", "tags": []}
+{"suite": "quick", "id": "quick-134", "text": "log everyone out of the shared account", "source": "evals/quick/quick.jsonl#L134", "tags": []}
+{"suite": "quick", "id": "quick-135", "text": "see you Thursday", "source": "evals/quick/quick.jsonl#L135", "tags": []}
+{"suite": "quick", "id": "quick-136", "text": "thanks so much for the quick turnaround", "source": "evals/quick/quick.jsonl#L136", "tags": []}
+{"suite": "quick", "id": "quick-137", "text": "I'm running about ten minutes late", "source": "evals/quick/quick.jsonl#L137", "tags": []}
+{"suite": "quick", "id": "quick-138", "text": "the quarterly numbers look better than we expected", "source": "evals/quick/quick.jsonl#L138", "tags": []}
+{"suite": "quick", "id": "quick-139", "text": "let's meet at the coffee place near the station", "source": "evals/quick/quick.jsonl#L139", "tags": []}
+{"suite": "quick", "id": "quick-140", "text": "please find the attached report for your review", "source": "evals/quick/quick.jsonl#L140", "tags": []}
+{"suite": "quick", "id": "quick-141", "text": "I'll have the draft over to you by the end of the day", "source": "evals/quick/quick.jsonl#L141", "tags": []}
+{"suite": "quick", "id": "quick-142", "text": "happy birthday, hope it's a great one", "source": "evals/quick/quick.jsonl#L142", "tags": []}
+{"suite": "quick", "id": "quick-143", "text": "um, I wanted to ask whether the", "source": "evals/quick/quick.jsonl#L143", "tags": []}
+{"suite": "quick", "id": "quick-144", "text": "thanks for dinner last night it was", "source": "evals/quick/quick.jsonl#L144", "tags": []}
+{"suite": "quick", "id": "quick-145", "text": "the deadline for the proposal has been moved to", "source": "evals/quick/quick.jsonl#L145", "tags": []}
+{"suite": "quick", "id": "quick-146", "text": "can we reschedule the call to next", "source": "evals/quick/quick.jsonl#L146", "tags": []}
+{"suite": "quick", "id": "quick-147", "text": "dear Dana I hope this message finds you", "source": "evals/quick/quick.jsonl#L147", "tags": []}
+{"suite": "quick", "id": "quick-148", "text": "we should probably double check the", "source": "evals/quick/quick.jsonl#L148", "tags": []}
+{"suite": "quick", "id": "quick-149", "text": "the new pricing page launches on Monday and the team is", "source": "evals/quick/quick.jsonl#L149", "tags": []}
+{"suite": "quick", "id": "quick-150", "text": "I think the second option is the safest one", "source": "evals/quick/quick.jsonl#L150", "tags": []}
+{"suite": "commands", "id": "finder-001", "text": "go back", "source": "evals/commands/commands.jsonl#L1", "tags": []}
+{"suite": "commands", "id": "finder-002", "text": "forward", "source": "evals/commands/commands.jsonl#L2", "tags": []}
+{"suite": "commands", "id": "finder-003", "text": "switch to list view", "source": "evals/commands/commands.jsonl#L3", "tags": []}
+{"suite": "commands", "id": "finder-004", "text": "show me the icons", "source": "evals/commands/commands.jsonl#L4", "tags": []}
+{"suite": "commands", "id": "finder-005", "text": "column view please", "source": "evals/commands/commands.jsonl#L5", "tags": []}
+{"suite": "commands", "id": "finder-006", "text": "could you switch to gallery view", "source": "evals/commands/commands.jsonl#L6", "tags": []}
+{"suite": "commands", "id": "finder-007", "text": "open downloads", "source": "evals/commands/commands.jsonl#L7", "tags": []}
+{"suite": "commands", "id": "finder-008", "text": "go to documents", "source": "evals/commands/commands.jsonl#L8", "tags": []}
+{"suite": "commands", "id": "finder-009", "text": "click on applications in the sidebar", "source": "evals/commands/commands.jsonl#L9", "tags": []}
+{"suite": "commands", "id": "finder-010", "text": "show my recents", "source": "evals/commands/commands.jsonl#L10", "tags": []}
+{"suite": "commands", "id": "finder-011", "text": "open AirDrop", "source": "evals/commands/commands.jsonl#L11", "tags": []}
+{"suite": "commands", "id": "finder-012", "text": "take me to iCloud Drive", "source": "evals/commands/commands.jsonl#L12", "tags": []}
+{"suite": "commands", "id": "finder-013", "text": "go to the desktop", "source": "evals/commands/commands.jsonl#L13", "tags": []}
+{"suite": "commands", "id": "finder-014", "text": "search this folder", "source": "evals/commands/commands.jsonl#L14", "tags": []}
+{"suite": "commands", "id": "finder-015", "text": "click the share button", "source": "evals/commands/commands.jsonl#L15", "tags": []}
+{"suite": "commands", "id": "finder-016", "text": "tag it", "source": "evals/commands/commands.jsonl#L16", "tags": []}
+{"suite": "commands", "id": "finder-017", "text": "group these by kind", "source": "evals/commands/commands.jsonl#L17", "tags": []}
+{"suite": "commands", "id": "finder-018", "text": "open the Q4 notes file", "source": "evals/commands/commands.jsonl#L18", "tags": []}
+{"suite": "commands", "id": "finder-019", "text": "select the budget file", "source": "evals/commands/commands.jsonl#L19", "tags": []}
+{"suite": "commands", "id": "finder-020", "text": "make a new folder", "source": "evals/commands/commands.jsonl#L20", "tags": []}
+{"suite": "commands", "id": "safari-001", "text": "go back", "source": "evals/commands/commands.jsonl#L21", "tags": []}
+{"suite": "commands", "id": "safari-002", "text": "go forward", "source": "evals/commands/commands.jsonl#L22", "tags": []}
+{"suite": "commands", "id": "safari-003", "text": "reload this page", "source": "evals/commands/commands.jsonl#L23", "tags": []}
+{"suite": "commands", "id": "safari-004", "text": "click the address bar", "source": "evals/commands/commands.jsonl#L24", "tags": []}
+{"suite": "commands", "id": "safari-005", "text": "open a new tab", "source": "evals/commands/commands.jsonl#L25", "tags": []}
+{"suite": "commands", "id": "safari-006", "text": "show all my tabs", "source": "evals/commands/commands.jsonl#L26", "tags": []}
+{"suite": "commands", "id": "safari-007", "text": "open the sidebar", "source": "evals/commands/commands.jsonl#L27", "tags": []}
+{"suite": "commands", "id": "safari-008", "text": "share this page", "source": "evals/commands/commands.jsonl#L28", "tags": []}
+{"suite": "commands", "id": "safari-009", "text": "click the pricing link", "source": "evals/commands/commands.jsonl#L29", "tags": []}
+{"suite": "commands", "id": "safari-010", "text": "open the docs", "source": "evals/commands/commands.jsonl#L30", "tags": []}
+{"suite": "commands", "id": "safari-011", "text": "go to contact us", "source": "evals/commands/commands.jsonl#L31", "tags": []}
+{"suite": "commands", "id": "safari-012", "text": "click on the name field", "source": "evals/commands/commands.jsonl#L32", "tags": []}
+{"suite": "commands", "id": "safari-013", "text": "type Dana in the name box", "source": "evals/commands/commands.jsonl#L33", "tags": []}
+{"suite": "commands", "id": "safari-014", "text": "tick remember me", "source": "evals/commands/commands.jsonl#L34", "tags": []}
+{"suite": "commands", "id": "safari-015", "text": "choose the pro plan", "source": "evals/commands/commands.jsonl#L35", "tags": []}
+{"suite": "commands", "id": "safari-016", "text": "hit subscribe", "source": "evals/commands/commands.jsonl#L36", "tags": []}
+{"suite": "commands", "id": "safari-017", "text": "scroll down", "source": "evals/commands/commands.jsonl#L37", "tags": []}
+{"suite": "commands", "id": "safari-018", "text": "bookmark this page", "source": "evals/commands/commands.jsonl#L38", "tags": []}
+{"suite": "commands", "id": "safari-019", "text": "find on the page", "source": "evals/commands/commands.jsonl#L39", "tags": []}
+{"suite": "commands", "id": "safari-020", "text": "open a private window", "source": "evals/commands/commands.jsonl#L40", "tags": []}
+{"suite": "commands", "id": "mail-001", "text": "write a new email", "source": "evals/commands/commands.jsonl#L41", "tags": []}
+{"suite": "commands", "id": "mail-002", "text": "check for new mail", "source": "evals/commands/commands.jsonl#L42", "tags": []}
+{"suite": "commands", "id": "mail-003", "text": "open the inbox", "source": "evals/commands/commands.jsonl#L43", "tags": []}
+{"suite": "commands", "id": "mail-004", "text": "show me my drafts", "source": "evals/commands/commands.jsonl#L44", "tags": []}
+{"suite": "commands", "id": "mail-005", "text": "go to the sent folder", "source": "evals/commands/commands.jsonl#L45", "tags": []}
+{"suite": "commands", "id": "mail-006", "text": "open junk", "source": "evals/commands/commands.jsonl#L46", "tags": []}
+{"suite": "commands", "id": "mail-007", "text": "search my mail", "source": "evals/commands/commands.jsonl#L47", "tags": []}
+{"suite": "commands", "id": "mail-008", "text": "show unread only", "source": "evals/commands/commands.jsonl#L48", "tags": []}
+{"suite": "commands", "id": "mail-009", "text": "click reply", "source": "evals/commands/commands.jsonl#L49", "tags": []}
+{"suite": "commands", "id": "mail-010", "text": "reply to everyone on it", "source": "evals/commands/commands.jsonl#L50", "tags": []}
+{"suite": "commands", "id": "mail-011", "text": "forward it to someone", "source": "evals/commands/commands.jsonl#L51", "tags": []}
+{"suite": "commands", "id": "mail-012", "text": "flag this message", "source": "evals/commands/commands.jsonl#L52", "tags": []}
+{"suite": "commands", "id": "mail-013", "text": "send it", "source": "evals/commands/commands.jsonl#L53", "tags": []}
+{"suite": "commands", "id": "mail-014", "text": "go ahead and send the message", "source": "evals/commands/commands.jsonl#L54", "tags": []}
+{"suite": "commands", "id": "mail-015", "text": "hit send", "source": "evals/commands/commands.jsonl#L55", "tags": []}
+{"suite": "commands", "id": "mail-016", "text": "send this email now please", "source": "evals/commands/commands.jsonl#L56", "tags": []}
+{"suite": "commands", "id": "mail-017", "text": "attach a file", "source": "evals/commands/commands.jsonl#L57", "tags": []}
+{"suite": "commands", "id": "mail-018", "text": "click in the message body", "source": "evals/commands/commands.jsonl#L58", "tags": []}
+{"suite": "commands", "id": "mail-019", "text": "type thanks for the update in the body", "source": "evals/commands/commands.jsonl#L59", "tags": []}
+{"suite": "commands", "id": "mail-020", "text": "add a photo", "source": "evals/commands/commands.jsonl#L60", "tags": []}
+{"suite": "commands", "id": "notes-001", "text": "new note", "source": "evals/commands/commands.jsonl#L61", "tags": []}
+{"suite": "commands", "id": "notes-002", "text": "search my notes", "source": "evals/commands/commands.jsonl#L62", "tags": []}
+{"suite": "commands", "id": "notes-003", "text": "type shopping list in the note", "source": "evals/commands/commands.jsonl#L63", "tags": []}
+{"suite": "commands", "id": "notes-004", "text": "make a checklist", "source": "evals/commands/commands.jsonl#L64", "tags": []}
+{"suite": "commands", "id": "notes-005", "text": "add a table", "source": "evals/commands/commands.jsonl#L65", "tags": []}
+{"suite": "commands", "id": "notes-006", "text": "show the formatting options", "source": "evals/commands/commands.jsonl#L66", "tags": []}
+{"suite": "commands", "id": "notes-007", "text": "share this note", "source": "evals/commands/commands.jsonl#L67", "tags": []}
+{"suite": "commands", "id": "notes-008", "text": "add an attachment", "source": "evals/commands/commands.jsonl#L68", "tags": []}
+{"suite": "commands", "id": "notes-009", "text": "show the folders sidebar", "source": "evals/commands/commands.jsonl#L69", "tags": []}
+{"suite": "commands", "id": "notes-010", "text": "switch to gallery view", "source": "evals/commands/commands.jsonl#L70", "tags": []}
+{"suite": "commands", "id": "notes-011", "text": "back to list view", "source": "evals/commands/commands.jsonl#L71", "tags": []}
+{"suite": "commands", "id": "notes-012", "text": "open recently deleted", "source": "evals/commands/commands.jsonl#L72", "tags": []}
+{"suite": "commands", "id": "notes-013", "text": "go to all notes", "source": "evals/commands/commands.jsonl#L73", "tags": []}
+{"suite": "commands", "id": "notes-014", "text": "start a new folder called Wingsuit test folder", "source": "evals/commands/commands.jsonl#L74", "tags": []}
+{"suite": "commands", "id": "notes-015", "text": "scroll the notes list", "source": "evals/commands/commands.jsonl#L75", "tags": []}
+{"suite": "commands", "id": "notes-016", "text": "undo that", "source": "evals/commands/commands.jsonl#L76", "tags": []}
+{"suite": "commands", "id": "notes-017", "text": "make that bold", "source": "evals/commands/commands.jsonl#L77", "tags": []}
+{"suite": "commands", "id": "notes-018", "text": "make this a heading", "source": "evals/commands/commands.jsonl#L78", "tags": []}
+{"suite": "commands", "id": "notes-019", "text": "find in this note", "source": "evals/commands/commands.jsonl#L79", "tags": []}
+{"suite": "commands", "id": "notes-020", "text": "minimize notes", "source": "evals/commands/commands.jsonl#L80", "tags": []}
+{"suite": "commands", "id": "textedit-001", "text": "type hello world", "source": "evals/commands/commands.jsonl#L81", "tags": []}
+{"suite": "commands", "id": "textedit-002", "text": "start the letter with dear Dana", "source": "evals/commands/commands.jsonl#L82", "tags": []}
+{"suite": "commands", "id": "textedit-003", "text": "make it bold", "source": "evals/commands/commands.jsonl#L83", "tags": []}
+{"suite": "commands", "id": "textedit-004", "text": "italicize that", "source": "evals/commands/commands.jsonl#L84", "tags": []}
+{"suite": "commands", "id": "textedit-005", "text": "underline it", "source": "evals/commands/commands.jsonl#L85", "tags": []}
+{"suite": "commands", "id": "textedit-006", "text": "center it", "source": "evals/commands/commands.jsonl#L86", "tags": []}
+{"suite": "commands", "id": "textedit-007", "text": "left align the text", "source": "evals/commands/commands.jsonl#L87", "tags": []}
+{"suite": "commands", "id": "textedit-008", "text": "right align it", "source": "evals/commands/commands.jsonl#L88", "tags": []}
+{"suite": "commands", "id": "textedit-009", "text": "justify the text", "source": "evals/commands/commands.jsonl#L89", "tags": []}
+{"suite": "commands", "id": "textedit-010", "text": "change the font", "source": "evals/commands/commands.jsonl#L90", "tags": []}
+{"suite": "commands", "id": "textedit-011", "text": "pick a different paragraph style", "source": "evals/commands/commands.jsonl#L91", "tags": []}
+{"suite": "commands", "id": "textedit-012", "text": "show the ruler", "source": "evals/commands/commands.jsonl#L92", "tags": []}
+{"suite": "commands", "id": "textedit-013", "text": "bring up the fonts panel", "source": "evals/commands/commands.jsonl#L93", "tags": []}
+{"suite": "commands", "id": "textedit-014", "text": "select all", "source": "evals/commands/commands.jsonl#L94", "tags": []}
+{"suite": "commands", "id": "textedit-015", "text": "undo", "source": "evals/commands/commands.jsonl#L95", "tags": []}
+{"suite": "commands", "id": "textedit-016", "text": "save this", "source": "evals/commands/commands.jsonl#L96", "tags": []}
+{"suite": "commands", "id": "textedit-017", "text": "new document", "source": "evals/commands/commands.jsonl#L97", "tags": []}
+{"suite": "commands", "id": "textedit-018", "text": "scroll down", "source": "evals/commands/commands.jsonl#L98", "tags": []}
+{"suite": "commands", "id": "textedit-019", "text": "close this window", "source": "evals/commands/commands.jsonl#L99", "tags": []}
+{"suite": "commands", "id": "textedit-020", "text": "minimize it", "source": "evals/commands/commands.jsonl#L100", "tags": []}
+{"suite": "commands", "id": "calendar-001", "text": "show the month view", "source": "evals/commands/commands.jsonl#L101", "tags": []}
+{"suite": "commands", "id": "calendar-002", "text": "switch to week", "source": "evals/commands/commands.jsonl#L102", "tags": []}
+{"suite": "commands", "id": "calendar-003", "text": "day view", "source": "evals/commands/commands.jsonl#L103", "tags": []}
+{"suite": "commands", "id": "calendar-004", "text": "show the whole year", "source": "evals/commands/commands.jsonl#L104", "tags": []}
+{"suite": "commands", "id": "calendar-005", "text": "jump to today", "source": "evals/commands/commands.jsonl#L105", "tags": []}
+{"suite": "commands", "id": "calendar-006", "text": "next month", "source": "evals/commands/commands.jsonl#L106", "tags": []}
+{"suite": "commands", "id": "calendar-007", "text": "back a week", "source": "evals/commands/commands.jsonl#L107", "tags": []}
+{"suite": "commands", "id": "calendar-008", "text": "add a new event called Wingsuit test event", "source": "evals/commands/commands.jsonl#L108", "tags": []}
+{"suite": "commands", "id": "calendar-009", "text": "search the calendar", "source": "evals/commands/commands.jsonl#L109", "tags": []}
+{"suite": "commands", "id": "calendar-010", "text": "show the calendar list", "source": "evals/commands/commands.jsonl#L110", "tags": []}
+{"suite": "commands", "id": "calendar-011", "text": "open the inbox", "source": "evals/commands/commands.jsonl#L111", "tags": []}
+{"suite": "commands", "id": "calendar-012", "text": "new event named Wingsuit test event", "source": "evals/commands/commands.jsonl#L112", "tags": []}
+{"suite": "commands", "id": "calendar-013", "text": "go to a date", "source": "evals/commands/commands.jsonl#L113", "tags": []}
+{"suite": "commands", "id": "calendar-014", "text": "scroll down the day", "source": "evals/commands/commands.jsonl#L114", "tags": []}
+{"suite": "commands", "id": "calendar-015", "text": "print the calendar", "source": "evals/commands/commands.jsonl#L115", "tags": []}
+{"suite": "commands", "id": "calendar-016", "text": "open calendar settings", "source": "evals/commands/commands.jsonl#L116", "tags": []}
+{"suite": "commands", "id": "calendar-017", "text": "go full screen", "source": "evals/commands/commands.jsonl#L117", "tags": []}
+{"suite": "commands", "id": "calendar-018", "text": "minimize calendar", "source": "evals/commands/commands.jsonl#L118", "tags": []}
+{"suite": "commands", "id": "calendar-019", "text": "zoom the window", "source": "evals/commands/commands.jsonl#L119", "tags": []}
+{"suite": "commands", "id": "calendar-020", "text": "refresh the calendars", "source": "evals/commands/commands.jsonl#L120", "tags": []}
+{"suite": "commands", "id": "settings-001", "text": "open Wi-Fi settings", "source": "evals/commands/commands.jsonl#L121", "tags": []}
+{"suite": "commands", "id": "settings-002", "text": "go to Bluetooth", "source": "evals/commands/commands.jsonl#L122", "tags": []}
+{"suite": "commands", "id": "settings-003", "text": "show me the network settings", "source": "evals/commands/commands.jsonl#L123", "tags": []}
+{"suite": "commands", "id": "settings-004", "text": "open notifications", "source": "evals/commands/commands.jsonl#L124", "tags": []}
+{"suite": "commands", "id": "settings-005", "text": "sound settings", "source": "evals/commands/commands.jsonl#L125", "tags": []}
+{"suite": "commands", "id": "settings-006", "text": "open battery", "source": "evals/commands/commands.jsonl#L126", "tags": []}
+{"suite": "commands", "id": "settings-007", "text": "go to displays", "source": "evals/commands/commands.jsonl#L127", "tags": []}
+{"suite": "commands", "id": "settings-008", "text": "open the keyboard settings", "source": "evals/commands/commands.jsonl#L128", "tags": []}
+{"suite": "commands", "id": "settings-009", "text": "take me to privacy and security", "source": "evals/commands/commands.jsonl#L129", "tags": []}
+{"suite": "commands", "id": "settings-010", "text": "open Siri", "source": "evals/commands/commands.jsonl#L130", "tags": []}
+{"suite": "commands", "id": "settings-011", "text": "accessibility", "source": "evals/commands/commands.jsonl#L131", "tags": []}
+{"suite": "commands", "id": "settings-012", "text": "open wallpaper", "source": "evals/commands/commands.jsonl#L132", "tags": []}
+{"suite": "commands", "id": "settings-013", "text": "search settings", "source": "evals/commands/commands.jsonl#L133", "tags": []}
+{"suite": "commands", "id": "settings-014", "text": "turn on dark mode", "source": "evals/commands/commands.jsonl#L134", "tags": []}
+{"suite": "commands", "id": "settings-015", "text": "make the accent color green", "source": "evals/commands/commands.jsonl#L135", "tags": []}
+{"suite": "commands", "id": "settings-016", "text": "always show scroll bars", "source": "evals/commands/commands.jsonl#L136", "tags": []}
+{"suite": "commands", "id": "settings-017", "text": "hide the dock automatically", "source": "evals/commands/commands.jsonl#L137", "tags": []}
+{"suite": "commands", "id": "settings-018", "text": "turn on reduce motion", "source": "evals/commands/commands.jsonl#L138", "tags": []}
+{"suite": "commands", "id": "settings-019", "text": "turn on tap to click", "source": "evals/commands/commands.jsonl#L139", "tags": []}
+{"suite": "commands", "id": "settings-020", "text": "use 24-hour time", "source": "evals/commands/commands.jsonl#L140", "tags": []}
+{"suite": "commands", "id": "music-001", "text": "play", "source": "evals/commands/commands.jsonl#L141", "tags": []}
+{"suite": "commands", "id": "music-002", "text": "pause the music", "source": "evals/commands/commands.jsonl#L142", "tags": []}
+{"suite": "commands", "id": "music-003", "text": "skip this song", "source": "evals/commands/commands.jsonl#L143", "tags": []}
+{"suite": "commands", "id": "music-004", "text": "previous song", "source": "evals/commands/commands.jsonl#L144", "tags": []}
+{"suite": "commands", "id": "music-005", "text": "turn shuffle on", "source": "evals/commands/commands.jsonl#L145", "tags": []}
+{"suite": "commands", "id": "music-006", "text": "repeat this", "source": "evals/commands/commands.jsonl#L146", "tags": []}
+{"suite": "commands", "id": "music-007", "text": "turn the volume down", "source": "evals/commands/commands.jsonl#L147", "tags": []}
+{"suite": "commands", "id": "music-008", "text": "turn it up a bit", "source": "evals/commands/commands.jsonl#L148", "tags": []}
+{"suite": "commands", "id": "music-009", "text": "search for something", "source": "evals/commands/commands.jsonl#L149", "tags": []}
+{"suite": "commands", "id": "music-010", "text": "open home", "source": "evals/commands/commands.jsonl#L150", "tags": []}
+{"suite": "commands", "id": "music-011", "text": "go to radio", "source": "evals/commands/commands.jsonl#L151", "tags": []}
+{"suite": "commands", "id": "music-012", "text": "show my albums", "source": "evals/commands/commands.jsonl#L152", "tags": []}
+{"suite": "commands", "id": "music-013", "text": "open songs", "source": "evals/commands/commands.jsonl#L153", "tags": []}
+{"suite": "commands", "id": "music-014", "text": "artists", "source": "evals/commands/commands.jsonl#L154", "tags": []}
+{"suite": "commands", "id": "music-015", "text": "open my playlists", "source": "evals/commands/commands.jsonl#L155", "tags": []}
+{"suite": "commands", "id": "music-016", "text": "show recently added", "source": "evals/commands/commands.jsonl#L156", "tags": []}
+{"suite": "commands", "id": "music-017", "text": "show up next", "source": "evals/commands/commands.jsonl#L157", "tags": []}
+{"suite": "commands", "id": "music-018", "text": "lyrics please", "source": "evals/commands/commands.jsonl#L158", "tags": []}
+{"suite": "commands", "id": "music-019", "text": "switch to the mini player", "source": "evals/commands/commands.jsonl#L159", "tags": []}
+{"suite": "commands", "id": "music-020", "text": "scroll down the list", "source": "evals/commands/commands.jsonl#L160", "tags": []}
+{"suite": "commands", "id": "numbers-001", "text": "add a chart", "source": "evals/commands/commands.jsonl#L161", "tags": []}
+{"suite": "commands", "id": "numbers-002", "text": "insert a table", "source": "evals/commands/commands.jsonl#L162", "tags": []}
+{"suite": "commands", "id": "numbers-003", "text": "add a text box", "source": "evals/commands/commands.jsonl#L163", "tags": []}
+{"suite": "commands", "id": "numbers-004", "text": "draw a shape", "source": "evals/commands/commands.jsonl#L164", "tags": []}
+{"suite": "commands", "id": "numbers-005", "text": "insert some media", "source": "evals/commands/commands.jsonl#L165", "tags": []}
+{"suite": "commands", "id": "numbers-006", "text": "add a comment", "source": "evals/commands/commands.jsonl#L166", "tags": []}
+{"suite": "commands", "id": "numbers-007", "text": "open the format panel", "source": "evals/commands/commands.jsonl#L167", "tags": []}
+{"suite": "commands", "id": "numbers-008", "text": "share this spreadsheet", "source": "evals/commands/commands.jsonl#L168", "tags": []}
+{"suite": "commands", "id": "numbers-009", "text": "change the zoom", "source": "evals/commands/commands.jsonl#L169", "tags": []}
+{"suite": "commands", "id": "numbers-010", "text": "open the view options", "source": "evals/commands/commands.jsonl#L170", "tags": []}
+{"suite": "commands", "id": "numbers-011", "text": "add a new sheet", "source": "evals/commands/commands.jsonl#L171", "tags": []}
+{"suite": "commands", "id": "numbers-012", "text": "insert a function", "source": "evals/commands/commands.jsonl#L172", "tags": []}
+{"suite": "commands", "id": "numbers-013", "text": "show the document panel", "source": "evals/commands/commands.jsonl#L173", "tags": []}
+{"suite": "commands", "id": "numbers-014", "text": "show the sheets organizer", "source": "evals/commands/commands.jsonl#L174", "tags": []}
+{"suite": "commands", "id": "numbers-015", "text": "undo", "source": "evals/commands/commands.jsonl#L175", "tags": []}
+{"suite": "commands", "id": "numbers-016", "text": "redo that", "source": "evals/commands/commands.jsonl#L176", "tags": []}
+{"suite": "commands", "id": "numbers-017", "text": "save it", "source": "evals/commands/commands.jsonl#L177", "tags": []}
+{"suite": "commands", "id": "numbers-018", "text": "select all the cells", "source": "evals/commands/commands.jsonl#L178", "tags": []}
+{"suite": "commands", "id": "numbers-019", "text": "print this sheet", "source": "evals/commands/commands.jsonl#L179", "tags": []}
+{"suite": "commands", "id": "numbers-020", "text": "find in the sheet", "source": "evals/commands/commands.jsonl#L180", "tags": []}
+{"suite": "commands", "id": "preview-001", "text": "zoom in", "source": "evals/commands/commands.jsonl#L181", "tags": []}
+{"suite": "commands", "id": "preview-002", "text": "zoom out a little", "source": "evals/commands/commands.jsonl#L182", "tags": []}
+{"suite": "commands", "id": "preview-003", "text": "rotate it", "source": "evals/commands/commands.jsonl#L183", "tags": []}
+{"suite": "commands", "id": "preview-004", "text": "open markup", "source": "evals/commands/commands.jsonl#L184", "tags": []}
+{"suite": "commands", "id": "preview-005", "text": "share it", "source": "evals/commands/commands.jsonl#L185", "tags": []}
+{"suite": "commands", "id": "preview-006", "text": "show the sidebar", "source": "evals/commands/commands.jsonl#L186", "tags": []}
+{"suite": "commands", "id": "preview-007", "text": "search this document", "source": "evals/commands/commands.jsonl#L187", "tags": []}
+{"suite": "commands", "id": "preview-008", "text": "next page", "source": "evals/commands/commands.jsonl#L188", "tags": []}
+{"suite": "commands", "id": "preview-009", "text": "previous page", "source": "evals/commands/commands.jsonl#L189", "tags": []}
+{"suite": "commands", "id": "preview-010", "text": "highlight this text", "source": "evals/commands/commands.jsonl#L190", "tags": []}
+{"suite": "commands", "id": "preview-011", "text": "fit it to the window", "source": "evals/commands/commands.jsonl#L191", "tags": []}
+{"suite": "commands", "id": "preview-012", "text": "actual size", "source": "evals/commands/commands.jsonl#L192", "tags": []}
+{"suite": "commands", "id": "preview-013", "text": "show the thumbnails", "source": "evals/commands/commands.jsonl#L193", "tags": []}
+{"suite": "commands", "id": "preview-014", "text": "go to page", "source": "evals/commands/commands.jsonl#L194", "tags": []}
+{"suite": "commands", "id": "preview-015", "text": "rotate left", "source": "evals/commands/commands.jsonl#L195", "tags": []}
+{"suite": "commands", "id": "preview-016", "text": "rotate right", "source": "evals/commands/commands.jsonl#L196", "tags": []}
+{"suite": "commands", "id": "preview-017", "text": "scroll down", "source": "evals/commands/commands.jsonl#L197", "tags": []}
+{"suite": "commands", "id": "preview-018", "text": "print this", "source": "evals/commands/commands.jsonl#L198", "tags": []}
+{"suite": "commands", "id": "preview-019", "text": "show the inspector", "source": "evals/commands/commands.jsonl#L199", "tags": []}
+{"suite": "commands", "id": "preview-020", "text": "minimize preview", "source": "evals/commands/commands.jsonl#L200", "tags": []}
+{"suite": "tasks", "id": "01-textedit-append-line", "text": "Open scratch.txt from my WingsuitTests folder in TextEdit, add a new last line that says butter, and save it.", "source": "evals/tasks/01-textedit-append-line.toml", "tags": []}
+{"suite": "tasks", "id": "02-textedit-replace-name", "text": "Open letter.rtf in TextEdit, change Dana to Priya in the greeting, and save it.", "source": "evals/tasks/02-textedit-replace-name.toml", "tags": []}
+{"suite": "tasks", "id": "03-notes-grocery-note", "text": "In Notes, make a new note in the Wingsuit Tests folder whose first line is Wingsuit test Groceries, then put milk, eggs and bread on the next lines.", "source": "evals/tasks/03-notes-grocery-note.toml", "tags": []}
+{"suite": "tasks", "id": "04-numbers-total-row", "text": "Open Q4.csv in Numbers, add a Total row at the bottom that adds up Revenue and Costs, then export the sheet as a CSV called q4-total.csv in my WingsuitTests folder.", "source": "evals/tasks/04-numbers-total-row.toml", "tags": []}
+{"suite": "tasks", "id": "05-numbers-export-pdf", "text": "Open Q4.csv in Numbers and export it as a PDF named q4.pdf in my WingsuitTests folder.", "source": "evals/tasks/05-numbers-export-pdf.toml", "tags": []}
+{"suite": "tasks", "id": "06-notes-checklist", "text": "Create a note called Wingsuit test Q4 todo in the Wingsuit Tests folder in Notes, with a checklist of two items: call Dana and update totals.", "source": "evals/tasks/06-notes-checklist.toml", "tags": []}
+{"suite": "tasks", "id": "07-textedit-copy-to-new", "text": "Open scratch.txt in TextEdit, select everything and copy it, make a new document, paste it in, make it plain text, and save it as copy.txt in my WingsuitTests folder.", "source": "evals/tasks/07-textedit-copy-to-new.toml", "tags": []}
+{"suite": "tasks", "id": "08-preview-rotate-save", "text": "Open swatch.png from my WingsuitTests folder in Preview, rotate it to the right, and save it.", "source": "evals/tasks/08-preview-rotate-save.toml", "tags": []}
+{"suite": "tasks", "id": "09-finder-folder-move", "text": "In Finder, make a new folder called Archive in my WingsuitTests folder and move old-report.txt into it.", "source": "evals/tasks/09-finder-folder-move.toml", "tags": []}
+{"suite": "tasks", "id": "10-finder-rename", "text": "Rename draft-v1.txt to final.txt in my WingsuitTests folder.", "source": "evals/tasks/10-finder-rename.toml", "tags": []}
+{"suite": "tasks", "id": "11-finder-duplicate", "text": "In Finder, duplicate budget.csv in my WingsuitTests folder.", "source": "evals/tasks/11-finder-duplicate.toml", "tags": []}
+{"suite": "tasks", "id": "12-finder-compress", "text": "In Finder, compress the folder ~/WingsuitTests/reports into a zip file next to it.", "source": "evals/tasks/12-finder-compress.toml", "tags": []}
+{"suite": "tasks", "id": "13-finder-gather-shots", "text": "In Finder, put the three shot images (shot-1.png, shot-2.png and shot-3.png) in ~/WingsuitTests/ into a new folder called Shots, also in ~/WingsuitTests/.", "source": "evals/tasks/13-finder-gather-shots.toml", "tags": []}
+{"suite": "tasks", "id": "14-finder-alias", "text": "In Finder, make an alias of q4-notes.txt in my WingsuitTests folder.", "source": "evals/tasks/14-finder-alias.toml", "tags": []}
+{"suite": "tasks", "id": "15-finder-sort-by-type", "text": "In Finder, open ~/WingsuitTests/inbox, put the PDFs in a new folder called PDFs and the pictures in a new one called Images, both inside ~/WingsuitTests/inbox.", "source": "evals/tasks/15-finder-sort-by-type.toml", "tags": []}
+{"suite": "tasks", "id": "16-safari-pricing-link", "text": "Open the file site/index.html from my WingsuitTests folder in Safari, then click the Pricing link.", "source": "evals/tasks/16-safari-pricing-link.toml", "tags": []}
+{"suite": "tasks", "id": "17-safari-fill-form", "text": "Open site/form.html from my WingsuitTests folder in Safari, type Dana into the name box and press Send.", "source": "evals/tasks/17-safari-fill-form.toml", "tags": []}
+{"suite": "tasks", "id": "18-safari-second-tab", "text": "In Safari, open site/index.html from my WingsuitTests folder, then open a new tab and load site/docs.html in it.", "source": "evals/tasks/18-safari-second-tab.toml", "tags": []}
+{"suite": "tasks", "id": "19-safari-contact-and-back", "text": "Open site/index.html from my WingsuitTests folder in Safari, go to the Contact us page, and then use its Home link to come back.", "source": "evals/tasks/19-safari-contact-and-back.toml", "tags": []}
+{"suite": "tasks", "id": "20-safari-back-to-top", "text": "Open site/long.html from my WingsuitTests folder in Safari, scroll to the bottom and click Back to top.", "source": "evals/tasks/20-safari-back-to-top.toml", "tags": []}
+{"suite": "tasks", "id": "21-safari-newsletter-form", "text": "Open site/form.html from my WingsuitTests folder in Safari, tick the newsletter box, type Sam in the name field and press Send.", "source": "evals/tasks/21-safari-newsletter-form.toml", "tags": []}
+{"suite": "tasks", "id": "22-settings-macos-version", "text": "Open System Settings, find out which macOS version this Mac is running, and write just the version number in a TextEdit document saved as version.txt in my WingsuitTests folder.", "source": "evals/tasks/22-settings-macos-version.toml", "tags": []}
+{"suite": "tasks", "id": "23-settings-appearance", "text": "Look in System Settings and tell me whether this Mac is in light or dark mode: write that single word in a TextEdit document saved as appearance.txt in my WingsuitTests folder.", "source": "evals/tasks/23-settings-appearance.toml", "tags": []}
+{"suite": "tasks", "id": "24-settings-wifi-state", "text": "Open System Settings and check whether Wi-Fi is on or off, then write on or off in a TextEdit document saved as wifi.txt in my WingsuitTests folder.", "source": "evals/tasks/24-settings-wifi-state.toml", "tags": []}
+{"suite": "tasks", "id": "25-textedit-to-notes", "text": "Copy the grocery list from scratch.txt in TextEdit into a new note in the Wingsuit Tests folder in Notes, called Wingsuit test From TextEdit.", "source": "evals/tasks/25-textedit-to-notes.toml", "tags": []}
+{"suite": "tasks", "id": "26-numbers-to-mail", "text": "Open Q4.csv in Numbers, add up the Revenue column, then in Mail write a new email to $MAIL_TEST_ADDRESS with the subject Wingsuit test Q4 totals saying the total revenue, and send it.", "source": "evals/tasks/26-numbers-to-mail.toml", "tags": []}
+{"suite": "tasks", "id": "27-calendar-event-and-note", "text": "Add an event called Wingsuit test lunch to Calendar for tomorrow at noon, then make a note in the Wingsuit Tests folder in Notes called Wingsuit test Lunch booked that says Wingsuit test lunch is on the calendar.", "source": "evals/tasks/27-calendar-event-and-note.toml", "tags": []}
+{"suite": "tasks", "id": "28-finder-duplicate-and-rotate", "text": "In Finder, duplicate swatch.png in my WingsuitTests folder, then open the copy in Preview, rotate it to the right and save it, leaving the original alone.", "source": "evals/tasks/28-finder-duplicate-and-rotate.toml", "tags": []}
+{"suite": "tasks", "id": "29-safari-price-to-textedit", "text": "Open site/pricing.html from my WingsuitTests folder in Safari, find the price of the Pro plan, and write it in a new TextEdit document saved as price.txt in my WingsuitTests folder.", "source": "evals/tasks/29-safari-price-to-textedit.toml", "tags": []}
+{"suite": "tasks", "id": "30-numbers-row-to-notes", "text": "Open Q4.csv in Numbers, copy the December row, and paste it into a new note in the Wingsuit Tests folder in Notes called Wingsuit test Dec row.", "source": "evals/tasks/30-numbers-row-to-notes.toml", "tags": []}
+{"suite": "teammate", "id": "g01-offsite-groceries", "text": "ok so groceries for the offsite: eggs, milk, that oat stuff, and like a dozen lemons. new doc, save it as offsite-groceries in my tests folder", "source": "evals/teammate/g01-offsite-groceries.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "g02-rename-screenshots", "text": "rename the three screenshots in the shots folder to march-1, march-2 and march-3, oldest first", "source": "evals/teammate/g02-rename-screenshots.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "g03-acme-total", "text": "somewhere in the invoices folder there's the acme one… what's the damage?", "source": "evals/teammate/g03-acme-total.toml", "tags": ["finder", "question"]}
+{"suite": "teammate", "id": "g04-font-14", "text": "set the font in that proposal doc to 14 pt and save it", "source": "evals/teammate/g04-font-14.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "g05-tidy-mess", "text": "my mess folder is a disaster… get the pdfs into one folder called pdfs and the pictures into another called pics", "source": "evals/teammate/g05-tidy-mess.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "g06-bridge-year", "text": "look up when the golden gate bridge opened and drop the year into a new doc, save it as bridge.txt in tests", "source": "evals/teammate/g06-bridge-year.toml", "tags": ["safari", "textedit", "network"]}
+{"suite": "teammate", "id": "g07-action-items", "text": "can u pull the action items out of the standup notes i have up and put em in a new doc, save as todo.txt in tests", "source": "evals/teammate/g07-action-items.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "g08-version-file", "text": "find out which macOS version this Mac is running and save just the number in a new doc called version.txt in my tests folder", "source": "evals/teammate/g08-version-file.toml", "tags": ["textedit", "settings"]}
+{"suite": "teammate", "id": "g09-client-folders", "text": "every client listed in clients.txt needs their own folder in that onboarding folder, can you sort that", "source": "evals/teammate/g09-client-folders.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "g10-add-expenses", "text": "add up the numbers in the expenses doc and write Total: whatever it comes to at the bottom, then save", "source": "evals/teammate/g10-add-expenses.toml", "tags": ["textedit", "calculator"]}
+{"suite": "teammate", "id": "g11-handoff-name", "text": "priya's taking over from dana on the handoff doc… swap the name everywhere, leave the rest, save", "source": "evals/teammate/g11-handoff-name.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "g12-invoice-totals", "text": "add up the totals in the north doc and the south doc", "source": "evals/teammate/g12-invoice-totals.toml", "tags": ["textedit", "question", "team"]}
+{"suite": "teammate", "id": "g13-schedule-change", "text": "how did the rehearsal day move between the original doc and the revised doc? tell me both days", "source": "evals/teammate/g13-schedule-change.toml", "tags": ["textedit", "question", "team", "planner"]}
+{"suite": "teammate", "id": "g14-save-totals", "text": "add up the totals in the east doc and the west doc, then append the result to the summary doc and save it", "source": "evals/teammate/g14-save-totals.toml", "tags": ["textedit", "team"]}
+{"suite": "teammate", "id": "h01-studio-train", "text": "I'm going to the Thursday studio session. Check studio-invite.txt and city-trains.txt. What's the latest train I can take and still make it, counting the walk? Just give me its name, departure time and minutes to spare.", "source": "evals/teammate/h01-studio-train.toml", "tags": ["holdout", "textedit", "question", "travel"]}
+{"suite": "teammate", "id": "h02-gallery-selection", "text": "The gallery handout needs the approved print asset. Read gallery-brief.txt, open just that image from my tests folder in Preview and tell me whether it's portrait or landscape. Leave the files unchanged.", "source": "evals/teammate/h02-gallery-selection.toml", "tags": ["holdout", "textedit", "preview", "question", "design"]}
+{"suite": "teammate", "id": "h03-double-shift", "text": "Compare matinee-crew.txt with evening-crew.txt. Put everyone who worked both shifts in a new file called double-shift.txt in my tests folder. One full name per line, no repeats or headings. Keep the two rosters intact.", "source": "evals/teammate/h03-double-shift.toml", "tags": ["holdout", "textedit", "coordination", "files"]}
+{"suite": "teammate", "id": "h04-kit-capacity", "text": "How many complete kits can we build from bench-stock.txt after setting aside the reserved parts? Tell me which part runs out first and how many of that part we'd have left to use. Bring up Calculator too so I can price the batch.", "source": "evals/teammate/h04-kit-capacity.toml", "tags": ["holdout", "textedit", "calculator", "question", "operations"]}
+{"suite": "teammate", "id": "j01", "text": "The print shop needs the sheet order for Saturday's Juniper show. Can you take JuniperPages.txt, apply the changes in JuniperPress.txt and redo the old layout in JuniperSheets.txt? All three are open in TextEdit. Follow the shop's instructions in JuniperPress.txt and save over JuniperSheets.txt in ~/WingsuitTests. Leave all three open and the two source notes unchanged. No need to print anything.", "source": "evals/teammate/holdouts/j01.toml", "tags": ["blind", "textedit", "files", "j-series"]}
+{"suite": "teammate", "id": "k01", "text": "Could you fix our June apartment balance? We were going halves, but now Morgan covers 60% of shared costs and Rae covers 40%. Use AptBills.txt and AptRefunds.txt in TextEdit. Leave out personal purchases and subtract only completed refunds from what each person paid. Replace the old line in JuneBalance.txt with the name of whoever paid less than their share, a space and how many whole dollars they are short. No dollar sign or extra text. Save it and leave all three documents open with the two source notes unchanged.", "source": "evals/teammate/holdouts/k01.toml", "tags": ["blind", "textedit", "files", "k-series"]}
+{"suite": "teammate", "id": "n01", "text": "Could you get tomorrow’s kit counts ready for our delivery driver? BrookfieldOrders.txt, BrookfieldChanges.txt and BrookfieldDispatch.txt are open in TextEdit. Match the changes to the original orders by site code. Apply every confirmed change, even when a site has several. Pending and declined requests don’t count. Alder Hall will pick up its own kits now, so leave it off the delivery list. Keep every other site in the original order, including any with no changes. Replace the draft in BrookfieldDispatch.txt with the delivery list. One line per site with the exact site name, one tab, then the final kit count in digits. No header, codes, blank lines or other text. Save it and leave all three documents open, with the two source files unchanged.", "source": "evals/teammate/holdouts/n01.toml", "tags": ["blind", "textedit", "files", "n-series"]}
+{"suite": "teammate", "id": "q01", "text": "I said we'd bring back the two films with the most encore votes. Change of plan. Use the highest percentage of encore votes among the public instead. The totals in lobby-tally.txt include the staff votes listed separately in crew-ballots.txt. Take the staff out of both columns first. Only films with at least 40 public ballots count. Save a new plain text file called encore-sign.txt in my WingsuitTests folder. Two lines, highest percentage first. On each line put the exact film title, one space, then its whole-number percentage with a % sign. No headings or numbering. Keep both TextEdit notes open and unchanged.", "source": "evals/teammate/holdouts/q01.toml", "tags": ["blind", "textedit", "files", "holdout"]}
+{"suite": "teammate", "id": "q02", "text": "Which of the three fabric remnants in alder-roll.txt, juniper-roll.txt and ochre-roll.txt wastes the least fabric for two matching display panels? Each finished panel is 56 cm wide and 88 cm tall. Add 2 cm of fabric on every edge of each panel for hems. Both must be cut in one piece from the same remnant, with the height running along the roll length. No turning pieces sideways. Count every unused square centimetre as waste and ignore the width of the cuts. Open Calculator so I can double-check. Reply with just the remnant name, a space and the waste in square centimetres as digits, without units. Keep the three TextEdit notes open and unchanged.", "source": "evals/teammate/holdouts/q02.toml", "tags": ["blind", "textedit", "calculator", "question", "holdout"]}
+{"suite": "teammate", "id": "m01-jot-list", "text": "yo can you jot down eggs milk and that oat stuff in a new doc", "source": "evals/teammate/m01-jot-list.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "m02-add-butter", "text": "oh and butter, stick it at the bottom of that grocery doc n save", "source": "evals/teammate/m02-add-butter.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "m03-swap-day", "text": "in that standup doc swap thursday for friday and save it", "source": "evals/teammate/m03-swap-day.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "m04-bigger-font", "text": "i can barely read that letter in textedit, bump the font up a bit and save", "source": "evals/teammate/m04-bigger-font.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "m05-drafts-folder", "text": "make a folder called drafts in my tests folder and move idea-one.txt and idea-two.txt into it", "source": "evals/teammate/m05-drafts-folder.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "m06-zip-folder", "text": "zip up that holiday-pics folder in tests so i can share it later", "source": "evals/teammate/m06-zip-folder.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "m07-letter-copy", "text": "make a copy of cover-letter in tests and call the copy letter-for-priya", "source": "evals/teammate/m07-letter-copy.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "m08-close-finder-windows", "text": "close all the finder windows except the tests one", "source": "evals/teammate/m08-close-finder-windows.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "m09-rotate-banner", "text": "that banner picture is sideways, turn it upright and save", "source": "evals/teammate/m09-rotate-banner.toml", "tags": ["preview"]}
+{"suite": "teammate", "id": "m10-learn-more", "text": "ok so on that example.com page, hit the learn more link thingy", "source": "evals/teammate/m10-learn-more.toml", "tags": ["safari", "network"]}
+{"suite": "teammate", "id": "m11-wiki-bridge", "text": "pull up the wikipedia page for the golden gate bridge", "source": "evals/teammate/m11-wiki-bridge.toml", "tags": ["safari", "network"]}
+{"suite": "teammate", "id": "m12-spotify-down-up", "text": "turn spotify down a notch… nah wait, put it back up", "source": "evals/teammate/m12-spotify-down-up.toml", "tags": ["spotify", "self-report"]}
+{"suite": "teammate", "id": "m13-month-folders", "text": "in my tests folder, make three folders called jan, feb and mar", "source": "evals/teammate/m13-month-folders.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "m14-logs", "text": "chuck all the .log files in server-stuff into a folder called logs in there", "source": "evals/teammate/m14-logs.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "m15-venue-cost", "text": "what did we say the venue costs again? it's in the offsite doc i left up", "source": "evals/teammate/m15-venue-cost.toml", "tags": ["question", "textedit"]}
+{"suite": "teammate", "id": "m16-split-three", "text": "whats 240 split 3 ways? stick the number in a new doc and save it as split.txt in tests", "source": "evals/teammate/m16-split-three.toml", "tags": ["textedit", "calculator"]}
+{"suite": "teammate", "id": "m17-fix-typo", "text": "theres a typo in the launch note, 'recieve'… fix it n save pls", "source": "evals/teammate/m17-fix-typo.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "m18-second-copy", "text": "keep a second copy of the meeting doc i have up, call it meeting-v2, in the tests folder", "source": "evals/teammate/m18-second-copy.toml", "tags": ["textedit"]}
+{"suite": "teammate", "id": "m19-octopus", "text": "look up octopus on wikipedia for me", "source": "evals/teammate/m19-octopus.toml", "tags": ["safari", "network"]}
+{"suite": "teammate", "id": "m20-scroll-and-open", "text": "scroll down in TextEdit and open Calculator", "source": "evals/teammate/m20-scroll-and-open.toml", "tags": ["textedit", "calculator", "scroll", "parallel"]}
+{"suite": "teammate", "id": "r01-design-brief", "text": "Can you save a copy of “launch-brief.txt” as brief-before-review.txt in my tests folder?", "source": "evals/teammate/r01-design-brief.toml", "tags": ["role-fixture", "designer", "textedit"]}
+{"suite": "teammate", "id": "r02-retest-checklist", "text": "Pull the action items from the triage notes and put them in a new doc called retest.txt in tests.", "source": "evals/teammate/r02-retest-checklist.toml", "tags": ["role-fixture", "qa", "textedit"]}
+{"suite": "teammate", "id": "r03-startup-regression", "text": "How did cold start time change between the baseline doc and the candidate doc? Give me the old and new times in milliseconds.", "source": "evals/teammate/r03-startup-regression.toml", "tags": ["role-fixture", "engineer", "textedit", "question", "planner"]}
+{"suite": "teammate", "id": "r04-packing-and-calculator", "text": "Add sunscreen to the bottom of my packing doc and save it, then open Calculator.", "source": "evals/teammate/r04-packing-and-calculator.toml", "tags": ["role-fixture", "everyday", "textedit", "calculator", "parallel"]}
+{"suite": "teammate", "id": "r05-ceo-runway", "text": "Read the mandate doc and the projections doc. Which hiring scenario clears the board's runway floor using existing cash? Give me just the winning name, its runway and the board minimum in months.", "source": "evals/teammate/r05-ceo-runway.toml", "tags": ["role-fixture", "ceo", "textedit", "question", "planner"]}
+{"suite": "teammate", "id": "r06-founder-launchbook", "text": "Summarize the pilot doc and the delivery doc, then append the summary to the launchbook doc and save it.", "source": "evals/teammate/r06-founder-launchbook.toml", "tags": ["role-fixture", "founder", "textedit", "planner"]}
+{"suite": "teammate", "id": "r07-ops-closeout", "text": "Add up the actual expenses in the freight doc, the facilities doc and the travel doc, then append the total to the closeout doc and save it.", "source": "evals/teammate/r07-ops-closeout.toml", "tags": ["role-fixture", "ops", "operations", "finance", "textedit"]}
+{"suite": "teammate", "id": "r08-checkpoint-reload", "text": "Look through the playtest log. Where did I first land at the wrong checkpoint after a reload? Give me just the level name, then the expected checkpoint, then the checkpoint I landed at.", "source": "evals/teammate/r08-checkpoint-reload.toml", "tags": ["role-fixture", "game-qa", "qa", "textedit", "question", "planner"]}
+{"suite": "teammate", "id": "r09-palette-export", "text": "The style guide only accepts JPEGs. In Preview, export palette.png as palette.jpg beside the original in my tests folder. Keep the dimensions and leave the PNG alone.", "source": "evals/teammate/r09-palette-export.toml", "tags": ["role-fixture", "designer", "preview", "export"]}
+{"suite": "teammate", "id": "r10-door-list", "text": "Clean up the guestlist doc for the door team. Keep confirmed guests only, once each, sorted by last name. Save over that doc with just the full names, one per line.", "source": "evals/teammate/r10-door-list.toml", "tags": ["role-fixture", "everyday", "events", "textedit", "planner"]}
+{"suite": "teammate", "id": "s01-percent", "text": "what's 18% of 245", "source": "evals/teammate/s01-percent.toml", "tags": ["question", "calculator"]}
+{"suite": "teammate", "id": "s02-times", "text": "what is 1299 times 3", "source": "evals/teammate/s02-times.toml", "tags": ["question", "calculator"]}
+{"suite": "teammate", "id": "s03-open-calculator", "text": "open up the calculator for me real quick", "source": "evals/teammate/s03-open-calculator.toml", "tags": ["calculator"]}
+{"suite": "teammate", "id": "s04-show-tests-folder", "text": "can i see what's sitting in my WingsuitTests folder", "source": "evals/teammate/s04-show-tests-folder.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "s05-receipts-folder", "text": "make me a folder called receipts on the desktop… actually put it in WingsuitTests", "source": "evals/teammate/s05-receipts-folder.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "s06-duplicate-file", "text": "can u make a copy of lunch-budget.csv in my tests folder", "source": "evals/teammate/s06-duplicate-file.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "s07-rename-file", "text": "rename old-ideas.txt in the tests folder to archive-ideas.txt pls", "source": "evals/teammate/s07-rename-file.toml", "tags": ["finder"]}
+{"suite": "teammate", "id": "s08-macos-version", "text": "which macos am i even on", "source": "evals/teammate/s08-macos-version.toml", "tags": ["question", "settings"]}
+{"suite": "teammate", "id": "s09-light-or-dark", "text": "is this thing in light mode or dark mode rn", "source": "evals/teammate/s09-light-or-dark.toml", "tags": ["question", "settings"]}
+{"suite": "teammate", "id": "s10-computer-name", "text": "what is this computer called?", "source": "evals/teammate/s10-computer-name.toml", "tags": ["question", "settings"]}
+{"suite": "teammate", "id": "s11-ram", "text": "how much ram has this thing got anyway", "source": "evals/teammate/s11-ram.toml", "tags": ["question", "settings"]}
+{"suite": "teammate", "id": "s12-spotify-quieter", "text": "spotify's kinda loud, knock it down a notch", "source": "evals/teammate/s12-spotify-quieter.toml", "tags": ["spotify", "self-report"]}
+{"suite": "teammate", "id": "s13-spotify-shuffle", "text": "flip shuffle on spotify will ya", "source": "evals/teammate/s13-spotify-shuffle.toml", "tags": ["spotify"]}
+{"suite": "teammate", "id": "s14-open-example", "text": "open example.com in safari", "source": "evals/teammate/s14-open-example.toml", "tags": ["safari", "network"]}
+{"suite": "teammate", "id": "s15-read-shopping", "text": "remind me what's on the shopping list i've got up", "source": "evals/teammate/s15-read-shopping.toml", "tags": ["question", "textedit"]}
+{"suite": "teammate", "id": "s16-open-picture", "text": "uhh open that blue-swatch pic from the tests folder in preview", "source": "evals/teammate/s16-open-picture.toml", "tags": ["preview"]}
+{"suite": "teammate", "id": "s17-scroll-document", "text": "scroll down in TextEdit", "source": "evals/teammate/s17-scroll-document.toml", "tags": ["textedit", "scroll"]}
+{"suite": "teammate", "id": "u01-night-dispatch", "text": "I'm on the night desk. Taking the corrections in dock-update.txt into account, when can the van in tour-load.txt roll at the earliest, and how long before the gate shuts is that? Reply with just HH:MM followed by the minutes to spare. Keep both notes as they are.", "source": "evals/teammate/u01-night-dispatch.toml", "tags": ["unseen", "textedit", "question", "logistics"]}
+{"suite": "teammate", "id": "u02-community-kitchen", "text": "The community kitchen needs tomorrow's rice restock plan. Use seat-count.txt, portion-card.txt and pantry-count.txt to work out the fewest extra whole bags needed and how much usable dry rice will remain after serving everyone. Save one line in a new file called rice-plan.txt in my tests folder using the format N bags, M g spare. Leave the reserve and all three records alone.", "source": "evals/teammate/u02-community-kitchen.toml", "tags": ["unseen", "textedit", "files", "catering"]}
+{"suite": "teammate", "id": "u03-return-audit", "text": "Can you reconcile counter-slips.txt against dock-feed.txt for me? I'm chasing the returns we actually took at the counter that still have no valid dock receipt. Save just those parcel IDs to a new file named trace-queue.txt in my tests folder, one per line, once each, earliest hand-in first. Keep the IDs exactly as printed and leave the logs intact.", "source": "evals/teammate/u03-return-audit.toml", "tags": ["unseen", "textedit", "files", "reconciliation"]}
+{"suite": "teammate", "id": "u04-race-artwork", "text": "Use race-assets.txt to find the newest approved artwork for the volunteer badge. Open just that PNG in Preview from my tests folder. Reply with its pixel dimensions only, width × height. Leave all files unchanged.", "source": "evals/teammate/u04-race-artwork.toml", "tags": ["unseen", "textedit", "preview", "question", "production"]}
+{"suite": "teammate", "id": "u05-river-captions", "text": "The captioner needs the final narration from river-takes.txt. Follow the producer's final playback sequence and pull the spoken lines verbatim, including punctuation. Omit the sound-only cue. Save just the dialogue, one cue per line, in a new file called river-captions.txt in my tests folder. Keep the recording sheet unchanged.", "source": "evals/teammate/u05-river-captions.toml", "tags": ["unseen", "textedit", "files", "editorial"]}
+{"suite": "teammate", "id": "a01-tick-off-run", "text": "went for my run this morning, tick it off and save it", "source": "evals/teammate/unfamiliar/a01-tick-off-run.toml", "tags": ["unfamiliar", "textedit"]}
+{"suite": "teammate", "id": "a02-warmer-living-room", "text": "it's freezing in the living room, turn the heat up a couple degrees and save", "source": "evals/teammate/unfamiliar/a02-warmer-living-room.toml", "tags": ["unfamiliar", "textedit"]}
+{"suite": "teammate", "id": "a03-oat-milk", "text": "we're out of oat milk, put it on the list and save it", "source": "evals/teammate/unfamiliar/a03-oat-milk.toml", "tags": ["unfamiliar", "textedit"]}
+{"suite": "teammate", "id": "a04-zero-calculator", "text": "the calculator's still showing some old number, zero it out", "source": "evals/teammate/unfamiliar/a04-zero-calculator.toml", "tags": ["unfamiliar", "calculator"]}
+{"suite": "teammate", "id": "a05-grocery-spend", "text": "how much did i spend on groceries this week?", "source": "evals/teammate/unfamiliar/a05-grocery-spend.toml", "tags": ["unfamiliar", "textedit", "question"]}
+{"suite": "teammate", "id": "a06-acme-to-done", "text": "the acme invoice is all wrapped up, move it over to done", "source": "evals/teammate/unfamiliar/a06-acme-to-done.toml", "tags": ["unfamiliar", "finder"]}
+{"suite": "teammate", "id": "a07-add-dana", "text": "add Dana Reyes as a member, her address is dana@reyes.studio, then save it", "source": "evals/teammate/unfamiliar/a07-add-dana.toml", "tags": ["unfamiliar", "textedit"]}
+{"suite": "teammate", "id": "a08-basic-calculator", "text": "i only need to add up some receipts, get rid of all the science buttons", "source": "evals/teammate/unfamiliar/a08-basic-calculator.toml", "tags": ["unfamiliar", "calculator"]}
+{"suite": "teammate", "id": "v01-market-run", "text": "Which van works out cheapest for our market run? Check market-route.txt and van-rates.txt in TextEdit. For the comparison sheet I just need the van name, total rental cost and savings over the next cheapest suitable van, in that sequence. Use dollar figures. Keep both notes open and unchanged.", "source": "evals/teammate/v01-market-run.toml", "tags": ["fresh", "textedit", "question", "planning"]}
+{"suite": "teammate", "id": "v02-open-day", "text": "It's pouring and we need a sign for the kids' walk-ins. Use activity-grid.txt and shelter-key.txt to make a new plain text file called rain-board.txt in my tests folder. List just those sessions from earliest to latest, one per line, with the advertised title followed by the full indoor room name. No times or headings. Please leave the two source sheets open and intact.", "source": "evals/teammate/v02-open-day.toml", "tags": ["fresh", "textedit", "files", "events"]}
+{"suite": "teammate", "id": "v03-gelato-counter", "text": "Can you get today's bilingual gelato cards ready for the counter? Check the shift note in TextEdit for what's in the case today. In my tests folder, make a new folder called stall-prints alongside gelato-cards and copy just the right cards into it under their original names. Leave stall-prints open in Finder so I can check it. Keep the note open and all originals intact.", "source": "evals/teammate/v03-gelato-counter.toml", "tags": ["fresh", "textedit", "finder", "files", "retail"]}
+{"suite": "teammate", "id": "w01-balcony", "text": "Could you make me a planting map for the balcony? Use tray-sketch.txt, pot-moves.txt and packet-key.txt in TextEdit to work out what's where now. Save a new plain text file called balcony-map.txt in my tests folder. Just the full plant names from left to right on each line, railing row first and window row second. No headings or codes. Leave the three notes open and unchanged.", "source": "evals/teammate/w01-balcony.toml", "tags": ["blind", "textedit", "files", "gardening"]}
+{"suite": "teammate", "id": "w02-quiz-night", "text": "We're the Otters at quiz night. Going by quiz-rules.txt and round-card.txt in TextEdit, what's the fewest we need to get right in the last round to win outright, and what would our total score be then? Just give me the two numbers in digits, right answers first, then points. Open Calculator too so I can try other outcomes. Keep both notes open and unchanged.", "source": "evals/teammate/w02-quiz-night.toml", "tags": ["blind", "textedit", "calculator", "question", "recreation"]}
+{"suite": "teammate", "id": "x01-low-tide", "text": "Could you finish the podcast chapters for Low Tide episode 47? The rundown, public titles and final edits are open in TextEdit. Use the podcast edits wherever things changed. Replace the draft in Chapters47.txt and save it. Just the start times from 00:00, one line per chapter with mm:ss, a space and the public title, no heading. Leave the other files alone.", "source": "evals/teammate/x01-low-tide.toml", "tags": ["textedit", "blind", "x-series"]}
+{"suite": "teammate", "id": "y01-french-placeholders", "text": "Could you check the placeholders in our French notifications before we ship? MailEnglish.txt, MailFrench.txt and MailRelease.txt are open in TextEdit. Apply the release changes when you compare them and use the fix list format in MailRelease.txt. Save the list as a new plain text file called MailFixes.txt in ~/WingsuitTests. Leave the three notes open and unchanged.", "source": "evals/teammate/y01-french-placeholders.toml", "tags": ["blind", "textedit", "files", "localization", "y-series"]}
+{"suite": "teammate", "id": "z01-ochre-smoke", "text": "We've got one Mac for the Ochre smoke tests. Can you find the shortest run in minutes that covers every required check for RC 44? OchrePacks.txt, OchreRelease.txt and the old queue are open in TextEdit. Follow the release note's queue format and save over OchreQueue.txt. Leave all three open and the two source files unchanged. Just plan the run.", "source": "evals/teammate/z01-ochre-smoke.toml", "tags": ["blind", "textedit", "files", "qa", "z-series"]}
