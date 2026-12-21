@@ -90,6 +90,30 @@ fn header<'a>(r: &'a wiremock::Request, name: &str) -> Option<&'a str> {
 }
 
 #[tokio::test]
+async fn console_catalog_uses_the_key_and_reports_names_and_vision() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "id": HAIKU,
+                "display_name": "Claude Haiku 5.5",
+                "capabilities": {"image_input": {"supported": true}}
+            }, {"id": "claude-retired", "lifecycle": "retired"}]
+        })))
+        .mount(&server)
+        .await;
+    let models = client(&server).models().await.unwrap();
+    let got = last_request(&server).await;
+    assert_eq!(header(&got, "x-api-key"), Some("sk-test-key"));
+    assert_eq!(header(&got, "authorization"), None);
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, HAIKU);
+    assert_eq!(models[0].name, "Claude Haiku 5.5");
+    assert!(models[0].vision);
+}
+
+#[tokio::test]
 async fn request_body_matches_reference() {
     for (model, fixture_name, effort, fallbacks) in [
         (HAIKU, "msg-haiku-composed-text.json", Effort::Low, false),

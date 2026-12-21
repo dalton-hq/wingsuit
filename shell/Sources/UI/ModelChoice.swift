@@ -220,7 +220,8 @@ enum ModelCatalog {
         if id.hasPrefix("claude-") { return report?.claude == .ready ? id : nil }
         // A removed or unavailable account cannot receive a custom model.
         guard let colon = id.firstIndex(of: ":"), id.index(after: colon) < id.endIndex,
-              report?.provider(String(id[..<colon]))?.state == .ready else { return nil }
+              let account = report?.provider(String(id[..<colon])), account.state == .ready else { return nil }
+        if account.vendor == "anthropic-api", !id[id.index(after: colon)...].hasPrefix("claude-") { return nil }
         return id
     }
 
@@ -260,6 +261,7 @@ extension CloudProvider {
 enum ProviderDirectory {
     private static let blurbs = [
         "claude": "Use your Claude sign-in",
+        "anthropic-api": "Use an Anthropic Console API key",
         "openrouter": "One key for hundreds of models from every lab",
         "xai": "Grok models",
         "gemini": "Google's Gemini models, including Flash",

@@ -646,10 +646,11 @@ impl Config {
     }
 }
 
-/// True for a cloud model id: Anthropic's (every one starts with `claude-`), or an
-/// OpenAI-compatible provider's with its prefix (`openrouter:google/gemini-3.5-flash`).
+/// Claude sign-in models are bare ids. Saved accounts use a prefix.
 fn is_cloud_model(model: &str) -> bool {
-    model.starts_with("claude-") || wingsuit_llm::compat::compat_model(model).is_some()
+    model.starts_with("claude-")
+        || wingsuit_llm::compat::console_model(model).is_some()
+        || wingsuit_llm::compat::compat_model(model).is_some()
 }
 
 /// True when `url` is an `http` or `https` URL whose host is loopback (`localhost`, an

@@ -376,6 +376,19 @@ fn an_account_model_goes_to_that_accounts_client() {
     assert!(same(&r.pick(LlmRole::Plan).0, &local));
 }
 
+#[test]
+fn a_console_model_never_borrows_the_login_or_another_key() {
+    let (login, key, local) = (fake(), fake(), fake());
+    let mut cfg = LlmConfig::default();
+    cfg.deep.0 = ModelRef::cloud("anthropic-api:claude-haiku-5-5");
+    cfg.reason.0 = ModelRef::cloud("anthropic-api#missing:claude-haiku-5-5");
+    let router = LlmRouter::new(cfg, Some(login.clone()), local.clone(), true)
+        .with_account("anthropic-api", key.clone());
+    assert!(same(&router.pick(LlmRole::Plan).0, &login));
+    assert!(same(&router.pick(LlmRole::Deep).0, &key));
+    assert!(same(&router.pick(LlmRole::Reason).0, &local));
+}
+
 /// An empty or invalid cloud slot never reaches Claude: it runs locally.
 #[test]
 fn an_empty_or_invalid_cloud_slot_never_goes_to_claude() {
@@ -384,6 +397,8 @@ fn an_empty_or_invalid_cloud_slot_never_goes_to_claude() {
         " ",
         "openrouter#",
         "openrouter#a b:m",
+        "anthropic-api#:claude-haiku-5-5",
+        "anthropic-api:gpt",
         "nowhere:m",
         "openrouter:",
     ];

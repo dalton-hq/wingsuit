@@ -241,6 +241,32 @@ func modelChoiceTests() {
         expectEqual(ProviderDirectory.blurb("unknown"), "")
     }
 
+    test("providers: Claude API and sign-in keep separate choices") {
+        let id = "claude-haiku-5-5"
+        let api = provider("anthropic-api", "Claude API", .ready, [
+            CloudModel(id: id, name: "Claude Haiku 5.5", vision: true)
+        ])
+        let o = Outbox()
+        o.model.report = report(claude: .signedOut, [api])
+        let keyID = "anthropic-api:" + id
+        expectEqual(ModelCatalog.typed("anthropic-api:gpt", entries: [], report: o.model.report), nil)
+        expectEqual(ModelCatalog.typed(keyID, entries: [], report: o.model.report), keyID)
+        expectEqual(ModelCatalog.entries(report: o.model.report).map(\.id), [keyID])
+        expectEqual(ModelCatalog.title(keyID, report: o.model.report), "Claude Haiku 5.5 · Claude API")
+        expectEqual(ProviderDirectory.blurb(api.name), "Use an Anthropic Console API key")
+        o.model.report = report(claude: .ready, [api] + providers)
+        o.model.values = jobs(keyID, id, id)
+        expectEqual(o.model.suggestion(.backup)?.providerName, "openrouter")
+        o.model.values = jobs("openai:gpt", id, id)
+        o.model.choose(.think, keyID)
+        expectEqual(o.model.jobs(using: "claude"), [.see])
+        expectEqual(o.model.jobs(using: api.name), [.think])
+        o.model.removeKey(api.name)
+        expect(o.msgs.contains(.keysSet(provider: api.name, key: nil)), "remove only the key")
+        expectEqual(o.model.current(.fast), "openai:gpt")
+        expect(o.model.claudeEnabled, "keep the login")
+    }
+
     test("providers: two accounts can list the same model without sharing a selection") {
         var work = provider("groq#abc", "Groq", .ready, [llama])
         work.account = "Work"
@@ -358,7 +384,7 @@ func modelChoiceTests() {
 
     test("providers: every provider and Claude has a mark that draws") {
         MainActor.assumeIsolated {
-            for name in ["claude", "openrouter", "xai", "gemini", "openai", "groq", "cerebras", "mistral", "deepseek",
+            for name in ["claude", "anthropic-api", "openrouter", "xai", "gemini", "openai", "groq", "cerebras", "mistral", "deepseek",
                          "together", "fireworks", "deepinfra", "sambanova", "moonshot", "zai", "hyperbolic"] {
                 let image = ProviderIcon.image(name)
                 expect(image != nil, "\(name) has a mark")

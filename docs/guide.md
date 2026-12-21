@@ -295,6 +295,8 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 
 **Claude.** Choose **Add a provider → Claude** to use your external sign-in. Use **Remove** to disconnect it from Wingsuit. This leaves your Terminal login alone.
 
+**Claude API.** In **Settings › Models › Providers › Add a provider**, choose **Claude API** and paste an Anthropic Console API key in the hidden field. Click **Connect**. With Cloud on, pick a model under **Claude API** for each job you want to use the key. **Claude** keeps using the existing sign-in. Removing the key clears only the jobs assigned to that account.
+
 **Removal.** Wingsuit lists affected jobs before removing an account. Those jobs run locally until you pick another model. An empty Backup leaves the choice to Wingsuit. Keys set through environment variables are managed outside Wingsuit.
 
 **If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It skips models known to lack a required feature. You can select Gemini 4 manually for a primary role. **Pick for me** and automatic retries skip Gemini 4, even if it was saved as Backup.

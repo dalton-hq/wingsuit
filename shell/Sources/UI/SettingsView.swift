@@ -619,13 +619,14 @@ final class SettingsModel: ObservableObject {
         let ranked = ModelCatalog.ranked(slot, ModelCatalog.entries(report: report), report: report)
         guard slot == .backup else { return ranked.first }
         let fast = providerName(of: current(.fast))
-        return ranked.first { $0.providerName != fast } ?? ranked.first
+        return ranked.first { providerName(of: $0.id) != fast } ?? ranked.first
     }
 
     /// "openrouter" for "openrouter:google/gemini-3.5-flash"; "claude" for Claude's.
     private func providerName(of id: String) -> String {
         guard let colon = id.firstIndex(of: ":"), !id.hasPrefix("claude-") else { return "claude" }
-        return String(id[..<colon].prefix { $0 != "#" })
+        let vendor = String(id[..<colon].prefix { $0 != "#" })
+        return vendor == "anthropic-api" ? "claude" : vendor
     }
 
     /// `id` for `slot`. Sees the screen never takes a model the list says can't see;
@@ -803,6 +804,7 @@ final class SettingsModel: ObservableObject {
         permissions.privacyVisible = false
         permissionFocus = nil
         editing = nil
+        adding = nil
     }
 
     /// Keep background checks tied to the selected page.
@@ -1587,14 +1589,14 @@ struct ProvidersView: View {
     /// Keep the selected id while the confirmation is open, even across a report refresh.
     @State private var removal: CloudProvider?
 
-    /// Claude uses a system login instead of the API key form.
+    /// The external Claude login is independent of saved Claude API accounts.
     private let claude = CloudProvider(name: "claude", label: "Claude", keysURL: "", state: .noKey, models: [])
 
     /// Present the account list and the selected edit or connection card.
     var body: some View {
         let cloudOn = Provider.current(model.values) == .claude
         // Only the external login is limited to one connection.
-        let addable = ProviderDirectory.addable(model.report) + (model.claudeEnabled ? [] : [claude])
+        let addable = (model.claudeEnabled ? [] : [claude]) + ProviderDirectory.addable(model.report)
         VStack(alignment: .leading, spacing: 18) {
             // The login stays disconnected across refreshes and restarts.
             if model.claudeEnabled {
@@ -1744,6 +1746,7 @@ struct KeyCard: View {
             // Return and the button must enforce the same rules.
             guard canSave else { return }
             model.connect(provider.name, key, label: name)
+            key = ""
         }
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {

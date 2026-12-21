@@ -943,8 +943,7 @@ fn anthropic_check(
 fn cloud_keys_check(home: &Path, env: impl Fn(&str) -> Option<String>) -> Check {
     let file = std::fs::read_to_string(crate::keys::keys_path(home)).ok();
     let keys = crate::keys::provider_keys(env, file.as_deref());
-    let labels: Vec<&str> = wingsuit_llm::compat::PROVIDERS
-        .iter()
+    let labels: Vec<&str> = wingsuit_llm::compat::key_providers()
         // An extra account is usable even after the primary key is removed.
         .filter(|p| keys.keys().any(|id| id.split('#').next() == Some(p.name)))
         .map(|p| p.label)
@@ -1048,13 +1047,13 @@ mod tests {
 
         std::fs::write(
             crate::keys::keys_path(home.path()),
-            "xai = \"xai-secret-1\"\n",
+            "xai = \"xai-secret-1\"\n\"anthropic-api#work\" = \"secret-3\"\n",
         )
         .unwrap();
         let env = |k: &str| (k == "OPENROUTER_API_KEY").then(|| "sk-or-secret-2".to_string());
         let some = cloud_keys_check(home.path(), env);
         assert!(some.ok && some.fix.is_none(), "{some:?}");
-        assert_eq!(some.detail, "keys for OpenRouter, xAI Grok");
+        assert_eq!(some.detail, "keys for Claude API, OpenRouter, xAI Grok");
         let shown = format!("{some:?}");
         assert!(!shown.contains("secret"), "{shown}");
     }

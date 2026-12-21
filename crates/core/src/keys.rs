@@ -1,5 +1,4 @@
-//! API keys for the OpenAI-compatible providers (OpenRouter, xAI, Gemini, OpenAI, Groq,
-//! Cerebras): the provider's environment variable, else `<home>/keys.toml`, one line each.
+//! Saved Claude API and OpenAI-compatible accounts live in `<home>/keys.toml`.
 //! More named accounts of a provider sit under quoted `provider#uuid` ids, named in `[labels]`:
 //!
 //! ```toml
@@ -16,7 +15,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use wingsuit_llm::compat::{PROVIDERS, account_provider};
+use wingsuit_llm::compat::{PROVIDERS, key_provider};
 
 /// The `keys.toml` table that maps an account id to its display name.
 const LABELS: &str = "labels";
@@ -47,7 +46,7 @@ fn accounts(
     // Account id -> trimmed key, from every file line that names a known account.
     let mut keys: HashMap<String, String> = table
         .iter()
-        .filter(|(id, _)| account_provider(id).is_some())
+        .filter(|(id, _)| key_provider(id).is_some())
         .filter_map(|(id, v)| Some((id.clone(), v.as_str()?.trim().to_string())))
         .collect();
     // Ignore labels without a matching saved key.
@@ -110,7 +109,7 @@ pub fn save(home: &Path, provider: &str, key: Option<&str>) -> std::io::Result<(
 pub fn edit(home: &Path, id: &str, label: &str, key: Option<&str>) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     // Only ids of a known provider may be written.
-    if account_provider(id).is_none() {
+    if key_provider(id).is_none() {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "unknown provider account",

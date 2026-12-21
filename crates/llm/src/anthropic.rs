@@ -100,11 +100,18 @@ impl AnthropicClient {
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, self.local_only)?;
         let body = build_body(model, req, stream)?;
-        let mut rb = self
-            .http
-            .post(self.endpoint.clone())
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body);
+        let request = self.http.post(self.endpoint.clone()).json(&body);
+        let mut rb = Self::authenticate(request, cred)?;
+        if body.get("fallbacks").is_some() {
+            rb = rb.header("anthropic-beta", FALLBACK_BETA);
+        }
+        Ok(rb)
+    }
+
+    fn authenticate(
+        request: reqwest::RequestBuilder,
+        cred: &Credential,
+    ) -> Result<reqwest::RequestBuilder, LlmError> {
         // Exactly one credential header.
         let (name, value) = match cred {
             Credential::ApiKey(k) => ("x-api-key", k.clone()),
@@ -113,11 +120,9 @@ impl AnthropicClient {
         let mut value = HeaderValue::from_str(&value)
             .map_err(|_| LlmError::Parse("credential is not a valid header value".into()))?;
         value.set_sensitive(true);
-        rb = rb.header(HeaderName::from_static(name), value);
-        if body.get("fallbacks").is_some() {
-            rb = rb.header("anthropic-beta", FALLBACK_BETA);
-        }
-        Ok(rb)
+        Ok(request
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header(HeaderName::from_static(name), value))
     }
 
     async fn complete_as(
@@ -201,15 +206,11 @@ impl LlmClient for AnthropicClient {
         let mut url = self.endpoint.clone();
         url.set_path("/v1/models");
         policy::check_url(&url, self.local_only)?;
-        let request = self
-            .http
-            .get(url)
-            .header("anthropic-version", ANTHROPIC_VERSION);
-        let request = match self.credential() {
-            Credential::Bearer(token) => request.bearer_auth(token),
-            Credential::ApiKey(key) => request.header("x-api-key", key),
-        };
-        let response = request.send().await.map_err(map_reqwest)?;
+        let response = Self::authenticate(self.http.get(url), &self.credential())?
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(map_reqwest)?;
         if !response.status().is_success() {
             return Err(LlmError::Status(
                 response.status().as_u16(),
@@ -217,16 +218,17 @@ impl LlmClient for AnthropicClient {
             ));
         }
         let data: Value = response.json().await.map_err(map_reqwest)?;
-        Ok(data["data"]
+        let mut models: Vec<_> = data["data"]
             .as_array()
-            .into_iter()
-            .flatten()
+            .ok_or_else(|| LlmError::Parse("missing model list".into()))?
+            .iter()
+            .filter(|item| item["lifecycle"] != "retired")
             .filter_map(|item| {
                 let id = item["id"].as_str()?.to_owned();
                 let capabilities = &item["capabilities"];
                 let images = capabilities["image_input"]["supported"].as_bool();
                 Some(crate::compat::ListedModel {
-                    name: id.clone(),
+                    name: item["display_name"].as_str().unwrap_or(&id).to_owned(),
                     id,
                     vision: images == Some(true),
                     text_only: images == Some(false),
@@ -234,7 +236,9 @@ impl LlmClient for AnthropicClient {
                     ..Default::default()
                 })
             })
-            .collect())
+            .collect();
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(models)
     }
 
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {

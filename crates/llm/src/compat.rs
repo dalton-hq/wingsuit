@@ -147,15 +147,62 @@ pub fn provider(name: &str) -> Option<&'static CompatProvider> {
 
 /// Resolve a primary or named account against the same provider directory.
 pub fn account_provider(account: &str) -> Option<&'static CompatProvider> {
+    provider(account_name(account)?)
+}
+
+fn account_name(account: &str) -> Option<&str> {
     // The primary account: the provider's own name.
     let Some((name, uuid)) = account.split_once('#') else {
-        return provider(account);
+        return Some(account);
     };
     // Another account: its id is a nonempty run of ASCII letters, digits or hyphens.
     if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
-    provider(name)
+    Some(name)
+}
+
+/// Saved keys share the account picker, even when they use different HTTP APIs.
+#[derive(Clone, Copy)]
+pub struct KeyProvider {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub keys_url: &'static str,
+    pub api: KeyApi,
+}
+
+#[derive(Clone, Copy)]
+pub enum KeyApi {
+    Anthropic,
+    Compat(&'static CompatProvider),
+}
+
+const CONSOLE: KeyProvider = KeyProvider {
+    name: "anthropic-api",
+    label: "Claude API",
+    keys_url: "https://platform.claude.com/settings/keys",
+    api: KeyApi::Anthropic,
+};
+
+pub fn key_providers() -> impl Iterator<Item = KeyProvider> {
+    std::iter::once(CONSOLE).chain(PROVIDERS.iter().map(|p| KeyProvider {
+        name: p.name,
+        label: p.label,
+        keys_url: p.keys_url,
+        api: KeyApi::Compat(p),
+    }))
+}
+
+pub fn key_provider(account: &str) -> Option<KeyProvider> {
+    let name = account_name(account)?;
+    key_providers().find(|p| p.name == name)
+}
+
+/// Strip only the account prefix, keeping Claude speed presets intact.
+pub fn console_model(id: &str) -> Option<(&str, &str)> {
+    let (account, model) = id.split_once(':')?;
+    (account_name(account)? == CONSOLE.name && model.starts_with("claude-"))
+        .then_some((account, model))
 }
 
 /// `openrouter:google/gemini-3.5-flash` or `openrouter#<uuid>:google/gemini-3.5-flash` →
