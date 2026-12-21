@@ -1,5 +1,6 @@
 {
   "type": "keys.set",
-  "provider": "openrouter",
+  "provider": "openrouter#abc",
+  "label": "Work",
   "key": "sk-or-example"
 }

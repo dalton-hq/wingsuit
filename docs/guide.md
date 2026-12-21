@@ -112,7 +112,7 @@ Each agent keeps its letter and color on the pointer, label, pill and progress p
 ### How it decides
 
 1. **Every request goes to the agent.** Typed in the pill, said aloud or sent with `wingsuit do`, no word list or rule decides what it means first. The agent reads the request with the window and plans its first actions in the same model call, so a one-step command ("open Safari", "zoom in") acts after one model request.
-2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or Claude if you allow it.
+2. **It works in a loop:** act a few steps, look again, until the window shows the goal reached, then a second look audits the result. A local LLM runs it, or a cloud model if you allow it.
 3. **It can share the work.** For parts that belong in different apps, the agent may hand each part to its own agent.
 4. **Files go through one file action** (above): the agent chooses the folder and file. The file tool checks the destination again before saving.
 5. **Vision only when the list isn't enough:** the window can't be read, or the models aren't sure.
@@ -213,7 +213,7 @@ The Wingsuit menu shows the version and a build ID derived from the app and core
 wingsuit doctor
 ```
 
-It checks cua-driver and its permissions, the model endpoints, the ONNX files and your Claude credentials, and prints a fix for each failure. The permissions are Wingsuit.app's own, read from the running app, so open the app first. If `wingsuit` is not found, use `~/.local/bin/wingsuit`.
+It checks cua-driver and its permissions, the model endpoints, the ONNX files and your connected providers, and prints a fix for each failure. The permissions are Wingsuit.app's own, read from the running app, so open the app first. If `wingsuit` is not found, use `~/.local/bin/wingsuit`.
 
 If Wingsuit can't use cua-driver (it is missing, or another version), the bar says so. Run `wingsuit doctor`, fix what it lists, then quit Wingsuit and open it again.
 
@@ -272,12 +272,18 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 
 Settings › Models has one switch and four model slots. **Runs on** chooses On this Mac (the default: every model is local, and nothing leaves loopback) or Cloud. Each slot takes any model from a provider you've connected. **Pick for me** fills the slots with the best model of each kind your providers list.
 
-| Slot | What it does | On this Mac (16 GB) | Cloud default |
+| Slot | What it does | On this Mac (16 GB) | Cloud on first launch |
 |---|---|---|---|
-| **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Claude Haiku 5.5 |
-| **Think** | Hard steps: after a failure, when stuck, or before it asks you | the Fast model | Claude Opus 5.5 |
-| **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Claude Haiku 5.5 |
-| **Backup** | Takes over when a model fails or doesn't answer | — | Claude Haiku 5.5 |
+| **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Unassigned |
+| **Think** | Hard steps: after a failure, when stuck, or before it asks you | the Fast model | Unassigned |
+| **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Unassigned |
+| **Backup** | Takes over when a model fails or doesn't answer | — | Unassigned |
+
+**Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup. Only a Backup you select can use another key when a model fails.
+
+**Claude.** Choose **Add a provider → Claude** to use your external sign-in. Use **Remove** to disconnect it from Wingsuit. This leaves your Terminal login alone.
+
+**Removal.** Wingsuit lists affected jobs before removing an account. Those jobs run locally until you pick another model. An empty Backup stays off. Keys set through environment variables are managed outside Wingsuit.
 
 **Providers.** Claude (sign in with `ant auth login`, or an API key), plus OpenRouter, OpenAI, Google Gemini, xAI Grok, Groq, Cerebras, Mistral, DeepSeek, Together AI, Fireworks AI, DeepInfra, SambaNova, Moonshot Kimi, Z.ai GLM and Hyperbolic with an API key, and Ollama on your Mac. Keys are stored in `~/Library/Application Support/Wingsuit/keys.toml` (mode 0600) and never written to traces or logs.
 

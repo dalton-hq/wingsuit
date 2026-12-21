@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use url::Url;
-use wingsuit_llm::compat::{CompatClient, compat_model, list_models, provider};
+use wingsuit_llm::compat::{CompatClient, account_provider, compat_model, list_models, provider};
 use wingsuit_llm::{
     Effort, LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, Part, Role, StopReason,
 };
@@ -60,6 +60,39 @@ fn a_prefixed_model_id_names_its_provider() {
     assert!(compat_model("claude-haiku-5-5:no-thinking").is_none());
     assert!(compat_model("nowhere:model").is_none());
     assert!(compat_model("openrouter:").is_none());
+}
+
+/// Another account of a provider is `provider#<uuid>`: it names the same provider, and its model
+/// comes without the account.
+#[test]
+fn an_account_id_names_its_provider() {
+    let uuid = "3f2b8c1e-9a4d-4e6f-b2a1-0c9d8e7f6a5b";
+    assert_eq!(account_provider("openrouter").unwrap().name, "openrouter");
+    let account = format!("xai#{uuid}");
+    assert_eq!(account_provider(&account).unwrap().name, "xai");
+    let id = format!("openrouter#{uuid}:google/gemini-3.5-flash@low");
+    let (p, model) = compat_model(&id).unwrap();
+    assert_eq!(
+        (p.name, model),
+        ("openrouter", "google/gemini-3.5-flash@low")
+    );
+    // An empty or invalid account id, or an unknown provider, is no account.
+    let bad_accounts = [
+        "openrouter#",
+        "openrouter#a b",
+        "openrouter#a_b",
+        "openrouter#é",
+        "nowhere#abc",
+        "#abc",
+        "",
+    ];
+    for bad in bad_accounts {
+        assert!(account_provider(bad).is_none(), "{bad}");
+        assert!(compat_model(&format!("{bad}:m")).is_none(), "{bad}");
+    }
+    assert!(compat_model(&format!("openrouter#{uuid}:")).is_none());
+    // Claude's own suffixes stay Claude's.
+    assert!(compat_model("claude-haiku-5-5:no-thinking").is_none());
 }
 
 #[tokio::test]

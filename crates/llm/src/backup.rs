@@ -21,7 +21,7 @@ pub const OPEN_WITHIN: Duration = Duration::from_secs(8);
 pub const FIRST_REST: Duration = Duration::from_secs(30);
 pub const LONGEST_REST: Duration = Duration::from_secs(30 * 60);
 
-/// The models resting after a 429, by provider and model. The router shares one among the
+/// The models resting after a 429, by account and model. The router shares one among the
 /// clients it hands out, so a rest outlasts the turn that began it.
 #[derive(Clone, Default)]
 pub struct Rests(Arc<Mutex<HashMap<String, Rest>>>);
@@ -65,9 +65,12 @@ pub struct WithBackup {
     backup_model: String,
     open_within: Duration,
     rests: Rests,
+    /// The main model's account, the first half of its rest key: its provider unless told.
+    account: String,
 }
 
 impl WithBackup {
+    /// Use the provider as the default rate limit group for callers without named accounts.
     pub fn new(
         main: Arc<dyn LlmClient>,
         backup: Arc<dyn LlmClient>,
@@ -75,6 +78,7 @@ impl WithBackup {
         open_within: Duration,
     ) -> Self {
         Self {
+            account: main.provider().to_string(),
             main,
             backup,
             backup_model,
@@ -90,8 +94,16 @@ impl WithBackup {
         self
     }
 
+    /// Rests the main model on `account` (`openrouter#<uuid>`) apart from the same model elsewhere.
+    #[must_use]
+    pub fn for_account(mut self, account: String) -> Self {
+        self.account = account;
+        self
+    }
+
+    /// A quota error on one account must not pause another.
     fn rest_key(&self, model: &str) -> String {
-        format!("{}:{model}", self.main.provider())
+        format!("{}:{model}", self.account)
     }
 
     /// The backup's answer, naming the model that wrote it (its own backup's, when it had one).

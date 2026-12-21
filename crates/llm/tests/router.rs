@@ -335,3 +335,60 @@ fn another_provider_alone_is_the_cloud() {
         assert!(same(&r.pick(role).0, &grok), "{role:?}");
     }
 }
+
+/// The account selects the client and stays out of the provider request.
+#[test]
+fn an_account_model_goes_to_that_accounts_client() {
+    let (claude, primary, other, local) = (fake(), fake(), fake(), fake());
+    let account = "openrouter#3f2b8c1e-9a4d-4e6f-b2a1-0c9d8e7f6a5b";
+    let mut cfg = LlmConfig::default();
+    cfg.plan.0 = ModelRef::cloud("openrouter:google/gemini-3.5-flash");
+    cfg.reason.0 = ModelRef::cloud(&format!("{account}:google/gemini-3.5-flash"));
+    assert_eq!(cfg.reason.0.provider, Provider::Compat);
+    let r = LlmRouter::new(cfg, Some(claude.clone()), local, true)
+        .with_compat("openrouter", primary.clone())
+        .with_compat(account, other.clone());
+    let (client, model) = r.pick(LlmRole::Plan);
+    assert!(same(&client, &primary));
+    assert_eq!(model, "google/gemini-3.5-flash");
+    let (client, model) = r.pick(LlmRole::Reason);
+    assert!(same(&client, &other));
+    assert_eq!(model, "google/gemini-3.5-flash");
+    // Without that account's client the role runs locally, never on the primary account.
+    let mut cfg = LlmConfig::default();
+    cfg.plan.0 = ModelRef::cloud("openrouter#0a1b:google/gemini-3.5-flash");
+    let local = fake();
+    let r =
+        LlmRouter::new(cfg, Some(claude), local.clone(), true).with_compat("openrouter", primary);
+    assert!(same(&r.pick(LlmRole::Plan).0, &local));
+}
+
+/// An empty or invalid cloud slot never reaches Claude: it runs locally.
+#[test]
+fn an_empty_or_invalid_cloud_slot_never_goes_to_claude() {
+    let slots = [
+        "",
+        " ",
+        "openrouter#",
+        "openrouter#a b:m",
+        "nowhere:m",
+        "openrouter:",
+    ];
+    for id in slots {
+        let (claude, openrouter, local) = (fake(), fake(), fake());
+        let mut cfg = LlmConfig::default();
+        cfg.plan.0 = ModelRef::cloud(id);
+        assert_eq!(cfg.plan.0.provider, Provider::Compat, "{id:?}");
+        let r = LlmRouter::new(cfg, Some(claude.clone()), local.clone(), true)
+            .with_compat("openrouter", openrouter);
+        let (client, model) = r.pick(LlmRole::Plan);
+        assert!(same(&client, &local), "{id:?}");
+        assert_eq!(model, "qwen3.5:9b");
+        assert!(!r.uses_cloud_for(LlmRole::Plan), "{id:?}");
+    }
+    // Claude's own suffixes stay Claude's.
+    assert_eq!(
+        ModelRef::cloud("claude-haiku-5-5:no-thinking").provider,
+        Provider::Anthropic
+    );
+}

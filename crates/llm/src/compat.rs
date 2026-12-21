@@ -145,11 +145,25 @@ pub fn provider(name: &str) -> Option<&'static CompatProvider> {
     PROVIDERS.iter().find(|p| p.name == name)
 }
 
-/// `openrouter:google/gemini-3.5-flash` → (OpenRouter, `google/gemini-3.5-flash`). `None` for a
-/// Claude id, an unknown prefix or an empty model.
+/// Resolve a primary or named account against the same provider directory.
+pub fn account_provider(account: &str) -> Option<&'static CompatProvider> {
+    // The primary account: the provider's own name.
+    let Some((name, uuid)) = account.split_once('#') else {
+        return provider(account);
+    };
+    // Another account: its id is a nonempty run of ASCII letters, digits or hyphens.
+    if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    provider(name)
+}
+
+/// `openrouter:google/gemini-3.5-flash` or `openrouter#<uuid>:google/gemini-3.5-flash` →
+/// (OpenRouter, `google/gemini-3.5-flash`). `None` for a Claude id, an unknown or invalid account
+/// or an empty model.
 pub fn compat_model(id: &str) -> Option<(&'static CompatProvider, &str)> {
-    let (name, model) = id.split_once(':')?;
-    let p = provider(name)?;
+    let (account, model) = id.split_once(':')?;
+    let p = account_provider(account)?;
     (!model.trim().is_empty()).then_some((p, model))
 }
 

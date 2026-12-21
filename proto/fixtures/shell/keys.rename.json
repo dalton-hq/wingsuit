@@ -1,0 +1,5 @@
+{
+  "type": "keys.rename",
+  "provider": "openrouter",
+  "label": "Personal"
+}

@@ -35,6 +35,8 @@ extension SettingsControl {
         "safety.confirm_post",
         // Set with Think's model, from whether it sees.
         "models.llm_reason_sees",
+        // Managed by Add a provider and Remove.
+        "models.claude_enabled",
         // Set by the Backup row.
         "models.llm_backup",
     ]
@@ -522,6 +524,11 @@ final class SettingsModel: ObservableObject {
     /// The window is on screen (the window says so). Only then does the page ask the core anything.
     var visible = false
     var send: (ShellMsg) -> Void
+    /// A second Add must wait until the first key appears in the account list.
+    @Published private var accountRequest: UInt64 = 0
+    /// An out-of-date list cannot tell whether a provider already owns a key.
+    var updatingAccounts: Bool { (report?.id ?? 0) < accountRequest }
+
     /// The last `models.request` id; they rise from 1.
     private var lastRequest: UInt64 = 0
     /// The request "Use cloud" waits on: its answer, with Claude still off, means it didn't work.
@@ -529,7 +536,7 @@ final class SettingsModel: ObservableObject {
     /// Whether the core was there at the last snapshot. Without it, nothing will answer.
     private var connected = true
     /// A report's Claude answer depends on these settings, and its Ollama answer on the address.
-    private static let claudeAsks = ["privacy.local_only", "privacy.cloud_consent"]
+    private static let claudeAsks = ["privacy.local_only", "privacy.cloud_consent", "models.claude_enabled"]
     private static let ollamaAsks = ["models.ollama_url"]
     /// What the page can offer depends on all of them.
     private static let asks = claudeAsks + ollamaAsks
@@ -600,12 +607,14 @@ final class SettingsModel: ObservableObject {
     /// "openrouter" for "openrouter:google/gemini-3.5-flash"; "claude" for Claude's.
     private func providerName(of id: String) -> String {
         guard let colon = id.firstIndex(of: ":"), !id.hasPrefix("claude-") else { return "claude" }
-        return String(id[..<colon])
+        return String(id[..<colon].prefix { $0 != "#" })
     }
 
     /// `id` for `slot`. Sees the screen never takes a model the list says can't see;
     /// Think saves whether its model sees, so a text-only one hands pictures to Sees the screen.
     func choose(_ slot: ModelSlot, _ id: String) {
+        // A picker opened before removal can still send its cached selection.
+        guard !updatingAccounts else { return }
         let sees = ModelCatalog.vision(id, report: report) ?? true
         if slot.needsVision, !sees { return }
         if let key = slot.key { setKey(key, .string(id)) }
@@ -631,24 +640,77 @@ final class SettingsModel: ObservableObject {
     func chooseToAdd(_ provider: String) { adding = .key(provider) }
     func cancelAdding() { adding = nil }
 
-    /// The key pasted for a provider being added (or replaced): sent once, then the card closes.
-    /// An empty field sends nothing and keeps it open.
-    func connect(_ provider: String, _ typed: String) {
-        guard !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        saveKey(provider, typed)
-        adding = nil
-    }
+    /// Existing installations keep their sign-in until the user disconnects it.
+    var claudeEnabled: Bool { values["models.claude_enabled"]?.boolValue ?? (report != nil) }
 
-    /// A key typed under Providers: sent to the core once, without the spaces around it, and never
-    /// kept here. The page asks again, so the row says whether it works.
-    func saveKey(_ provider: String, _ typed: String) {
-        let key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
-        send(.keysSet(provider: provider, key: key))
+    /// An external sign-in can be removed without logging out of Terminal.
+    func setClaude(_ enabled: Bool) {
+        // Wait for a report that reflects the updated sign-in.
+        accountRequest = lastRequest + 1
+        setKey("models.claude_enabled", .bool(enabled))
+        adding = nil
         requestModels()
     }
 
+    /// Find a free name even when an account in the middle was removed.
+    func defaultLabel(_ vendor: String) -> String {
+        // Connected accounts of this provider only.
+        let accounts = ProviderDirectory.connected(report).filter { $0.vendor == vendor }
+        // The first suggestion follows the existing account count.
+        var number = accounts.count + 1
+        // User labels can already occupy a suggested number.
+        while accounts.contains(where: { $0.account?.caseInsensitiveCompare("Account \(number)") == .orderedSame }) { number += 1 }
+        return "Account \(number)"
+    }
+
+    /// Add uses a fresh id when the provider already has a key. Edit keeps the selected id.
+    func connect(_ provider: String, _ typed: String, label: String = "") {
+        let key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        // True when the card edits a saved account instead of adding one.
+        let editing = adding == .edit(provider)
+        // A blank key is valid only for a rename.
+        guard editing || !key.isEmpty else { return }
+        // The provider's primary account row, if the core listed one.
+        let primary = report?.provider(provider)
+        // The plain id belongs to the primary key, including environment keys.
+        let extra = !editing && (primary.map(ProviderKeys.hasKey) == true || primary?.managed == true)
+        // The label can change without breaking saved model choices.
+        let id = extra ? provider + "#" + UUID().uuidString.lowercased() : provider
+        // Clearing the primary name restores the provider label.
+        var name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Every additional account needs a distinct name in the picker.
+        if name.isEmpty && id.contains("#") { name = defaultLabel(String(id.prefix { $0 != "#" })) }
+        // The next report must include this account before Add is offered again.
+        accountRequest = lastRequest + 1
+        // Never send a removal command for a label-only edit.
+        if key.isEmpty {
+            send(.keysRename(provider: id, label: name))
+        } else {
+            send(.keysSet(provider: id, key: key, label: name.isEmpty && !editing ? nil : name))
+        }
+        adding = nil
+        requestModels()
+    }
+
+    /// Include Backup even though it has no local model control.
+    func jobs(using account: String) -> [ModelSlot] {
+        ModelSlot.allCases.filter { slot in
+            let id = current(slot)
+            // Claude ids have no account prefix; API-key ids start with the full account id.
+            return account == "claude" ? id.hasPrefix("claude-") : id.hasPrefix(account + ":")
+        }
+    }
+
+    /// Clear only affected choices so a later account never inherits those jobs.
     func removeKey(_ provider: String) {
+        adding = nil
+        // The core clears Claude's slots in the same settings save.
+        if provider == "claude" {
+            setClaude(false)
+            return
+        }
+        accountRequest = lastRequest + 1
+        // The core owns the saved slots, including changes made after this dialog opened.
         send(.keysSet(provider: provider, key: nil))
         requestModels()
     }
@@ -1280,9 +1342,11 @@ struct ModelGroupView: View {
             if let first = group.rows.first { SettingsRowView(row: first, model: model, pickApp: pickApp) }
             if Provider.current(model.values) == .claude {
                 ForEach(ModelSlot.allCases, id: \.self) { slot in slotRow(slot) }
+                    .disabled(model.updatingAccounts)
                 LabeledRow(title: "") {
                     HStack(spacing: 10) {
                         PillButton.secondary("Pick for me") { model.pickForMe() }
+                            .disabled(model.updatingAccounts)
                         Text("The best of each from the models your providers list")
                             .font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     }
@@ -1347,7 +1411,7 @@ struct ModelButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(current)
+        .help(label)
         .popover(isPresented: $open, arrowEdge: .bottom) {
             ModelBrowserView(model: model, current: current, slot: slot) { id in
                 open = false
@@ -1386,7 +1450,7 @@ struct ModelBrowserView: View {
         let entries = ModelCatalog.entries(report: model.report)
         let sections = ModelCatalog.sections(entries, query: text, slot: slot, report: model.report)
         let raw = ModelCatalog.typed(text, entries: entries, report: model.report)
-        let more = ProviderDirectory.addable(model.report).count
+        let more = ProviderDirectory.addable(model.report).filter { $0.state == .noKey }.count
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .semibold))
@@ -1503,43 +1567,87 @@ struct ProviderMark: View {
     }
 }
 
-/// Providers: Claude first, then each connected provider with where it stands, then Add a provider.
-/// A key goes to the core, which keeps it in keys.toml; it is never shown again.
+/// Each account owns its status and actions, while the chooser lists each provider once.
 struct ProvidersView: View {
     @ObservedObject var model: SettingsModel
+    /// Keep the selected id while the confirmation is open, even across a report refresh.
+    @State private var removal: CloudProvider?
 
+    /// Claude uses a system login instead of the API key form.
+    private let claude = CloudProvider(name: "claude", label: "Claude", keysURL: "", state: .noKey, models: [])
+
+    /// Present the account list and the selected edit or connection card.
     var body: some View {
         let cloudOn = Provider.current(model.values) == .claude
-        let addable = ProviderDirectory.addable(model.report)
+        // Only the external login is limited to one connection.
+        let addable = ProviderDirectory.addable(model.report) + (model.claudeEnabled ? [] : [claude])
         VStack(alignment: .leading, spacing: 18) {
-            LabeledRow(title: "Claude", mark: ("claude", "Claude"), status: ProviderKeys.claude(model.report?.claude, cloudOn: cloudOn),
-                       checkAgain: { model.press(.checkAgain) }) { EmptyView() }
+            // The login stays disconnected across refreshes and restarts.
+            if model.claudeEnabled {
+                LabeledRow(title: "Claude", mark: ("claude", "Claude"), status: ProviderKeys.claude(model.report?.claude, cloudOn: cloudOn),
+                           checkAgain: { model.press(.checkAgain) }) {
+                    QuietButton(title: "Remove") { removal = claude }
+                }
+            }
+            // Account ids, unlike labels, survive renames.
             ForEach(ProviderDirectory.connected(model.report), id: \.name) { p in
-                LabeledRow(title: p.label, mark: (p.name, p.label), status: ProviderKeys.status(p), checkAgain: { model.press(.checkAgain) }) {
+                LabeledRow(title: p.title, mark: (p.vendor, p.label), status: ProviderKeys.status(p), checkAgain: { model.press(.checkAgain) }) {
                     HStack(spacing: 8) {
+                        // Keys stay offline until cloud consent.
                         if p.state == .unchecked, !cloudOn {
                             PillButton.secondary("Turn on Cloud") { model.choose(.claude) }
                         }
-                        PillButton.secondary("Replace key") { model.chooseToAdd(p.name) }
-                        QuietButton(title: "Remove") { model.removeKey(p.name) }
+                        // A file edit cannot change an environment variable.
+                        if p.managed == true {
+                            Text("From environment").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                        // Saved accounts can be renamed without replacing their keys.
+                        } else {
+                            PillButton.secondary("Edit") { model.adding = .edit(p.name) }
+                                .help("Rename this account or replace its key")
+                            QuietButton(title: "Remove") { removal = p }
+                        }
                     }
                 }
-                if model.adding == .key(p.name) { KeyCard(provider: p, model: model) }
+                // Edit beside the selected account even when several share one provider.
+                if model.adding == .edit(p.name) { KeyCard(provider: p, model: model).id(p.name) }
             }
+            // Only one card may hold a typed secret at a time.
             switch model.adding {
+            // Keep connected providers in the directory for additional keys.
             case .choosing:
                 ProviderChooser(providers: addable, model: model)
+            // A chosen tile supplies the provider's label and key URL.
             case let .key(name):
+                // Adding a provider never opens an existing account for editing.
                 if let p = addable.first(where: { $0.name == name }) {
-                    KeyCard(provider: p, model: model)
+                    KeyCard(provider: p, model: model).id(name)
                 }
-            case nil:
-                if !addable.isEmpty {
+            // Edit lives beside its account and leaves the Add action available.
+            case nil, .edit:
+                // Wait for the core's catalog before offering a key form.
+                if model.report != nil && !model.updatingAccounts {
                     AddButton(title: "Add a provider") { model.startAdding() }
-                } else if model.report == nil {
+                } else {
                     Text("Checking which providers are connected…").font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 }
             }
+        }
+        // Wait for saved labels and removals before offering another edit.
+        .disabled(model.updatingAccounts)
+        .alert("Remove \(removal?.title ?? "account")?", isPresented: Binding(
+            get: { removal != nil }, set: { showing in
+                // Dismissal must not leave a previously selected account armed for removal.
+                if !showing { removal = nil }
+            }
+        ), presenting: removal) { account in
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) { model.removeKey(account.name) }
+        } message: { account in
+            // The job names that lose their model when this account goes.
+            let jobs = model.jobs(using: account.name).map(\.title).joined(separator: ", ")
+            // Claude keeps the Terminal login; API-key accounts lose their saved key.
+            let action = account.name == "claude" ? "This won’t change your Terminal login." : "This deletes the saved key from Wingsuit."
+            Text(jobs.isEmpty ? action : "\(action)\n\n\(jobs) will be cleared. Choose replacement models in Settings.")
         }
     }
 }
@@ -1560,13 +1668,18 @@ struct ProviderChooser: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3),
                       alignment: .leading, spacing: 8) {
                 ForEach(providers, id: \.name) { p in
-                    Button { model.chooseToAdd(p.name) } label: {
+                    Button {
+                        // Connecting Claude needs no pasted secret.
+                        if p.name == "claude" { model.setClaude(true) }
+                        // API-key providers share the same connection form.
+                        else { model.chooseToAdd(p.name) }
+                    } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 7) {
                                 ProviderMark(name: p.name, label: p.label, size: 18)
                                 Text(p.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
                             }
-                            Text(ProviderDirectory.blurb(p.name)).font(.system(size: Ramp.caption)).foregroundStyle(Theme.secondary)
+                            Text(ProviderKeys.hasKey(p) ? "Add another account" : ProviderDirectory.blurb(p.name)).font(.system(size: Ramp.caption)).foregroundStyle(Theme.secondary)
                                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.horizontal, 11).padding(.vertical, 9)
@@ -1586,38 +1699,73 @@ struct ProviderChooser: View {
     }
 }
 
-/// Paste a provider's key: where to get one, a field that never shows it, Connect.
+/// Connect or edit an account without ever loading the saved key into the UI.
 struct KeyCard: View {
     var provider: CloudProvider
     @ObservedObject var model: SettingsModel
+    /// A nil draft shows the saved label until the user edits it.
+    @State private var draft: String?
     @State private var key = ""
     @FocusState private var focused: Bool
     @Environment(\.snapshot) private var snapshot
 
+    /// A blank secret keeps the current key when renaming.
     var body: some View {
-        let replacing = ProviderKeys.hasKey(provider)
+        // True when this card edits a saved account.
+        let replacing = model.adding == .edit(provider.name)
+        // The name field's text: the user's draft, else the saved name when editing.
+        let name = draft ?? (replacing ? provider.account ?? "" : "")
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A second account shows the name Wingsuit will use if the field stays empty.
+        let placeholder = replacing || !ProviderKeys.hasKey(provider) ? "Account name (optional)" : "Account name (optional) · " + model.defaultLabel(provider.vendor)
+        // Duplicate labels would make the same model impossible to distinguish in search.
+        let duplicate = !trimmed.isEmpty && ProviderDirectory.connected(model.report).contains {
+            $0.vendor == provider.vendor && (!replacing || $0.name != provider.name)
+                && $0.account?.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        // Do not offer Save for an unchanged account.
+        let renamed = replacing && trimmed != (provider.account ?? "")
+        let canSave = !duplicate && (renamed || !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let submit = {
+            // Return and the button must enforce the same rules.
+            guard canSave else { return }
+            model.connect(provider.name, key, label: name)
+        }
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
-                ProviderMark(name: provider.name, label: provider.label, size: 30)
+                ProviderMark(name: provider.vendor, label: provider.label, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(replacing ? "New key for \(provider.label)" : "Connect \(provider.label)")
+                    Text(replacing ? "Edit \(provider.title)" : "Connect \(provider.label)")
                         .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
-                    Text(ProviderDirectory.blurb(provider.name)).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    Text(ProviderDirectory.blurb(provider.vendor)).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 }
                 Spacer()
                 Button("Cancel") { model.cancelAdding() }.buttonStyle(.plain)
                     .font(.system(size: Ramp.body)).foregroundStyle(Theme.accentInk)
+            }
+            TextField(placeholder, text: Binding(get: { name }, set: { draft = $0 }))
+                .accessibilityLabel("Account name")
+                .onSubmit(submit)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13)).foregroundStyle(Theme.text)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
+            // Distinct names keep model choices clear within each provider.
+            if duplicate {
+                Text("Choose a different account name.").font(.system(size: 12)).foregroundStyle(Theme.secondary)
             }
             HStack(spacing: 8) {
                 Group {
                     if snapshot {
                         Text("Paste your \(provider.label) key").foregroundStyle(Theme.secondary)
                     } else {
-                        SecureField("Paste your \(provider.label) key", text: $key)
+                        SecureField(replacing ? "Leave blank to keep your key" : "Paste your \(provider.label) key", text: $key)
                             .textFieldStyle(.plain)
                             .foregroundStyle(Theme.text)
                             .focused($focused)
-                            .onSubmit { model.connect(provider.name, key) }
+                            .onSubmit(submit)
                             .onAppear { DispatchQueue.main.async { focused = true } }
                     }
                 }
@@ -1626,7 +1774,8 @@ struct KeyCard: View {
                 .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fieldFill))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.fieldBorder, lineWidth: 1))
-                PillButton.primary("Connect", height: 32) { model.connect(provider.name, key) }
+                PillButton.primary(replacing ? "Save" : "Connect", height: 32, action: submit)
+                    .disabled(!canSave).opacity(canSave ? 1 : 0.55)
             }
             HStack(spacing: 4) {
                 if let url = URL(string: provider.keysURL) {

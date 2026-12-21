@@ -73,7 +73,7 @@ pub use driver_down::{CUA_DID_NOT_START, CUA_MISSING, CUA_WRONG_VERSION};
 /// The bar when Silero or Smart Turn can't be loaded. `./install.sh` fetches them.
 pub const SPEECH_MODELS_MISSING: &str = "Wingsuit can't hear you: its speech models are missing. Reinstall Wingsuit, or type your request in the panel.";
 /// The bar when the user consents to the cloud with neither a provider key nor a Claude sign-in.
-pub const SIGN_IN_FIRST: &str = "To use cloud models, add a provider key in Settings › Models, or sign in to Claude with ant auth login in Terminal.";
+pub const SIGN_IN_FIRST: &str = "To use cloud models, connect a provider in Settings › Models.";
 /// The bar when a key typed in Settings could not be written.
 pub const KEY_NOT_SAVED: &str =
     "I couldn't save that key. Check that Wingsuit's folder is writable.";
@@ -247,7 +247,8 @@ impl CredentialChoice {
     /// The full lookup only when the cloud is allowed; otherwise nothing, so nothing can
     /// leave loopback before consent.
     pub async fn resolve_if_allowed(&self, cfg: &Config) -> Option<Credential> {
-        if cloud_allowed(cfg) {
+        // Other providers do not need access to the Claude login.
+        if cfg.models.claude_enabled && cloud_allowed(cfg) {
             self.resolve().await
         } else {
             None
@@ -378,7 +379,8 @@ impl Runtime {
 
         // Before consent, only an offline look: `ant` can refresh a token over the network.
         let cred = opts.credentials.resolve_if_allowed(&cfg).await;
-        let cred_present = cred.is_some() || opts.credentials.present();
+        let cred_present =
+            cfg.models.claude_enabled && (cred.is_some() || opts.credentials.present());
         let gate = Arc::new(AtomicBool::new(cloud_allowed(&cfg)));
         let clients = opts.llm_clients.clone();
         let llm_injected = opts.llm.is_some();
@@ -801,7 +803,7 @@ fn build_llm(
     };
     let use_cloud = cloud_allowed(cfg);
     let anthropic = match cred {
-        Some(cred) if use_cloud => {
+        Some(cred) if use_cloud && cfg.models.claude_enabled => {
             let inner: Arc<dyn LlmClient> = match clients {
                 Some(c) => c.anthropic.clone(),
                 None => {
@@ -825,12 +827,11 @@ fn build_llm(
     Ok(Arc::new(with_providers(router, cfg, &keys, gate)))
 }
 
-/// Adds a client, behind `gate`, for each OpenAI-compatible provider a cloud role names and
-/// `keys` has a key for. Without cloud consent none is added.
+/// Share a gated client only between slots using the same account.
 fn with_providers(
     mut router: LlmRouter,
     cfg: &Config,
-    keys: &std::collections::HashMap<&'static str, String>,
+    keys: &std::collections::HashMap<String, String>,
     gate: &Arc<AtomicBool>,
 ) -> LlmRouter {
     if !cloud_allowed(cfg) {
@@ -842,13 +843,16 @@ fn with_providers(
         let Some((p, _)) = wingsuit_llm::compat::compat_model(id) else {
             continue;
         };
-        let (Some(key), true) = (keys.get(p.name), added.insert(p.name)) else {
+        // Only the full prefix identifies the key for this model.
+        let account = id.split(':').next().unwrap_or_default();
+        // Missing accounts fall back locally, never to another key.
+        let (Some(key), true) = (keys.get(account), added.insert(account)) else {
             continue;
         };
         let base = Url::parse(p.base).expect("constant URL");
         let inner = Arc::new(CompatClient::new(p, base, key.clone(), false));
         router = router.with_compat(
-            p.name,
+            account,
             Arc::new(CloudGate {
                 inner,
                 open: gate.clone(),
@@ -1202,12 +1206,28 @@ struct Looked {
 /// Every provider besides Claude: none without a key, unchecked before cloud consent, else
 /// what it lists for its key. Only keyed providers are asked, all at once.
 async fn cloud_providers(
-    keys: std::collections::HashMap<&'static str, String>,
+    keys: std::collections::HashMap<String, String>,
+    labels: std::collections::HashMap<String, String>,
     allowed: bool,
 ) -> Vec<CloudProvider> {
     use wingsuit_llm::compat::{PROVIDERS, list_models};
-    let asks = PROVIDERS.iter().map(|p| {
-        let key = keys.get(p.name).cloned();
+    // (provider, account id) pairs in display order.
+    let mut accounts = Vec::new();
+    // A base row keeps each provider available in Add, even without a primary key.
+    for p in &PROVIDERS {
+        accounts.push((p, p.name.to_string()));
+        // Keep account order stable across refreshes.
+        let prefix = format!("{}#", p.name);
+        let mut extra: Vec<_> = keys.keys().filter(|id| id.starts_with(&prefix)).collect();
+        extra.sort();
+        accounts.extend(extra.into_iter().map(|id| (p, id.clone())));
+    }
+    let asks = accounts.into_iter().map(|(p, name)| {
+        let key = keys.get(&name).cloned();
+        // Only the primary id can come from the provider's environment variable.
+        let managed = name == p.name && std::env::var_os(p.key_env).is_some();
+        // Only saved keys can have a display name.
+        let account = labels.get(&name).cloned();
         async move {
             let (state, models) = match key {
                 None => (ProviderState::NoKey, Vec::new()),
@@ -1234,7 +1254,9 @@ async fn cloud_providers(
                 }
             };
             CloudProvider {
-                name: p.name.into(),
+                name,
+                account,
+                managed,
                 label: p.label.into(),
                 keys_url: p.keys_url.into(),
                 state,
@@ -1611,8 +1633,18 @@ impl Core {
                     .edit_settings(|cfg| cfg.use_local_model(&current, model))
                     .await;
             }
-            ShellMsg::KeysSet { provider, key } => {
-                return self.set_key(&provider, key.as_ref().map(|k| k.0.as_str()));
+            // A label can change without sending the key back to Settings.
+            ShellMsg::KeysRename { provider, label } => {
+                return self.set_key(&provider, None, Some(&label)).await;
+            }
+            ShellMsg::KeysSet {
+                provider,
+                key,
+                label,
+            } => {
+                // Keep the secret borrowed only while saving the account.
+                let key = key.as_ref().map(|k| k.0.as_str());
+                return self.set_key(&provider, key, label.as_deref()).await;
             }
             ShellMsg::MicClosed { .. } => return self.mic_closed(),
             ShellMsg::UiIntent { kind, .. } => {
@@ -1790,25 +1822,69 @@ impl Core {
     }
 
     /// Keeps or removes a provider's key, then puts it to work. The key is never echoed.
-    fn set_key(&mut self, provider: &str, key: Option<&str>) {
-        let Some(p) = wingsuit_llm::compat::provider(provider) else {
+    async fn set_key(&mut self, provider: &str, key: Option<&str>, label: Option<&str>) {
+        // Validate account ids before using them as file keys.
+        let Some(p) = wingsuit_llm::compat::account_provider(provider) else {
             self.link.send(system_bar(&format!(
                 "{provider} is not a provider Wingsuit knows."
             )));
             return;
         };
-        if let Err(e) = crate::keys::save(self.home(), p.name, key) {
+        // Editing the file cannot replace an environment override.
+        if provider == p.name && std::env::var_os(p.key_env).is_some() {
+            self.link
+                .send(system_bar("This key is set in the environment."));
+            return;
+        }
+        // Keep the saved choices available for rollback until the key write succeeds.
+        let mut next = self.cfg.clone();
+        // Clear all assignments in one save before a primary id can be reused.
+        if label.is_none() && key.is_none_or(|k| k.trim().is_empty()) {
+            next.clear_account(provider);
+        }
+        // A failed settings write must leave the key in place.
+        if next != self.cfg
+            && let Err(e) = next.save(&self.config_path)
+        {
+            self.link.send(system_bar(&e.to_string()));
+            return;
+        }
+        // Without a label, retain the existing replace and remove commands.
+        let saved = match label {
+            // Add and rename keep labels beside their keys.
+            Some(name) => crate::keys::edit(self.home(), provider, name, key),
+            // A null key without a label removes the account.
+            None => crate::keys::save(self.home(), provider, key),
+        };
+        // A failed edit must not change the live client.
+        if let Err(e) = saved {
             tracing::warn!("keys.toml: {e}");
+            // Restore the assignments if the key file could not be updated.
+            if next != self.cfg
+                && let Err(error) = self.cfg.save(&self.config_path)
+            {
+                tracing::warn!("could not restore model choices: {error}");
+                self.apply(next).await;
+            }
             self.link.send(system_bar(KEY_NOT_SAVED));
             return;
         }
-        self.rebuild_llm();
+        // Apply publishes a single snapshot and rebuilds the router for changed slots.
+        if next != self.cfg {
+            self.apply(next).await;
+        // Renaming alone must not reset rate limits or replace live clients.
+        } else if key.is_some() || label.is_none() {
+            self.rebuild_llm();
+        }
     }
 
     async fn consent(&mut self, cloud: bool) {
         let mut next = self.cfg.clone();
         if cloud {
-            self.cred = self.credentials.resolve().await;
+            // Consent also works with only a named API key.
+            if next.models.claude_enabled {
+                self.cred = self.credentials.resolve().await;
+            }
             // A provider key is enough: its jobs need no Claude sign-in.
             if self.cred.is_none() && crate::keys::load(self.home()).is_empty() {
                 self.link.send(system_bar(SIGN_IN_FIRST));
@@ -1841,9 +1917,16 @@ impl Core {
         let cfg = &self.cfg;
         // Close first, so nothing reaches the cloud while the rest is rebuilt.
         self.gate.store(cloud_allowed(cfg), Ordering::SeqCst);
-        // The cloud just became allowed without a consent message (a settings change): look the
-        // credentials up now, never earlier.
-        if cloud_allowed(cfg) && self.cred.is_none() {
+        // Drop cached credentials and pending lookups when disconnecting Claude.
+        if !cfg.models.claude_enabled {
+            self.cred = None;
+            self.cred_present = false;
+            // Leave unrelated model refreshes running after Claude is already off.
+            if prev.models.claude_enabled {
+                self.models_task = None;
+            }
+        // A settings change can enable cloud access without a consent message.
+        } else if cloud_allowed(cfg) && self.cred.is_none() {
             self.cred = self.credentials.resolve().await;
         }
         if prev.models != self.cfg.models || prev.privacy != self.cfg.privacy {
@@ -1902,11 +1985,14 @@ impl Core {
     /// to work with no other change; `ant` may take 10 s, so the loop doesn't wait on it. Before
     /// consent nothing runs `ant`. A newer request stops this one's lookups.
     fn models(&mut self, id: u64) {
+        // A provider list refresh must not reconnect a removed sign-in.
         let lookup =
-            (cloud_allowed(&self.cfg) && self.cred.is_none()).then(|| self.credentials.clone());
+            (self.cfg.models.claude_enabled && cloud_allowed(&self.cfg) && self.cred.is_none())
+                .then(|| self.credentials.clone());
         let url = self.cfg.models.ollama_url.clone();
         let back = self.looked.clone();
-        let keys = crate::keys::load(self.home());
+        // The provider report must describe the same keys it checks.
+        let (keys, labels) = crate::keys::load_accounts(self.home());
         let allowed = cloud_allowed(&self.cfg);
         let task = tokio::spawn(async move {
             let sign_in = async {
@@ -1918,7 +2004,7 @@ impl Core {
             let (cred, tags, providers) = tokio::join!(
                 sign_in,
                 ollama_tags::fetch(&url),
-                cloud_providers(keys, allowed)
+                cloud_providers(keys, labels, allowed)
             );
             let (ollama_running, ollama_models) = match tags {
                 Ok(tags) => (true, ollama_tags::installed(&tags)),
@@ -1941,6 +2027,7 @@ impl Core {
     /// allowed and none is held; then the report says what the router can use now.
     fn looked(&mut self, l: Looked) {
         if let Some(cred) = l.cred
+            && self.cfg.models.claude_enabled
             && cloud_allowed(&self.cfg)
             && self.cred.is_none()
         {
@@ -1961,7 +2048,7 @@ impl Core {
     fn claude_state(&self) -> ClaudeState {
         if self.cred.is_some() {
             ClaudeState::Ready
-        } else if self.credentials.present() {
+        } else if self.cfg.models.claude_enabled && self.credentials.present() {
             ClaudeState::Found
         } else {
             ClaudeState::SignedOut
@@ -2255,7 +2342,10 @@ mod tests {
     use wingsuit_llm::router::LlmRole;
 
     fn router_for(cfg: &Config, keys: &[(&'static str, &str)]) -> LlmRouter {
-        let keys = keys.iter().map(|(p, k)| (*p, k.to_string())).collect();
+        let keys = keys
+            .iter()
+            .map(|(p, k)| (p.to_string(), k.to_string()))
+            .collect();
         let local: Arc<dyn LlmClient> = Arc::new(wingsuit_llm::fake::FakeLlm::new(vec![]));
         let router = LlmRouter::new(llm_config(cfg), None, local, cloud_allowed(cfg));
         with_providers(router, cfg, &keys, &Arc::new(AtomicBool::new(true)))

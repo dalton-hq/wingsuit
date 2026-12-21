@@ -416,7 +416,10 @@ async fn other_checks(cfg: &Config, creds: &CredentialChoice, home: &Path) -> Ve
     if cfg.models.stt == SttEngine::Voxtral {
         checks.push(voxtral_check_in(&model_dir()));
     }
-    checks.push(bounded("anthropic", anthropic(cfg, creds)).await);
+    // A removed sign-in must not run ant or count toward cloud readiness.
+    if cfg.models.claude_enabled {
+        checks.push(bounded("anthropic", anthropic(cfg, creds)).await);
+    }
     checks.push(cloud_keys_check(home, |k| creds.var(k)));
     checks.push(app_check());
     checks
@@ -942,7 +945,8 @@ fn cloud_keys_check(home: &Path, env: impl Fn(&str) -> Option<String>) -> Check 
     let keys = crate::keys::provider_keys(env, file.as_deref());
     let labels: Vec<&str> = wingsuit_llm::compat::PROVIDERS
         .iter()
-        .filter(|p| keys.contains_key(p.name))
+        // An extra account is usable even after the primary key is removed.
+        .filter(|p| keys.keys().any(|id| id.split('#').next() == Some(p.name)))
         .map(|p| p.label)
         .collect();
     if labels.is_empty() {
