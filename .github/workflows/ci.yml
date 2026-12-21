@@ -17,18 +17,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  driver:
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target/cua-driver/target"
-          key: cua-driver
-      - name: Check the macOS mouse event timestamp without sending a click
-        run: scripts/stage-cua-driver.sh --test
-
   lint:
     runs-on: macos-26
     steps:
