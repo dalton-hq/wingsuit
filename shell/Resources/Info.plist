@@ -12,7 +12,6 @@
     <key>CFBundleVersion</key><string>8</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
-    <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>Wingsuit listens when you talk to it.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Wingsuit turns your speech into text on this Mac.</string>

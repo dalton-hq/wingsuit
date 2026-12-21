@@ -39,7 +39,7 @@ Both clips are screen recordings of a development build using Gemini and Claude.
 
 ## Quick start
 
-Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
+Click Wingsuit in the Dock to open its panel. The menu bar icon still gives you quick access to Settings and Setup. You can talk, type in the panel or use the CLI. Speech and models run locally by default. **No API key required.**
 
 **[Download Wingsuit for Mac ↓](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/latest)
 

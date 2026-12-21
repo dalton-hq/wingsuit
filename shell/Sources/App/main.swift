@@ -1,7 +1,6 @@
 import AppKit
 
-// The menu-bar app. It must not ask for any permission at launch: no microphone, no event tap,
-// no accessibility. LSUIElement in Info.plist makes it an accessory app (no Dock icon).
+// The app must not ask for any permission at launch: no microphone, no event tap, no accessibility.
 // AppController does the wiring; this file only picks the mode.
 
 @main
@@ -59,7 +58,7 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
         let app = NSApplication.shared
         let delegate = WingsuitApp()
         app.delegate = delegate
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)
         app.mainMenu = EditMenu.make()  // ⌘V and the rest in Settings' fields
         withExtendedLifetime(delegate) { app.run() }
     }
@@ -73,8 +72,20 @@ final class WingsuitApp: NSObject, NSApplicationDelegate {
             return
         }
         let controller = AppController()
-        self.controller = controller
         controller.start()
+        self.controller = controller
+        if NSApp.isActive { controller.didActivate() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        controller?.didActivate()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        // The disk-image installer has a normal window that AppKit can reopen itself.
+        guard let controller else { return true }
+        controller.showWingsuit(.reopen(active: sender.isActive))
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {

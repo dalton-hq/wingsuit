@@ -53,6 +53,46 @@ private final class MemoryDefaults: BoolDefaults {
 }
 
 func setupTests() {
+    test("Dock launches open the panel once and leave an existing window alone") {
+        var launch = AppOpen()
+        expectEqual(launch.action(.activate(hasWindow: false), setupOpen: false, panelOpen: false), .openPanel)
+        expectEqual(launch.action(.activate(hasWindow: false), setupOpen: false, panelOpen: false), nil)
+
+        var setup = AppOpen()
+        expectEqual(setup.action(.activate(hasWindow: true), setupOpen: true, panelOpen: false), nil)
+        expectEqual(setup.action(.activate(hasWindow: false), setupOpen: false, panelOpen: false), nil)
+    }
+
+    test("Dock clicks show the panel, preserve a draft on repeat clicks and respect Setup") {
+        var open = AppOpen()
+        let click = AppOpen.Event.reopen(active: true)
+        expectEqual(open.action(click, setupOpen: false, panelOpen: false), .openPanel)
+        expectEqual(open.action(.activate(hasWindow: false), setupOpen: false, panelOpen: true), nil)
+        expectEqual(open.action(click, setupOpen: false, panelOpen: true), .focusPanel)
+        expectEqual(open.action(click, setupOpen: true, panelOpen: true), .focusSetup)
+        expectEqual(open.action(click, setupOpen: true, panelOpen: false), .focusSetup)
+    }
+
+    test("a background reopen waits for activation while Show Wingsuit works immediately") {
+        var open = AppOpen()
+        expectEqual(open.action(.menu, setupOpen: false, panelOpen: false), .openPanel)
+        expectEqual(open.action(.reopen(active: false), setupOpen: false, panelOpen: false), nil)
+        expectEqual(open.action(.activate(hasWindow: false), setupOpen: false, panelOpen: false), .openPanel)
+    }
+
+    test("a Dock click has the same destination on either side of activation") {
+        for (setup, panel, expected) in [(false, false, AppOpen.Action.openPanel),
+                                         (false, true, .focusPanel), (true, false, .focusSetup)] {
+            var before = AppOpen()
+            expectEqual(before.action(.reopen(active: false), setupOpen: setup, panelOpen: panel), nil)
+            expectEqual(before.action(.activate(hasWindow: true), setupOpen: setup, panelOpen: panel), expected)
+
+            var after = AppOpen()
+            expectEqual(after.action(.activate(hasWindow: true), setupOpen: setup, panelOpen: panel), nil)
+            expectEqual(after.action(.reopen(active: true), setupOpen: setup, panelOpen: panel), expected)
+        }
+    }
+
     test("opening a disk image never starts a second copy or silently replaces an installation") {
         expectEqual(InstallPrompt.action(existing: false, running: false), .install)
         expectEqual(InstallPrompt.action(existing: true, running: false), .open)
