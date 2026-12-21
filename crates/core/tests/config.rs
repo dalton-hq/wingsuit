@@ -71,6 +71,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "local_only": true,
             "cloud_consent": false,
             "cloud_consent_asked": false,
+            "connected_provider_consent": false,
         },
         "bar": {
             "corner": "bottom_center",
@@ -425,6 +426,7 @@ fn keys_cover_every_leaf() {
         "privacy.local_only",
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
+        "privacy.connected_provider_consent",
         "bar.corner",
         "bar.orientation",
         "bar.cursor_speed_ms",

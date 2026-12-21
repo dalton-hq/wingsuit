@@ -74,6 +74,7 @@ pub const KEYS: &[&str] = &[
     "privacy.local_only",
     "privacy.cloud_consent",
     "privacy.cloud_consent_asked",
+    "privacy.connected_provider_consent",
     "bar.corner",
     "bar.orientation",
     "bar.cursor_speed_ms",
@@ -201,8 +202,7 @@ pub struct Models {
     /// Whether `llm_reason` sees images. Settings sets it from the model's listing; a text-only
     /// thinking model hands pictures of the window to `llm_deep`.
     pub llm_reason_sees: bool,
-    /// The cloud model a turn goes to when its own model fails before it writes, or doesn't
-    /// answer. Empty for none. Claude's Haiku by default: unused without a Claude sign-in.
+    /// Preferred fallback within a provider. Empty leaves the choice to the router.
     pub llm_backup: String,
     pub local_plan: String,
     pub local_deep: String,
@@ -276,6 +276,8 @@ pub struct Privacy {
     /// The user answered the consent question, either way. The core asks on connect
     /// only while this is false, so "Stay local" is remembered across relaunches.
     pub cloud_consent_asked: bool,
+    /// Older consent covers only providers selected for a model slot.
+    pub connected_provider_consent: bool,
 }
 
 impl Default for Privacy {
@@ -284,6 +286,7 @@ impl Default for Privacy {
             local_only: true,
             cloud_consent: false,
             cloud_consent_asked: false,
+            connected_provider_consent: false,
         }
     }
 }
@@ -535,6 +538,7 @@ impl Config {
         *slot = value;
         if withdraws_consent {
             json["privacy"]["local_only"] = Value::Bool(true);
+            json["privacy"]["connected_provider_consent"] = Value::Bool(false);
             let defaults = Config::default().to_json();
             for leaf in ["picker_endpoint", "quick_endpoint", "ollama_url"] {
                 let local = json["models"][leaf].as_str().is_some_and(is_loopback_url);

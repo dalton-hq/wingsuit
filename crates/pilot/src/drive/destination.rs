@@ -367,7 +367,7 @@ pub(super) async fn review(
             "required":["requested","evidence","expects_reply","reason","decision"]
         })),
     };
-    let (client, model) = llm.pick(role);
+    let (client, model) = llm.pick_for(role, goal.utterance, &ctx.name);
     let limit = deadline(ctx, llm, false, role).min(RECHECK_LIMIT);
     let Ok(Ok(answer)) = timeout(limit, client.complete(&model, &req)).await else {
         return Decision::Unavailable;

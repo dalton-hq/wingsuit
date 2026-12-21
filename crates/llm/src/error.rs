@@ -24,6 +24,10 @@ pub enum LlmError {
     NoCredentials,
     #[error("request timed out")]
     Timeout,
+    #[error("status {0}, retry after {1:?}")]
+    RetryAfter(u16, std::time::Duration),
+    #[error("available models are busy, retry in {0:?}")]
+    Unavailable(std::time::Duration),
     /// The local model needs more memory than this Mac can spare for it. Raised before any
     /// network I/O, so Ollama never loads it. Carries the message the user sees.
     #[error("{0}")]

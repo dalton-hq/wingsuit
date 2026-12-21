@@ -1371,6 +1371,7 @@ impl Controller {
                     }
                 }
             },
+            PilotEvent::RetryModel { agent } => self.shared.agents.retry_model(&agent),
             PilotEvent::Resume { agent } => {
                 if self.shared.agents.is_paused(&agent) {
                     self.addressed(&agent);

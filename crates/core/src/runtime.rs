@@ -36,7 +36,7 @@ use wingsuit_llm::anthropic::{AnthropicClient, CredentialSource};
 use wingsuit_llm::compat::CompatClient;
 use wingsuit_llm::credentials::{self, Credential};
 use wingsuit_llm::ollama::OllamaClient;
-use wingsuit_llm::router::LlmRouter;
+use wingsuit_llm::router::{LlmRouter, ModelRef, Provider};
 use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, policy};
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::copy;
@@ -371,7 +371,11 @@ impl Runtime {
         let persistent = matches!(opts.trace, TraceChoice::Sqlite);
         let tracer = match opts.trace {
             TraceChoice::Sqlite => {
-                let sink = SqliteSink::open(&home.join("traces.db")).context("traces.db")?;
+                let sink = SqliteSink::open_with_attempt_log(
+                    &home.join("traces.db"),
+                    &home.join("logs/model-attempts.jsonl"),
+                )
+                .context("traces.db")?;
                 Tracer::new(run_id(), Arc::new(sink))
             }
             TraceChoice::Memory(sink) => Tracer::new(run_id(), sink),
@@ -393,6 +397,7 @@ impl Runtime {
                 &gate,
                 clients.as_ref(),
                 &home,
+                &tracer,
             )?,
         };
 
@@ -791,6 +796,7 @@ fn build_llm(
     gate: &Arc<AtomicBool>,
     clients: Option<&LlmClients>,
     home: &Path,
+    tracer: &Tracer,
 ) -> Result<Arc<LlmRouter>> {
     let ollama_url =
         Url::parse(&cfg.models.ollama_url).context("models.ollama_url is not a URL")?;
@@ -803,7 +809,9 @@ fn build_llm(
     };
     let use_cloud = cloud_allowed(cfg);
     let anthropic = match cred {
-        Some(cred) if use_cloud && cfg.models.claude_enabled => {
+        Some(cred)
+            if use_cloud && cfg.models.claude_enabled && account_allowed(cfg, "anthropic") =>
+        {
             let inner: Arc<dyn LlmClient> = match clients {
                 Some(c) => c.anthropic.clone(),
                 None => {
@@ -824,10 +832,26 @@ fn build_llm(
         None if use_cloud => crate::keys::load(home),
         _ => Default::default(),
     };
-    Ok(Arc::new(with_providers(router, cfg, &keys, gate)))
+    let router = with_providers(router, cfg, &keys, gate);
+    Ok(Arc::new(router.with_failover(tracer.clone())))
 }
 
-/// Share a gated client only between slots using the same account.
+fn account_allowed(cfg: &Config, account: &str) -> bool {
+    let m = &cfg.models;
+    cfg.privacy.connected_provider_consent
+        || [&m.llm_plan, &m.llm_deep, &m.llm_reason, &m.llm_backup]
+            .into_iter()
+            .any(|id| {
+                if account == "anthropic" {
+                    ModelRef::cloud(id).provider == Provider::Anthropic
+                } else {
+                    id.split_once(':')
+                        .is_some_and(|(prefix, _)| prefix == account)
+                }
+            })
+}
+
+/// Connect only accounts covered by the user's cloud consent.
 fn with_providers(
     mut router: LlmRouter,
     cfg: &Config,
@@ -837,16 +861,11 @@ fn with_providers(
     if !cloud_allowed(cfg) {
         return router;
     }
-    let m = &cfg.models;
-    let mut added = std::collections::HashSet::new();
-    for id in [&m.llm_plan, &m.llm_deep, &m.llm_reason, &m.llm_backup] {
-        let Some((p, _)) = wingsuit_llm::compat::compat_model(id) else {
+    for (account, key) in keys {
+        if !account_allowed(cfg, account) {
             continue;
-        };
-        // Only the full prefix identifies the key for this model.
-        let account = id.split(':').next().unwrap_or_default();
-        // Missing accounts fall back locally, never to another key.
-        let (Some(key), true) = (keys.get(account), added.insert(account)) else {
+        }
+        let Some(p) = wingsuit_llm::compat::account_provider(account) else {
             continue;
         };
         let base = Url::parse(p.base).expect("constant URL");
@@ -1612,6 +1631,7 @@ impl Core {
                 choice,
             },
             ShellMsg::UiStop { agent, t_ns } => PilotEvent::Stop { agent, t_ns },
+            ShellMsg::UiRetryModel { agent } => PilotEvent::RetryModel { agent },
             ShellMsg::UiResume { agent, .. } => PilotEvent::Resume { agent },
             ShellMsg::UiAllowForeground { agent, borrow_id } => {
                 PilotEvent::AllowForeground { agent, borrow_id }
@@ -1891,6 +1911,7 @@ impl Core {
                 return;
             }
             next.privacy.cloud_consent = true;
+            next.privacy.connected_provider_consent = true;
             next.privacy.local_only = false;
             next.privacy.cloud_consent_asked = true;
         } else if let Err(e) = next.set_key("privacy.cloud_consent", serde_json::Value::Bool(false))
@@ -1971,6 +1992,7 @@ impl Core {
             &self.gate,
             self.clients.as_ref(),
             self.home(),
+            &self.tracer,
         ) {
             Ok(llm) => {
                 self.llm.send_replace(llm);
@@ -2316,6 +2338,11 @@ impl CloudGate {
 
 #[async_trait]
 impl LlmClient for CloudGate {
+    async fn models(&self) -> Result<Vec<wingsuit_llm::compat::ListedModel>, LlmError> {
+        self.check()?;
+        self.inner.models().await
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         self.check()?;
         self.inner.complete(model, req).await
@@ -2368,6 +2395,24 @@ mod tests {
         assert!(!router_for(&cfg, &[("xai", "xai-1")]).uses_cloud_for(LlmRole::Reason));
         cfg.privacy.local_only = true;
         assert!(!router_for(&cfg, &[("openrouter", "sk-or-1")]).uses_cloud_for(LlmRole::Reason));
+    }
+
+    #[test]
+    fn older_cloud_consent_only_covers_selected_providers() {
+        let mut cfg = Config::default();
+        cfg.privacy.cloud_consent = true;
+        cfg.privacy.local_only = false;
+        cfg.models.llm_reason = "openrouter:reason".into();
+        assert!(account_allowed(&cfg, "openrouter"));
+        assert!(!account_allowed(&cfg, "openrouter#other"));
+        assert!(account_allowed(&cfg, "anthropic"));
+        assert!(!router_for(&cfg, &[("xai", "key")]).uses_cloud());
+        cfg.privacy.connected_provider_consent = true;
+        assert!(router_for(&cfg, &[("xai", "key")]).uses_cloud());
+        cfg.set_key("privacy.cloud_consent", serde_json::json!(false))
+            .unwrap();
+        assert!(!cfg.privacy.connected_provider_consent);
+        assert!(!router_for(&cfg, &[("xai", "key")]).uses_cloud());
     }
 
     #[test]

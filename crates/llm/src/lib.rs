@@ -9,6 +9,7 @@ pub mod fake;
 pub mod http;
 pub mod ollama;
 pub mod policy;
+mod pool;
 pub mod router;
 pub mod sse;
 pub mod types;

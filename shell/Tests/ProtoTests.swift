@@ -65,6 +65,12 @@ func protoTests() {
         }
     }
 
+    test("retry model targets the waiting agent") {
+        let request = Data(#"{"type":"ui.retry_model","agent":"A"}"#.utf8)
+        let back = try reencode(ShellMsg.self, request)
+        expectEqual(jsonDict(back), jsonDict(request))
+    }
+
     test("ui.resume keeps the optional paused_only guard across the wire") {
         let request = Data(#"{"type":"ui.resume","agent":"B","paused_only":true}"#.utf8)
         let back = try reencode(ShellMsg.self, request)

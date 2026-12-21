@@ -677,3 +677,64 @@ async fn a_low_effort_leaves_a_flash_lite_model_at_its_least_thinking() {
         .unwrap();
     assert_eq!(sent(&server).await["reasoning_effort"], "low");
 }
+
+#[tokio::test]
+async fn overloaded_stream_discovers_a_compatible_model_on_a_different_provider() {
+    use std::sync::Arc;
+    use wingsuit_llm::fake::FakeLlm;
+    use wingsuit_llm::router::{LlmConfig, LlmRole, LlmRouter, ModelRef};
+    use wingsuit_trace::{MemorySink, Tracer};
+
+    let first = MockServer::start().await;
+    let next = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "45"))
+        .expect(1)
+        .mount(&first)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id":"text", "input_modalities":["text"]},
+            {"id":"plain", "supported_parameters":["temperature"]},
+            {"id":"other", "supported_endpoints":["/v1/responses"]},
+            {"id":"available", "input_modalities":["text","image"], "supported_parameters":["response_format"]}
+        ]})))
+        .expect(1)
+        .mount(&next)
+        .await;
+    let body = sse(&[json!({"choices":[{"delta":{"content":"{}"},"finish_reason":"stop"}]})]);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"model":"available"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .expect(2)
+        .mount(&next)
+        .await;
+    let mut cfg = LlmConfig::default();
+    cfg.deep.0 = ModelRef::cloud("gemini:preferred");
+    let sink = Arc::new(MemorySink::new());
+    let router = LlmRouter::new(cfg, None, Arc::new(FakeLlm::new(vec![])), true)
+        .with_compat("gemini", Arc::new(client(&first, "gemini")))
+        .with_compat("openai", Arc::new(client(&next, "openai")))
+        .with_failover(Tracer::new("run", sink.clone()));
+    let (api, model) = router.pick_for(LlmRole::Deep, 9, "A");
+    for _ in 0..2 {
+        let (tx, _rx) = mpsc::channel(16);
+        let answer = api
+            .stream(&model, &req(Some(json!({"type":"object"}))), tx)
+            .await
+            .unwrap();
+        assert_eq!(answer.answered_by.as_deref(), Some("available"));
+        router.retry_now();
+    }
+    let spans = sink.spans();
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0].attrs["status"], 503);
+    assert_eq!(spans[0].attrs["retry_after_ms"], 45_000);
+    assert_eq!(spans[1].attrs["provider"], "openai");
+    assert_eq!(spans[2].attrs["reason"], "cooldown");
+}

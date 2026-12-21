@@ -84,6 +84,9 @@ pub enum PilotEvent {
         agent: Option<String>,
         t_ns: u64,
     },
+    RetryModel {
+        agent: String,
+    },
     /// Resume a pause only, even if an ask to borrow the screen has since arrived.
     Resume {
         agent: String,

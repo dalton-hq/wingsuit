@@ -85,6 +85,10 @@ pub enum LlmEvent {
 
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    async fn models(&self) -> Result<Vec<crate::compat::ListedModel>, LlmError> {
+        Ok(Vec::new())
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError>;
 
     /// Sends each text delta on `tx` as it arrives, then returns the assembled response. A

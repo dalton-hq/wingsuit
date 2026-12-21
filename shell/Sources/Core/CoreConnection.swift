@@ -432,7 +432,7 @@ enum ConnectionNotice {
         guard !delivered, userInitiated else { return nil }
         switch msg {
         case .uiAnswer, .uiConsent, .userTyped, .userTask, .uiResume, .uiAllowForeground, .settingsSet, .keysSet, .keysRename, .hotkey,
-             .uiStop, .modelsUseLocal:
+             .uiStop, .uiRetryModel, .modelsUseLocal:
             return BarState(kind: .waiting, text: notConnected)
         case .hello, .transcriptPartial, .transcriptFinal, .userActivity, .userDismiss, .ocrResult, .doctorRequest, .uiIntent,
              .micClosed, .modelsRequest:

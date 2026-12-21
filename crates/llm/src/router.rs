@@ -1,9 +1,12 @@
 //! Role router: picks the client and model for plan, deep-think and reason calls.
 
+use crate::backup::{Routing, WithBackup};
+use crate::pool::{Candidate, Catalog};
 use crate::{Effort, LlmClient};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use wingsuit_trace::Tracer;
 
 /// Cloud is opt-in. Keep all freshly configured roles on the same standard
 /// low-effort model, including recovery, unless the user chooses another.
@@ -119,7 +122,9 @@ pub struct LlmRouter {
     compat: HashMap<String, Arc<dyn LlmClient>>,
     ollama: Arc<dyn LlmClient>,
     use_cloud: bool,
-    /// The cloud models resting after a 429, shared by every turn's backup.
+    tracer: Option<Tracer>,
+    catalog: Catalog,
+    /// Shared by every turn using these credentials.
     rests: crate::backup::Rests,
 }
 
@@ -138,8 +143,15 @@ impl LlmRouter {
             compat: HashMap::new(),
             ollama,
             use_cloud,
+            tracer: None,
+            catalog: Catalog::default(),
             rests: crate::backup::Rests::default(),
         }
+    }
+
+    pub fn with_failover(mut self, tracer: Tracer) -> Self {
+        self.tracer = Some(tracer);
+        self
     }
 
     /// Adds the client for an OpenAI-compatible account (`openrouter`, `xai#<uuid>`, …).
@@ -201,14 +213,13 @@ impl LlmRouter {
 
     /// The backup's client and model for `role`'s cloud turns: set, its account has a client,
     /// and it isn't the role's own model on the same account.
-    fn backup_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String)> {
+    fn backup_for(&self, role: LlmRole) -> Option<(Arc<dyn LlmClient>, String, String)> {
         let backup = self.cfg.backup.as_ref()?;
         // The full id names the account, so the same model on another account still backs up.
         if backup.model == self.choices(role).0.model {
             return None;
         }
         self.client_for(backup)
-            .map(|(client, model, _)| (client, model))
     }
 
     /// Haiku is the low-effort option even when selected for recovery or vision.
@@ -225,11 +236,94 @@ impl LlmRouter {
     /// pair always goes to the Ollama client, whatever its `provider` says, so declining cloud
     /// consent can never reach the cloud client.
     pub fn pick(&self, role: LlmRole) -> (Arc<dyn LlmClient>, String) {
+        self.pick_with_context(role, None, None)
+    }
+
+    pub fn retry_now(&self) {
+        self.rests.retry_now();
+    }
+
+    pub fn pick_for(
+        &self,
+        role: LlmRole,
+        utterance: u64,
+        agent: &str,
+    ) -> (Arc<dyn LlmClient>, String) {
+        self.pick_with_context(role, Some(utterance), Some(agent.to_owned()))
+    }
+
+    fn pick_with_context(
+        &self,
+        role: LlmRole,
+        utterance: Option<u64>,
+        agent: Option<String>,
+    ) -> (Arc<dyn LlmClient>, String) {
+        if let Some(tracer) = &self.tracer {
+            let cloud = self.uses_cloud_for(role);
+            let (main, model, account) = if cloud {
+                self.cloud_for(role).expect("cloud client available")
+            } else {
+                (
+                    self.ollama.clone(),
+                    self.choices(role).1.model.clone(),
+                    self.ollama.provider().to_string(),
+                )
+            };
+            let mut alternatives = Vec::new();
+            let mut providers = Vec::new();
+            if cloud {
+                providers.extend(
+                    self.anthropic
+                        .iter()
+                        .map(|client| (client.provider().to_string(), client.clone())),
+                );
+                providers.extend(
+                    self.compat
+                        .iter()
+                        .map(|(id, client)| (id.clone(), client.clone())),
+                );
+                if let Some((client, id, account)) = self.backup_for(role) {
+                    alternatives.push(Candidate::new(client, id, account));
+                }
+                for other in [LlmRole::Deep, LlmRole::Reason, LlmRole::Plan] {
+                    if other != role
+                        && let Some((client, id, account)) = self.cloud_for(other)
+                    {
+                        let mut candidate = Candidate::new(client, id, account);
+                        candidate.preferred = false;
+                        candidate.text_only = other == LlmRole::Reason && !self.reason_sees();
+                        alternatives.push(candidate);
+                    }
+                }
+            }
+            let routing = Routing {
+                tracer: tracer.clone(),
+                catalog: self.catalog.clone(),
+                providers,
+                utterance,
+                agent,
+                role: match role {
+                    LlmRole::Plan => "fast",
+                    LlmRole::Deep => "vision",
+                    LlmRole::Reason => "think",
+                },
+            };
+            return (
+                Arc::new(WithBackup::routed(
+                    main,
+                    account,
+                    alternatives,
+                    routing,
+                    self.rests.clone(),
+                )),
+                model,
+            );
+        }
         if self.use_cloud
             && let Some((client, model, account)) = self.cloud_for(role)
         {
             return match self.backup_for(role) {
-                Some((backup, backup_model)) => (
+                Some((backup, backup_model, backup_account)) => (
                     Arc::new(
                         crate::backup::WithBackup::new(
                             client,
@@ -238,7 +332,8 @@ impl LlmRouter {
                             crate::backup::OPEN_WITHIN,
                         )
                         .sharing(self.rests.clone())
-                        .for_account(account),
+                        .for_account(account)
+                        .for_backup_account(backup_account),
                     ),
                     model,
                 ),

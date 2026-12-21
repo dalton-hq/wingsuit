@@ -3,7 +3,10 @@
 use crate::TraceError;
 use crate::span::{Span, SpanSink};
 use rusqlite::{Connection, params};
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -63,6 +66,14 @@ pub struct SqliteSink {
 
 impl SqliteSink {
     pub fn open(path: &Path) -> Result<Self, TraceError> {
+        Self::open_inner(path, None)
+    }
+
+    pub fn open_with_attempt_log(path: &Path, log: &Path) -> Result<Self, TraceError> {
+        Self::open_inner(path, Some(log.to_owned()))
+    }
+
+    fn open_inner(path: &Path, log: Option<PathBuf>) -> Result<Self, TraceError> {
         let conn = Connection::open(path)?;
         // journal_mode returns a row, so read it rather than execute it.
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -72,7 +83,7 @@ impl SqliteSink {
         let writer_stats = stats.clone();
         let handle = std::thread::Builder::new()
             .name("wingsuit-trace-sqlite".into())
-            .spawn(move || writer_loop(conn, rx, &writer_stats))
+            .spawn(move || writer_loop(conn, rx, &writer_stats, log.as_deref()))
             .map_err(|e| {
                 TraceError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
             })?;
@@ -106,13 +117,39 @@ impl SqliteSink {
     }
 }
 
-fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<Msg>, stats: &Stats) {
+fn append_attempt(path: &Path, span: &Span) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    let mut line = serde_json::to_vec(span)?;
+    line.push(b'\n');
+    file.write_all(&line)
+}
+
+fn writer_loop(
+    mut conn: Connection,
+    rx: std::sync::mpsc::Receiver<Msg>,
+    stats: &Stats,
+    log: Option<&Path>,
+) {
     loop {
         let Ok(first) = rx.recv() else { return };
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
         let spans = batch.iter().filter(|m| matches!(m, Msg::Span(_))).count() as u64;
 
+        if let Some(path) = log {
+            for msg in &batch {
+                if let Msg::Span(span) = msg
+                    && span.name == crate::names::LLM_ATTEMPT
+                    && let Err(error) = append_attempt(path, span)
+                {
+                    eprintln!("wingsuit-trace: failed to log model attempt: {error}");
+                }
+            }
+        }
         if spans > 0 {
             match conn.transaction() {
                 Ok(tx) => {

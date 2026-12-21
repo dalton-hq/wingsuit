@@ -26,6 +26,7 @@ extension SettingsControl {
     static let coreOnlyKeys: Set<String> = [
         "privacy.cloud_consent",
         "privacy.cloud_consent_asked",
+        "privacy.connected_provider_consent",
         "evals.mail_test_address",
         // Retained in config.toml for other builds. This build skips all timed prompts.
         "safety.countdown_ms",

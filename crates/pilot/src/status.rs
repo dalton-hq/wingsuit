@@ -63,6 +63,8 @@ pub enum Progress {
     Plan,
     RetryPlan,
     CheckResult,
+    /// Every model is cooling down after transient errors; the loop waits, then plans again.
+    WaitModel,
     /// No work remains for this agent, but the question was closed
     /// without an answer. This is not a completed user task.
     QuestionDismissed,
@@ -76,6 +78,7 @@ impl Progress {
             Self::Plan => "Planning the next step",
             Self::RetryPlan => "Trying another approach",
             Self::CheckResult => "Checking the result",
+            Self::WaitModel => "Models are busy. I’ll retry automatically.",
             Self::QuestionDismissed => "Question dismissed",
         }
     }
@@ -86,6 +89,7 @@ impl Progress {
             Self::CheckPageControls => "Couldn’t verify the controls needed to continue",
             Self::Plan | Self::RetryPlan => "Couldn’t plan the next step",
             Self::CheckResult => "Couldn’t verify the result",
+            Self::WaitModel => "Couldn’t reach the model",
             Self::QuestionDismissed => "Question dismissed",
         }
     }
@@ -117,6 +121,8 @@ impl PilotStatus {
                 state: a.state,
                 steps: progress_steps(a, self.progress.get(&a.name).copied()),
                 question: None,
+                retryable: a.state == AgentState::Working
+                    && self.progress.get(&a.name) == Some(&Progress::WaitModel),
             })
             .collect();
         // The pill belongs to whoever is currently acting or reviewing.

@@ -131,7 +131,7 @@ Wingsuit tries background actions first. Starting in **0.1.6**, turn on [**Setti
 - **Web access.** In local mode, give Wingsuit the site address when asking it to open a page. Your browser still connects to that site using your existing session.
 - **Window access.** By default, each agent captures only the window it's working in. **Settings → Safety → Never look at** excludes 1Password, Bitwarden, Keychain Access and Passwords. You can add other apps.
 - **Local traces.** Wingsuit stores timings and short text on your Mac. Traces exclude audio and screenshots.
-- **Cloud models.** Connect a [supported provider](docs/guide.md#models) such as Claude, OpenAI, Gemini or OpenRouter and approve **Cloud**. Your provider can receive your request, window text, relevant file contents and, when needed, a picture of the window. Provider charges may apply. Switching back to **On this Mac** withdraws consent.
+- **Cloud models.** Connect a [supported provider](docs/guide.md#models) such as Claude, OpenAI, Gemini or OpenRouter and approve **Cloud**. Your provider can receive your request, window text, relevant file contents and, when needed, a picture of the window. If a model fails, Wingsuit may send the same data to another approved provider. Provider charges may apply. Switching back to **On this Mac** withdraws consent.
 
 <details>
 <summary>See model settings</summary>

@@ -973,6 +973,7 @@ async fn consent_requested_when_credentials_and_no_consent() {
     assert_eq!(settings["privacy"]["local_only"], false);
     let saved = Config::load_or(&env.config_path(), Config::default()).unwrap();
     assert!(saved.privacy.cloud_consent && !saved.privacy.local_only);
+    assert!(saved.privacy.connected_provider_consent);
     rt.shutdown().await;
 }
 

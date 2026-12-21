@@ -11,6 +11,7 @@ use tokio::time::Instant;
 pub struct PauseGate {
     tx: Arc<watch::Sender<bool>>,
     held: Arc<Mutex<Held>>,
+    pub(crate) retry_model: Arc<tokio::sync::Notify>,
 }
 
 /// The time held for the user: paused, or inside a [`PauseGate::hold`]. Both at once counts
@@ -62,6 +63,7 @@ impl PauseGate {
         Self {
             tx: Arc::new(watch::channel(false).0),
             held: Arc::default(),
+            retry_model: Arc::default(),
         }
     }
 

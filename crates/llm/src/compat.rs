@@ -168,7 +168,7 @@ pub fn compat_model(id: &str) -> Option<(&'static CompatProvider, &str)> {
 }
 
 /// `model@low` → (`model`, Some("low")).
-fn effort_suffix(model: &str) -> (&str, Option<&str>) {
+pub(crate) fn effort_suffix(model: &str) -> (&str, Option<&str>) {
     match model.rsplit_once('@') {
         Some((m, e @ ("low" | "medium" | "high"))) if !m.is_empty() => (m, Some(e)),
         _ => (model, None),
@@ -190,6 +190,7 @@ fn least_unsaid(model: &str) -> bool {
 pub struct CompatClient {
     provider: &'static CompatProvider,
     http: reqwest::Client,
+    base: Url,
     endpoint: Url,
     key: String,
     local_only: bool,
@@ -205,6 +206,7 @@ impl CompatClient {
             provider: crate::compat::provider(provider.name).expect("a known provider"),
             http: build_http(local_only, &timeouts),
             endpoint: endpoint_url(&base, &["chat", "completions"]),
+            base,
             key,
             local_only,
             timeouts,
@@ -232,11 +234,18 @@ impl CompatClient {
 
 #[async_trait]
 impl LlmClient for CompatClient {
+    async fn models(&self) -> Result<Vec<ListedModel>, LlmError> {
+        list_models(self.provider, &self.base, &self.key, self.local_only).await
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         let rb = self
             .request(model, req, false)?
             .timeout(self.timeouts.total);
         let resp = rb.send().await.map_err(map_reqwest)?;
+        if let Some(error) = crate::http::retry_after(&resp) {
+            return Err(error);
+        }
         let status = resp.status();
         let text = resp.text().await.map_err(map_reqwest)?;
         if !status.is_success() {
@@ -558,7 +567,7 @@ fn status_error(code: u16, body: &str) -> LlmError {
 }
 
 /// One model a provider lists (`GET {base}/models`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListedModel {
     /// The id chat takes, without the provider's prefix.
     pub id: String,
@@ -566,6 +575,10 @@ pub struct ListedModel {
     pub name: String,
     /// The provider says the model takes images. False when it doesn't say.
     pub vision: bool,
+    pub text_only: bool,
+    pub structured: Option<bool>,
+    pub created: u64,
+    pub canonical: Option<String>,
 }
 
 /// Words in the ids of models that don't chat: speech, pictures, embeddings, music and the like.
@@ -655,7 +668,36 @@ pub async fn list_models(
                 .as_array()
                 .is_some_and(|ms| ms.iter().any(|x| x == "image"))
                 || (p.name == "gemini" && id.starts_with("gemini-"));
-            Some(ListedModel { id, name, vision })
+            let inputs = m["architecture"]["input_modalities"]
+                .as_array()
+                .or_else(|| m["input_modalities"].as_array());
+            let vision = inputs.map_or(vision, |values| values.iter().any(|v| v == "image"));
+            let text_only = inputs.is_some() && !vision;
+            let structured = m["supported_parameters"]
+                .as_array()
+                .map(|params| {
+                    params
+                        .iter()
+                        .any(|v| v == "response_format" || v == "structured_outputs")
+                })
+                .or_else(|| m["capabilities"]["structured_outputs"].as_bool());
+            if let Some(endpoints) = m["supported_endpoints"].as_array()
+                && !endpoints
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|e| e.ends_with("chat/completions"))
+            {
+                return None;
+            }
+            Some(ListedModel {
+                id,
+                name,
+                vision,
+                text_only,
+                structured,
+                created: m["created"].as_u64().unwrap_or_default(),
+                canonical: m["canonical_slug"].as_str().map(str::to_owned),
+            })
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));

@@ -63,6 +63,26 @@ pub(crate) fn clamp_u32(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+pub(crate) fn retry_after(resp: &reqwest::Response) -> Option<LlmError> {
+    let status = resp.status().as_u16();
+    if !matches!(status, 429 | 503 | 529) {
+        return None;
+    }
+    let value = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
+    let delay = match value.trim().parse::<u64>() {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default(),
+    };
+    Some(LlmError::RetryAfter(status, delay))
+}
+
 /// Sends a streaming request. The response headers must arrive within `idle`. A non-2xx status
 /// becomes `status_error(code, body)`; the body read is bounded by `idle` too, so a server that
 /// sends a status line and then stalls cannot hang the call (the status code is still reported).
@@ -78,6 +98,9 @@ pub(crate) async fn open_stream(
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
+    }
+    if let Some(error) = retry_after(&resp) {
+        return Err(error);
     }
     let body = match tokio::time::timeout(t.idle, resp.text()).await {
         Ok(Ok(text)) => text,

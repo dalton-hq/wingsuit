@@ -41,6 +41,7 @@ hound = "3.5.1"
 libc = "0.2.191"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-31"] }
 png = "0.18.1"
+httpdate = "=1.0.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustix = { version = "1.1.6", features = ["fs", "process"] }

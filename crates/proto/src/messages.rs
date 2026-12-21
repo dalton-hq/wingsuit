@@ -68,6 +68,8 @@ pub enum ShellMsg {
     UiStop { agent: Option<String>, t_ns: u64 },
     #[serde(rename = "ui.allow_foreground")]
     UiAllowForeground { agent: String, borrow_id: u64 },
+    #[serde(rename = "ui.retry_model")]
+    UiRetryModel { agent: String },
     #[serde(rename = "ui.resume")]
     UiResume {
         agent: String,
@@ -485,6 +487,8 @@ pub struct AgentCard {
     pub state: AgentState,
     pub steps: Vec<StepLine>,
     pub question: Option<PanelQuestion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retryable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
