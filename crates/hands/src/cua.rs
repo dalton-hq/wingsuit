@@ -964,9 +964,9 @@ pub struct CuaMcpDriver {
     release: Release,
     /// Which apps open web links ([`Driver::opens_web`]).
     web_apps: crate::web_apps::WebApps,
-    /// Only real desktop connections may consult the local AX application.
+    /// Only real desktop connections may consult local displays and AX focus.
     #[cfg(target_os = "macos")]
-    read_focus: bool,
+    desktop: bool,
     /// Pages whose pieces were laid out ([`Driver::page_text`]).
     #[cfg(target_os = "macos")]
     laid_out: Arc<crate::ax::LaidOut>,
@@ -1402,7 +1402,7 @@ impl CuaMcpDriver {
         // Only consult AX for the surviving observation, never a discarded
         // page or a synthetic connection.
         #[cfg(target_os = "macos")]
-        if self.read_focus && complete {
+        if self.desktop && complete {
             crate::ax::focus::restore(&mut snap, win).await;
         }
         let prefix = &slot.as_ref().expect("successful observation").token_prefix;
@@ -1511,7 +1511,7 @@ impl CuaMcpDriver {
     fn with_desktop(mut self) -> Self {
         #[cfg(target_os = "macos")]
         {
-            self.read_focus = true;
+            self.desktop = true;
         }
         self.unseen = Arc::new(window_server_unseen);
         self.with_app_windows(window_server_windows)
@@ -1534,7 +1534,7 @@ impl CuaMcpDriver {
             release: Arc::new(|_| {}),
             web_apps: crate::web_apps::WebApps::new(Arc::new(Vec::new)),
             #[cfg(target_os = "macos")]
-            read_focus: false,
+            desktop: false,
             #[cfg(target_os = "macos")]
             laid_out: Arc::default(),
         }
@@ -2035,6 +2035,15 @@ impl CuaMcpDriver {
 
 #[async_trait]
 impl Driver for CuaMcpDriver {
+    #[cfg(target_os = "macos")]
+    fn display_frames(&self) -> Vec<Rect> {
+        if self.desktop {
+            crate::ax::display_frames()
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
         self.discover(json!({})).await.map(|(windows, _)| windows)
     }

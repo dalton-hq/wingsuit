@@ -75,11 +75,9 @@ impl Shared {
 }
 
 impl Turn {
-    /// The whole request goes to the agent. It starts in the window in front, else the first
-    /// one on screen it may use, and opens whatever else the goal needs. A window it may not
-    /// use (on the blackout list, a private browsing window, a macOS prompt) is never the
-    /// start: with one in front, the agent starts in the next and is told that the window in
-    /// front is off limits, never which one it is.
+    /// The whole request goes to the agent. A clearly named app gets the first look across
+    /// all displays. Otherwise prefer the frontmost usable window. If the front window
+    /// is private, the agent learns only that it is off limits.
     pub(super) async fn agent_goal(&mut self, windows: &[WindowInfo]) {
         // Its first turn may share the request among agents, when more than one may run and
         // no group is running already.
@@ -87,7 +85,8 @@ impl Turn {
             *lock(&self.split) = Split::Offered;
         }
         let refused = blackout_focus(windows, &self.cfg);
-        let start = usable_start(windows, &self.cfg);
+        let start = drive::windows::requested(&self.ctx, windows, &self.text, &self.text)
+            .or_else(|| usable_start(windows, &self.cfg));
         let out = match (start, refused) {
             (Some(win), Some(_)) => {
                 let goal = format!("{}\n{}", self.text, copy::FRONT_OFF_LIMITS);

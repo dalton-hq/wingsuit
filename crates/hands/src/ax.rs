@@ -194,12 +194,41 @@ unsafe extern "C" {
     static kCGWindowLayer: CFTypeRef;
     static kCGWindowOwnerPID: CFTypeRef;
     static kCGWindowNumber: CFTypeRef;
+    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFTypeRef;
     fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
     fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
     fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
+}
+
+/// CoreGraphics returns the main display first and uses the same global points as
+/// WindowServer. Query each time because displays can move or disconnect during a run.
+pub(crate) fn display_frames() -> Vec<Rect> {
+    let mut count = 0;
+    // SAFETY: a null buffer queries the count. The second call can write at most
+    // that many IDs. A display lost during the read has empty bounds.
+    unsafe {
+        if CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) != 0 || count == 0 {
+            return Vec::new();
+        }
+        let mut ids = vec![0; count as usize];
+        if CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut count) != 0 {
+            return Vec::new();
+        }
+        ids.truncate(count as usize);
+        crate::driver::distinct_display_frames(ids.into_iter().map(|id| {
+            let bounds = CGDisplayBounds(id);
+            Rect {
+                x: bounds.at.x,
+                y: bounds.at.y,
+                w: bounds.size.w,
+                h: bounds.size.h,
+            }
+        }))
+    }
 }
 
 /// The bundle ids of every app LaunchServices lists as opening `https` links: the browsers on this

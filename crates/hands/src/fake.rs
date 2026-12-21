@@ -187,6 +187,7 @@ pub enum OnOpen {
 
 #[derive(Default)]
 struct State {
+    display_frames: Vec<Rect>,
     windows: BTreeMap<WindowRef, WindowSnapshot>,
     /// The window `list_windows` reports first (in front of the rest), as if raised.
     front: Option<WindowRef>,
@@ -348,6 +349,11 @@ impl FakeDriver {
     /// an effect, which never brings it back.
     pub fn close_window(&self, win: WindowRef) {
         self.lock().windows.remove(&win);
+    }
+
+    /// Replace the display layout, main display first.
+    pub fn set_display_frames(&self, frames: Vec<Rect>) {
+        self.lock().display_frames = crate::driver::distinct_display_frames(frames);
     }
 
     /// Locks or unlocks the screen, as `screen_locked` reports it.
@@ -742,6 +748,10 @@ fn named_apps(apps: &[(&str, &str)]) -> Vec<crate::driver::App> {
 
 #[async_trait]
 impl Driver for FakeDriver {
+    fn display_frames(&self) -> Vec<Rect> {
+        self.lock().display_frames.clone()
+    }
+
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, DriverError> {
         self.enter(DriverCall::ListWindows).await?;
         let state = self.lock();

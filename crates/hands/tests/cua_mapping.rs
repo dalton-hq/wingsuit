@@ -45,6 +45,12 @@ const TEXTEDIT: WindowRef = WindowRef {
 // ---------------------------------------------------------------- parsing
 
 #[test]
+fn synthetic_connections_never_read_the_hosts_display_frames() {
+    let driver = CuaMcpDriver::with_connector(|| panic!("no connection expected"));
+    assert!(driver.display_frames().is_empty());
+}
+
+#[test]
 fn a_fresh_window_read_reports_a_space_switch_without_trusting_driver_prose() {
     let mut state = structured("get_window_state_elements.json");
     state["off_space_staleness"] = json!("not a visibility flag");
