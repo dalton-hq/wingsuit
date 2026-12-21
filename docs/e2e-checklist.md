@@ -42,7 +42,7 @@ Run these on a fresh grant state (`tccutil reset All dev.wingsuit.app`) with the
 - [ ] **Voice controls never prompt** (`MicGate`). Before granting access, press ⌥Space or click the panel mic. Check that “Microphone access is off” appears without a macOS dialog.
 - [ ] **Open Privacy Settings** from the panel and the pill. Check that Microphone is first and highlighted. Choose Allow… and deny access. Open System Settings should take you to Microphone without another prompt.
 - [ ] **Review permissions** in Settings → Privacy. Turn on access in macOS, return and check that the count updates and the warning clears. Check each Manage button and relaunch when offered.
-- [ ] **Review app choices** in Privacy. Check that cloud consent matches Models and app lists match Safety after reopening Settings.
+- [ ] **Review app choices** after reopening Settings. Check that only Privacy shows “Only look at the window an agent is using” and “Never look at”. Check that only Safety shows “Always allow mouse and keyboard” and “Sensitive apps”. Confirm that cloud consent in Privacy matches Models.
 - [ ] **The consent card survives Setup closing** (`ConsentRoute`). Signed in to Claude, first launch:
   the question shows in Setup's Cloud models row. Press Done (or close the window) without answering: the
   card comes back above the bar. Answer Use cloud on the card, then open Setup… again: the row says "Using
