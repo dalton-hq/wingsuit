@@ -72,6 +72,7 @@ func setupTests() {
                                                             .screenRecording, .cuaDriver])
     }
 
+    // Check the switch from a first prompt to manual permission changes.
     test("mic grant requests while not determined and opens the pane when denied") {
         var s = SetupState()
         expectEqual(reduce(&s, .grantTapped(.microphone)), [.requestMicrophone])
@@ -81,7 +82,7 @@ func setupTests() {
         _ = reduce(&denied, .polled(PermissionSnapshot(mic: .denied, accessibility: false, inputMonitoring: false,
                                                        screenRecording: false), nowNs: 1))
         expectEqual(row(denied, .microphone).dot, .red)
-        expectEqual(row(denied, .microphone).button, "Open Settings")
+        expectEqual(row(denied, .microphone).button, "Open System Settings")
         expectEqual(reduce(&denied, .grantTapped(.microphone)), [.openPane(SetupPanes.microphone)])
 
         var granted = SetupState()
@@ -89,6 +90,7 @@ func setupTests() {
         expectEqual(reduce(&granted, .grantTapped(.microphone)), [])
     }
 
+    // Repeated requests must lead to a place where access can be changed.
     test("accessibility first tap requests and the second opens the pane") {
         let cases: [(SetupItem, SetupEffect, String)] = [
             (.accessibility, .requestAccessibility, SetupPanes.accessibility),
@@ -101,7 +103,7 @@ func setupTests() {
             expectEqual(row(s, item).button, "Allow…")
             expectEqual(reduce(&s, .grantTapped(item)), [request])
             expectEqual(row(s, item).dot, .amber)
-            expectEqual(row(s, item).button, "Open Settings")
+            expectEqual(row(s, item).button, "Open System Settings")
             expectEqual(reduce(&s, .grantTapped(item)), [.openPane(pane)])
             expectEqual(reduce(&s, .grantTapped(item)), [.openPane(pane)])
             _ = reduce(&s, .polled(all, nowNs: 1))
@@ -390,13 +392,13 @@ func setupTests() {
         expectEqual(SetupActions.event(row(s, .microphone), alt: false), nil)
     }
 
-    test("a revoked grant is named on the bar, pointing to Setup") {
+    // Keep revoked permissions actionable after first-run Setup ends.
+    test("a revoked grant is named on the bar, pointing to Privacy") {
         expectEqual(SetupActions.missingNote(all), nil)
         let noAX = PermissionSnapshot(mic: .authorized, accessibility: false, inputMonitoring: true, screenRecording: false)
-        expectEqual(SetupActions.missingNote(noAX), BarState(
-            kind: .waiting, text: "Accessibility is off", detail: "Open Setup… in the Wingsuit menu"))
+        expectEqual(SetupActions.missingNote(noAX), SetupActions.offNote(.accessibility))
         let deniedMic = PermissionSnapshot(mic: .denied, accessibility: true, inputMonitoring: true, screenRecording: true)
-        expectEqual(SetupActions.missingNote(deniedMic)?.text, "Microphone is off")
+        expectEqual(SetupActions.missingNote(deniedMic)?.text, "Microphone access is off")
         // Not asked yet is not "off": the first ⌥Space asks.
         let fresh = PermissionSnapshot(mic: .notDetermined, accessibility: true, inputMonitoring: true, screenRecording: true)
         expectEqual(SetupActions.missingNote(fresh), nil)
@@ -413,7 +415,57 @@ func setupTests() {
 
     // MARK: Swift fix round 2 (Task 43 review)
 
-    test("only a Grant tap in Setup asks macOS for a permission") {
+    // Verify that changing pages preserves the user's permission request history.
+    test("Privacy rechecks grants without asking the core or repeating the prompt") {
+        // Simulate System Settings without touching the host's permissions.
+        var snapshot = none
+        // Record requested actions without opening real macOS dialogs.
+        var effects: [SetupEffect] = []
+        // Use the same navigation state as the Settings window.
+        let model = SettingsModel()
+        // Observe the shared checklist across page changes.
+        let setup = model.permissions
+        // Let the test change the next permission reading.
+        setup.snapshot = { snapshot }
+        // Capture both the first request and the fallback to System Settings.
+        setup.perform = { effects.append($0) }
+        model.opened(at: .privacy)
+        defer { model.closed() }
+        expectEqual(effects, [])
+        setup.send(.grantTapped(.microphone))
+        model.show(.voice)
+        expect(!setup.privacyVisible, "stop checking on other pages")
+        model.show(.privacy)
+        // Returning to Privacy should open the pane instead of repeating the prompt.
+        setup.send(.grantTapped(.microphone))
+        expectEqual(effects, [.requestMicrophone, .openPane(SetupPanes.microphone)])
+        // Accessibility was off before the grant, so the driver needs one restart.
+        snapshot = all
+        setup.refresh()
+        expectEqual(setup.state.perms, all)
+        expect(relaunchOffered(setup.state), "retain grant history across pages")
+        expect(!setup.state.completed, "Privacy does not finish first-run Setup")
+        expectEqual(effects.count, 2)
+    }
+
+    // Cover both entry points for every macOS permission.
+    test("permission notices link to Privacy from both the pill and the panel") {
+        // Neither the driver nor cloud consent is a macOS grant.
+        expectEqual(Set(SetupPanes.permissions.keys), Set([.microphone, .accessibility, .inputMonitoring, .screenRecording]))
+        // Both surfaces must identify the same grant even when several are missing.
+        for item in SetupPanes.permissions.keys {
+            // Build the exact warning that the app displays for this permission.
+            let note = SetupActions.offNote(item)
+            expectEqual(PanelReadout(note)?.permission, item)
+            expectEqual(ToastRules.from(bar: note)?.action?.effect, .openSettings(.privacy))
+            expect(all.allows(item) && !none.allows(item), "only clear a confirmed grant")
+            // A similar agent message must not offer a permission link.
+            expectEqual(SetupActions.permission(for: BarState(kind: .waiting, text: note.text)), nil)
+        }
+    }
+
+    // Keep permission prompts tied to a deliberate user action.
+    test("only an Allow tap in Setup or Privacy asks macOS for a permission") {
         // Every event but a Grant tap, from states with nothing granted and every row tapped: no
         // request effect ever comes out.
         var tapped = SetupState()

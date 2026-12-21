@@ -187,3 +187,8 @@ eval-agent-real:
 e2e: all
 	$(MAKE) -C shell tools
 	$(CARGO) test -p wingsuit-core -- --ignored e2e_
+
+# Rebuild and open the same local app when testing a different branch.
+.PHONY: dev
+dev:
+	./scripts/dev.sh
