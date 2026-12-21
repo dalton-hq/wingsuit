@@ -255,6 +255,7 @@ type CatalogSnapshot = (Instant, Vec<Candidate>);
 
 #[derive(Clone, Default)]
 pub(crate) struct Catalog {
+    pub(crate) selected_only: bool,
     cache: Arc<tokio::sync::Mutex<Option<CatalogSnapshot>>>,
 }
 
@@ -314,7 +315,9 @@ impl Catalog {
                 choice.capabilities = found.capabilities.clone();
             }
         }
-        selected.extend(cached.1.iter().cloned());
+        if !self.selected_only {
+            selected.extend(cached.1.iter().cloned());
+        }
         let image = req
             .messages
             .iter()

@@ -826,7 +826,8 @@ fn build_llm(
         }
         _ => None,
     };
-    let router = LlmRouter::new(llm_config(cfg), anthropic, ollama, use_cloud);
+    let router = LlmRouter::new(llm_config(cfg), anthropic, ollama, use_cloud)
+        .retry_selected_only(cfg.models.retry_selected_only);
     // Injected clients are a test's whole cloud: no real provider is added to them.
     let keys = match clients {
         None if use_cloud => crate::keys::load(home),

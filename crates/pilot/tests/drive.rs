@@ -753,6 +753,7 @@ impl DriveHost for RecHost {
         session: &str,
         win: WindowRef,
         keys: &[String],
+        _typing: bool,
     ) -> Option<Result<ActionOutcome, String>> {
         let fake = self.mouse.lock().unwrap().clone()?;
         fake.set_foreground_allowed(session, true).await.ok()?;
@@ -17303,4 +17304,124 @@ async fn text_that_cant_be_read_back_is_checked_in_the_next_picture() {
         "the rest of the batch never ran: {calls:?}"
     );
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_job_cannot_advance_the_current_job_by_menu_or_shortcut() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Queueing",
+            vec![act(json!({"do":"menu","path":["Jobs","Next"]}))],
+            false,
+        )),
+        says(turn(
+            "Queueing",
+            vec![act(json!({"do":"key","keys":"cmd+n"}))],
+            false,
+        )),
+        says(turn(
+            "Queueing",
+            vec![act(json!({"do":"menu","path":["Jobs","Next"]}))],
+            false,
+        )),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Jobs", "Next"], Some("cmd+n"))],
+    );
+    let result = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report next"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(result.end, DriveEnd::Stopped(_)));
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert!(marks_named(&h.s.sink, "driver.action").is_empty());
+    assert_eq!(marks_named(&h.s.sink, "drive.review").len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn adding_an_item_needs_a_destination_check_even_when_the_model_claims_success() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Adding",
+            vec![act(json!({"do":"menu","path":["Jobs","Add to queue"]}))],
+            false,
+        )),
+        says(answer_turn("Added.")),
+        says(answer_turn("Added.")),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["Jobs", "Add to queue"], None)],
+    );
+    let result = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(result.end, DriveEnd::Stopped(_)));
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert!(!llm.audits().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shortcut_cannot_repeat_a_menu_in_the_same_placement_batch() {
+    let llm = ScriptLlm::new(vec![says(turn(
+        "Adding",
+        vec![
+            act(json!({"do":"menu","path":["Jobs","Add to queue"]})),
+            act(json!({"do":"key","keys":"cmd+j"})),
+        ],
+        false,
+    ))]);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Jobs", "Add to queue"], Some("cmd+j"))],
+    );
+    let result = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(result.end, DriveEnd::Stopped(_)));
+    let acts = marks_named(&h.s.sink, "drive.action");
+    assert_eq!(acts.len(), 2);
+    assert_eq!(acts[1].attrs["outcome"], "stopped: repeated command");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_request_to_advance_still_works() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Advancing",
+            vec![act(json!({"do":"menu","path":["Jobs","Next"]}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Jobs", "Next"], Some("cmd+n"))],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Advance to the next job"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
 }

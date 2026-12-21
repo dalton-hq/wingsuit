@@ -1552,6 +1552,26 @@ async fn unsupported_driver_version_is_refused() {
 }
 
 #[tokio::test]
+async fn typed_letters_use_literal_text_only_in_the_lent_window() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    assert!(d.type_front_letter("A", TEXTEDIT, 'm').await.is_err());
+    d.set_foreground_allowed("A", true).await.unwrap();
+    d.type_front_letter("A", TEXTEDIT, 'm').await.unwrap();
+    let args = fake.last_args("type_text");
+    assert_eq!(args["delivery_mode"], "foreground");
+    assert_eq!(args["window_id"], TEXTEDIT.window_id);
+    assert_eq!(args["pid"], TEXTEDIT.pid);
+    assert_eq!(args["text"], "m");
+    assert_eq!(args["literal"], true);
+    d.press_keys("A", TEXTEDIT, "k").await.unwrap();
+    assert_eq!(fake.last_args("press_key")["key"], "k");
+    d.set_foreground_allowed("A", false).await.unwrap();
+    assert!(d.type_front_letter("A", TEXTEDIT, 'k').await.is_err());
+    assert_eq!(fake.count("type_text"), 1);
+}
+
+#[tokio::test]
 async fn chord_uses_hotkey() {
     let fake = FakeCua::new(&[]);
     let d = fake.driver();

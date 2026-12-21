@@ -412,6 +412,16 @@ pub trait Driver: Send + Sync {
         Vec::new()
     }
 
+    /// Type a letter in the lent window independently of the active keyboard layout.
+    async fn type_front_letter(
+        &self,
+        _session: &str,
+        _win: WindowRef,
+        _letter: char,
+    ) -> Result<ActionOutcome, DriverError> {
+        Err(DriverError::BackgroundUnsupported("literal letter".into()))
+    }
+
     /// One key (`return`) or a chord (`cmd+z`), sent to `win`.
     async fn press_keys(
         &self,

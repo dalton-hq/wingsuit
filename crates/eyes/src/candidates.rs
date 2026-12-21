@@ -128,7 +128,7 @@ const WINDOW_BUTTONS: [&str; 4] = [
     "zoom window",
 ];
 
-fn window_button(el: &Element) -> bool {
+pub fn window_button(el: &Element) -> bool {
     el.role == "AXButton" && WINDOW_BUTTONS.contains(&el.label.as_str())
 }
 

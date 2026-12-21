@@ -293,6 +293,10 @@ In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud
 
 **Screen actions.** When a shortcut leaves the screen unchanged, Wingsuit checks the result before typing into a field. It can use a visible control instead of repeating the shortcut. After a right-click or double-click on a screenshot, it checks the window before the next action.
 
+**Adding an item for later.** For English requests such as “Queue the report” or “Add this task to the backlog”, Wingsuit looks for the item’s own controls and checks the destination before reporting success. If it cannot confirm the result, check the destination before asking again.
+
+**Keyboard layouts.** When you let Wingsuit use the mouse and keyboard, it can type lowercase English letters into a field you can see even if your current keyboard layout uses another alphabet. Your keyboard layout stays the same.
+
 **Working while Wingsuit plans.** You can work in another window. If the view changes in the agent’s window, Wingsuit checks numbered controls again before using them. If the document, target or page changed, it plans again. A click based on an old screenshot always needs a fresh plan after a view change. If planning fails, the bar shows the reason.
 
 **Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup.
@@ -304,6 +308,8 @@ In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud
 **Removal.** Wingsuit lists affected jobs before removing an account. Those jobs run locally until you pick another model. An empty Backup leaves the choice to Wingsuit. Keys set through environment variables are managed outside Wingsuit.
 
 **If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It skips models known to lack a required feature. You can select Gemini 4 manually for a primary role. **Pick for me** and automatic retries skip Gemini 4, even if it was saved as Backup.
+
+**Limit retries to your choices.** Set `retry_selected_only = true` under `[models]` in `config.toml` and restart Wingsuit. Only your Fast, Sees the screen, Think and Backup models can handle cloud retries. The default is `false`, which also allows other models from connected providers.
 
 **Retry costs.** Wingsuit estimates cost from model names. It gives Flash-Lite and similar models a weight of 8, Flash and similar models 3, and other or unknown models 1. Each retry draws a group at random using these weights. Only groups with available models take part. Within that group, Wingsuit prefers a different provider, then your Backup, then a model known to support structured replies. It breaks remaining ties at random. It can try the same model on a second account if you set it as Backup. Actual prices and free quotas depend on your account.
 

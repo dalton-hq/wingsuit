@@ -60,6 +60,7 @@ pub const KEYS: &[&str] = &[
     "models.llm_reason",
     "models.llm_reason_sees",
     "models.llm_backup",
+    "models.retry_selected_only",
     "models.local_plan",
     "models.local_reason",
     "models.local_deep",
@@ -205,6 +206,8 @@ pub struct Models {
     pub llm_reason_sees: bool,
     /// Preferred backup within its retry group. Empty lets the router choose.
     pub llm_backup: String,
+    /// Limit cloud retries to the four chosen slots.
+    pub retry_selected_only: bool,
     /// Ollama tag for Fast and the default for Think.
     pub local_plan: String,
     /// Empty follows Fast, including after the user changes it.
@@ -232,6 +235,7 @@ impl Default for Models {
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
             llm_reason_sees: true,
             llm_backup: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
+            retry_selected_only: false,
             local_plan: LOCAL_WRITER_SMALL.into(),
             local_reason: String::new(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),

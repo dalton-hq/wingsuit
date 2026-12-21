@@ -129,6 +129,32 @@ async fn tries_another_vendor_before_the_same_vendor_backup_and_traces_each_call
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn selected_only_never_retries_unselected_models_even_after_exhaustion() {
+    for stream in [true, false] {
+        let a = vendor(
+            "gemini",
+            &["first", "backup", "extra"],
+            vec![busy(), success(), busy(), success()],
+        );
+        let b = vendor("openai", &["other"], vec![success()]);
+        let r = router(a.clone(), b.clone(), Arc::new(MemorySink::new())).retry_selected_only(true);
+        let (client, model) = r.pick(LlmRole::Deep);
+        let call = || async {
+            let (tx, _rx) = mpsc::channel(64);
+            if stream {
+                client.stream(&model, &request(), tx).await
+            } else {
+                client.complete(&model, &request()).await
+            }
+        };
+        assert_eq!(call().await.unwrap().answered_by.as_deref(), Some("backup"));
+        assert!(matches!(call().await, Err(LlmError::Unavailable(_))));
+        assert_eq!(a.calls.requests().len(), 3);
+        assert!(b.calls.requests().is_empty());
+    }
+}
+
 /// Keep the screenshot when the named backup is the busy vision model itself.
 #[tokio::test(start_paused = true)]
 async fn a_busy_vision_model_hands_the_picture_to_another_provider() {

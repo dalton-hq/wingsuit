@@ -2482,6 +2482,21 @@ impl Driver for CuaMcpDriver {
         self.act(session, target.win, "type_text", args).await
     }
 
+    async fn type_front_letter(
+        &self,
+        session: &str,
+        win: WindowRef,
+        letter: char,
+    ) -> Result<ActionOutcome, DriverError> {
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        if !letter.is_ascii_lowercase() || !slot.as_ref().is_some_and(|t| t.foreground) {
+            return Err(DriverError::BackgroundUnsupported("literal letter".into()));
+        }
+        let args = json!({"text": letter, "literal": true});
+        self.act_on(&mut slot, win, "type_text", args).await
+    }
+
     async fn press_keys(
         &self,
         session: &str,

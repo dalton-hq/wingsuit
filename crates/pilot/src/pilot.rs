@@ -4071,6 +4071,7 @@ impl drive::DriveHost for PanelHost<'_> {
         session: &str,
         win: wingsuit_proto::screen::WindowRef,
         keys: &[String],
+        typing: bool,
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         let driver = self.turn.shared.driver.clone();
         let typed = async move {
@@ -4079,7 +4080,15 @@ impl drive::DriveHost for PanelHost<'_> {
                 if !self.turn.input_allowed(win) {
                     return Err("stopped".to_string());
                 }
-                match driver.press_keys(session, win, key).await {
+                let result = match key.as_bytes() {
+                    [letter] if typing && letter.is_ascii_lowercase() => {
+                        driver
+                            .type_front_letter(session, win, char::from(*letter))
+                            .await
+                    }
+                    _ => driver.press_keys(session, win, key).await,
+                };
+                match result {
                     Ok(out) => done = Ok(out),
                     Err(e) => return Err(e.to_string()),
                 }

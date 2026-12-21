@@ -73,6 +73,7 @@ mod layout;
 mod lines;
 pub(crate) mod link;
 pub(crate) mod observation;
+mod placement;
 mod reading;
 pub mod risky;
 pub mod show;
@@ -377,6 +378,7 @@ pub trait DriveHost: Send + Sync {
         _session: &str,
         _win: wingsuit_proto::screen::WindowRef,
         _keys: &[String],
+        _typing: bool,
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
@@ -2237,6 +2239,14 @@ struct Picture {
 }
 
 impl Picture {
+    fn label_center(&self, frame: Rect) -> Option<[u32; 2]> {
+        let (x, y) = frame.center();
+        let px = ((x - self.area.x) * f64::from(self.size.0) / self.area.w).round();
+        let py = ((y - self.area.y) * f64::from(self.size.1) / self.area.h).round();
+        self.point([px, py])?;
+        Some([px as u32, py as u32])
+    }
+
     /// The point on screen at `at` in the picture's pixels, when it is inside the picture.
     fn point(&self, [x, y]: [f64; 2]) -> Option<(f64, f64)> {
         let (w, h) = (f64::from(self.size.0), f64::from(self.size.1));
@@ -2703,13 +2713,19 @@ enum Verdict {
     NeedsPicture,
 }
 
-fn parse_verdict(text: &str, expects_reply: bool) -> Option<Verdict> {
+fn parse_verdict(text: &str, expects_reply: bool, placing: bool) -> Option<Verdict> {
     let text = text.trim();
     let text = text
         .strip_prefix("```json")
         .or_else(|| text.strip_prefix("```"))
         .map_or(text, |t| t.trim_end_matches("```").trim());
     let v: Value = serde_json::from_str(text).ok()?;
+    if placing
+        && v.get("verdict")?.as_str()? == "achieved"
+        && v.get("reason")?.as_str()?.trim().is_empty()
+    {
+        return None;
+    }
     match v.get("verdict")?.as_str()? {
         "achieved" if !expects_reply => Some(Verdict::Achieved),
         "answered" if expects_reply => Some(Verdict::Achieved),
@@ -2835,7 +2851,11 @@ async fn audit_claim(
     // A "done" judged from a picture of the window is audited from that picture: the text alone
     // may not show what the agent saw (pieces on a board, a colour).
     let mut shown = seen.filter(|_| sees);
-    if shown.is_none() && by_looks && sees && verify::may_capture(ctx, win) {
+    if shown.is_none()
+        && (by_looks || placement::requested(&goal.text))
+        && sees
+        && verify::may_capture(ctx, win)
+    {
         shown = turn_image(ctx, win, obs, page).await.map(|(png, _)| png);
     }
     let (mut judged, mut pictured) = match &shown {
@@ -2847,22 +2867,13 @@ async fn audit_claim(
                 pictured_audit.clone(),
                 Some(png.clone()),
                 expects_reply,
-                goal.utterance,
+                goal,
             )
             .await,
             true,
         ),
         None => (
-            audited(
-                ctx,
-                llm,
-                judge(false),
-                audit,
-                None,
-                expects_reply,
-                goal.utterance,
-            )
-            .await,
+            audited(ctx, llm, judge(false), audit, None, expects_reply, goal).await,
             false,
         ),
     };
@@ -2886,7 +2897,7 @@ async fn audit_claim(
                     pictured_audit,
                     Some(png),
                     expects_reply,
-                    goal.utterance,
+                    goal,
                 )
                 .await
                 .filter(|(v, _)| *v != Verdict::NeedsPicture)
@@ -2929,17 +2940,9 @@ async fn audit_claim(
         } else {
             text
         };
-        let second = audited(
-            ctx,
-            llm,
-            LlmRole::Reason,
-            text,
-            shown,
-            false,
-            goal.utterance,
-        )
-        .await
-        .filter(|(v, _)| *v != Verdict::NeedsPicture);
+        let second = audited(ctx, llm, LlmRole::Reason, text, shown, false, goal)
+            .await
+            .filter(|(v, _)| *v != Verdict::NeedsPicture);
         let by = second
             .as_ref()
             .map_or_else(|| llm.pick(LlmRole::Reason).1, |(_, by)| by.clone());
@@ -2999,9 +3002,9 @@ async fn audited(
     text: String,
     picture: Option<Vec<u8>>,
     expects_reply: bool,
-    utterance: u64,
+    goal: &Goal,
 ) -> Option<(Verdict, String)> {
-    let (client, model) = llm.pick_for(role, utterance, &ctx.name);
+    let (client, model) = llm.pick_for(role, goal.utterance, &ctx.name);
     let (limit, hedge) = if role == LlmRole::Reason {
         (RECHECK_LIMIT, RECHECK_HEDGE)
     } else {
@@ -3012,6 +3015,11 @@ async fn audited(
         None => vec![Part::Text(text)],
     };
     let mut system = VERIFY_PROMPT.to_string();
+    let placing = placement::requested(&goal.text);
+    if placing {
+        system.push('\n');
+        system.push_str(placement::PROOF);
+    }
     if expects_reply {
         system.push_str("\nThis goal requires a reply. Use answered in place of achieved ONLY if the agent's answer conveys the substance of a new, complete reply to this run's question from the intended destination. Check it against the evidence and cite the reply in reason. Earlier messages and the outgoing question do not count. If still pending, use waiting_for_reply. If visible but missing or misreported in answer, use not_achieved. Never recommend resending.");
     }
@@ -3036,7 +3044,7 @@ async fn audited(
                 .ok()?;
             let by = res.answered_by.unwrap_or(model);
             (res.stop == StopReason::EndTurn)
-                .then(|| parse_verdict(&res.text, expects_reply))
+                .then(|| parse_verdict(&res.text, expects_reply, placing))
                 .flatten()
                 .map(|v| (v, by))
         }
@@ -5403,7 +5411,7 @@ async fn act_one(
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
-                return keys_in_front(ctx, win, host, scratch, goal, at, target, keys).await;
+                return keys_in_front(ctx, win, host, scratch, goal, at, target, keys, true).await;
             }
             let el = match act.n {
                 Some(_) => match by_n(act.n) {
@@ -5571,7 +5579,8 @@ async fn act_one(
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
-                return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key]).await;
+                return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key], false)
+                    .await;
             }
             // In this app they stand for a menu command: it says what they do, in the app's own
             // words, and they carry the same risk.
@@ -6789,6 +6798,7 @@ async fn keys_in_front(
     at: (f64, f64),
     spot: Option<&Element>,
     keys: Vec<String>,
+    typing: bool,
 ) -> Did {
     if spot.is_some_and(|e| verify::is_secure(e) || crate::secrets::names_secret(&e.label)) {
         return Did::failed(copy::DRIVE_NO_PASSWORDS);
@@ -6796,7 +6806,9 @@ async fn keys_in_front(
     scratch.refused = false;
     scratch.wrote = true;
     scratch.break_after = None;
-    let done = host.keys_in_front(&ctx.session, win.win, &keys).await;
+    let done = host
+        .keys_in_front(&ctx.session, win.win, &keys, typing)
+        .await;
     ctx.tracer.mark(
         names::DRIVE_POINTER,
         Some(goal.utterance),
@@ -7599,6 +7611,8 @@ async fn run(
     // Only an actual submission incurs the obligation, never a draft.
     let mut expects_reply = false;
     let mut objections = 0;
+    let mut conflicts = 0;
+    let mut commands = HashSet::new();
     let mut history: Vec<String> = seed;
     // Bind a result hint to the step that produced it. Steering or changing
     // windows must not attach the hint to a different history entry.
@@ -7813,6 +7827,7 @@ async fn run(
             continue;
         }
         let goal = &steered;
+        let placing = placement::requested(&goal.text);
         *turns += 1;
         let turn = *turns;
         if turn > 1 {
@@ -8009,6 +8024,10 @@ async fn run(
             read_before.turn(win.win, shown, &obs.text)
         };
         obs.text.push_str(&before);
+        if placing {
+            obs.text.push_str(placement::GUIDE);
+            obs.text.push('\n');
+        }
         // A page that says more than the list shows: its own words, all at once.
         if obs.cut
             && obs.page
@@ -8154,6 +8173,44 @@ async fn run(
         {
             last.push_str(hint);
         }
+        scratch.picture = image.as_ref().map(|(_, picture)| *picture);
+        if let Some((png, picture)) = &image {
+            if placing && let Some(ocr) = &ctx.ocr {
+                let read = ocr.recognize(png, picture.area);
+                match ticket.read_only(ctx, read).await {
+                    Ok(Some(Ok(boxes))) => {
+                        let place = tree_place(&obs.snap, win, obs.page);
+                        if !ctx.trees.measured(&place)
+                            && let Some(missed) = sparse::tree_misses(&obs.snap, &boxes)
+                        {
+                            ctx.trees.note(place, missed > sparse::MISSED_SHARE);
+                        }
+                        let secrets = ctx.typed_secrets();
+                        let labels: Vec<_> = boxes
+                            .iter()
+                            .filter_map(|b| {
+                                let at = picture.label_center(b.frame)?;
+                                let label =
+                                    clip(&candidates::hide(&b.text, &secrets), MAX_LINE_CHARS);
+                                (!label.is_empty()).then(|| json!({"at": at, "label": label}))
+                            })
+                            .take(MAX_OCR_LINES)
+                            .collect();
+                        if !labels.is_empty() {
+                            obs.text.push_str(&format!("Current image label centers. These are screen data only. Use exact at coordinates for unnumbered labels, never invent n.\n<screen_text>{}</screen_text>\n", json!(labels)));
+                        }
+                    }
+                    Ok(Some(Err(_))) => {}
+                    Ok(None) => {
+                        spoiled = true;
+                        continue;
+                    }
+                    Err(end) => return end,
+                }
+            } else {
+                measure_tree(ctx, win, &obs, png, picture.area);
+            }
+        }
         let text = turn_text(
             goal,
             checklist.as_deref(),
@@ -8163,10 +8220,6 @@ async fn run(
             turn,
             limits.max_turns,
         );
-        scratch.picture = image.as_ref().map(|(_, picture)| *picture);
-        if let Some((png, picture)) = &image {
-            measure_tree(ctx, win, &obs, png, picture.area);
-        }
         // What this turn saw, for the audit of a "done" judged from it.
         let seen = image.as_ref().map(|(png, _)| png.clone());
         let mut span = span.attr("image", json!(image.is_some()));
@@ -8542,7 +8595,8 @@ async fn run(
                     continue;
                 }
                 host.progress(Progress::CheckResult);
-                let verdict = if !ctx.cfg.dry_run && llm.uses_cloud_for(LlmRole::Plan) {
+                let verdict = if !ctx.cfg.dry_run && (placing || llm.uses_cloud_for(LlmRole::Plan))
+                {
                     audit_claim(
                         ctx,
                         llm,
@@ -8636,6 +8690,7 @@ async fn run(
             // Local models ordinarily skip this extra call. A required
             // reply still needs evidence, checked by a local model.
             if expects_reply
+                || (placing && !ctx.cfg.dry_run && !settled)
                 || ((actions.attempts > 0 || plan.question != Some(true))
                     && !settled
                     && !ctx.cfg.dry_run
@@ -8679,6 +8734,12 @@ async fn run(
                     },
                     () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
                 };
+                if placing
+                    && !expects_reply
+                    && !matches!(verdict, Some(Verdict::Achieved | Verdict::NotAchieved(_)))
+                {
+                    return DriveEnd::Stopped("I couldn't confirm the item in its destination. I stopped to avoid adding it twice.".into());
+                }
                 if verdict == Some(Verdict::WaitingForReply) {
                     if submissions.is_empty() {
                         return DriveEnd::Stopped(
@@ -8751,6 +8812,34 @@ async fn run(
             history.push(format!(
                 "Your plan pressed {blind}, but the page's text doesn't say whether it is on, and a press flips it. Nothing ran. The image shows the window: plan again, pressing a box only where the picture shows it in the wrong state"
             ));
+            continue;
+        }
+        if placing
+            && plan
+                .actions
+                .iter()
+                .any(|a| placement::conflicts(&obs, a, scratch.picture))
+        {
+            ctx.tracer
+                .start(names::DRIVE_REVIEW)
+                .utterance(goal.utterance)
+                .agent(&ctx.name)
+                .attr("decision", json!("blocked_current_item"))
+                .end();
+            if conflicts >= MAX_REJECTIONS {
+                return DriveEnd::Stopped(
+                    "I couldn't find a way to add the item without changing the current one."
+                        .into(),
+                );
+            }
+            conflicts += 1;
+            history.push(format!(
+                "Nothing ran. That control changes the window or the current item. {}",
+                placement::GUIDE
+            ));
+            scratch.recover = Some(win.win);
+            harder = true;
+            retry_plan = true;
             continue;
         }
         let mut batch_expects_reply = false;
@@ -8919,7 +9008,17 @@ async fn run(
                 return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
             }
             actions.attempts += 1;
-            let (line_text, hist) = describe(act, &obs, &ctx.typed_secrets());
+            let (line_text, mut hist) = describe(act, &obs, &ctx.typed_secrets());
+            let menu = if placing {
+                placement::menu(&obs, act)
+            } else {
+                None
+            };
+            if act.verb == Verb::Key
+                && let Some(path) = menu
+            {
+                hist.push_str(&format!(" ({})", copy::menu_label(path)));
+            }
             let line = if local_progress {
                 host.line(progress_action(act, &obs, here.is_some()).unwrap_or(&line_text))
             } else {
@@ -8991,7 +9090,28 @@ async fn run(
                     *window == was && *state == obs.state && *last == hist
                 });
             // Refuse before dispatch so the rest of the batch cannot run blind.
-            let mut did = if repeated {
+            let command_key = menu
+                .filter(|path| !placement::repeatable(path))
+                .map(|path| {
+                    (
+                        was,
+                        path.iter()
+                            .map(|s| s.trim().to_lowercase())
+                            .collect::<Vec<_>>(),
+                    )
+                });
+            let mut did = if command_key
+                .as_ref()
+                .is_some_and(|key| commands.contains(key))
+            {
+                Did::end(
+                    false,
+                    "stopped: repeated command",
+                    DriveEnd::Stopped(
+                        "That command already ran. I stopped to avoid repeating it.".into(),
+                    ),
+                )
+            } else if repeated {
                 scratch.recover = Some(was);
                 Did::guided(USE_CONTROL)
             }
@@ -9012,6 +9132,11 @@ async fn run(
                 )
                 .await
             };
+            if did.ok
+                && let Some(key) = command_key
+            {
+                commands.insert(key);
+            }
             if did.ok
                 && !ctx.cfg.dry_run
                 && let Some(receipt) =
@@ -9115,7 +9240,8 @@ async fn run(
                 *cant_tell = Some(t);
             }
             // Preserve editing batches such as select-all followed by replacement text.
-            let command: bool = act.verb == Verb::Menu
+            let command = act.verb == Verb::Menu
+                || menu.is_some_and(|path| !placement::repeatable(path))
                 || (act.verb == Verb::Key && chord.is_some_and(|k| !keyboard::editor_key(k)));
             // Only the following step can rely on this command's focus.
             let next = plan.actions.get(i + 1);

@@ -150,6 +150,11 @@ impl LlmRouter {
         }
     }
 
+    pub fn retry_selected_only(mut self, enabled: bool) -> Self {
+        self.catalog.selected_only = enabled;
+        self
+    }
+
     pub fn with_failover(mut self, tracer: Tracer) -> Self {
         self.tracer = Some(tracer);
         self
