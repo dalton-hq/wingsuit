@@ -240,6 +240,7 @@ pub(super) async fn sight(
             Scope::Page,
             looking.wide,
             looking.read_screen,
+            None,
         );
         match ticket.read_only(ctx, read).await? {
             Some(Ok(fresh)) => *obs = fresh,

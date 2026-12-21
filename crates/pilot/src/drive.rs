@@ -78,6 +78,7 @@ pub mod risky;
 pub mod show;
 mod tab;
 pub(crate) mod windows;
+pub use windows::WindowQuestion;
 
 /// The loop's stable instructions (byte-stable, so the prompt cache applies).
 pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
@@ -155,7 +156,7 @@ const _: () = assert!(TURN_MAX_TOKENS as usize >= MAX_BATCH * 60);
 /// Output budget of an escalated turn: the reasoning model's thinking counts against it.
 const REASON_MAX_TOKENS: u32 = 16_000;
 /// What an escalated turn reads after a quick turn drafted a question for the person.
-const BEFORE_ASKING: &str = "You were about to ask the person this. Look again and resolve it yourself: read the window, try the likely way, and check the result. Information is yours to find: in the other windows, the person's own browser (signed in to their accounts), their mail, notes, contacts and files, or the web. Ask only for a decision that is theirs to make, information you looked for and found nowhere, or permission for a consequential step. The drafted question:";
+const BEFORE_ASKING: &str = "You were about to ask the person this. Look again and resolve it yourself: read the window and check the evidence. If multiple windows still fit the request, ask which window before acting. Information is yours to find: in the other windows, the person's own browser (signed in to their accounts), their mail, notes, contacts and files, or the web. Ask only for a decision that is theirs to make, information you looked for and found nowhere, or permission for a consequential step. The drafted question:";
 /// A "done" that hands parts of the goal to the person, from an agent that never left its window.
 const LOOK_BEFORE_HANDING_BACK: &str = "Before you hand parts to the person, find what they need yourself: it is most often on this Mac. Look in the other windows, the person's own browser (this_mac's default browser: they are signed in there, so their profiles, accounts and mail open), their mail, notes, contacts and files, and the web. Read it there, write what you found into the checklist, go back with open, and finish those parts. Hand back only what only the person can do or decide, and say where you looked.";
 /// Output budget of a `look` description.
@@ -407,6 +408,8 @@ pub enum DriveEnd {
     },
     /// The model asked the user this.
     Asked(String),
+    /// A requested window could not be identified safely.
+    Choose(WindowQuestion),
     /// The loop stopped itself (a limit, a loop, the model); the text says why.
     Stopped(String),
     /// The model found the page cannot do the goal at all (the wrong variant, only a demo, an
@@ -448,6 +451,7 @@ impl Driven {
                 .clone()
                 .unwrap_or_else(|| StepOutcome::Failed(copy::DRIVE_INCOMPLETE.to_string())),
             DriveEnd::Asked(q) => StepOutcome::Question(q.clone()),
+            DriveEnd::Choose(q) => StepOutcome::Question(q.prompt().into()),
             DriveEnd::Stopped(text) | DriveEnd::Unsuitable(text) => {
                 StepOutcome::Failed(text.clone())
             }
@@ -1577,6 +1581,7 @@ enum Scope {
     Theirs,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn observe(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -1585,6 +1590,7 @@ async fn observe(
     scope: Scope,
     wide: bool,
     read_screen: bool,
+    expected: Option<&windows::Target>,
 ) -> Result<Observed, wingsuit_hands::DriverError> {
     let page = scope == Scope::Page;
     let hidden = matches!(scope, Scope::Hidden | Scope::Theirs);
@@ -1621,6 +1627,8 @@ async fn observe(
         || snap.info.bundle_id != win.bundle_id
         || (!snap.info.workable() && !windowless(win))
         || sysprompt::is_chrome(&snap.info)
+        || sysprompt::is_prompt(&snap.info)
+        || expected.is_some_and(|t| !t.matches(&snap.info, &ctx.driver.display_frames()))
         || !ctx.cfg.blackout_list().allows(&snap.info.bundle_id)
         || web::private_browser_window(&snap.info)
     {
@@ -1762,23 +1770,24 @@ async fn observe(
         tokio::join!(read_styles, read_rest);
 
     let info = &snap.info;
+    let app = window_label(&info.app_name, MAX_LINE_CHARS, &typed);
     let mut text = if scope == Scope::Theirs {
-        format!("<window>App: {} — {}", info.app_name, copy::DRIVE_THEIRS)
+        format!("<window>App: {} — {}", app, copy::DRIVE_THEIRS)
     } else if hidden {
         format!(
             "<window>App: {} — a browser tab whose page cannot be verified; it is hidden",
-            info.app_name
+            app
         )
     } else if windowless(win) {
         format!(
             "<window>App: {} — running with no window open. Only its menu bar is here: a command that makes a window (a new document, a new window, Open…) takes you into it",
-            info.app_name
+            app
         )
     } else {
         format!(
             "<window>App: {} — window \"{}\"{}",
-            info.app_name,
-            candidates::hide(&clip(&info.title, MAX_LINE_CHARS), &typed),
+            app,
+            window_label(&info.title, MAX_LINE_CHARS, &typed),
             desktop_note(info)
         )
     };
@@ -2135,16 +2144,24 @@ async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<W
     found.next().is_none().then_some(first)
 }
 
+/// Keep untrusted window metadata on one line and inside its observation
+/// block even if the title itself contains a closing tag.
+fn window_label(raw: &str, max: usize, typed: &[String]) -> String {
+    candidates::hide(&clip(raw, max), typed)
+        .replace('<', "＜")
+        .replace('>', "＞")
+}
+
 /// `browser`: its app opens web links.
 fn other_window(w: &WindowInfo, typed: &[String], browser: bool) -> String {
     let title = w.title.trim();
     if sysprompt::is_prompt(w) || browser || title.is_empty() {
-        return sysprompt::mention(w);
+        return window_label(&sysprompt::mention(w), MAX_LINE_CHARS, typed);
     }
     format!(
         "{} — \"{}\"{}",
-        w.app_name,
-        candidates::hide(&clip(title, 60), typed),
+        window_label(&w.app_name, MAX_LINE_CHARS, typed),
+        window_label(title, 60, typed),
         desktop_note(w)
     )
 }
@@ -7232,7 +7249,7 @@ pub async fn drive_seeded(
     host: &dyn DriveHost,
     seed: Vec<String>,
 ) -> Driven {
-    drive_from(ctx, start, goal, host, seed, None).await
+    drive_from(ctx, start, goal, host, seed, None, None).await
 }
 
 /// [`drive`] on `page`, a web page already open and verified in `start`. Every turn reads only
@@ -7245,16 +7262,17 @@ pub async fn drive_page(
     host: &dyn DriveHost,
     page: WebRequest,
 ) -> Driven {
-    drive_from(ctx, start, goal, host, Vec::new(), Some(page)).await
+    drive_from(ctx, start, goal, host, Vec::new(), Some(page), None).await
 }
 
-async fn drive_from(
+pub(crate) async fn drive_from(
     ctx: &AgentCtx,
     start: &WindowInfo,
     goal: &Goal,
     host: &dyn DriveHost,
     seed: Vec<String>,
     mut page: Option<WebRequest>,
+    expected: Option<&windows::Target>,
 ) -> Driven {
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
@@ -7272,6 +7290,7 @@ async fn drive_from(
         limits,
         seed,
         &mut page,
+        expected.cloned(),
     )
     .await;
     show_end(ctx, &end);
@@ -7301,6 +7320,9 @@ fn show_end(ctx: &AgentCtx, end: &DriveEnd) {
             }
         }
         DriveEnd::Asked(q) => ctx.ui.send(CoreMsg::Bar(bar_waiting(&ctx.name, q))),
+        DriveEnd::Choose(q) => ctx
+            .ui
+            .send(CoreMsg::Bar(bar_waiting(&ctx.name, q.prompt()))),
         DriveEnd::Stopped(text) | DriveEnd::Unsuitable(text) => {
             ctx.ui.send(CoreMsg::Bar(bar_problem(&ctx.name, text)));
         }
@@ -7358,6 +7380,8 @@ async fn run(
     seed: Vec<String>,
     // The pinned web page: handed in, named by the goal, or found open on the first turn.
     page: &mut Option<WebRequest>,
+    // Keep the original selection across a lease wait, until the first real read.
+    mut expected: Option<windows::Target>,
 ) -> DriveEnd {
     let local_progress = host.progress(Progress::ReadWindow);
     if !local_progress {
@@ -7551,12 +7575,33 @@ async fn run(
         }
         // The user may have corrected the target while we were planning or auditing.
         // Acquire its lease before taking a fresh look, just as after an open action.
-        if std::mem::take(&mut unheard.retarget)
+        let correction = if std::mem::take(&mut unheard.retarget)
             && let Some(latest) = unheard.words.last()
-            && let Ok(windows) = ctx.driver.visible_windows().await
-            && let Some(next) = windows::requested(ctx, &windows, latest, &steered.text)
-            && next.win != win.win
         {
+            let windows = match ctx.driver.workable_windows().await {
+                Ok(windows) => windows,
+                Err(error) => {
+                    // No reliable inventory for the correction. Never continue
+                    // in the old window or replay the words as a separate task.
+                    unheard.words.clear();
+                    return DriveEnd::Ended(StepOutcome::Failed(error.to_string()));
+                }
+            };
+            match windows::requested(ctx, &windows, latest, &steered.text) {
+                Ok(choice) => choice,
+                Err(question) => {
+                    unheard.words.clear();
+                    return DriveEnd::Choose(question);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(target) = correction {
+            expected = Some(target);
+        }
+        if let Some(target) = expected.as_ref().filter(|t| t.window.win != win.win) {
+            let next = target.window.clone();
             if let Err(end) = move_into(ctx, win, next, host).await {
                 return end;
             }
@@ -7609,13 +7654,26 @@ async fn run(
         };
         let (wide, read_screen) = (scratch.widen, escalate && !deep);
         let look = scratch.looked.take();
-        let read = observe(ctx, win, goal, look.clone(), scope, wide, read_screen);
+        let read = observe(
+            ctx,
+            win,
+            goal,
+            look.clone(),
+            scope,
+            wide,
+            read_screen,
+            expected.as_ref(),
+        );
         let mut obs = match ticket.read_only(ctx, read).await {
             Ok(Some(Ok(o))) => o,
             Ok(Some(Err(wingsuit_hands::DriverError::ScreenLocked))) => {
                 return blocked_end(ctx, copy::SCREEN_LOCKED);
             }
             Ok(Some(Err(e))) => {
+                if expected.is_some() && matches!(e, wingsuit_hands::DriverError::NotFound(_)) {
+                    unheard.words.clear();
+                    return DriveEnd::Choose(WindowQuestion::default());
+                }
                 // The window closed under the loop: its app's other window is where it goes on.
                 let Some(next) = after_close(ctx, win).await else {
                     return DriveEnd::Ended(StepOutcome::Failed(e.to_string()));
@@ -7643,6 +7701,9 @@ async fn run(
             }
             Err(end) => return end,
         };
+        if !theirs {
+            expected = None;
+        }
         // A window the last batch opened late, after its own check: this turn works in it.
         if turn > 1
             && let Some(next) = opened_window(ctx, win, &mut known).await
@@ -7702,7 +7763,7 @@ async fn run(
                     hidden = true;
                     (escalate, deep) = (false, false);
                     scratch.left.clone_from(page);
-                    let read = observe(ctx, win, goal, None, Scope::Hidden, false, false);
+                    let read = observe(ctx, win, goal, None, Scope::Hidden, false, false, None);
                     obs = match ticket.read_only(ctx, read).await {
                         Ok(Some(Ok(o))) => o,
                         Ok(Some(Err(e))) => {

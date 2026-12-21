@@ -85,16 +85,19 @@ impl Turn {
             *lock(&self.split) = Split::Offered;
         }
         let refused = blackout_focus(windows, &self.cfg);
-        let start = drive::windows::requested(&self.ctx, windows, &self.text, &self.text)
-            .or_else(|| usable_start(windows, &self.cfg));
+        let start =
+            drive::windows::requested(&self.ctx, windows, &self.text, &self.text).map(|choice| {
+                choice.or_else(|| {
+                    usable_start(windows, &self.cfg).map(drive::windows::Target::document)
+                })
+            });
         let out = match (start, refused) {
-            (Some(win), Some(_)) => {
+            (Ok(None), Some(text)) => self.drive_blocked(text),
+            (start, Some(_)) => {
                 let goal = format!("{}\n{}", self.text, copy::FRONT_OFF_LIMITS);
-                self.drive_goal(goal, Some(win)).await
+                self.drive_goal_on(goal, start).await
             }
-            (Some(win), None) => self.drive_goal(self.text.clone(), Some(win)).await,
-            (None, Some(text)) => self.drive_blocked(text),
-            (None, None) => self.drive_goal(self.text.clone(), None).await,
+            (start, None) => self.drive_goal_on(self.text.clone(), start).await,
         };
         let split = std::mem::replace(&mut *lock(&self.split), Split::Off);
         if let Split::Handed(shares) = split {
