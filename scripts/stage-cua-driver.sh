@@ -26,7 +26,9 @@ if [[ "$(shasum -a 256 < "$archive" | awk '{print $1}')" != "$sha" ]]; then
   echo "Cua source checksum mismatch: $archive" >&2
   exit 1
 fi
-tar -xzf "$archive" -C "$work" "cua-$rev/LICENSE.md" "cua-$rev/libs/cua" "cua-$rev/libs/cua-driver"
+# cua-telemetry embeds the image list from outside the two Rust workspaces.
+tar -xzf "$archive" -C "$work" "cua-$rev/LICENSE.md" "cua-$rev/libs/cua" \
+  "cua-$rev/libs/cua-driver" "cua-$rev/libs/images/sandbox-images.json"
 src="$work/cua-$rev/libs/cua-driver/rust"
 patch -d "$src" -p1 -F 0 < scripts/cua-event-time.patch
 export CUA_DRIVER_GIT_SHA="$rev"
