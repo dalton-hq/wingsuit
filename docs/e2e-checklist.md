@@ -4,6 +4,16 @@ Things the hermetic tests can't reach: they need the real desktop, VoiceOver or 
 them by hand with the app running (`make -C shell run-app`), before a release and after touching the
 code named in each item. Each item says what to do and what must happen.
 
+## Dock
+
+- [ ] **Open Wingsuit from the Dock.** After setup, confirm the Wingsuit icon appears in the
+  Dock and the menu bar icon still works. Click the Dock icon, type a draft, then click again.
+  The same panel stays open with the draft intact. Press Esc and click the icon to reopen it.
+  With Setup open, clicking the icon should bring Setup forward.
+- [ ] **Launch from the Dock.** Choose Options → Keep in Dock, quit Wingsuit, then click the
+  icon. The panel opens. After setup, a background launch with `open -g` should leave focus
+  in the current app and the panel closed.
+
 ## Bar
 
 - [ ] **VoiceOver reaches Stop and Resume** (`BarView`, `.accessibilityElement(children: .contain)`).

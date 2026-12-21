@@ -153,6 +153,14 @@ func glassTests() {
         expectEqual(Double(t.maxX), 460.35, accuracy: 0.1)
     }
 
+    test("the Dock shows Wingsuit with its bundled app icon") {
+        let url = repoRoot.appendingPathComponent("shell/Resources/Info.plist")
+        let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any]
+        expect(info?["LSUIElement"] as? Bool != true, "menu-bar agents are hidden from the Dock")
+        expect(info?["LSBackgroundOnly"] as? Bool != true, "background apps are hidden from the Dock")
+        expectEqual(info?["CFBundleIconFile"] as? String, "AppIcon")
+    }
+
     test("the app icon is the flyer on a flat #17191F tile, set off-centre as in the svg") {
         expectEqual(AppIcon.tileColor, RGBA(hex: 0x17191F))
         expectEqual(Double(AppIcon.markFraction), 470 / 804.7, accuracy: 0.0005)

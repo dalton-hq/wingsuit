@@ -245,6 +245,32 @@ enum StatusTitle {
     }
 }
 
+/// Launch and reopen events can arrive on either side of AppKit's activation callback.
+struct AppOpen {
+    enum Event { case activate(hasWindow: Bool), reopen(active: Bool), menu }
+    enum Action { case focusSetup, focusPanel, openPanel }
+    private enum Pending { case launch, reopen }
+    private var pending: Pending? = .launch
+
+    mutating func action(_ event: Event, setupOpen: Bool, panelOpen: Bool) -> Action? {
+        switch event {
+        case let .activate(hasWindow):
+            guard let request = pending else { return nil }
+            pending = nil
+            // On launch, respect a window already chosen by the user or by first-run setup.
+            if request == .launch && hasWindow { return nil }
+        case .reopen(active: false):
+            // A Dock click also activates the app. A background open (-g) must not take the keyboard.
+            pending = .reopen
+            return nil
+        case .reopen(active: true), .menu:
+            pending = nil
+        }
+        if setupOpen { return .focusSetup }
+        return panelOpen ? .focusPanel : .openPanel
+    }
+}
+
 // MARK: - The controller
 
 final class AppController: NSObject {
@@ -262,6 +288,7 @@ final class AppController: NSObject {
     private var toast: ToastWindow!
     private var overlay: OverlayController!
     private var panel: PanelWindow!
+    private var appOpen = AppOpen()
     private var consent: ConsentWindow!
     private var settingsModel: SettingsModel!
     private var settingsWindow: SettingsWindow?
@@ -806,9 +833,22 @@ final class AppController: NSObject {
         panel.toggle()
     }
 
-    @objc private func showPanelFromMenu() {
-        if panel.isOpen { panel.makeKeyAndOrderFront(nil) }
-        else { panel.show() }
+    func didActivate() {
+        let hasWindow = NSApp.keyWindow != nil || setupWindow?.isOpen == true
+            || settingsWindow?.isVisible == true || updateWindow?.isVisible == true
+        showWingsuit(.activate(hasWindow: hasWindow))
+    }
+
+    @objc private func showFromMenu() { showWingsuit(.menu) }
+
+    /// The Dock and Show Wingsuit both reveal the existing UI, even on repeated clicks.
+    func showWingsuit(_ event: AppOpen.Event) {
+        switch appOpen.action(event, setupOpen: setupWindow?.isOpen == true, panelOpen: panel.isOpen) {
+        case .focusSetup: setupWindow?.makeKeyAndOrderFront(nil)
+        case .focusPanel: panel.makeKeyAndOrderFront(nil)
+        case .openPanel: panel.show()
+        case nil: break
+        }
     }
 
     private var attachedCards: [PillAttached] {
@@ -914,7 +954,7 @@ final class AppController: NSObject {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: StatusTitle.build(Bundle.main.infoDictionary), action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
-        let show = NSMenuItem(title: "Show Wingsuit", action: #selector(showPanelFromMenu), keyEquivalent: "")
+        let show = NSMenuItem(title: "Show Wingsuit", action: #selector(showFromMenu), keyEquivalent: "")
         show.target = self
         menu.addItem(show)
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettingsFromMenu), keyEquivalent: ",")
