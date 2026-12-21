@@ -50,6 +50,12 @@ struct LocalPlan: Equatable {
         }
     }
 
+    static func readyForSetup(settings: [String: JSONValue], bundled: Bool, phase: LocalModels.Phase) -> Bool {
+        guard bundled else { return true }
+        guard settings["privacy.local_only"] != nil else { return false }
+        return LocalPlan(settings) == nil || phase == .ready
+    }
+
     var preset: LocalPreset? {
         models.count == 1 ? LocalPreset(rawValue: models[0]) : nil
     }
@@ -87,6 +93,10 @@ final class LocalModels: ObservableObject {
     var isBundled: Bool { FileManager.default.isExecutableFile(atPath: helper.path) }
     enum Phase: Equatable {
         case hidden, starting, missing([String]), pulling(String, Double?), ready, failed(String)
+    }
+
+    init(phase: Phase = .hidden) {
+        self.phase = phase
     }
     @Published private(set) var phase: Phase = .hidden {
         didSet {
@@ -371,7 +381,8 @@ struct LocalModelCard: View {
         case .hidden: return ""
         case .starting: return "Checking what’s already on this Mac…"
         case .ready: return "Ready to work on this Mac."
-        case let .missing(models): return "Download \(models.joined(separator: " and ")) from Ollama (\(LocalPlan.size(models))) to run locally."
+        case let .missing(models):
+            return "\(models.joined(separator: " and ")) · \(LocalPlan.size(models)) from Ollama"
         case let .pulling(name, progress):
             return "Downloading \(name)" + (progress.map { " · \(Int($0 * 100))%" } ?? "…")
         case let .failed(reason): return reason
@@ -384,7 +395,8 @@ struct LocalModelCard: View {
                 Image(systemName: local.phase == .ready ? "checkmark.circle.fill" : "arrow.down.circle")
                     .font(.system(size: 14)).foregroundStyle(Theme.accentInk)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Local models").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                    Text(setup ? "Run AI on this Mac" : "Local models")
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
                     if let current {
                         picker(current)
                     } else {
@@ -395,7 +407,7 @@ struct LocalModelCard: View {
                         ProgressView(value: progress).progressViewStyle(.linear)
                     }
                     if setup && local.phase != .ready {
-                        Button("Choose a different model or provider…", action: local.openSettings)
+                        Button("Other models and providers…", action: local.openSettings)
                             .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.accentInk)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)

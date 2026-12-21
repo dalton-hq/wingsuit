@@ -5,6 +5,19 @@ func localModelTests() {
         "privacy.local_only": .bool(true), "models.ollama_url": .string(LocalPlan.endpoint),
         "models.local_plan": .string("qwen3.5:4b"), "models.local_deep": .string("qwen3.5:4b")
     ]
+    test("model readiness waits for settings and the bundled download, leaving other providers alone") {
+        func ready(_ settings: [String: JSONValue], _ phase: LocalModels.Phase) -> Bool {
+            LocalPlan.readyForSetup(settings: settings, bundled: true, phase: phase)
+        }
+        expect(!ready([:], .hidden), "the core did not report its configuration yet")
+        expect(!ready(base, .starting), "checking the model")
+        expect(!ready(base, .missing(["qwen3.5:4b"])), "no model installed")
+        expect(!ready(base, .pulling("qwen3.5:4b", 0.95)), "still downloading")
+        expect(!ready(base, .failed("Offline")), "offer retry")
+        expect(ready(base, .ready), "the model is installed")
+        expect(ready(["privacy.local_only": .bool(false)], .hidden), "another provider")
+        expect(LocalPlan.readyForSetup(settings: base, bundled: false, phase: .hidden), "source install")
+    }
     test("local setup ignores incomplete, cloud and custom configurations") {
         expect(LocalPlan([:]) == nil, "leave unmanaged connections alone")
         var settings = base

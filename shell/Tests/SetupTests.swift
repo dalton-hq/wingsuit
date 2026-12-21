@@ -53,6 +53,56 @@ private final class MemoryDefaults: BoolDefaults {
 }
 
 func setupTests() {
+    test("opening a disk image never starts a second copy or silently replaces an installation") {
+        expectEqual(InstallPrompt.action(existing: false, running: false), .install)
+        expectEqual(InstallPrompt.action(existing: true, running: false), .open)
+        expectEqual(InstallPrompt.action(existing: true, running: true), .alreadyRunning)
+        expectEqual(InstallPrompt.action(existing: false, running: true), .alreadyRunning)
+    }
+
+    test("first run keeps setup available until the local model is ready") {
+        var s = SetupState()
+        _ = reduce(&s, .modelReady(false))
+        _ = reduce(&s, .polled(all, nowNs: 1))
+        expectEqual(reduce(&s, .doctor(cuaGood, nowNs: 2)), [])
+        expect(!s.completed, "a download can outlive the permission prompts")
+        expectEqual(SetupCopy.footer(s), nil)
+        expectEqual(reduce(&s, .modelReady(true)), [.persistCompleted])
+        expectEqual(reduce(&s, .modelReady(true)), [])
+        expect(s.completed, "the last step finishes setup")
+    }
+
+    test("the checklist shows only the four grants unless there is something to fix or decide") {
+        var s = SetupState()
+        let grants: [SetupItem] = [.microphone, .accessibility, .inputMonitoring, .screenRecording]
+        expectEqual(SetupChecklist(s).permissions.map(\.item), grants)
+        expectEqual(SetupChecklist(s).granted, 0)
+        expectEqual(SetupChecklist(s).extras.map(\.item), [])
+        _ = reduce(&s, .doctor([check("cua_driver", ok: true), check("cua_permissions", ok: false), signedOut], nowNs: 1))
+        expectEqual(SetupChecklist(s).extras.map(\.item), [], "no duplicate error while granting access")
+        _ = reduce(&s, .polled(all, nowNs: 2))
+        expectEqual(SetupChecklist(s).granted, 4)
+        expectEqual(SetupChecklist(s).extras.map(\.item), [.cuaDriver])
+        _ = reduce(&s, .doctor(cuaGood + [signedOut], nowNs: 3))
+        expectEqual(SetupChecklist(s).extras.map(\.item), [])
+        _ = reduce(&s, .doctor(cuaGood + [signedIn], nowNs: 4))
+        expectEqual(SetupChecklist(s).extras.map(\.item), [.cloud])
+        _ = reduce(&s, .link(up: false, nowNs: 5))
+        expectEqual(SetupChecklist(s).extras.map(\.item), [.cuaDriver, .cloud])
+    }
+
+    test("a pending relaunch no longer competes with permissions that still need a click") {
+        var s = SetupState()
+        _ = reduce(&s, .polled(none, nowNs: 1))
+        _ = reduce(&s, .polled(PermissionSnapshot(mic: .authorized, accessibility: true,
+                                                  inputMonitoring: false, screenRecording: false), nowNs: 2))
+        expect(!SetupChecklist(s).showRelaunch, "finish the other grants first")
+        _ = reduce(&s, .grantTapped(.inputMonitoring))
+        expectEqual(SetupChecklist(s).next, .screenRecording)
+        _ = reduce(&s, .grantTapped(.screenRecording))
+        expect(SetupChecklist(s).showRelaunch, "batch the permissions into one relaunch")
+    }
+
     test("rows are in onboarding order and never include speech recognition") {
         let r = rows(SetupState())
         expectEqual(r.map(\.item), [.microphone, .accessibility, .inputMonitoring, .screenRecording, .cuaDriver, .cloud])

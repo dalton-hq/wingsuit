@@ -60,6 +60,9 @@ struct SetupState: Equatable {
     /// A poll in this process saw Accessibility off. If it turns on, the embedded cua-driver, which
     /// reads its grants only at start, needs a relaunch.
     var accessibilitySeenOff = false
+    /// Source builds and external providers manage their own models. For the bundled
+    /// local plan, permissions alone must not mark a fresh install as complete.
+    var modelReady = true
     /// Every required row was green once. Kept in UserDefaults as `setup.completed`.
     var completed = false
 
@@ -85,6 +88,7 @@ enum SetupEvent: Equatable {
     case doneTapped
     /// ⌥Space could not be registered.
     case hotkeyTaken
+    case modelReady(Bool)
 }
 
 /// What the window does. None of them brings the window forward: only the user does that (first launch
@@ -113,8 +117,6 @@ enum SetupPanes {
 /// The words on the window. Titles and why lines are docs/onboarding.md step 5's.
 enum SetupCopy {
     static let windowTitle = "Set up Wingsuit"
-    static let heading = "Wingsuit needs a few things once."
-    static let intro = "Work down the list. Each button asks macOS or opens the right pane in System Settings."
     static let grant = "Allow…"
     static let openSettings = "Open Settings"
     static let checkAgain = "Check again"
@@ -137,8 +139,8 @@ enum SetupCopy {
 
     /// The footer's note: what to do last, or that it's all set. Nothing while there is nothing to say.
     static func footer(_ s: SetupState) -> String? {
-        if relaunchOffered(s) { return "Relaunch once, after the last grant." }
-        if allRequiredGreen(s) { return "All set. Setup stays in the menu as Setup…" }
+        if SetupChecklist(s).showRelaunch { return "If you’ve turned on access, relaunch once to finish." }
+        if allRequiredGreen(s) { return s.hotkeyTaken ? "You can type in the Wingsuit panel." : "Hold ⌥ Space to talk, or type in the Wingsuit panel." }
         return nil
     }
 
@@ -156,13 +158,13 @@ enum SetupCopy {
     static func why(_ item: SetupItem) -> String {
         switch item {
         case .microphone:
-            return "to hear you; audio goes to the core on this Mac"
+            return "to hear your voice commands on this Mac"
         case .accessibility:
-            return "for agents (through embedded cua-driver) to read windows and press buttons in the background"
+            return "to read windows and click buttons for you"
         case .inputMonitoring:
-            return "for Esc Esc (stop everything), and to notice when you type in a window an agent is using, so the agent steps back"
+            return "to detect a double Esc and pause when you type"
         case .screenRecording:
-            return "to capture the window an agent works in, for cua-driver and text recognition; never apps on the \"Never look at\" list"
+            return "to see the window you ask Wingsuit to work in"
         case .cuaDriver:
             return "how agents click and type in other apps without taking your cursor or focus; nothing to grant"
         case .cloud:
@@ -261,6 +263,8 @@ func reduce(_ s: inout SetupState, _ e: SetupEvent) -> [SetupEffect] {
         out.append(.relaunch)
     case .doneTapped:
         out.append(.close)
+    case let .modelReady(ready):
+        s.modelReady = ready
     case .hotkeyTaken:
         s.hotkeyTaken = true
     }
@@ -384,6 +388,42 @@ private func cloud(_ r: inout SetupRow, _ s: SetupState) {
     }
 }
 
+/// Keep the normal checklist to the four permission prompts. Show a diagnostic only
+/// when it adds information, and keep a genuine choice of cloud provider visible.
+struct SetupChecklist {
+    let permissions: [SetupRow]
+    let extras: [SetupRow]
+    let next: SetupItem?
+    let showRelaunch: Bool
+    var granted: Int { permissions.filter { $0.dot == .green }.count }
+
+    init(_ state: SetupState) {
+        let list = rows(state)
+        let grants = list.filter { $0.item != .cuaDriver && $0.item != .cloud }
+        permissions = grants
+        // Some switches still read as off until the next launch. Keep their Settings
+        // buttons available, while highlighting the next grant the user can start.
+        next = SetupActions.primaryItem(grants.filter { !state.requested.contains($0.item) })
+        showRelaunch = relaunchOffered(state) && state.perms.mic == .authorized
+            && state.perms.accessibility && next == nil
+        let waitingForAccess = !state.perms.accessibility || !state.perms.screenRecording
+        let driverOK = state.doctor?.first { $0.id == "cua_driver" }?.ok == true
+        extras = list.filter { row in
+            switch row.item {
+            case .cuaDriver:
+                if row.dot == .green { return false }
+                if row.detail == SetupCopy.coreDown { return true }
+                if row.dot == .gray { return grants.allSatisfy { $0.dot == .green } }
+                return !(waitingForAccess && driverOK)
+            case .cloud:
+                return state.cloudReady == true || state.consentText != nil
+            default:
+                return false
+            }
+        }
+    }
+}
+
 // MARK: - Queries
 
 /// "Stay local" was answered: here, or earlier and remembered by the core (no consent, asked), with no
@@ -404,7 +444,7 @@ func relaunchOffered(_ s: SetupState) -> Bool {
 }
 
 func allRequiredGreen(_ s: SetupState) -> Bool {
-    rows(s).allSatisfy { !$0.item.required || $0.dot == .green }
+    s.modelReady && rows(s).allSatisfy { !$0.item.required || $0.dot == .green }
 }
 
 /// The window opens by itself only until setup was completed once. A grant revoked later doesn't

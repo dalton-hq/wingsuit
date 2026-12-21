@@ -51,7 +51,7 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
         self.onConsent = onConsent
         self.model = SetupModel(state: SetupState(completed: store.completed))
         super.init(contentRect: NSRect(origin: .zero, size: SetupView.size),
-                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
+                   styleMask: [.titled, .closable], backing: .buffered, defer: true)
         title = SetupCopy.windowTitle
         titlebarAppearsTransparent = true
         isOpaque = false
@@ -148,8 +148,16 @@ enum SetupSamples {
     }
 
     static func views() -> [(String, AnyView)] {
-        [("setup-fresh", fresh), ("setup-partial", partial), ("setup-done", done)].map { name, state in
-            (name, AnyView(SetupSnapshotFrame { SetupView(state: state) }))
+        var downloading = partial
+        downloading.cloudReady = false
+        let cases: [(String, SetupState, LocalModels.Phase)] = [
+            ("setup-fresh", fresh, .missing(["qwen3.5:4b"])),
+            ("setup-downloading", downloading, .pulling("qwen3.5:4b", 0.43)),
+            ("setup-partial", partial, .ready),
+            ("setup-done", done, .ready)
+        ]
+        return cases.map { name, state, phase in
+            (name, AnyView(SetupSnapshotFrame { SetupView(state: state, local: LocalModels(phase: phase)) }))
         }
     }
 }

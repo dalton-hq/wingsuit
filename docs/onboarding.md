@@ -93,10 +93,10 @@ Build and open the app (`make app && open shell/build/Wingsuit.app`). On first l
 
 | Order | Permission | Why Wingsuit needs it | How macOS asks | Pane |
 |---|---|---|---|---|
-| 1 | **Microphone** | to hear you; audio goes to the core on this Mac | a dialog: click **Allow** | Privacy & Security › Microphone |
-| 2 | **Accessibility** | for agents (through embedded cua-driver) to read windows and press buttons in the background | a dialog, then turn on **Wingsuit** in Settings | Privacy & Security › Accessibility |
-| 3 | **Input Monitoring** | for Esc Esc (stop everything), and to notice when you type in a window an agent is using, so the agent steps back | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
-| 4 | **Screen & System Audio Recording** | to capture the window an agent works in, for cua-driver and text recognition; never apps on the "Never look at" list | turn on **Wingsuit** in Settings, then **Quit & Reopen** (or quit and reopen it from the menu) | Privacy & Security › Screen & System Audio Recording |
+| 1 | **Microphone** | to hear your voice commands on this Mac | a dialog: click **Allow** | Privacy & Security › Microphone |
+| 2 | **Accessibility** | to read windows and click buttons for you | a dialog, then turn on **Wingsuit** in Settings | Privacy & Security › Accessibility |
+| 3 | **Input Monitoring** | to detect a double Esc and pause when you type | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
+| 4 | **Screen & System Audio Recording** | to see the window you ask Wingsuit to work in | turn on **Wingsuit** in Settings, then **Quit & Reopen** (or quit and reopen it from the menu) | Privacy & Security › Screen & System Audio Recording |
 
 To open a pane yourself:
 

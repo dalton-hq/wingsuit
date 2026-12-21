@@ -22,6 +22,7 @@ let suites: [() -> Void] = [
     hotkeyTests,
     audioTests,
     setupTests,
+    diskInstallTests,
     glassTests,
     pillTests,
     pillFixTests,
