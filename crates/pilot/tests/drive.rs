@@ -3220,6 +3220,101 @@ async fn four_b_retries_an_oversized_plan_before_any_action_lands() {
     assert_eq!(llm.requests()[1].1.messages.len(), 3);
 }
 
+fn oversized() -> Turn {
+    says(json!({"actions":[{"do":"menu","path":["File","New Note"]},{"do":"wait"}]}))
+}
+
+const RECOVER_PROMPT: &str = include_str!("../src/prompts/drive-compact-recover.md");
+
+#[tokio::test(start_paused = true)]
+async fn four_b_alone_asks_once_more_from_the_window_after_a_failed_correction() {
+    let llm = ScriptLlm::new(vec![
+        oversized(),
+        oversized(),
+        says(answer_turn("It says Old note.")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read this note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("It says Old note.".into())
+        }
+    );
+    assert_eq!(out.actions, 0);
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    let requests = llm.requests();
+    assert_eq!(requests[1].1.messages.len(), 3);
+    // The fresh ask drops the rejected answers and names the last problem.
+    let fresh = &requests[2].1;
+    assert_eq!(fresh.messages.len(), 1);
+    assert_eq!(fresh.messages[0].role, Role::User);
+    assert!(fresh.system.contains(RECOVER_PROMPT.trim()));
+    assert!(!requests[1].1.system.contains(RECOVER_PROMPT.trim()));
+    let seen = llm.seen(2);
+    assert!(seen.contains("Two answers were rejected"), "{seen}");
+    assert!(seen.contains("only one was allowed"), "{seen}");
+    assert_eq!(fresh.json_schema, requests[1].1.json_schema);
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_alone_stops_after_one_fresh_ask_and_runs_nothing() {
+    let llm = ScriptLlm::new(vec![oversized(), oversized(), oversized(), oversized()]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read this note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped("The model gave several actions when only one was allowed.".into())
+    );
+    assert_eq!(out.actions, 0);
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert_eq!(llm.requests().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_b_with_a_distinct_reasoning_model_hands_over_without_the_fresh_ask() {
+    use wingsuit_llm::router::{LlmConfig, LlmRouter};
+    let llm = ScriptLlm::new(vec![
+        oversized(),
+        oversized(),
+        says(answer_turn("It says Old note.")),
+    ]);
+    let mut h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let mut cfg = LlmConfig::default();
+    for slot in [&mut cfg.plan, &mut cfg.deep] {
+        slot.1.model = "qwen3.5:4b".into();
+    }
+    cfg.reason.1.model = "qwen3.5:9b".into();
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm =
+        Some(Arc::new(LlmRouter::new(cfg, None, llm.clone(), false)));
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read this note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let requests = llm.requests();
+    assert_eq!(requests[2].0, "qwen3.5:9b");
+    assert!(
+        requests
+            .iter()
+            .all(|(_, req)| !req.system.contains(RECOVER_PROMPT.trim()))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn four_b_sees_the_verified_write_before_deciding_whether_to_repeat_it() {
     let write = || -> Turn {
@@ -3793,9 +3888,10 @@ async fn a_parse_retry_shares_the_first_turn_deadline() {
         h.host.as_ref(),
     )
     .await;
-    // A garbled answer and then no time left: the planner could not answer, which reads as
-    // confused (with nothing stronger to hand the turn to).
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_CONFUSED.into()));
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped("The model ran out of time while correcting its plan.".into())
+    );
     assert!(started.elapsed() < Duration::from_secs(46));
 }
 
@@ -3847,12 +3943,30 @@ async fn invalid_json_gets_one_retry_with_the_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn invalid_json_twice_stops_with_a_clear_message() {
-    let llm = ScriptLlm::new(vec![raw("nope"), raw("{\"note\": 3}")]);
+async fn a_single_local_planner_stops_after_one_fresh_try_with_a_clear_message() {
+    let llm = ScriptLlm::new(vec![raw("nope"), raw("{}"), raw("{\"note\": 3}")]);
     let h = harness(PilotConfig::default(), llm.clone(), vec![]);
     let out = drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_CONFUSED.into()));
-    assert_eq!(llm.requests().len(), 2);
+    let message = "The model used the wrong format for a plan field.";
+    assert_eq!(out.end, DriveEnd::Stopped(message.into()));
+    assert_eq!(llm.requests().len(), 3);
+    let trace = &marks_named(&h.s.sink, "drive.turn")[0].attrs;
+    assert_eq!(trace["error"], message);
+    assert_eq!(trace["rejections"][0], "The model returned invalid JSON.");
+    assert_eq!(trace["rejections"][2], message);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejection_never_echoes_the_models_private_text() {
+    let bad = r#"{"actions":[{"do":"private text"}]}"#;
+    let llm = ScriptLlm::new(vec![raw(bad), raw(bad), raw(bad)]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
+    let message = "The model chose an option Wingsuit does not support.";
+    assert_eq!(out.end, DriveEnd::Stopped(message.into()));
+    let trace = &marks_named(&h.s.sink, "drive.turn")[0].attrs;
+    assert_eq!(trace["error"], message);
+    assert!(!trace.to_string().contains("private text"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -9593,6 +9707,7 @@ async fn planner_speed_traces_include_the_retry_cost_without_content() {
     assert_eq!(t.attrs["output_tokens"], 10);
     assert!(!t.attrs.to_string().contains("secret request"));
     assert!(!t.attrs.to_string().contains("invalid output"));
+    assert_eq!(t.attrs["rejections"][0], "The model returned invalid JSON.");
 }
 
 /// An advert can hold a button that reads like the page's own, placed above it. The page's own

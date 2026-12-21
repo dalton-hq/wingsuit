@@ -24,6 +24,9 @@ pub(super) const PROMPT: &str = concat!(
     include_str!("../prompts/drive-compact.md"),
 );
 
+/// Added to the system prompt for the one fresh ask after a failed correction.
+pub(super) const RECOVER: &str = include_str!("../prompts/drive-compact-recover.md");
+
 fn latest_words(goal: &str) -> &str {
     goal.rsplit_once(super::ADDITION).map_or(goal, |(_, s)| s)
 }

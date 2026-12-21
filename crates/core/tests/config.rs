@@ -42,6 +42,7 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "llm_reason_sees": true,
             "llm_backup": "claude-haiku-5-5",
             "local_plan": writer,
+            "local_reason": "",
             "local_deep": vision,
         },
         "safety": {
@@ -161,6 +162,7 @@ fn installed_local_model_choices_survive_new_defaults() {
     for ram in [16 * GIB, 32 * GIB] {
         let c = Config::load_or(&path, Config::defaults_for_ram(ram)).unwrap();
         assert_eq!(c.models.local_plan, "writer:4b");
+        assert!(c.models.local_reason.is_empty());
         assert_eq!(c.models.local_deep, "vision:7b");
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
@@ -413,6 +415,7 @@ fn keys_cover_every_leaf() {
         "models.llm_reason_sees",
         "models.llm_backup",
         "models.local_plan",
+        "models.local_reason",
         "models.local_deep",
         "safety.countdown_ms",
         "safety.confirm_send",

@@ -62,12 +62,12 @@ func providerTests() {
     test("provider: the same four slots on this Mac and in the cloud") {
         expectEqual(ModelSlot.allCases.map(\.title), ["Fast", "Think", "Sees the screen", "Backup"])
         expectEqual(ModelSlot.allCases.map { $0.control(.claude) }, [.llmPlan, .llmReason, .llmDeep, nil])
-        expectEqual(ModelSlot.allCases.map { $0.control(.local) }, [.localPlan, nil, .localDeep, nil])
-        // On this Mac Think runs on the Fast model (wingsuit-core convert.rs), and the backup only
-        // stands in for cloud models (wingsuit-llm's router).
-        expectEqual(ModelSlot.think.localNote, "Uses the Fast model")
+        expectEqual(ModelSlot.allCases.map { $0.control(.local) }, [.localPlan, .localReason, .localDeep, nil])
+        expectEqual(settingsKey(for: .localReason), "models.local_reason")
+        // The backup only stands in for cloud models (wingsuit-llm's router).
+        expectEqual(ModelSlot.think.localNote, nil)
         expectEqual(ModelSlot.backup.localNote, "Only used with cloud models")
-        expectEqual(ModelSlot.allCases.filter { $0.localNote != nil }, [.think, .backup])
+        expectEqual(ModelSlot.allCases.filter { $0.localNote != nil }, [.backup])
     }
 
     test("provider: the Claude models are Claude ids, Opus Fast marked for its pricing") {
@@ -97,6 +97,54 @@ func providerTests() {
         expectEqual(ModelOptions.other, "Other…")
         expectEqual(ModelOptions.label("hf.co/a/b/c:Q8_0"), "c:Q8_0")
         expectEqual(ModelOptions.label("qwen3.5:9b"), "qwen3.5:9b")
+    }
+
+    test("provider: local Think offers Same as Fast first, then installed models with memory") {
+        let fits = ModelMemory(estimateMib: 6144, limitMib: 12288, fits: true)
+        let big = ModelMemory(estimateMib: 20480, limitMib: 12288, fits: false)
+        let r = report(models: [OllamaModel(name: "qwen3.5:9b", vision: false, memory: fits),
+                                OllamaModel(name: "qwen3.5:27b", vision: false, memory: big)])
+        let think = ModelOptions.ollama(.think, current: "", report: r)
+        expectEqual(think.first, ModelOptions.sameAsFast)
+        expectEqual(think.first?.value, .string(""))
+        expectEqual(labels(think), ["Same as Fast", "qwen3.5:9b", "qwen3.5:27b · too large"])
+        // Fast and Sees the screen never offer it.
+        expect(!ModelOptions.ollama(.fast, current: "", report: r).contains(ModelOptions.sameAsFast), "Fast has no follow item")
+        expect(!ModelOptions.ollama(.see, current: "", report: r).contains(ModelOptions.sameAsFast), "Sees has no follow item")
+        // With nothing known it still comes first.
+        expectEqual(ids(ModelOptions.ollama(.think, current: "", report: nil)), ["", "qwen3.5:9b", holo])
+        expectEqual(ModelPicker.menu(think, editing: false).last?.value, .null)
+        expectEqual(SettingsOptions.label(for: .string(""), in: think), "Same as Fast")
+
+        var settings = saved(localOnly: true, consent: false)
+        settings["models.local_plan"] = .string("qwen3.5:9b")
+        settings["models.local_deep"] = .string("qwen3.5:9b")
+        settings["models.local_reason"] = .string("")
+        let row = SettingsSection.models.rows.first { $0.slot == .think }
+        // Following Fast: no memory line or pull hint of its own, and the status line stays green.
+        expectEqual(row?.memory(settings, report: r), nil)
+        expectEqual(row?.hint(settings, report: r), nil)
+        expect(!ModelJobs.models(settings, provider: .local).contains { $0.0 == .think }, "an empty Think is checked as Fast")
+        let recorder = Recorder(settings, report: r)
+        expectEqual(recorder.model.statusLine.tone, .ok)
+        // Picking its own model shows its memory and checks it.
+        recorder.model.pick(.localReason, .string("qwen3.5:27b"))
+        expectEqual(recorder.take(), [.settingsSet(key: "models.local_reason", value: .string("qwen3.5:27b"))])
+        expectEqual(row?.memory(recorder.model.values, report: r)?.tone, .warn)
+        expectEqual(recorder.model.statusLine.text, "Choose a smaller model for Think to stay within Wingsuit’s memory limit.")
+        recorder.model.pick(.localReason, .string("missing:1b"))
+        _ = recorder.take()
+        expectEqual(row?.hint(recorder.model.values, report: r), "Run ollama pull missing:1b")
+        expectEqual(recorder.model.statusLine.text, "Install or select a local model for Think.")
+        // Same as Fast saves the empty string, not "Other…".
+        recorder.model.pick(.localReason, .string(""))
+        expectEqual(recorder.take(), [.settingsSet(key: "models.local_reason", value: .string(""))])
+        expectEqual(recorder.model.editing, nil)
+        expectEqual(recorder.model.statusLine.tone, .ok)
+        // The cloud Think is unchanged.
+        settings["privacy.local_only"] = .bool(false)
+        expectEqual(row?.visible(settings), [.llmReason])
+        expectEqual(row?.memory(settings, report: r), nil)
     }
 
     test("provider: a bare saved name matches its latest tag") {

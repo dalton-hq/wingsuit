@@ -672,14 +672,48 @@ impl TurnAnswer {
 /// Parses one model turn: the JSON object, with whitespace or a code fence around it
 /// tolerated. Empty answers and asks count as none.
 pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
+    parse_plan(text).map_err(|error| error.feedback)
+}
+
+// Parser details can include private text. Only the fixed message goes to the bar and trace.
+struct Rejection {
+    feedback: String,
+    message: &'static str,
+}
+
+impl Rejection {
+    fn new(feedback: impl Into<String>, message: &'static str) -> Self {
+        Self {
+            feedback: feedback.into(),
+            message,
+        }
+    }
+}
+
+fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
     let t = text.trim();
     let t = t
         .strip_prefix("```json")
         .or_else(|| t.strip_prefix("```"))
         .map_or(t, |rest| rest.trim_end().trim_end_matches("```"));
-    let mut v = parse_json(t).ok_or_else(|| "it is not one JSON object".to_string())?;
+    let mut v = parse_json(t).ok_or_else(|| {
+        Rejection::new(
+            "it is not one JSON object",
+            "The model returned invalid JSON.",
+        )
+    })?;
     plain_verbs(&mut v);
-    let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| {
+        let detail = e.to_string();
+        let message = if detail.starts_with("unknown variant") {
+            "The model chose an option Wingsuit does not support."
+        } else if detail.starts_with("missing field") {
+            "The model left out a required part of the plan."
+        } else {
+            "The model used the wrong format for a plan field."
+        };
+        Rejection::new(detail, message)
+    })?;
     let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
     if blank(&turn.answer) {
         turn.answer = None;
@@ -705,7 +739,10 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
         turn.agents = None;
     }
     if turn.actions.is_empty() && !turn.done && turn.ask.is_none() && turn.agents.is_none() {
-        return Err("actions is empty, and done is false with no ask".into());
+        return Err(Rejection::new(
+            "actions is empty, and done is false with no ask",
+            "The model gave no next step, question or completion signal.",
+        ));
     }
     turn.actions.truncate(MAX_BATCH);
     // Numbers start at 1: a small model's 0 means "no number".
@@ -2418,8 +2455,8 @@ enum NoPlan {
     Waiting(Duration),
     /// A refusal or cloud policy block ends routing.
     Refused,
-    /// Two answers in a row did not parse.
-    Confused,
+    /// The planner could not produce a usable action.
+    Confused(&'static str),
     End(DriveEnd),
     Stale,
 }
@@ -2432,6 +2469,7 @@ impl NoPlan {
             NoPlan::Unreachable(wingsuit_llm::LlmError::NotEnoughMemory(why)) => why,
             NoPlan::Unreachable(_) => copy::DRIVE_NO_MODEL,
             NoPlan::Refused => "I couldn’t use a model for this request.",
+            NoPlan::Confused(message) => message,
             _ => copy::DRIVE_CONFUSED,
         }
     }
@@ -3011,10 +3049,11 @@ const AUDIT_HEDGE: Duration = Duration::from_millis(2500);
 const RECHECK_LIMIT: Duration = Duration::from_secs(12);
 const RECHECK_HEDGE: Duration = Duration::from_secs(6);
 
-/// Only counts are traced. A malformed first response costs tokens too.
+/// A malformed first response costs tokens too.
 #[derive(Default)]
 struct TurnCost {
     attempts: u32,
+    rejections: Vec<&'static str>,
     input_tokens: u64,
     output_tokens: u64,
 }
@@ -3039,7 +3078,7 @@ struct PlanInput<'a> {
     confirm_field: Option<(&'a str, u32)>,
 }
 
-/// One model turn, with one retry for a malformed answer or a compact document check.
+/// Plan a turn with bounded correction, document review and local recovery.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
     ctx: &AgentCtx,
@@ -3178,6 +3217,8 @@ async fn decide(
         compact::AppDecision::Observe
     };
     let mut retried = false;
+    // Keep the original request for one fresh local attempt if no other planner can take over.
+    let mut recovery = None;
     loop {
         cost.attempts += 1;
         let request = app_probe.as_ref().map_or(&req, |probe| &probe.request);
@@ -3207,7 +3248,13 @@ async fn decide(
             Err(Unanswered::Slow) if !garbled => {
                 return (Err(NoPlan::Slow), model, ms_since(started));
             }
-            Err(_) => return (Err(NoPlan::Confused), model, ms_since(started)),
+            Err(why) => {
+                let message = match why {
+                    Unanswered::Slow => "The model ran out of time while correcting its plan.",
+                    Unanswered::Runaway => "The model kept repeating the same words.",
+                };
+                return (Err(NoPlan::Confused(message)), model, ms_since(started));
+            }
             Ok(Err(wingsuit_llm::LlmError::Unavailable(wait))) => {
                 return (Err(NoPlan::Waiting(wait)), model, ms_since(started));
             }
@@ -3235,17 +3282,27 @@ async fn decide(
             }
         }
         let parsed = match res.stop {
-            StopReason::EndTurn => parse_turn(&res.text).and_then(|mut turn| {
+            StopReason::EndTurn => parse_plan(&res.text).and_then(|mut turn| {
                 if !app_decision.allows(&turn) {
-                    Err("follow the current app decision and use only the allowed actions".into())
+                    Err(Rejection::new(
+                        "follow the current app decision and use only the allowed actions",
+                        "The model chose an action that is unavailable in this app.",
+                    ))
                 } else if single_step && turn.actions.len() > 1
                     // A proposed batch that writes an occupied document must go
                     // to document review, never to a generic retry or execution.
                     && (four_b || occupied.and_then(|doc| doc.proposed_write(&turn)).is_none())
                 {
-                    Err("choose only the next action, then observe its result".into())
-                } else if app_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
-                    Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
+                    Err(Rejection::new(
+                        "choose only the next action, then observe its result",
+                        "The model gave several actions when only one was allowed.",
+                    ))
+                } else if app_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name)
+                {
+                    Err(Rejection::new(
+                        "name the app for this action in action_app. Use the current app for its controls, or open the named app first",
+                        "The model did not match the action to the current app.",
+                    ))
                 } else {
                     if let (Some(goal), Some(action)) = (check_goal, turn.actions.first()) {
                         turn.check_after = app_decision.check_after(goal, action);
@@ -3253,17 +3310,29 @@ async fn decide(
                     Ok(turn)
                 }
             }),
-            StopReason::MaxTokens if hands_over => {
-                return (Err(NoPlan::Confused), model, ms_since(started));
-            }
-            StopReason::MaxTokens => Err("the answer was cut off: keep it shorter".into()),
-            _ => Err("no answer".into()),
+            StopReason::MaxTokens => Err(Rejection::new(
+                "the answer was cut off: keep it shorter",
+                "The model hit its output limit before finishing the plan.",
+            )),
+            _ => Err(Rejection::new("no answer", "The model gave no answer.")),
         };
-        // The person scrolled or worked in the window meanwhile: only a plan that needs nothing
-        // of it still stands.
+        if let Err(error) = &parsed {
+            cost.rejections.push(error.message);
+            if res.stop == StopReason::MaxTokens && hands_over {
+                return (
+                    Err(NoPlan::Confused(error.message)),
+                    model,
+                    ms_since(started),
+                );
+            }
+        }
+        // Only keep independent steps or targets we can verify again.
         match ticket.standing(ctx) {
             Ok(Standing::Current) => {}
-            Ok(Standing::Moved) if parsed.as_ref().is_ok_and(TurnAnswer::needs_no_window) => {}
+            Ok(Standing::Moved)
+                if parsed
+                    .as_ref()
+                    .is_ok_and(|turn| turn.needs_no_window() || observation::targeted(turn)) => {}
             Ok(_) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         }
@@ -3288,9 +3357,13 @@ async fn decide(
                 // The original turn cap and overall goal deadline still apply.
                 expires = (Instant::now() + gap).min(cap);
             }
-            Err(why) if !retried => {
+            Err(error) if !retried => {
+                let why = error.feedback;
                 garbled = true;
                 host.progress(Progress::RetryPlan);
+                if !cloud && !can_escalate(llm) {
+                    recovery = Some(req.messages.len());
+                }
                 req.messages.push(LlmMessage {
                     role: Role::Assistant,
                     parts: vec![Part::Text(res.text)],
@@ -3302,11 +3375,35 @@ async fn decide(
                     ))],
                 });
             }
-            Err(_) => break,
+            // Ask again from the original window, without the rejected answers to copy.
+            Err(error) => {
+                let Some(fresh) = recovery.take() else {
+                    return (
+                        Err(NoPlan::Confused(error.message)),
+                        model,
+                        ms_since(started),
+                    );
+                };
+                let why = error.message;
+                host.progress(Progress::RetryPlan);
+                req.messages.truncate(fresh);
+                req.system = system_prompt(
+                    &format!("{prompt}\n{}", compact::RECOVER),
+                    &ctx.cfg.instructions,
+                );
+                if let Some(ask) = req.messages.last_mut() {
+                    ask.parts.push(Part::Text(format!(
+                        "\nTwo answers were rejected. {why} Plan again from the goal and window above.\n"
+                    )));
+                }
+                // Keep the original turn cap even when the correction used its full deadline.
+                expires = (Instant::now() + gap).min(cap);
+            }
         }
         retried = true;
     }
-    (Err(NoPlan::Confused), model, ms_since(started))
+    let why = "The model could not confirm the edit to the existing document.";
+    (Err(NoPlan::Confused(why)), model, ms_since(started))
 }
 
 /// The longest one turn may take while its model keeps writing, a whole solved puzzle included.
@@ -8008,6 +8105,11 @@ async fn run(
             .attr("attempts", json!(cost.attempts))
             .attr("input_tokens", json!(cost.input_tokens))
             .attr("output_tokens", json!(cost.output_tokens));
+        let span = if cost.rejections.is_empty() {
+            span
+        } else {
+            span.attr("rejections", json!(cost.rejections))
+        };
         let plan = match plan {
             Ok(p) => p,
             Err(NoPlan::End(end)) => {
@@ -8080,6 +8182,7 @@ async fn run(
                     NoPlan::Unreachable(why) => {
                         span.attr("error", json!(clip(&why.to_string(), 200))).end();
                     }
+                    NoPlan::Confused(message) => span.attr("error", json!(message)).end(),
                     _ => span.end(),
                 }
                 // The reasoning model could not resolve a drafted question: the person gets it.
@@ -8107,8 +8210,8 @@ async fn run(
                         retry_plan = true;
                         continue;
                     }
-                    // Two answers the planner garbled: the reasoning model takes the turn.
-                    (Mind::Quick, NoPlan::Confused) if !reason_down && can_escalate(llm) => {
+                    // A separate reasoning model can take over after a bad plan.
+                    (Mind::Quick, NoPlan::Confused(_)) if !reason_down && can_escalate(llm) => {
                         mind = Mind::Deep;
                         retry_plan = true;
                         continue;
@@ -8116,6 +8219,41 @@ async fn run(
                     _ => return DriveEnd::Stopped(no.stopped().into()),
                 }
             }
+        };
+        let span = match ticket.standing(ctx) {
+            Ok(Standing::Current) => span,
+            Ok(Standing::Moved) if plan.needs_no_window() => {
+                if let Err(end) = ticket.rebase(ctx) {
+                    return end;
+                }
+                span
+            }
+            Ok(Standing::Moved) if !hidden && observation::targeted(&plan) => {
+                let read = observe(ctx, win, goal, None, scope, wide, read_screen);
+                let holds = |now: &Result<Observed, _>| {
+                    now.as_ref()
+                        .is_ok_and(|now| observation::same_targets(&plan, &obs, now))
+                };
+                match ticket.recheck(ctx, read, holds).await {
+                    Ok(Some(Ok(now))) => {
+                        obs.snap = now.snap;
+                        obs.list = now.list;
+                        span.attr("targets_rechecked", json!(true))
+                    }
+                    Ok(_) => {
+                        span.attr("outcome", json!("view_changed")).end();
+                        spoiled = true;
+                        continue;
+                    }
+                    Err(end) => return end,
+                }
+            }
+            Ok(_) => {
+                span.attr("outcome", json!("view_changed")).end();
+                spoiled = true;
+                continue;
+            }
+            Err(end) => return end,
         };
         drafted = None;
         unheard.words.clear();
@@ -8161,19 +8299,6 @@ async fn run(
             .attr("note", json!(plan.note))
             .attr("checklist", checklist_counts(checklist.as_deref()))
             .end();
-        match ticket.standing(ctx) {
-            Ok(Standing::Current) => {}
-            Ok(Standing::Moved) if plan.needs_no_window() => {
-                if let Err(end) = ticket.rebase(ctx) {
-                    return end;
-                }
-            }
-            Ok(_) => {
-                spoiled = true;
-                continue;
-            }
-            Err(end) => return end,
-        }
         // A "done" read from a window that changed while the model planned (a page still
         // filling in when it was read) stands on a view that is gone: it is planned again from
         // the window as it is now, a bounded number of times, never judged from the old view.

@@ -104,7 +104,7 @@ func modelChoiceTests() {
         expectEqual(ModelSlot.think.cloud, .llmReason)
         expectEqual(ModelSlot.see.cloud, .llmDeep)
         expectEqual(ModelSlot.fast.local, .localPlan)
-        expectEqual(ModelSlot.think.local, nil)
+        expectEqual(ModelSlot.think.local, .localReason)
         expectEqual(ModelSlot.see.local, .localDeep)
     }
 

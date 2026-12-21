@@ -23,6 +23,7 @@ private let coreConfigKeys = [
     "models.llm_reason_sees",
     "models.llm_backup",
     "models.local_plan",
+    "models.local_reason",
     "models.local_deep",
     "safety.countdown_ms",
     "safety.confirm_send",
@@ -132,10 +133,10 @@ func settingsTests() {
         expectEqual(row("Fast")?.visible([:]), [.localPlan])  // no snapshot yet reads as this Mac
         expectEqual(row("Sees the screen")?.visible(local), [.localDeep])
         expectEqual(row("Sees the screen")?.visible(claude), [.llmDeep])
-        // Think has no model of its own on this Mac: the row says which one it uses.
-        expectEqual(row("Think")?.controls, [.llmReason])
-        expectEqual(row("Think")?.visible(local), [])
-        expectEqual(row("Think")?.note(local), "Uses the Fast model")
+        // Think has its own Ollama model on this Mac; empty follows Fast.
+        expectEqual(row("Think")?.controls, [.llmReason, .localReason])
+        expectEqual(row("Think")?.visible(local), [.localReason])
+        expectEqual(row("Think")?.note(local), nil)
         expectEqual(row("Think")?.visible(claude), [.llmReason])
         expectEqual(row("Think")?.note(claude), nil)
         expectEqual(row("Fast")?.note(local), nil)

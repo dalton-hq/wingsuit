@@ -277,9 +277,13 @@ Settings › Models has one switch and four model slots. **Runs on** chooses On 
 | Slot | What it does | On this Mac (16 GB) | Cloud on first launch |
 |---|---|---|---|
 | **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Unassigned |
-| **Think** | Hard steps: after a failure, when stuck, or before it asks you | the Fast model | Unassigned |
-| **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Unassigned |
+| **Think** | Hard steps: after a failure, when stuck, or before it asks you | Same as Fast, or a separate Ollama model | Unassigned |
+| **Sees the screen** | Reads a picture of the window when its words aren't enough | Qwen on a clean packaged install, or your saved vision model | Unassigned |
 | **Backup** | Preferred within its price group | — | Unassigned |
+
+**Local recovery.** Under **On this Mac**, leave **Think** on **Same as Fast** to use one planner, or choose another installed model. When Fast cannot produce a usable plan after a correction, a separate Think model can take over. Wingsuit asks Ollama to unload the previous model when switching. Each model must fit the memory limit on its own. Pictures go to **Sees the screen**. The cloud Backup slot stays off in local mode.
+
+**Working while Wingsuit plans.** You can work in another window. If the view changes in the agent’s window, Wingsuit checks numbered controls again before using them. If the document, target or page changed, it plans again. A click based on an old screenshot always needs a fresh plan after a view change. If planning fails, the bar shows the reason.
 
 **Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup.
 

@@ -69,24 +69,18 @@ enum ModelSlot: CaseIterable {
     /// Only models that see fill it: Sees the screen, and the backup, which stands in for it.
     var needsVision: Bool { self == .see || self == .backup }
 
-    /// Its Ollama model's control on this Mac. Think has none: it uses the Fast model there
-    /// (wingsuit-core `convert.rs`), and the backup only stands in for cloud models.
+    /// An empty local Think choice follows Fast.
     var local: SettingsControl? {
         switch self {
         case .fast: return .localPlan
         case .see: return .localDeep
-        case .think, .backup: return nil
+        case .think: return .localReason
+        case .backup: return nil
         }
     }
 
     /// What the row says on this Mac in place of a model of its own.
-    var localNote: String? {
-        switch self {
-        case .think: return "Uses the Fast model"
-        case .backup: return "Only used with cloud models"
-        case .fast, .see: return nil
-        }
-    }
+    var localNote: String? { self == .backup ? "Only used with cloud models" : nil }
 
     /// The control the row shows for `p`, if it has one.
     func control(_ p: Provider) -> SettingsControl? { p == .claude ? cloud : local }

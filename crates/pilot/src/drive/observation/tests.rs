@@ -203,6 +203,11 @@ impl Window {
     fn wheel(&self) {
         self.ctx.leases.lock().unwrap().scrolled(WIN);
     }
+    /// A wheel that moves what the window shows, as a real scroll does.
+    fn scroll(&self) {
+        self.update(|s| s.elements.iter_mut().for_each(|e| e.frame.y -= 35.));
+        self.wheel();
+    }
 }
 
 async fn until(condition: impl Fn() -> bool) {
@@ -226,7 +231,7 @@ async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
             let w = Window::new(&[reply, ANSWER]);
             let (end, ()) = tokio::join!(w.run("What is visible?"), async {
                 until(|| w.calls() == 1).await;
-                if pause { w.pause() } else { w.wheel() }
+                if pause { w.pause() } else { w.scroll() }
             });
             assert_eq!(
                 end,
@@ -235,8 +240,9 @@ async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
                 }
             );
             assert_eq!(w.calls(), 2);
-            // Two turns' reads, and the read that checks the answer's view still holds.
-            assert_eq!(w.snapshots(), 3);
+            // Two turns' reads, the read that checks the answer's view, and a click's recheck.
+            let recheck = usize::from(reply == CLICK && !pause);
+            assert_eq!(w.snapshots(), 3 + recheck);
             assert!(w.clicks().is_empty());
             assert_eq!(w.model.0.requests()[1].1.messages.len(), 1);
         }
@@ -309,6 +315,58 @@ async fn a_view_that_keeps_moving_uses_up_no_turns_and_is_waited_for() {
         !matches!(&end, DriveEnd::Stopped(why) if why == crate::copy::DRIVE_BUDGET && w.clicks().is_empty()),
         "{end:?}"
     );
+}
+
+/// A scroll outside the target can refresh element tokens without changing the planned click.
+#[tokio::test(start_paused = true)]
+async fn a_click_stands_when_a_fresh_read_shows_its_target_unchanged() {
+    let w = Window::new(&[CLICK, DONE]);
+    w.driver
+        .on_click("fresh", |s| s.elements[0].value = Some("1".into()));
+    let (end, ()) = tokio::join!(w.run(TASK), async {
+        until(|| w.calls() == 1).await;
+        w.update(|s| {
+            s.elements[3].frame.y += 20.;
+            s.elements[0].token = "fresh".into();
+        });
+        w.wheel();
+    });
+    assert_eq!(end, DriveEnd::Done { answer: None });
+    assert_eq!(w.clicks(), ["fresh"]);
+    assert_eq!(w.calls(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_button_in_another_document_is_never_clicked() {
+    let w = Window::new(&[CLICK, ANSWER]);
+    let (end, ()) = tokio::join!(w.run("What is visible?"), async {
+        until(|| w.calls() == 1).await;
+        w.update(|s| s.info.title = "Different document".into());
+        w.wheel();
+    });
+    assert!(matches!(end, DriveEnd::Done { .. }));
+    assert!(w.clicks().is_empty());
+    assert_eq!(w.calls(), 2);
+}
+
+/// A changed target, or a click by a spot in the old picture, is never sent from a moved view.
+#[tokio::test(start_paused = true)]
+async fn a_moved_target_or_a_spot_click_is_planned_again() {
+    const SPOT: &str = r#"{"actions":[{"do":"click","at":[40,80]}]}"#;
+    for (reply, change) in [(CLICK, true), (SPOT, false)] {
+        let w = Window::new(&[reply, ANSWER]);
+        let (end, ()) = tokio::join!(w.run("What is visible?"), async {
+            until(|| w.calls() == 1).await;
+            if change {
+                w.update(|s| s.elements[0].label = "Outline".into());
+            }
+            w.wheel();
+        });
+        assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+        assert!(w.clicks().is_empty());
+        assert_eq!(w.calls(), 2);
+        assert_eq!(w.model.0.requests()[1].1.messages.len(), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -12,7 +12,7 @@ import SwiftUI
 enum SettingsControl: String, CaseIterable {
     case listenMode, microphone, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
-    case llmPlan, llmDeep, llmReason, localPlan, localDeep
+    case llmPlan, llmDeep, llmReason, localPlan, localDeep, localReason
     case alwaysAllowMouseKeyboard, sensitiveApps, captureOnlyLeased, blackout
     case localOnly
     case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
@@ -63,6 +63,7 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmReason: return "models.llm_reason"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
+    case .localReason: return "models.local_reason"
     case .alwaysAllowMouseKeyboard: return "safety.always_allow_mouse_keyboard"
     case .captureOnlyLeased: return "safety.capture_only_leased"
     case .blackout: return "safety.blackout"
@@ -138,6 +139,7 @@ extension SettingsControl {
         case .llmReason: return .model(.think, .claude)
         case .localPlan: return .model(.fast, .local)
         case .localDeep: return .model(.see, .local)
+        case .localReason: return .model(.think, .local)
         case .barCorner:
             return .choice(options([("Bottom center", "bottom_center"), ("Bottom left", "bottom_left"),
                                     ("Bottom right", "bottom_right"), ("Top left", "top_left"),
@@ -200,8 +202,7 @@ struct SettingsRow: Equatable {
         }
     }
 
-    /// What a slot row says where its model would be, when the provider has none for it (Think and
-    /// Backup on this Mac).
+    /// A slot without a local model, such as Backup, explains why in the row.
     func note(_ values: [String: JSONValue]) -> String? {
         guard let slot, visible(values).isEmpty, Provider.current(values) == .local else { return nil }
         return slot.localNote
@@ -1842,7 +1843,9 @@ struct ModelPicker: View {
                     model.setTyped(control, $0)
                 }
             } else {
-                Dropdown(label: SettingsOptions.label(for: model.value(control), in: options),
+                // An unset Think reads as following Fast.
+                let saved = model.value(control) ?? (slot == .think ? .string("") : nil)
+                Dropdown(label: SettingsOptions.label(for: saved, in: options),
                          options: Self.menu(options, editing: false)) { model.pick(control, $0) }
                     .help(current)
             }

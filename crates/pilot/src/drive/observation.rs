@@ -1,6 +1,6 @@
 //! A plan belongs to the window and viewport the model was shown. A
 //! takeover may end before the reply arrives, even on an identical screen.
-use super::{AgentCtx, DriveEnd, WindowInfo};
+use super::{AgentCtx, DriveEnd, Observed, TurnAnswer, Verb, WindowInfo, element, web};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -122,6 +122,22 @@ impl Ticket {
         Ok(())
     }
 
+    /// Reads the window again and takes that view as shown only when `holds` accepts the read.
+    pub(super) async fn recheck<T>(
+        &mut self,
+        ctx: &AgentCtx,
+        work: impl Future<Output = T>,
+        holds: impl FnOnce(&T) -> bool,
+    ) -> Result<Option<T>, DriveEnd> {
+        let shown = self.viewport;
+        self.viewport = self.revision(ctx)?;
+        let value = self.read_only(ctx, work).await?.filter(holds);
+        if value.is_none() {
+            self.viewport = shown;
+        }
+        Ok(value)
+    }
+
     /// Waits until the person leaves the window alone: `longer` when the agent needs it. False
     /// when they never did.
     pub(super) async fn quiet(&self, ctx: &AgentCtx, longer: bool) -> Result<bool, DriveEnd> {
@@ -178,6 +194,53 @@ impl Ticket {
             value
         })
     }
+}
+
+/// Only explicit targets can be checked again without guessing where input would land.
+pub(super) fn targeted(plan: &TurnAnswer) -> bool {
+    !plan.actions.is_empty()
+        && plan.answer.is_none()
+        && plan.ask.is_none()
+        && plan.agents.is_none()
+        && plan.actions.iter().all(|act| {
+            matches!(
+                act.verb,
+                Verb::Click | Verb::Set | Verb::Select | Verb::Type
+            ) && act.at.is_none()
+                && act.n.is_some()
+        })
+}
+
+pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) -> bool {
+    let before = &shown.snap;
+    let after = &now.snap;
+    // An unchanged Send button can belong to a different message or recipient.
+    if before.info.win != after.info.win
+        || before.info.other_desktop != after.info.other_desktop
+        || before.info.on_screen != after.info.on_screen
+        || before.digest() != after.digest()
+        || shown.carets != now.carets
+        || shown.hidden != now.hidden
+        || shown.fronts != now.fronts
+    {
+        return false;
+    }
+    if shown.page {
+        let url = web::page_address(before, &before.info);
+        if url.is_none() || url != web::page_address(after, &after.info) {
+            return false;
+        }
+    }
+    plan.actions.iter().all(|act| {
+        let Some(n) = act.n else { return false };
+        let (Some(was), Some(fresh)) = (element(shown, n), element(now, n)) else {
+            return false;
+        };
+        // Each snapshot issues fresh driver tokens.
+        let mut expected = was.clone();
+        expected.token.clone_from(&fresh.token);
+        expected == *fresh
+    })
 }
 
 #[cfg(test)]

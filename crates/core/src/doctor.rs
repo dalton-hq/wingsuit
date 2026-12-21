@@ -707,8 +707,8 @@ pub async fn quick_check(cfg: &Config, picker_ok: bool) -> Check {
 fn local_models(cfg: &Config) -> Vec<String> {
     let m = &cfg.models;
     let mut out: Vec<String> = Vec::new();
-    for model in [&m.local_plan, &m.local_deep] {
-        if !out.contains(model) {
+    for model in [&m.local_plan, &m.local_reason, &m.local_deep] {
+        if !model.is_empty() && !out.contains(model) {
             out.push(model.clone());
         }
     }
@@ -1457,6 +1457,10 @@ mod tests {
         let check = ollama_check(&cfg).await;
         assert!(check.ok && check.fix.is_none(), "{check:?}");
         assert_eq!(check.detail, format!("{at} has qwen3.5:9b"));
+        cfg.models.local_reason = "think:4b".into();
+        let check = ollama_check(&cfg).await;
+        assert_eq!(check.detail, format!("{at} is missing think:4b"));
+        cfg.models.local_reason.clone_from(&cfg.models.local_plan);
         cfg.models.local_deep = "holo".into();
         let check = ollama_check(&cfg).await;
         assert!(!check.ok);

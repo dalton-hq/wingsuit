@@ -41,7 +41,11 @@ struct LocalPlan: Equatable {
               settings["models.ollama_url"]?.stringValue == Self.endpoint,
               let fast = settings["models.local_plan"]?.stringValue, !fast.isEmpty,
               let vision = settings["models.local_deep"]?.stringValue, !vision.isEmpty else { return nil }
-        models = fast == vision ? [fast] : [fast, vision]
+        var selected = fast == vision ? [fast] : [fast, vision]
+        if let think = settings["models.local_reason"]?.stringValue, !think.isEmpty, !selected.contains(think) {
+            selected.append(think)
+        }
+        models = selected
     }
 
     func missing(from tags: [String]) -> [String] {

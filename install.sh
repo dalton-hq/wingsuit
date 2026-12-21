@@ -317,7 +317,7 @@ fi
 
 if [[ $pull_models == 1 ]]; then
   if [[ $dry == 1 ]]; then
-    say would "run: ollama pull <each of models.local_plan, models.local_deep>"
+    say would "run: ollama pull <each of models.local_plan, models.local_reason, models.local_deep>"
     say "" "defaults: ${DEFAULT_LOCAL_MODELS[*]}"
   elif ! command -v ollama >/dev/null 2>&1; then
     say error "ollama is missing. Install it from https://ollama.com/download, then run $installer --pull-models again."
@@ -328,7 +328,7 @@ if [[ $pull_models == 1 ]]; then
   else
     # Use the configured models when the built CLI can say what they are, else the defaults.
     models=()
-    for key in models.local_plan models.local_deep; do
+    for key in models.local_plan models.local_reason models.local_deep; do
       value=""
       if [[ -x "$cli" ]]; then value="$("$cli" config get "$key" 2>/dev/null | head -1 || true)"; fi
       [[ "$value" =~ ^[A-Za-z0-9._:/-]+$ ]] && models+=("$value")

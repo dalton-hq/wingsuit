@@ -20,6 +20,8 @@ enum Provider: Equatable {
 enum ModelOptions {
     /// The menu's last item: it swaps the menu for a text field.
     static let other = "Other…"
+    /// Think's first item on this Mac: an empty model follows Fast's.
+    static let sameAsFast = SettingsOption(label: "Same as Fast", value: .string(""))
     /// The core's Ollama defaults (`config.rs`): Fast's model, then Sees the screen's.
     static let localDefaults = ["qwen3.5:9b", "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"]
 
@@ -27,12 +29,13 @@ enum ModelOptions {
     /// models marked. A saved model it doesn't have stays first, marked. With nothing known (no report yet,
     /// or Ollama down), the saved model and the defaults. Labels are short names; values are full tags.
     static func ollama(_ slot: ModelSlot, current: String, report: ModelsReport?) -> [SettingsOption] {
+        let first = slot == .think ? [sameAsFast] : []
         guard let report, report.ollamaRunning else {
             var names = current.isEmpty ? [] : [current]
             for name in localDefaults where !names.contains(name) { names.append(name) }
-            return names.map { SettingsOption(label: label($0), value: .string($0)) }
+            return first + names.map { SettingsOption(label: label($0), value: .string($0)) }
         }
-        var out: [SettingsOption] = []
+        var out = first
         if !current.isEmpty, !installed(current, in: report) {
             out.append(SettingsOption(label: "\(label(current)) · not installed", value: .string(current)))
         }
@@ -120,6 +123,8 @@ enum ModelJobs {
     static func models(_ values: [String: JSONValue], provider: Provider) -> [(ModelSlot, String)] {
         ModelSlot.allCases.compactMap { slot in
             guard let control = slot.control(provider), let name = values[settingsKey(for: control)]?.stringValue else { return nil }
+            // A local Think that follows Fast is checked as Fast.
+            if provider == .local, slot == .think, name.isEmpty { return nil }
             return (slot, name)
         }
     }

@@ -273,6 +273,19 @@ fn the_reason_role_escalates_to_opus_in_the_cloud_and_to_the_local_planner_offli
 }
 
 #[test]
+fn a_local_thinker_only_handles_images_when_selected_for_screen_reading() {
+    let mut cfg = LlmConfig::default();
+    cfg.reason.1.model = "think:4b".into();
+    let local = LlmRouter::new(cfg.clone(), Some(fake()), fake(), false);
+    assert_eq!(local.pick(LlmRole::Reason).1, "think:4b");
+    assert!(!local.reason_sees());
+    assert!(LlmRouter::new(cfg.clone(), Some(fake()), fake(), true).reason_sees());
+    cfg.deep.1 = cfg.reason.1.clone();
+    cfg.reason_sees = false;
+    assert!(LlmRouter::new(cfg, None, fake(), false).reason_sees());
+}
+
+#[test]
 fn a_saved_config_without_a_reason_role_still_loads() {
     let mut old = serde_json::to_value(LlmConfig::default()).unwrap();
     old.as_object_mut().unwrap().remove("reason");

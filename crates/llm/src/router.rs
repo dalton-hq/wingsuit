@@ -208,7 +208,11 @@ impl LlmRouter {
 
     /// Whether a picture may go to the reason role's model (see [`LlmConfig::reason_sees`]).
     pub fn reason_sees(&self) -> bool {
-        self.cfg.reason_sees
+        if self.uses_cloud_for(LlmRole::Reason) {
+            self.cfg.reason_sees
+        } else {
+            self.cfg.reason.1 == self.cfg.deep.1
+        }
     }
 
     /// The backup's client and model for `role`'s cloud turns: set, its account has a client,

@@ -35,6 +35,12 @@ func localModelTests() {
         settings["models.local_deep"] = .string("other")
         expectEqual(LocalPlan(settings)?.missing(from: ["other:latest"]), ["qwen3.5:4b"])
         expectEqual(LocalPlan(settings)?.missing(from: ["qwen3.5:4b"]), ["other"])
+        settings["models.local_reason"] = .string("think:4b")
+        expectEqual(LocalPlan(settings)?.missing(from: ["qwen3.5:4b", "other:latest"]), ["think:4b"])
+        for choice in ["", "qwen3.5:4b", "other"] {
+            settings["models.local_reason"] = .string(choice)
+            expectEqual(LocalPlan(settings)?.models, ["qwen3.5:4b", "other"])
+        }
     }
     test("local setup downloads only the chosen preset and switches both jobs after installation") {
         let plan = LocalPlan(base)!

@@ -61,6 +61,7 @@ pub const KEYS: &[&str] = &[
     "models.llm_reason_sees",
     "models.llm_backup",
     "models.local_plan",
+    "models.local_reason",
     "models.local_deep",
     "safety.countdown_ms",
     "safety.confirm_send",
@@ -205,6 +206,8 @@ pub struct Models {
     /// Preferred fallback within a provider. Empty leaves the choice to the router.
     pub llm_backup: String,
     pub local_plan: String,
+    /// Empty follows Fast, including after the user changes it.
+    pub local_reason: String,
     pub local_deep: String,
 }
 
@@ -228,6 +231,7 @@ impl Default for Models {
             llm_reason_sees: true,
             llm_backup: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
             local_plan: LOCAL_WRITER_SMALL.into(),
+            local_reason: String::new(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
         }
     }
