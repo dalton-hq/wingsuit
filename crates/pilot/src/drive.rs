@@ -304,9 +304,8 @@ pub trait DriveHost: Send + Sync {
     ) -> Result<(WindowInfo, String), StepOutcome> {
         Err(StepOutcome::Failed(copy::web_failed(None)))
     }
-    /// The page answers only the real mouse: asks the user once whether the loop may use it, and
-    /// waits for the answer. True only on their yes to that ask; a no, a Stop, or nobody to ask
-    /// is false. Nothing times out into a yes.
+    /// Request a mouse and keyboard loan. The user can approve this once or opt in
+    /// to always allow it. A no, a Stop, or nobody to ask is false.
     async fn ask_pointer(&self, _win: &WindowInfo) -> bool {
         false
     }
@@ -314,6 +313,10 @@ pub trait DriveHost: Send + Sync {
     /// agent working there), so a click there may use it without asking again.
     fn pointer_lent(&self, _win: &WindowInfo) -> bool {
         false
+    }
+    /// A loan taken up within this goal can be withdrawn between actions.
+    fn pointer_still_lent(&self, _win: WindowRef) -> bool {
+        true
     }
     /// One click at `x`, `y` (global points) with the user's mouse, after their yes: the screen
     /// is lent to this loop alone for the click and given back after it. `None` when it was
@@ -5632,7 +5635,7 @@ async fn act_one(
                 // This is a planning setback. The agent needs a fresh view
                 // and the tradeoff between the available input methods.
                 return Did::failed(
-                    "the app refused background typing. Nothing was entered. This field was empty. On a numbered field, set can replace the whole value in the background with readback. Another type here requires asking for keyboard access. Choose based on the requested input method and the current field contents",
+                    "the app refused background typing. Nothing was entered. This field was empty. On a numbered field, set can replace the whole value in the background with readback. Another type here requires keyboard access. Choose based on the requested input method and the current field contents",
                 );
             }
             keyboard::input_in_front(ctx, obs, field, &intent, page, host, scratch, ticket, goal)
@@ -6240,6 +6243,12 @@ fn wants_mouse(act: &Act) -> bool {
 /// Whether the person's mouse is lent for `win`: to this goal, or already before it (an earlier
 /// goal, another agent), which this goal then takes up.
 fn mouse_lent(scratch: &mut Scratch, host: &dyn DriveHost, win: &WindowInfo) -> bool {
+    if scratch.pointer == Some(win.win) && !host.pointer_still_lent(win.win) {
+        scratch.pointer = None;
+        if scratch.pointer_asked == Some(win.win) {
+            scratch.pointer_asked = None;
+        }
+    }
     if scratch.pointer != Some(win.win) && host.pointer_lent(win) {
         scratch.pointer = Some(win.win);
     }

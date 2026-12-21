@@ -231,6 +231,7 @@ impl Pilot {
             steering: Mutex::default(),
             internal: internal_tx.clone(),
             mouse: Mutex::default(),
+            always_allow_input: watch::channel(cfg.always_allow_mouse_keyboard).0,
             mouse_ask: tokio::sync::Mutex::new(()),
         });
         let agents = shared.agents.clone();
@@ -329,6 +330,8 @@ struct Shared {
     internal: mpsc::UnboundedSender<Internal>,
     /// The windows the person lent their mouse for, and the ones they kept it for a moment ago.
     mouse: Mutex<crate::mouse::Lends>,
+    /// Live even for running turns, which otherwise keep their starting config.
+    always_allow_input: watch::Sender<bool>,
     /// Held while one agent asks for the mouse: another agent's ask waits, and takes that answer
     /// when it is about the same window.
     mouse_ask: tokio::sync::Mutex<()>,
@@ -1392,6 +1395,13 @@ impl Controller {
             }
             PilotEvent::Config(cfg) => {
                 self.shared.agents.set_max_agents(cfg.max_agents);
+                if cfg.always_allow_mouse_keyboard != self.cfg.always_allow_mouse_keyboard {
+                    // No previous yes or no should survive a change in how the user lends input.
+                    lock(&self.shared.mouse).clear();
+                    self.shared
+                        .always_allow_input
+                        .send_replace(cfg.always_allow_mouse_keyboard);
+                }
                 self.cfg = cfg;
             }
             PilotEvent::Shell { attached } => {
@@ -1790,7 +1800,7 @@ impl Controller {
         self.shared.steering_changed();
         self.barged = false;
         lock(&self.shared.borrowing).clear();
-        // The mouse is the person's again: the next need asks afresh.
+        // Forget one-time answers. Stop cancels active work without changing the preference.
         lock(&self.shared.mouse).clear();
         *lock(&self.shared.drive_ask) = None;
         *lock(&self.shared.last_bar) = None;
@@ -3443,6 +3453,10 @@ impl Turn {
         if !self.shared.shell_attached() {
             return Lending::Nobody;
         }
+        let mut automatic = self.shared.always_allow_input.subscribe();
+        if *automatic.borrow() {
+            return Lending::Automatic;
+        }
         let reply = {
             let mut inbox = self.ctx.inbox.lock().await;
             // A second yes to an earlier ask never approves this one.
@@ -3467,6 +3481,7 @@ impl Turn {
                         Some(AgentInput::Skip) | None => break Lending::No,
                         Some(_) => {}
                     },
+                    Ok(_) = automatic.wait_for(|allowed| *allowed) => break Lending::Automatic,
                 }
             };
             lock(&self.shared.borrowing).retain(|(_, id)| *id != borrow_id);
@@ -3479,13 +3494,25 @@ impl Turn {
         }
     }
 
+    /// The setting only replaces the answer to a loan request. It cannot
+    /// supply a shell, a window lease, or ownership of the foreground.
+    fn input_allowed(&self, win: WindowRef) -> bool {
+        !self.cancel().is_cancelled()
+            && !self.ctx.gate.is_paused()
+            && !step::nobody_there(&self.ctx)
+            && self.shared.agents.holder(win).as_deref() == Some(self.name())
+            && (*self.shared.always_allow_input.borrow()
+                || lock(&self.shared.mouse).lent(win, tokio::time::Instant::now()))
+    }
+
     /// Runs `work` with the screen lent to this agent's session alone, and gives it back
     /// whatever happens, a Stop or a panic included. One lend at a time: another agent's
     /// foreground step ends first, and the agent's line says whom it waits for meanwhile
-    /// (`doing` again after). `None` when stopped while waiting; `Err` when the screen could not
-    /// be lent.
+    /// (`doing` again after). `None` when stopped or permission was withdrawn while waiting.
+    /// `Err` when the screen could not be lent.
     async fn in_front<T>(
         &self,
+        win: WindowRef,
         doing: &str,
         work: impl std::future::Future<Output = T>,
     ) -> Option<Result<T, String>> {
@@ -3509,6 +3536,10 @@ impl Turn {
                 .set_line(line, StepStatus::Active, Some(doing.to_string()), None);
         }
         let _turn = turn?;
+        // The user may have withdrawn access while another agent had the screen.
+        if !self.input_allowed(win) {
+            return None;
+        }
         let driver = self.shared.driver.clone();
         let session = self.ctx.session.clone();
         if let Err(e) = driver.set_foreground_allowed(&session, true).await {
@@ -3519,9 +3550,13 @@ impl Turn {
             session,
             armed: true,
         };
-        let done = work.await;
+        let done = if self.input_allowed(win) {
+            Some(Ok(work.await))
+        } else {
+            None
+        };
         lent.give_back().await;
-        Some(Ok(done))
+        done
     }
 
     /// Stop and the pause gate get their say. False when stopped.
@@ -3767,6 +3802,9 @@ impl drive::DriveHost for PanelHost<'_> {
         // One ask at a time. An agent that asked while another's ask about the same window was
         // up takes that answer: the person is never asked twice for one window at once.
         let _asking = shared.mouse_ask.lock().await;
+        if self.turn.cancel().is_cancelled() || step::nobody_there(&self.turn.ctx) {
+            return false;
+        }
         {
             let now = tokio::time::Instant::now();
             let mut lends = lock(&shared.mouse);
@@ -3777,12 +3815,17 @@ impl drive::DriveHost for PanelHost<'_> {
                 return false;
             }
         }
-        let yes = matches!(
-            self.turn
-                .ask_to_lend(&copy::borrow_pointer(&win.app_name))
-                .await,
-            Lending::Yes
-        );
+        let yes = match self
+            .turn
+            .ask_to_lend(&copy::borrow_pointer(&win.app_name))
+            .await
+        {
+            // An automatic answer is never a ten-minute window loan.
+            Lending::Automatic => return self.turn.input_allowed(win.win),
+            Lending::Yes => true,
+            Lending::No => false,
+            Lending::Nobody => return false,
+        };
         // A Stop while it was up is a no that clears every lend: nothing to remember.
         if !self.turn.cancel().is_cancelled() {
             lock(&shared.mouse).answer(win.win, yes, tokio::time::Instant::now());
@@ -3791,7 +3834,13 @@ impl drive::DriveHost for PanelHost<'_> {
     }
 
     fn pointer_lent(&self, win: &WindowInfo) -> bool {
-        lock(&self.turn.shared.mouse).lent(win.win, tokio::time::Instant::now())
+        // A new goal still starts in the background unless the user lent this window.
+        !step::nobody_there(&self.turn.ctx)
+            && lock(&self.turn.shared.mouse).lent(win.win, tokio::time::Instant::now())
+    }
+
+    fn pointer_still_lent(&self, win: WindowRef) -> bool {
+        self.turn.input_allowed(win)
     }
 
     async fn click_in_front(
@@ -3803,7 +3852,7 @@ impl drive::DriveHost for PanelHost<'_> {
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         let driver = self.turn.shared.driver.clone();
         let click = driver.click_point(session, win, x, y);
-        match self.turn.in_front(copy::DRIVE_POINTER, click).await? {
+        match self.turn.in_front(win, copy::DRIVE_POINTER, click).await? {
             Ok(Ok(done)) => Some(Ok(done)),
             Ok(Err(e)) => Some(Err(e.to_string())),
             Err(why) => Some(Err(why)),
@@ -3832,7 +3881,7 @@ impl drive::DriveHost for PanelHost<'_> {
                 }
             }
         };
-        match self.turn.in_front(copy::DRIVE_POINTER, opened).await? {
+        match self.turn.in_front(win, copy::DRIVE_POINTER, opened).await? {
             Ok((Ok(_), menu)) => Some(Ok(menu)),
             Ok((Err(e), _)) => Some(Err(e.to_string())),
             Err(why) => Some(Err(why)),
@@ -3840,7 +3889,11 @@ impl drive::DriveHost for PanelHost<'_> {
     }
 
     async fn input_in_front(&self, input: drive::FieldInput<'_>) -> drive::FieldResult {
-        match self.turn.in_front(copy::DRIVE_KEYS, input.deliver()).await {
+        match self
+            .turn
+            .in_front(input.window(), copy::DRIVE_KEYS, input.deliver())
+            .await
+        {
             Some(Ok(out)) => out,
             Some(Err(_)) => drive::FieldResult::Failed(copy::BACKGROUND_TYPING),
             None => drive::FieldResult::Cancelled,
@@ -3854,11 +3907,10 @@ impl drive::DriveHost for PanelHost<'_> {
         keys: &[String],
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         let driver = self.turn.shared.driver.clone();
-        let cancel = self.turn.cancel();
         let typed = async move {
             let mut done = Err("no keys to press".to_string());
             for key in keys {
-                if cancel.is_cancelled() {
+                if !self.turn.input_allowed(win) {
                     return Err("stopped".to_string());
                 }
                 match driver.press_keys(session, win, key).await {
@@ -3868,7 +3920,7 @@ impl drive::DriveHost for PanelHost<'_> {
             }
             done
         };
-        match self.turn.in_front(copy::DRIVE_KEYS, typed).await? {
+        match self.turn.in_front(win, copy::DRIVE_KEYS, typed).await? {
             Ok(done) => Some(done),
             Err(why) => Some(Err(why)),
         }
@@ -4043,6 +4095,8 @@ impl AgentEnd {
 const LEND_ASK_LIMIT: Duration = Duration::from_secs(60);
 
 enum Lending {
+    /// The live setting, valid only while it stays on.
+    Automatic,
     Yes,
     No,
     /// Nobody can answer: headless, or the shell is gone.

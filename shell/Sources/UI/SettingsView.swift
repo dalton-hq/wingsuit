@@ -13,7 +13,7 @@ enum SettingsControl: String, CaseIterable {
     case listenMode, microphone, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
     case llmPlan, llmDeep, llmReason, localPlan, localDeep
-    case sensitiveApps, captureOnlyLeased, blackout
+    case alwaysAllowMouseKeyboard, sensitiveApps, captureOnlyLeased, blackout
     case localOnly
     case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
     case customInstructions
@@ -60,6 +60,7 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmReason: return "models.llm_reason"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
+    case .alwaysAllowMouseKeyboard: return "safety.always_allow_mouse_keyboard"
     case .captureOnlyLeased: return "safety.capture_only_leased"
     case .blackout: return "safety.blackout"
     case .sensitiveApps: return "safety.sensitive_apps"
@@ -119,7 +120,7 @@ extension SettingsControl {
             return .segments(options([("Hold", "hold"), ("Tap", "tap"), ("Always", "always")]))
         case .microphone:
             return .microphone
-        case .speakConfirms, .trainingLog, .captureOnlyLeased:
+        case .speakConfirms, .trainingLog, .alwaysAllowMouseKeyboard, .captureOnlyLeased:
             return .toggle
         case .localOnly:
             return .provider
@@ -300,7 +301,10 @@ enum SettingsSection: String, CaseIterable {
         case .safety:
             return [
                 SettingsGroup(heading: "Actions and privacy", rows: [
-                    row("Automatic approval", "Send, delete, pay and post run without a countdown. Borrowing your mouse still requires your permission."),
+                    row("Automatic approval", "Send, delete, pay and post run without a countdown."),
+                    row("Always allow mouse and keyboard",
+                        "Wingsuit can bring apps forward, click and type without asking. This may interrupt your work.",
+                        .alwaysAllowMouseKeyboard),
                     row("Sensitive apps", "Wingsuit must be open to launch or act in these apps", .sensitiveApps),
                     row("Only look at the window an agent is using", "Never the whole desktop", .captureOnlyLeased),
                     row("Never look at", "Blacked out on this Mac, before anything leaves it", .blackout),

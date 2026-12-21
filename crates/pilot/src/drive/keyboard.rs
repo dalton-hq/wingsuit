@@ -77,6 +77,7 @@ fn navigation(keys: &str) -> bool {
 /// The host runs this once inside its exclusive foreground loan. Keep the
 /// observation and the actual write together, after any wait for another agent.
 pub struct FieldInput<'a> {
+    host: &'a dyn DriveHost,
     ctx: &'a AgentCtx,
     win: &'a WindowInfo,
     ticket: &'a observation::Ticket,
@@ -98,6 +99,10 @@ pub enum FieldResult {
 }
 
 impl FieldInput<'_> {
+    pub(crate) fn window(&self) -> WindowRef {
+        self.win.win
+    }
+
     fn target<'s>(&self, snap: &'s WindowSnapshot) -> Option<&'s Element> {
         let info = &snap.info;
         if info.win != self.win.win
@@ -170,6 +175,9 @@ impl FieldInput<'_> {
         };
         if ctx.cancel.is_cancelled() {
             return FieldResult::Cancelled;
+        }
+        if !self.host.pointer_still_lent(self.win.win) {
+            return FieldResult::Failed(copy::BACKGROUND_TYPING);
         }
         if ctx.gate.is_paused()
             || !step::review_intact(ctx, self.epoch)
@@ -309,6 +317,7 @@ pub(super) async fn input_in_front(
     }
     let selector = Selector::within(&obs.snap, field);
     let input = FieldInput {
+        host,
         ctx,
         win,
         ticket,

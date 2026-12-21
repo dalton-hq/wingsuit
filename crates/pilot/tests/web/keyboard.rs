@@ -641,3 +641,148 @@ async fn a_direct_editor_click_reports_the_focus_that_the_new_observation_proves
     assert!(point_clicks(&p).is_empty());
     assert!(observation(&llm, 1).contains("field has keyboard focus"));
 }
+
+fn input_policy(enabled: bool) -> PilotEvent {
+    PilotEvent::Config(Arc::new(PilotConfig {
+        always_allow_mouse_keyboard: enabled,
+        ..PilotConfig::default()
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_allow_uses_the_keyboard_only_when_needed_and_is_not_a_timed_loan() {
+    let (p, _) = editor(&[DRAFT, SOLVED, VERDICT, DRAFT, SOLVED, VERDICT]);
+    let original = p.fake.snapshot_of(guide_page().info.win).unwrap();
+    send(&p, input_policy(true)).await;
+    panel(&p, "prepare a question about the café").await;
+    assert!(bars(&p.ui).iter().all(|b| b.borrow_id.is_none()));
+    assert_eq!(typed(&p.fake).len(), 2);
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert!(pressed(&p.fake).is_empty());
+
+    p.fake.add_window(original);
+    send(&p, input_policy(false)).await;
+    type_in(&p, "prepare a question about the café").await;
+    until(|| bars(&p.ui).iter().any(|b| b.borrow_id.is_some())).await;
+    assert_eq!(typed(&p.fake).len(), 3);
+    assert_eq!(foreground_calls(&p), [true, false]);
+    let id = bars(&p.ui).iter().find_map(|b| b.borrow_id).unwrap();
+    allow_keyboard(&p, id).await;
+    assert_eq!(foreground_calls(&p), [true, false, true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_allow_can_answer_an_open_input_request() {
+    let (p, _) = editor(&[DRAFT, SOLVED, VERDICT]);
+    keyboard_ask(&p).await;
+    send(&p, input_policy(true)).await;
+    idle(&p).await;
+    assert_eq!(typed(&p.fake).len(), 2);
+    assert_eq!(foreground_calls(&p), [true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_allow_is_inactive_without_an_interactive_shell() {
+    for headless in [true, false] {
+        let (p, _) = editor(&[DRAFT]);
+        send(
+            &p,
+            PilotEvent::Config(Arc::new(PilotConfig {
+                headless,
+                always_allow_mouse_keyboard: true,
+                ..PilotConfig::default()
+            })),
+        )
+        .await;
+        if !headless {
+            send(&p, PilotEvent::Shell { attached: false }).await;
+        }
+        panel(&p, "prepare a question about the café").await;
+        assert!(bars(&p.ui).iter().all(|b| b.borrow_id.is_none()));
+        assert!(foreground_calls(&p).is_empty());
+        assert!(pressed(&p.fake).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_allow_does_not_preempt_a_background_click() {
+    let (probe, _, llm) = page_pilot_on(order_form(), &[SOLVED]);
+    panel(&probe, "tick bacon").await;
+    let bacon = number(&observation(&llm, 0), "Bacon");
+    let tick =
+        format!(r#"{{"note":"Ticking","actions":[{{"do":"click","n":{bacon}}}],"done":false}}"#);
+    let win = order_form().info.win;
+    let (p, _, _) = page_pilot_on(order_form(), &[&tick, &tick, &tick, SOLVED, VERDICT]);
+    p.fake.pointer_only(win);
+    p.fake.set_capture(win, drawn_board().1);
+    send(&p, input_policy(true)).await;
+    panel(&p, "tick bacon").await;
+    assert_eq!(clicks(&p.fake), ["m:40"]);
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert!(pointer_asks(&p).is_empty());
+    assert_eq!(point_clicks(&p), [(60., 162., true)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_allow_can_be_revoked_while_another_agent_holds_the_screen() {
+    for event in [
+        input_policy(false),
+        PilotEvent::Shell { attached: false },
+        PilotEvent::Stop {
+            agent: None,
+            t_ns: now_ns(),
+        },
+    ] {
+        let (p, _) = editor(&[DRAFT]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let holder = p.pilot.agents().lend("B", &cancel, |_| {}).await.unwrap();
+        send(&p, input_policy(true)).await;
+        type_in(&p, "prepare a question about the café").await;
+        until(|| {
+            status(&p)
+                .agents
+                .iter()
+                .any(|a| a.steps.iter().any(|s| s.text == copy::waiting_for("B")))
+        })
+        .await;
+        send(&p, event).await;
+        until(|| p.pilot.tx.capacity() == p.pilot.tx.max_capacity()).await;
+        drop(holder);
+        idle(&p).await;
+        assert!(foreground_calls(&p).is_empty());
+        assert_eq!(typed(&p.fake).len(), 1);
+        assert!(pressed(&p.fake).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabling_always_allow_requires_a_fresh_loan_before_return() {
+    let (p, _) = editor(&[DRAFT, PRESS_RETURN]);
+    let win = guide_page().info.win;
+    let tx = p.pilot.tx.clone();
+    let revoked = std::sync::atomic::AtomicBool::new(false);
+    p.fake.on_read(win, move |s| {
+        s.elements[1].focused = true;
+        if s.elements[1].value.as_deref() == Some("Look at café #3?")
+            && !revoked.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tx.try_send(input_policy(false)).unwrap();
+        }
+    });
+    send(&p, input_policy(true)).await;
+    type_in(&p, "Type a question and submit it with Return").await;
+    until(|| bars(&p.ui).iter().any(|b| b.borrow_id.is_some())).await;
+    assert_eq!(typed(&p.fake).len(), 2);
+    assert_eq!(foreground_calls(&p), [true, false]);
+    assert!(pressed(&p.fake).is_empty());
+    send(
+        &p,
+        PilotEvent::Stop {
+            agent: None,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    idle(&p).await;
+    assert!(pressed(&p.fake).is_empty());
+}

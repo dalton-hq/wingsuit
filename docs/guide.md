@@ -6,7 +6,9 @@ The [README](../README.md) is the short version. This page has the details: what
 
 Steps that normally have a countdown run as soon as the other checks pass. There is no countdown on screen or spoken warning. This includes requests from the pill, voice, CLI and MCP. Check the recipient, amount or file name before asking. **Stop** and **Esc Esc** cancel pending work and cannot undo an action already sent to an app.
 
-Questions, cloud consent and requests to borrow your mouse and keyboard still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
+By default, Wingsuit asks before using your mouse or keyboard in the foreground. To skip that prompt across apps, turn on **Settings → Safety → Always allow mouse and keyboard**. This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
+
+Questions and cloud consent still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
 
 <details>
 <summary>See the Safety settings</summary>
@@ -41,9 +43,9 @@ A document a page embeds is part of the page: a form, a player, a dialog, an ad.
 
 The agent follows its own clicks, to another site or into a new tab. If you switch the browser to another of your tabs while it works, that tab is hidden from it: it sees nothing there, and opens its own page again if it still needs it. Pages on your own Mac work too. Say the address, as in "test the sign-up form on localhost:3000".
 
-On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself. If a control only responds to your mouse or keyboard, Wingsuit asks before borrowing them.
+On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself.
 
-If an app explicitly rejects background typing in an empty field, the agent can reconsider the edit before asking for your keyboard. Wingsuit uses your keyboard only after you agree. It checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
+If an app explicitly rejects background typing in an empty field, the agent can reconsider the edit before using your keyboard. Even with permission, Wingsuit checks that the field and its contents still match, types into that field, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
 
 When a window shows several places you could write, Wingsuit checks which item owns the editor before it writes or sends. It uses the active window title, headings, selection and editor label, along with a screenshot when permitted. A name in a list of places you could open is insufficient. If the name you gave can’t be verified or the view changes, the agent takes another look. It remembers possible sends during the request, even after a draft clears. If the check is unavailable, it pauses before that step.
 

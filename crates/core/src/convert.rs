@@ -41,6 +41,7 @@ pub fn pilot_config(cfg: &Config) -> PilotConfig {
         loop_limit: cfg.agents.loop_limit as usize,
         max_agents: cfg.agents.max_agents as usize,
         capture_only_leased: s.capture_only_leased,
+        always_allow_mouse_keyboard: s.always_allow_mouse_keyboard,
         blackout: s.blackout.clone(),
         sensitive: s.sensitive_apps.clone(),
         listen_mode: match cfg.general.listen_mode {
