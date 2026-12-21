@@ -37,7 +37,7 @@ enum ReleaseFeed {
     // Leave room for releases that include the local runtimes in the app.
     static let archiveLimit = 512 * 1_048_576
 
-    static func download(_ url: URL, to file: URL, progress: (Double) -> Void) async throws -> Data {
+    static func download(_ url: URL, to file: URL, progress: (DownloadProgress) -> Void) async throws -> Data {
         let sig = try signature(await fetch(url.appendingPathExtension("sig"), limit: 256))
         try await fetchArchive(url, to: file, limit: archiveLimit, progress: progress)
         return sig
@@ -101,33 +101,18 @@ enum ReleaseFeed {
             && (url.host == "github.com" || url.host == "release-assets.githubusercontent.com")
     }
 
-    /// The metadata endpoint is fixed. Only downloads can redirect to GitHub's asset store.
-    private final class Redirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest) async -> URLRequest? {
-            guard task.originalRequest?.url?.host == "github.com", let url = request.url,
-                  allowsRedirect(to: url) else { return nil }
-            return request
-        }
-    }
-
     static func fetch(_ url: URL, limit: Int, config: URLSessionConfiguration = .ephemeral) async throws -> Data {
-        var data = Data()
-        try await stream(url, limit: limit, config: config, timeout: 30) { data.append($0) }
-        return data
+        try await stream(url, limit: limit, config: config, timeout: 30)
     }
 
     static func fetchArchive(_ url: URL, to file: URL, limit: Int,
                              config: URLSessionConfiguration = .ephemeral,
-                             progress: (Double) -> Void = { _ in }) async throws {
+                             progress: (DownloadProgress) -> Void = { _ in }) async throws {
         try Data().write(to: file, options: .withoutOverwriting)
         do {
             let output = try FileHandle(forWritingTo: file)
-            defer { try? output.close() }
-            try await stream(url, limit: limit, config: config, timeout: 30 * 60, progress: progress) {
-                try output.write(contentsOf: $0)
-            }
+            _ = try await stream(url, limit: limit, config: config, timeout: 30 * 60,
+                                 output: output, progress: progress)
         } catch {
             try? FileManager.default.removeItem(at: file)
             throw error
@@ -135,52 +120,134 @@ enum ReleaseFeed {
     }
 
     private static func stream(_ url: URL, limit: Int, config: URLSessionConfiguration, timeout: TimeInterval,
-                               progress: (Double) -> Void = { _ in },
-                               receive: (Data) throws -> Void) async throws {
+                               output: FileHandle? = nil,
+                               progress: (DownloadProgress) -> Void = { _ in }) async throws -> Data {
         try Task.checkCancellation()
         guard url == endpoint || (url.host == "github.com" && allowsRedirect(to: url)) else { throw Problem.request }
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: config)
+        let transfer = Transfer(limit: limit, output: output)
+        let session = URLSession(configuration: config, delegate: transfer, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url)
         request.setValue("Wingsuit-Updater", forHTTPHeaderField: "User-Agent")
         if url == endpoint { request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
-        let (bytes, response) = try await session.bytes(for: request, delegate: Redirects())
-        let status = (response as? HTTPURLResponse)?.statusCode
-        if status == 404, url == endpoint { throw Problem.unavailable }
-        guard status == 200 else { throw Problem.request }
-        let total = response.expectedContentLength
-        guard total <= limit else { throw Problem.tooLarge }
-        // Show at most one update per percentage point, reserving 100% for a finished stream.
-        var percent = 0
-        if total > 0 { progress(0) }
-        // Content-Length can be absent or refer to compressed bytes. Enforce the limit while reading.
-        let chunkSize = 64 * 1024
-        var chunk = [UInt8]()
-        chunk.reserveCapacity(chunkSize)
-        var count = 0
-        for try await byte in bytes {
-            guard count < limit else { throw Problem.tooLarge }
-            count += 1
-            chunk.append(byte)
-            if chunk.count == chunkSize {
-                try Task.checkCancellation()
-                try receive(Data(chunk))
-                chunk.removeAll(keepingCapacity: true)
-                if total > 0 {
-                    let next = min(count * 100 / Int(total), 99)
-                    if next > percent {
-                        percent = next
-                        progress(Double(percent) / 100)
-                    }
-                }
-            }
+        session.dataTask(with: request).resume()
+        // Keep callbacks on the caller's task. Cancellation also wakes a stalled download.
+        for try await value in transfer.updates.stream {
+            try Task.checkCancellation()
+            progress(value)
         }
         try Task.checkCancellation()
-        if !chunk.isEmpty { try receive(Data(chunk)) }
-        if total > 0 { progress(1) }
+        return transfer.body
+    }
+
+    /// URLSession serializes these callbacks on its private delegate queue. Only small
+    /// metadata responses accumulate in memory, read by the caller after completion.
+    private final class Transfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let updates = AsyncThrowingStream.makeStream(of: DownloadProgress.self, bufferingPolicy: .bufferingNewest(4))
+        private let limit: Int
+        private let output: FileHandle?
+        private var meter: DownloadMeter?
+        private(set) var body = Data()
+        private var failure: Error?
+
+        init(limit: Int, output: FileHandle?) {
+            self.limit = limit
+            self.output = output
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            guard task.originalRequest?.url?.host == "github.com", let url = request.url,
+                  allowsRedirect(to: url) else { return nil }
+            return request
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            let status = (response as? HTTPURLResponse)?.statusCode
+            // A multipart response must never reset the byte limit.
+            if meter != nil || response.mimeType?.hasPrefix("multipart/") == true { failure = Problem.request }
+            else if status == 404, dataTask.originalRequest?.url == endpoint { failure = Problem.unavailable }
+            else if status != 200 { failure = Problem.request }
+            else if response.expectedContentLength > limit { failure = Problem.tooLarge }
+            guard failure == nil else { return completionHandler(.cancel) }
+
+            let size = response.expectedContentLength
+            let start = nowNs()
+            let transfer = DownloadMeter(total: size > 0 ? Int(size) : nil, start: start)
+            meter = transfer
+            if output != nil { updates.continuation.yield(transfer.progress(at: start)) }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard failure == nil else { return }
+            do {
+                // Length may be missing or describe compressed bytes. Check before writing.
+                guard let received = meter?.received else { throw Problem.request }
+                guard data.count <= limit - received else { throw Problem.tooLarge }
+                if let output { try output.write(contentsOf: data) }
+                else { body.append(data) }
+                if let value = meter?.record(data.count, at: nowNs()), output != nil {
+                    updates.continuation.yield(value)
+                }
+            } catch {
+                failure = error
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            do {
+                try output?.close()
+                if let error = failure ?? error { throw error }
+                guard let meter else { throw Problem.request }
+                if output != nil { updates.continuation.yield(meter.progress(at: nowNs())) }
+                updates.continuation.finish()
+            } catch {
+                updates.continuation.finish(throwing: error)
+            }
+        }
+    }
+}
+
+struct DownloadProgress: Equatable, Sendable {
+    let received: Int
+    let total: Int?
+    var bytesPerSecond: Int? = nil
+
+    var fraction: Double? { total.map { min(1, Double(received) / Double($0)) } }
+}
+
+/// Report the first bytes promptly, then at most four times a second. The rate is
+/// the average since the response headers arrived, excluding the signature request.
+struct DownloadMeter {
+    let total: Int?
+    let start: UInt64
+    private var lastReport: UInt64?
+    private(set) var received = 0
+
+    init(total: Int?, start: UInt64) {
+        self.total = total
+        self.start = start
+    }
+
+    func progress(at now: UInt64) -> DownloadProgress {
+        let elapsed = now - start
+        let rate = elapsed >= 500_000_000 ? Int(Double(received) * 1e9 / Double(elapsed)) : nil
+        return DownloadProgress(received: received, total: total, bytesPerSecond: rate)
+    }
+
+    mutating func record(_ bytes: Int, at now: UInt64) -> DownloadProgress? {
+        received += bytes
+        if let total, received >= total { return nil }
+        if let lastReport, now - lastReport < 250_000_000 { return nil }
+        lastReport = now
+        return progress(at: now)
     }
 }

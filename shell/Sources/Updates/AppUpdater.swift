@@ -6,12 +6,12 @@ import Combine
 final class AppUpdater: ObservableObject {
     enum Phase: Equatable {
         case idle, checking, current, available(AppRelease), failed(String)
-        case downloading(AppRelease, Double?), installing(AppRelease)
+        case updating(AppRelease, UpdateStep)
 
         var menuTitle: String {
             switch self {
             case .checking: return "Checking for Updates…"
-            case .downloading, .installing: return "Updating Wingsuit…"
+            case .updating: return "Updating Wingsuit…"
             case let .available(release): return "Update to \(release.version) and Restart"
             default: return "Check for Updates…"
             }
@@ -19,7 +19,7 @@ final class AppUpdater: ObservableObject {
 
         var inProgress: Bool {
             switch self {
-            case .checking, .downloading, .installing: return true
+            case .checking, .updating: return true
             default: return false
             }
         }
@@ -48,7 +48,7 @@ final class AppUpdater: ObservableObject {
     var onChange: (String, Bool) -> Void = { _, _ in }
     var savePreference: (Bool) -> Void = { _ in }
     var lookup: @MainActor (String) async throws -> AppRelease? = ReleaseFeed.latest
-    typealias Progress = @MainActor @Sendable (Double?) -> Void
+    typealias Progress = @MainActor @Sendable (UpdateStep) -> Void
     typealias Restart = @MainActor () throws -> Void
     var prepare: @MainActor (AppRelease, @escaping Progress) async throws -> Restart = { _, _ in
         throw UpdateInstaller.Problem.location
@@ -114,14 +114,14 @@ final class AppUpdater: ObservableObject {
         background = false
         switch phase {
         case .checking: phase = .idle
-        case let .downloading(release, _), let .installing(release): phase = .available(release)
+        case let .updating(release, _): phase = .available(release)
         default: break
         }
     }
 
     func perform() {
         switch phase {
-        case .checking, .downloading, .installing: break
+        case .checking, .updating: break
         case let .available(release): install(release)
         default: check(automatically: false)
         }
@@ -152,7 +152,7 @@ final class AppUpdater: ObservableObject {
         guard blocker == nil else { return }
         let id = UUID()
         downloadID = id
-        phase = preparedRestart == nil ? .downloading(release, nil) : .installing(release)
+        phase = .updating(release, preparedRestart == nil ? .downloading(nil) : .preparing)
         operation = Task { @MainActor in
             do {
                 try Task.checkCancellation()
@@ -160,10 +160,10 @@ final class AppUpdater: ObservableObject {
                 if let preparedRestart {
                     restart = preparedRestart
                 } else {
-                    restart = try await prepare(release) { [weak self] fraction in
+                    restart = try await prepare(release) { [weak self] step in
                         // A queued callback may arrive during a retry of the same version.
-                        guard let self, self.downloadID == id, case .downloading = self.phase else { return }
-                        self.phase = fraction.map { .downloading(release, $0) } ?? .installing(release)
+                        guard let self, self.downloadID == id else { return }
+                        self.phase = .updating(release, step)
                     }
                 }
                 guard !Task.isCancelled else { return }
