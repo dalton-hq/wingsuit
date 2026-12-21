@@ -245,8 +245,10 @@ private func slotRow(_ slot: ModelSlot) -> SettingsRow {
 }
 
 /// The sidebar pages, in the PDF's order.
+/// Sidebar destinations shared by menu actions and in-app warnings.
 enum SettingsSection: String, CaseIterable {
-    case general, voice, models, safety, bar, instructions, latency
+    // Declaration order sets the order of pages in the sidebar.
+    case general, voice, models, privacy, safety, bar, instructions, latency
 
     static let modelsAndSafety = SettingsSection.models
 
@@ -255,6 +257,8 @@ enum SettingsSection: String, CaseIterable {
         case .general: return "General"
         case .voice: return "Voice"
         case .models: return "Models"
+        // Keep macOS access separate from action rules.
+        case .privacy: return "Privacy"
         case .safety: return "Safety"
         case .bar: return "Bar and overlay"
         case .instructions: return "Custom instructions"
@@ -297,6 +301,8 @@ enum SettingsSection: String, CaseIterable {
                     row("Ollama address", "Where local models run, on this Mac", .ollamaURL),
                 ], folded: true),
             ]
+        // Privacy displays the existing Models and Safety controls below its live checks.
+        case .privacy: return []
         case .safety:
             return [
                 SettingsGroup(heading: "Actions and privacy", rows: [
@@ -335,7 +341,7 @@ enum SettingsOptions {
     static let kevEndpoint = "http://127.0.0.1:8080/v1/systemone"
     static let layaEndpoint = "http://127.0.0.1:8081/v1/systemone"
     /// The core's default `models.ollama_url`.
-    static let ollamaURL = "http://127.0.0.1:11434"
+    static let ollamaURL = LocalPlan.endpoint
 
     /// "Kev · the picker's server · 127.0.0.1:8080": the quick-questions entry that reuses the picker.
     static func pickerServerLabel(_ endpoint: String) -> String {
@@ -495,6 +501,10 @@ final class SettingsModel: ObservableObject {
     @Published var latency: [LatencyRow]
     /// The page shown. Models and safety first, as on page 5; "Fix it" on a toast opens it too.
     @Published var section: SettingsSection = .models
+    /// Samples use an inert checklist until the app supplies its live model.
+    var permissions = SetupModel(state: SetupState())
+    /// The row that led here from the panel or pill.
+    @Published var permissionFocus: SetupItem?
     /// The core's latest `models.report`: whether Claude works, and what Ollama has.
     @Published var report: ModelsReport?
     /// The consent prompt under the provider switch, while open.
@@ -680,7 +690,8 @@ final class SettingsModel: ObservableObject {
         // Ask again while the page is on screen: when the core comes back (a restart, or a question
         // lost while it was away), and once the core has a change. A change is compared with the
         // last request, not the last snapshot: an address typed here is already in `values`.
-        if visible, section == .models, cameBack || Self.asks.contains(where: { askedWith[$0] != values[$0] }) {
+        if visible, section == .models || section == .privacy,
+           cameBack || Self.asks.contains(where: { askedWith[$0] != values[$0] }) {
             requestModels()
         }
     }
@@ -695,28 +706,36 @@ final class SettingsModel: ObservableObject {
         send(.modelsRequest(id: lastRequest))
     }
 
-    /// The window came on screen, at `section` or where it was. Models asks the core at once.
+    /// Models and Privacy refresh provider status when opened.
     func opened(at section: SettingsSection?) {
         visible = true
         show(section ?? self.section)
     }
 
-    /// The window closed: the page asks the core nothing until it opens again, and an "Other…" field
-    /// closes.
+    /// Closing Settings ends live checks and clears temporary edits.
     func closed() {
         visible = false
+        // Stop polling even if the window keeps its last page alive.
+        permissions.privacyVisible = false
+        permissionFocus = nil
         editing = nil
     }
 
-    /// Shows a page. The Models page asks the core what it can offer each time it comes up.
+    /// Keep background checks tied to the selected page.
     func show(_ s: SettingsSection) {
         if s != section {
             editing = nil  // an "Other…" field closes with its page, as does adding a provider
             adding = nil
         }
         section = s
-        if visible, s == .models {
-            LocalModels.shared.checkAgain()
+        // Poll only while the user can see the permission rows.
+        permissions.privacyVisible = visible && s == .privacy
+        // A later sidebar visit should start with the whole list.
+        if s != .privacy { permissionFocus = nil }
+        // The shared cloud switch needs provider status on both pages.
+        if visible, s == .models || s == .privacy {
+            // Privacy does not need to check local downloads.
+            if s == .models { LocalModels.shared.checkAgain() }
             requestModels()
         }
     }
@@ -839,6 +858,7 @@ struct SettingsView: View {
     static let sidebarWidth: CGFloat = 220
     static let titleColumn: CGFloat = 250
 
+    /// Show the selected page beside the settings sidebar.
     var body: some View {
         HStack(spacing: 0) {
             sidebar
@@ -847,6 +867,8 @@ struct SettingsView: View {
                 page.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 ScrollView { page.frame(maxWidth: .infinity, alignment: .topLeading) }
+                    // Reset the scroll position when a warning points to a different row.
+                    .id(model.permissionFocus)
             }
         }
     }
@@ -881,10 +903,16 @@ struct SettingsView: View {
         .background(Theme.fieldFill.opacity(0.5))
     }
 
+    /// Choose a custom page or build the controls from the section's groups.
     @ViewBuilder private var page: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if section == .latency {
+            // Keep the system grants above Wingsuit's own preferences.
+            if section == .privacy {
+                PrivacyPage(model: model, setup: model.permissions, pickApp: pickApp)
+            // Keep timing data in its own table.
+            } else if section == .latency {
                 LatencyTable(rows: model.latency)
+            // Other pages use the standard grouped controls.
             } else {
                 ForEach(Array(section.groups.enumerated()), id: \.offset) { i, group in
                     if i > 0 { Rectangle().fill(Theme.fieldBorder).frame(height: 1).padding(.vertical, 24) }
@@ -908,12 +936,16 @@ struct SettingsView: View {
                     }
                     if open {
                         switch group.kind {
+                        // Keep Kev visible beside model choices even in cloud mode.
                         case .model:
+                            KevCard().padding(.bottom, 12)
                             ModelGroupView(group: group, model: model, pickApp: pickApp)
                         case .providers:
                             ProvidersView(model: model)
                         case .rows:
                             VStack(alignment: .leading, spacing: 18) {
+                                // Show setup beside the listening mode that depends on Kev.
+                                if section == .voice { KevCard() }
                                 ForEach(group.rows, id: \.title) { row in
                                     SettingsRowView(row: row, model: model, pickApp: pickApp)
                                 }
@@ -932,12 +964,82 @@ struct SettingsView: View {
     }
 }
 
+/// Use Setup's cards for macOS and the original controls for Wingsuit choices.
+private struct PrivacyPage: View {
+    /// Saved app choices come from the core.
+    @ObservedObject var model: SettingsModel
+    /// macOS grants can change while the window is open.
+    @ObservedObject var setup: SetupModel
+    /// Relaunch must wait for active downloads.
+    @ObservedObject var local = LocalModels.shared
+    /// Kev also installs inside the running app.
+    @ObservedObject var kev = KevModel.shared
+    /// Use the same app chooser as Safety.
+    var pickApp: (String) -> String?
+
+    /// Only the cloud choice and app rules belong beside the grants.
+    private var choices: [SettingsRow] {
+        SettingsSection.models.rows.filter { $0.controls == [.localOnly] } +
+            SettingsSection.safety.rows.filter { !$0.controls.isEmpty }
+    }
+
+    /// Keep the affected permission in view even in a small window.
+    var body: some View {
+        // Skip the background driver and optional cloud check.
+        let grants: [SetupRow] = rows(setup.state).filter { SetupPanes.permissions[$0.item] != nil }
+        // Count confirmed grants only.
+        let enabled: Int = grants.filter { $0.dot == .green }.count
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("macOS permissions").font(.system(size: Ramp.title, weight: .semibold))
+                Spacer()
+                Text("\(enabled) of \(grants.count) enabled").foregroundStyle(Theme.secondary)
+                PillButton.secondary(SetupCopy.checkAgain) { setup.refresh() }
+            }
+            Text("In System Settings → Privacy & Security, choose the permission and turn on Wingsuit.")
+                .foregroundStyle(Theme.secondary).padding(.bottom, 6)
+            // A direct link moves only the selected row to the top.
+            ForEach(grants.sorted { $0.item == model.permissionFocus && $1.item != model.permissionFocus }, id: \.item) { row in
+                SetupRowView(manage: {
+                    // Granted permissions can only be changed in macOS.
+                    if let pane = SetupPanes.permissions[row.item] { setup.perform(.openPane(pane)) }
+                }, row: row, primary: row.item == model.permissionFocus, onEvent: setup.send)
+                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(
+                    row.item == model.permissionFocus ? Theme.accentInk : Color.clear, lineWidth: 1))
+            }
+            // Give the user one restart after all grants are set.
+            if relaunchOffered(setup.state) {
+                HStack {
+                    Text(local.downloading || kev.busy ? "Finish downloading before restarting." :
+                         "After changing access, relaunch once to apply it.").foregroundStyle(Theme.secondary)
+                    Spacer()
+                    PillButton.secondary(SetupCopy.relaunch) { setup.send(.relaunchTapped) }
+                        .disabled(local.downloading || kev.busy)
+                }
+            }
+            Button("Choose a microphone or listening mode in Voice") { model.show(.voice) }
+                .buttonStyle(.link).padding(.top, 4)
+            Divider().padding(.vertical, 12)
+            Text("Wingsuit privacy choices").font(.system(size: Ramp.title, weight: .semibold))
+            // Reuse the exact controls so consent and app lists have one owner.
+            VStack(alignment: .leading, spacing: 18) {
+                // Render the same setting rows so edits also appear in Models and Safety.
+                ForEach(choices, id: \.title) { row in
+                    SettingsRowView(row: row, model: model, pickApp: pickApp)
+                }
+            }.padding(.top, 6)
+        }
+        .font(.system(size: 12)).foregroundStyle(Theme.text)
+    }
+}
+
 /// A title and subtitle on the left, the controls on the right.
 struct SettingsRowView: View {
     var row: SettingsRow
     @ObservedObject var model: SettingsModel
     var pickApp: (String) -> String?
 
+    /// Display the current choice beside the control that changes it.
     var body: some View {
         let shown = row.visible(model.values)
         let hint = row.controls == [.microphone] ? model.microphone.hint
@@ -960,7 +1062,8 @@ struct SettingsRowView: View {
                 }
                 if row.controls == [.pickerEndpoint],
                    let chip = SettingsOptions.modelChip(model.value(.pickerModel)?.stringValue ?? "") {
-                    Text(chip)
+                    // Distinguish the saved choice from a model suggestion.
+                    Text("Selected · " + chip)
                         .font(.system(size: Ramp.footnote, weight: .semibold))
                         .foregroundStyle(Theme.text)
                         .fixedSize()
@@ -1189,6 +1292,7 @@ struct ModelGroupView: View {
         }
     }
 
+    /// Show the saved model and any suggested alternative for this role.
     private func slotRow(_ slot: ModelSlot) -> some View {
         let current = model.current(slot)
         let best = model.suggestion(slot)
@@ -1196,10 +1300,13 @@ struct ModelGroupView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ModelButton(label: ModelCatalog.title(current, report: model.report), current: current, slot: slot,
                             model: model) { model.choose(slot, $0) }
+                // Avoid suggesting the model the user already selected.
                 if let best, best.id != current {
                     Button { model.choose(slot, best.id) } label: {
-                        (Text("Suggested: ").foregroundStyle(Theme.secondary)
-                            + Text(ModelCatalog.title(best.id, report: model.report)).foregroundStyle(Theme.accentInk))
+                        // Look up the model label so users can compare it with the current choice.
+                        let title = ModelCatalog.title(best.id, report: model.report)
+                        Text("Suggested: \(Text(title).foregroundStyle(Theme.accentInk))")
+                            .foregroundStyle(Theme.secondary)
                             .font(.system(size: 12))
                             .lineLimit(1)
                     }

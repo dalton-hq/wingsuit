@@ -4,6 +4,8 @@
 
 Drag **Wingsuit.app** to Applications and open it. In Setup, download the local model or choose a provider in Settings → Models. Grant [the four permissions](permissions.md), then relaunch when prompted. The download includes the desktop driver and speech tools. You can skip the Terminal steps below. See [first launch](../README.md#quick-start) for details.
 
+For **Always** listening, use the Kev card in Setup or Settings → Voice. You can skip Kev if you hold or tap ⌥ Space or type your requests. Let any model downloads finish before relaunching.
+
 If you switch from an older download to an interim release, macOS may ask you to approve access again. Interim updates and reinstalls use the same certificate, so those grants should carry over. Switching to the first Developer ID release may trigger one more round of approvals. Open **Setup…** from the Wingsuit menu to check access. See [If something asks again](#if-something-asks-again).
 
 ## Building from source
@@ -93,10 +95,10 @@ Build and open the app (`make app && open shell/build/Wingsuit.app`). On first l
 
 | Order | Permission | Why Wingsuit needs it | How macOS asks | Pane |
 |---|---|---|---|---|
-| 1 | **Microphone** | to hear your voice commands on this Mac | a dialog: click **Allow** | Privacy & Security › Microphone |
-| 2 | **Accessibility** | to read windows and click buttons for you | a dialog, then turn on **Wingsuit** in Settings | Privacy & Security › Accessibility |
-| 3 | **Input Monitoring** | to detect a double Esc and pause when you type | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
-| 4 | **Screen & System Audio Recording** | to see the window you ask Wingsuit to work in | turn on **Wingsuit** in Settings, then **Quit & Reopen** (or quit and reopen it from the menu) | Privacy & Security › Screen & System Audio Recording |
+| 1 | **Microphone** | to hear voice commands and use Always listening on this Mac | a dialog: click **Allow** | Privacy & Security › Microphone |
+| 2 | **Accessibility** | to read controls, click buttons and type in other apps | a dialog, then turn on **Wingsuit** in Settings | Privacy & Security › Accessibility |
+| 3 | **Input Monitoring** | to stop all agents when you press Esc twice and pause an agent when you take over | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
+| 4 | **Screen & System Audio Recording** | to read text in windows that Accessibility cannot read | turn on **Wingsuit** in Settings, then **Quit & Reopen** (or quit and reopen it from the menu) | Privacy & Security › Screen & System Audio Recording |
 
 To open a pane yourself:
 
@@ -113,7 +115,7 @@ These anchors were checked against this Mac's System Settings (macOS 26.5).
 
 **Not needed by Wingsuit.app: Full Disk Access, Automation for any app, or an admin password.** The only Automation prompts are for developers running `make eval`: see [Only for `make eval`](#only-for-make-eval).
 
-Only these **Allow…** buttons ask macOS. Pressing ⌥Space (or the panel's mic) before the Microphone is granted never raises a prompt: the bar says "Microphone is off" and points to **Setup…**.
+Only the **Allow…** buttons in Setup and Settings → Privacy ask macOS for access. If you press ⌥ Space or the panel’s mic before granting access, the bar shows a microphone warning. Open it to check the permission in Privacy.
 
 Relaunch once at the end, even if macOS didn't offer to, because the embedded cua-driver reads its grants only at start. The Setup window offers **Relaunch Wingsuit** when Input Monitoring or Screen Recording is still off after you asked, and when Accessibility turned on while the window was open. The new copy starts only after the old one has quit. If the old core is still shutting down, the new copy's core waits up to 3 seconds for it to finish, and the app uses whichever core answers. After the relaunch, every row in the Setup window is green, and the window doesn't open on its own again. It stays available as **Setup…** in the menu-bar menu.
 
@@ -210,3 +212,15 @@ make setup-evals         # asks for each permission; stay at the keyboard
 ```
 
 It prints what it is about to do before each prompt. Allow your terminal for every app it lists, and turn your terminal on under Privacy & Security › Accessibility if it asks. On success it records `~/Library/Application Support/Wingsuit/evals-setup-ok`, and `make eval` refuses to start without that file.
+
+## Rebuild the same app
+
+Use `make dev` when you want to try code from another branch or test local edits. To use the installed version again without rebuilding, open `/Applications/Wingsuit.app` as usual.
+
+Quit Wingsuit, switch to the branch you want to try, then run `make dev` from the repository root. This runs [the local build script](../scripts/dev.sh). **It replaces the app in Applications.** To switch back, repeat these steps on the original branch.
+
+- The script checks that Wingsuit is closed and that the destination belongs to Wingsuit.
+- It builds the app in a temporary folder and checks its signing identity before moving the installed copy.
+- It keeps a backup during the move. If the move fails, it tries to restore that backup. If the move succeeds, it removes the backup and opens Wingsuit.
+
+All branches use the same settings, traces and logs in `~/Library/Application Support/Wingsuit`. Keep the Wingsuit Dev keychain so macOS can recognize future builds. The first switch from an ad-hoc build may require permission again.

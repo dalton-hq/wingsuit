@@ -25,14 +25,10 @@ enum SetupActions {
     /// After setup was completed once, a permission that is off again is named on the bar instead of
     /// reopening the window. Not asked yet (the mic before its first use) is not "off".
     static func missingNote(_ perms: PermissionSnapshot) -> BarState? {
-        let off: [(Bool, SetupItem)] = [
-            (perms.mic == .denied, .microphone),
-            (!perms.accessibility, .accessibility),
-            (!perms.inputMonitoring, .inputMonitoring),
-            (!perms.screenRecording, .screenRecording),
-        ]
-        guard let item = off.first(where: { $0.0 })?.1 else { return nil }
-        return offNote(item)
+        // Follow Setup order and leave a first microphone request to the user's action.
+        SetupItem.allCases.first {
+            SetupPanes.permissions[$0] != nil && !perms.allows($0) && ($0 != .microphone || perms.mic == .denied)
+        }.map(offNote)
     }
 
     /// The one row whose button is primary: the first permission still to allow. Check again and the
@@ -41,9 +37,17 @@ enum SetupActions {
         rows.first { $0.button == SetupCopy.grant || $0.button == SetupCopy.openSettings }?.item
     }
 
-    /// "<Permission> is off / Open Setup… in the Wingsuit menu", for the bar.
+    /// Match only Wingsuit's own permission notices, never a normal agent reply.
+    static func permission(for bar: BarState) -> SetupItem? {
+        // Most bar updates carry activity, not a warning.
+        guard bar.kind == .waiting, bar.detail != nil else { return nil }
+        return SetupPanes.permissions.keys.first { offNote($0) == bar }
+    }
+
+    /// Keep the action useful even when the compact bar cuts off the detail.
     static func offNote(_ item: SetupItem) -> BarState {
-        BarState(kind: .waiting, text: "\(SetupCopy.title(item)) is off", detail: "Open Setup… in the Wingsuit menu")
+        BarState(kind: .waiting, text: "\(SetupCopy.title(item)) access is off",
+                 detail: "Allow Wingsuit \(SetupCopy.why(item)).")
     }
 }
 
@@ -80,9 +84,12 @@ enum SetupStatus: Equatable {
     }
 }
 
+/// Guide first launch through permissions and model setup.
 struct SetupView: View {
     var state: SetupState
     @ObservedObject var local = LocalModels.shared
+    /// Both checklists must let the model installer finish.
+    @ObservedObject var kev = KevModel.shared
     var onEvent: (SetupEvent) -> Void = { _ in }
 
     static let size = CGSize(width: 520, height: 600)
@@ -119,8 +126,10 @@ struct SetupView: View {
 
     private var checklist: SetupChecklist { SetupChecklist(state) }
 
+    private var installing: Bool { local.downloading || kev.busy }
+
     private var headline: String {
-        if checklist.showRelaunch && !local.downloading { return "One last restart" }
+        if checklist.showRelaunch && !installing { return "One last restart" }
         if allRequiredGreen(state) { return "You’re ready to go" }
         return state.completed ? "Set up Wingsuit" : "Welcome to Wingsuit"
     }
@@ -140,6 +149,7 @@ struct SetupView: View {
         }
     }
 
+    /// Keep required access and model downloads together in the checklist.
     private var list: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
@@ -154,13 +164,16 @@ struct SetupView: View {
                 Text(notice).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
                     .fixedSize(horizontal: false, vertical: true).padding(.bottom, 12)
             }
-            LocalModelCard(local: local, setup: true)
+            VStack(spacing: 8) {
+                LocalModelCard(local: local, setup: true)
+                KevCard(kev: kev)
+            }
             HStack {
                 Text("Mac permissions").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text)
                 Spacer()
                 Text("\(checklist.granted) of \(checklist.permissions.count) allowed")
                     .font(.system(size: 12).monospacedDigit()).foregroundStyle(Theme.secondary)
-            }.padding(.top, local.phase == .hidden ? 0 : 16).padding(.bottom, 7)
+            }.padding(.top, local.phase == .hidden && kev.phase == .hidden ? 0 : 16).padding(.bottom, 7)
             VStack(spacing: 0) {
                 ForEach(checklist.permissions, id: \.item) { row in
                     if row.item != .microphone {
@@ -189,15 +202,16 @@ struct SetupView: View {
         return false
     }
 
+    /// Keep the completion controls available below the scrollable list.
     private var footer: some View {
         HStack(spacing: 8) {
-            Text(local.downloading ? "Wait for the download before relaunching." : SetupCopy.footer(state) ?? "")
+            Text(installing && checklist.showRelaunch ? "Wait for the download before relaunching." : SetupCopy.footer(state) ?? "")
                 .font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if checklist.showRelaunch {
                 PillButton.primary(SetupCopy.relaunch) { onEvent(.relaunchTapped) }
-                    .disabled(local.downloading).opacity(local.downloading ? 0.5 : 1)
+                    .disabled(installing).opacity(installing ? 0.5 : 1)
             } else if allRequiredGreen(state) {
                 PillButton.primary(SetupCopy.done) { onEvent(.doneTapped) }
             }
@@ -207,12 +221,16 @@ struct SetupView: View {
     }
 }
 
-private struct SetupRowView: View {
+/// Setup and Privacy share the same status, explanation and grant action.
+struct SetupRowView: View {
+    /// Only Privacy offers a way to review an existing grant.
+    var manage: (() -> Void)? = nil
     var row: SetupRow
     /// The window's one primary: the first permission still to allow.
     var primary = false
     var onEvent: (SetupEvent) -> Void
 
+    /// Pair each permission with its current status and next action.
     var body: some View {
         let status = SetupStatus.of(row)
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -227,7 +245,14 @@ private struct SetupRowView: View {
             .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4.5 }
             .accessibilityLabel(Text(SetupView.statusLabel(status)))
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                HStack(spacing: 6) {
+                    Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                    // A written status keeps Privacy readable without color.
+                    if manage != nil {
+                        Text(row.dot == .green ? "On" : "Off").font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(row.dot == .green ? Theme.accentInk : Theme.secondary)
+                    }
+                }
                 Text(sentence(row.why)).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail = row.detail, detail != SetupCopy.relaunchHint {
@@ -237,7 +262,11 @@ private struct SetupRowView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if row.button != nil || row.altButton != nil {
+            // Granted rows have no setup action.
+            if let manage, row.dot == .green {
+                PillButton.secondary("Manage", action: manage)
+            // Pending rows keep Setup’s original buttons.
+            } else if row.button != nil || row.altButton != nil {
                 VStack(alignment: .trailing, spacing: 6) {
                     button(alt: false)
                     button(alt: true)

@@ -400,9 +400,10 @@ func settingsTests() {
         expect(notice?.subtitle.contains("permission") == true, "mouse loans still require permission")
     }
 
+    // Check the sidebar order users see when looking for Privacy.
     test("settings pages: Models splits from Safety") {
         expectEqual(SettingsSection.allCases.map(\.title),
-                    ["General", "Voice", "Models", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
+                    ["General", "Voice", "Models", "Privacy", "Safety", "Bar and overlay", "Custom instructions", "Latency"])
         // One provider switch, then a row per model slot, then the folded Advanced knobs.
         let rows = SettingsSection.models.rows.map(\.title)
         expectEqual(Array(rows.prefix(7)), [
@@ -428,6 +429,37 @@ func settingsTests() {
         expectEqual(model.values["bar.mark_ttl_ms"], .int(2000))  // shown right away
         model.set(.markTtl, .int(2000))
         expectEqual(sent.count, 4)  // no change, nothing sent
+    }
+
+    // Cover mixed setups where only one role uses a local Kev server.
+    test("Kev setup works in cloud mode and leaves custom servers alone") {
+        // Simulate a cloud user who still relies on Kev for Always listening.
+        var settings: [String: JSONValue] = [
+            // Allow cloud requests for other tasks.
+            "privacy.local_only": .bool(false),
+            // Use the server address managed by the bundled installer.
+            "models.quick_endpoint": .string("http://127.0.0.1:8080/v1/systemone"),
+            // Start with the smaller supported model.
+            "models.quick_model": .string("jaredpalmer/kev-0.8b"),
+        ]
+        expectEqual(KevModel.selected(settings), "jaredpalmer/kev-0.8b")
+        // A custom server must remain under the user's control.
+        settings["models.quick_endpoint"] = .string("http://localhost:8090/v1/systemone")
+        expectEqual(KevModel.selected(settings), nil)
+        // The picker can still use local Kev independently.
+        settings["models.picker_endpoint"] = .string("http://127.0.0.1:8080/v1/systemone")
+        // Give the picker a distinct model so the test detects the wrong choice.
+        settings["models.picker_model"] = .string("jaredpalmer/kev-4b")
+        expectEqual(KevModel.selected(settings), "jaredpalmer/kev-4b")
+    }
+
+    // A running server alone cannot prove the requested model is ready.
+    test("Kev must report the selected model before it is ready") {
+        // Simulate the shared alias pointing to the smaller model.
+        let data = Data(#"{"models":[{"name":"kev-latest","run":"jaredpalmer/kev-0.8b"}]}"#.utf8)
+        expect(KevModel.serving("jaredpalmer/kev-0.8b", data: data), "matching Kev")
+        expect(!KevModel.serving("jaredpalmer/kev-4b", data: data), "wrong model")
+        expect(!KevModel.serving("jaredpalmer/kev-0.8b", data: Data()), "no response")
     }
 
     test("the detected model chip names the picker model") {
