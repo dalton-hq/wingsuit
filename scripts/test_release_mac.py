@@ -13,6 +13,7 @@ from unittest.mock import patch
 import zipfile
 
 from scripts import release_mac as release
+from scripts import reuse_interim_onnx as onnx
 
 
 class MacReleaseTests(unittest.TestCase):
@@ -284,3 +285,84 @@ class MacReleaseTests(unittest.TestCase):
                 self.make_build(folder, full_changes=full, compact_changes=compact)
                 with self.assertRaises(ValueError):
                     release.check_build(folder, self.version)
+
+
+class InterimRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.zip = root / "previous full.zip"
+        self.current = root / onnx.LIBRARY
+        self.current.parent.mkdir()
+        self.current.write_bytes(b"runtime:new")
+        self.current.chmod(0o755)
+        self.marker = release.INTERIM_PIN.read_bytes()
+        self.archive()
+        env = patch.dict(os.environ, {"WINGSUIT_PREVIOUS_INTERIM_ZIP": str(self.zip)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.verified = []
+        fake = patch.object(subprocess, "run", side_effect=self.codesign)
+        self.run_tool = fake.start()
+        self.addCleanup(fake.stop)
+
+    def archive(self, kind=stat.S_IFREG, data=b"runtime:old"):
+        with zipfile.ZipFile(self.zip, "w") as package:
+            for path, content, mode in [(onnx.LIBRARY, data, kind),
+                                        ("Resources/InterimSigner.sha1", self.marker, stat.S_IFREG)]:
+                item = zipfile.ZipInfo(release.CONTENTS + path)
+                item.external_attr = (mode | 0o755) << 16
+                package.writestr(item, content)
+
+    def codesign(self, args, *, check, **kwargs):
+        self.assertTrue(check)
+        self.assertEqual(args[0], "/usr/bin/codesign")
+        library = Path(args[-1])
+        if args[1] == "--remove-signature":
+            self.assertNotEqual(library, self.current)
+            library.write_bytes(library.read_bytes().split(b":")[0])
+        else:
+            self.assertIn("--verify", args)
+            self.assertIn("--strict", args)
+            self.assertIn('identifier "dev.wingsuit.app.libonnxruntime"', args[-2])
+            self.assertIn('certificate leaf = H"' + self.marker.decode().strip().lower() + '"', args[-2])
+            self.verified.append(library.read_bytes())
+            if library.read_bytes().endswith(b":untrusted"):
+                raise subprocess.CalledProcessError(1, args)
+
+    def test_reuses_only_identical_code_and_checks_final_signed_digest(self):
+        self.assertFalse(onnx.can_omit(self.current, interim=True, notarize=False))
+        self.assertTrue(onnx.reuse(self.current))
+        self.assertIn(b"runtime:old", self.verified)
+        self.assertIn(b"runtime:new", self.verified)
+        self.assertEqual(self.current.read_bytes(), b"runtime:old")
+        self.assertEqual(self.current.stat().st_mode & 0o777, 0o755)
+        self.assertTrue(onnx.can_omit(self.current, interim=True, notarize=False))
+        self.current.write_bytes(b"Runtime:new")
+        self.assertFalse(onnx.reuse(self.current))
+        self.assertEqual(self.current.read_bytes(), b"Runtime:new")
+        self.assertFalse(onnx.can_omit(self.current, interim=True, notarize=False))
+
+    def test_refuses_untrusted_archive_without_changing_staged_file(self):
+        self.archive(data=b"runtime:untrusted")
+        with self.assertRaises(subprocess.CalledProcessError):
+            onnx.reuse(self.current)
+        self.archive(kind=stat.S_IFLNK)
+        with self.assertRaises(ValueError):
+            onnx.reuse(self.current)
+        self.marker = b"X" * 40 + b"\n"
+        self.archive()
+        with self.assertRaisesRegex(ValueError, "InterimSigner"):
+            onnx.reuse(self.current)
+        self.assertEqual(self.current.read_bytes(), b"runtime:new")
+
+    def test_opt_in_requires_absolute_path_and_only_applies_to_interim(self):
+        os.environ["WINGSUIT_PREVIOUS_INTERIM_ZIP"] = "relative.zip"
+        self.assertTrue(onnx.can_omit(self.current, interim=False, notarize=False))
+        self.assertFalse(onnx.can_omit(self.current, interim=False, notarize=True))
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            onnx.reuse(self.current)
+        del os.environ["WINGSUIT_PREVIOUS_INTERIM_ZIP"]
+        self.assertFalse(onnx.can_omit(self.current, interim=True, notarize=False))
+        self.run_tool.assert_not_called()

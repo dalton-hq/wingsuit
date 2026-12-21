@@ -23,6 +23,10 @@ if [[ ${1:-} == --notarize ]]; then
   xcrun notarytool history --keychain-profile "$WINGSUIT_NOTARY_PROFILE" >/dev/null
   export WINGSUIT_AD_HOC=0
 elif [[ $1 == --interim ]]; then
+  if [[ -n ${WINGSUIT_PREVIOUS_INTERIM_ZIP:-} ]]; then
+    [[ $WINGSUIT_PREVIOUS_INTERIM_ZIP == /* && -f $WINGSUIT_PREVIOUS_INTERIM_ZIP ]] ||
+      { echo 'Provide an absolute path to the previous interim full ZIP.' >&2; exit 1; }
+  fi
   unset WINGSUIT_DEVELOPER_ID
   export WINGSUIT_AD_HOC=0
   sign="$root/scripts/sign-interim.sh"
@@ -49,6 +53,21 @@ mkdir -p "$pkg" "$res/scripts" "$res/models" "$res/Notices"
 if [[ $1 == --interim ]]; then cp shell/Resources/InterimSigner.sha1 "$res/"; fi
 cp scripts/{fetch-models,fetch-voxtral}.sh "$res/scripts/"
 cp models/{kev.sh,compose.yaml} "$res/models/"
+# Only the small, verified routing models and runtime go into the app. Kev and
+# its Python environment remain optional, installed independently by models up.
+speech="$res/models/speech"
+mkdir -p "$speech/weights"
+cp models/speech/{KEV-LICENSE,NOTICE.md} "$speech/"
+cp models/speech/{assets,audience,entry,guard,linguistic,linkage,listener,network,phrasing,policy,speech_server,turns}.py "$speech/"
+python3 -B - "$speech/weights" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "models/speech")
+import assets
+
+for name in assets.FILES:
+    (Path(sys.argv[1]) / name).write_bytes(assets.verified(name))
+PY
 scripts/stage-speech-runtime.sh "$contents"
 scripts/stage-cua-driver.sh "$contents"
 scripts/stage-ollama.sh "$contents"
@@ -59,7 +78,11 @@ cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$res/Notice
 export CARGO_TARGET_DIR="$PWD/target/mac-download"
 export RUSTFLAGS="--remap-path-prefix=$PWD=/src/wingsuit --remap-path-prefix=$HOME=/build -C strip=symbols"
 export WINGSUIT_PACKAGED=1
-cargo build --locked --release -p wingsuit --bin wingsuit
+make -C shell speech-embed BUILD=build/download
+install -m 755 shell/build/download/speech-embed "$contents/Helpers/speech-embed"
+# Optimize the downloadable core for size. Keep the workspace's thin LTO and panic handling.
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  cargo build --locked --release -p wingsuit --bin wingsuit
 ents="$stage/Wingsuit.entitlements"
 cp shell/Resources/Wingsuit.entitlements "$ents"
 if [[ ${1:-} == --notarize ]]; then
@@ -125,7 +148,7 @@ cmp "$root/shell/Resources/UpdateKey.pub" Wingsuit.app/Contents/Resources/Update
 if [[ $1 == --interim ]]; then
   cmp "$root/shell/Resources/InterimSigner.sha1" Wingsuit.app/Contents/Resources/InterimSigner.sha1
 fi
-for exe in Wingsuit.app/Contents/{MacOS/{Wingsuit,wingsuit-core},Helpers/{ollama,llama-server,cua-driver},Frameworks/*.dylib}; do
+for exe in Wingsuit.app/Contents/{MacOS/{Wingsuit,wingsuit-core},Helpers/{ollama,llama-server,cua-driver,speech-embed},Frameworks/*.dylib}; do
   lipo "$exe" -verify_arch arm64
   if LC_ALL=C grep -aFq "$HOME/" "$exe"; then echo "Build path in $exe" >&2; exit 1; fi
   if otool -L "$exe" | grep -Eq '/(opt/homebrew|usr/local|Users)/'; then echo "External dependency in $exe" >&2; exit 1; fi

@@ -123,6 +123,13 @@ if [[ -d "$target" && -f "$target/Contents/Info.plist" ]]; then
           sign_one "$item" ${prefix[@]+"${prefix[@]}"} --entitlements "$ents"
         else
           sign_one "$item" ${prefix[@]+"${prefix[@]}"}
+          if [[ "$dir/$name" == Frameworks/libonnxruntime.dylib && ${WINGSUIT_PACKAGED:-} == 1 &&
+                -n ${WINGSUIT_INTERIM_KEYCHAIN:-} && -n ${WINGSUIT_PREVIOUS_INTERIM_ZIP:-} ]]; then
+            # Preserve an identical release library before signing the enclosing app.
+            python3 -B "$here/../../scripts/reuse_interim_onnx.py" "$item"
+            ws_guard /usr/bin/codesign --verify --strict \
+              -R="identifier \"dev.wingsuit.app.libonnxruntime\" and certificate leaf = H\"$sha\"" "$item"
+          fi
         fi
       fi
     done

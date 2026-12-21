@@ -51,7 +51,7 @@ Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the
 
 **Before your first task** · Wingsuit [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the [example files](docs/demo/) first. Press **Esc twice** to stop pending work.
 
-**Apple signing** · The 0.1.3 download is ad-hoc signed. Interim builds use a consistent Wingsuit certificate to help [keep permissions across updates](docs/onboarding.md#why-rebuilds-stop-asking). Apple hasn’t notarized these builds, so macOS may block them. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open them. You can also build Wingsuit yourself.
+**Apple signing** · The current interim builds use a consistent Wingsuit certificate to help [keep permissions across updates](docs/onboarding.md#why-rebuilds-stop-asking). Apple hasn’t notarized these builds, so macOS may block them. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open them. You can also build Wingsuit yourself.
 
 <details>
 <summary><strong>Build from source</strong></summary>
