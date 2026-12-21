@@ -6,12 +6,14 @@ The [README](../README.md) is the short version. This page has the details: what
 
 Steps that normally have a countdown run as soon as the other checks pass. There is no countdown on screen or spoken warning. This includes requests from the pill, voice, CLI and MCP. Check the recipient, amount or file name before asking. **Stop** and **Esc Esc** cancel pending work and cannot undo an action already sent to an app.
 
-By default, Wingsuit asks before using your mouse or keyboard in the foreground. To skip that prompt across apps, turn on **Settings → Safety → Always allow mouse and keyboard**. This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
+In the 0.1.5 download, Wingsuit asks before borrowing your mouse.
+
+**Source builds after 0.1.5** also support foreground keyboard input. By default, Wingsuit asks before using your mouse or keyboard in the foreground. To skip that prompt across apps, turn on **Settings → Safety → Always allow mouse and keyboard**. This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
 
 Questions and cloud consent still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
 
 <details>
-<summary>See the Safety settings</summary>
+<summary>See the Safety settings in the source build</summary>
 
 ![Safety settings explain automatic approval, mouse permission and which apps are hidden from agents](media/settings-safety-dark.png)
 
@@ -44,6 +46,8 @@ A document a page embeds is part of the page: a form, a player, a dialog, an ad.
 The agent follows its own clicks, to another site or into a new tab. If you switch the browser to another of your tabs while it works, that tab is hidden from it: it sees nothing there, and opens its own page again if it still needs it. Pages on your own Mac work too. Say the address, as in "test the sign-up form on localhost:3000".
 
 On a page or canvas drawn without labels, such as a game board, the agent works from a picture and clicks the spots itself.
+
+**Text entry and replies in source builds after 0.1.5**
 
 You can specify how to enter or submit text, or let Wingsuit choose based on the controls and focus it sees. If the app explicitly refuses background typing, Wingsuit can use your keyboard with permission. It rechecks the field and its contents before typing, then reads the result before deciding what to do next. If an app is slow to respond after a submission by click or Return, Wingsuit briefly watches the same editor for the draft to clear. If it still can’t tell what happened, it stops and says what to check.
 
@@ -223,7 +227,7 @@ On 0.1.1 and 0.1.2, the menu item mentions GitHub. On 0.1.0, quit Wingsuit and [
 
 Wingsuit checks the publisher’s signature before unpacking the download. When possible, it downloads a smaller update and reuses verified copies of the speech and local AI tools already on your Mac. If those files have changed, Wingsuit automatically downloads the full update. For a manual install, use **Wingsuit.dmg**.
 
-Wingsuit replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. macOS may ask for permissions again after updating an ad-hoc signed download. If that happens, open **Setup…**.
+Wingsuit replaces the app and its bundled CLI together, without rerunning setup or downloading your models again. Settings, models and traces stay in place. If you upgrade from 0.1.4 or earlier, macOS may ask for permissions again because Wingsuit switched to Developer ID signing. Open **Setup…** to review access.
 
 Finish any active tasks and model downloads, then send or clear your panel draft before updating. If you start work during the download, Wingsuit stays open and keeps the verified update ready for this session. Click **Update and Restart** when you’re ready.
 

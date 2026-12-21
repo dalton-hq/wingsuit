@@ -6,7 +6,7 @@ Drag **Wingsuit.app** to Applications and open it. In Setup, download the local 
 
 For **Always** listening, use the Kev card in Setup or Settings → Voice. You can skip Kev if you hold or tap ⌥ Space or type your requests. Let any model downloads finish before relaunching.
 
-If you switch from an older download to an interim release, macOS may ask you to approve access again. Interim updates and reinstalls use the same certificate, so those grants should carry over. Switching to the first Developer ID release may trigger one more round of approvals. Open **Setup…** from the Wingsuit menu to check access. See [If something asks again](#if-something-asks-again).
+Wingsuit 0.1.5 is the first download signed with Developer ID and notarized by Apple. If you’re upgrading from 0.1.4 or earlier, macOS may ask for access again because the signing identity changed. Open **Setup…** from the Wingsuit menu to check each permission. See [If something asks again](#if-something-asks-again).
 
 ## Building from source
 
@@ -156,7 +156,7 @@ macOS may ask for your login password once, because the identity is in your logi
 macOS uses the app’s **designated requirement** to recognize the app you granted access to. Run `codesign -d -r- /Applications/Wingsuit.app` to check your installed copy.
 
 - An ad-hoc build shows `cdhash H"…"`. A new build changes that hash and can trigger fresh prompts.
-- Interim downloads use a single “Wingsuit Interim” certificate. It is self-signed, so macOS may block first launch. You don’t need to install a certificate.
+- Version 0.1.4 used the self-signed “Wingsuit Interim” certificate. If you still have that version, use **Check for Updates…** or [download the latest installer](../README.md#quick-start).
 - Developer ID releases use Wingsuit’s bundle identifier and Apple team. Updates from the same team can keep access even after the certificate is renewed.
 - After `make setup`, local builds use the same “Wingsuit Dev” certificate. The requirement reads `identifier "dev.wingsuit.app" and certificate leaf = H"…"`. Keep the dev keychain and use **Check for Updates…** to preserve that identity. Manually replacing a locally signed app with a public download switches identities.
 

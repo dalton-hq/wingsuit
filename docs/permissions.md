@@ -1,6 +1,6 @@
 # Permissions
 
-Open **Wingsuit → Settings → Privacy** to review the four permissions below at any time. Choose **Allow…** to ask macOS for access. If access is off, choose **Open System Settings** and turn on **Wingsuit**. Return to Privacy to check again and relaunch if prompted. macOS may ask again after an update to an ad-hoc signed build. See [onboarding](onboarding.md#if-something-asks-again) for help with repeated prompts.
+Open **Wingsuit → Settings → Privacy** to review the four permissions below at any time. Choose **Allow…** to ask macOS for access. If access is off, choose **Open System Settings** and turn on **Wingsuit**. Return to Privacy to check again and relaunch if prompted. When upgrading from 0.1.4 or earlier, macOS may ask again because Wingsuit switched to Developer ID signing in 0.1.5. See [onboarding](onboarding.md#if-something-asks-again) for help with repeated prompts.
 
 All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded inside it, so macOS charges cua-driver's use of Accessibility and Screen Recording to Wingsuit.app too. You never grant anything to "Cua Driver" separately.
 
@@ -14,7 +14,7 @@ All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded insi
 
 **Why.** So agents can act in other apps without taking your mouse: read a window's controls (buttons, fields, labels) and press, type and scroll in them in the background. This is how Wingsuit knows what is on screen, as a short list of elements, and how it clicks.
 
-**When an app needs focus.** Wingsuit normally works in the background. If it needs your mouse or keyboard, it asks first. **Settings → Safety → Always allow mouse and keyboard** lets Wingsuit bring apps forward, click and type without asking each time. This can interrupt what you're doing. Turning the switch off restores the prompt. The switch leaves macOS permissions and the “Never look at” list unchanged.
+**When an app needs focus (source builds after 0.1.5).** Wingsuit normally works in the background. If it needs your mouse or keyboard, it asks first. **Settings → Safety → Always allow mouse and keyboard** lets Wingsuit bring apps forward, click and type without asking each time. This can interrupt what you're doing. Turning the switch off restores the prompt. The switch leaves macOS permissions and the “Never look at” list unchanged.
 
 ## Input Monitoring
 

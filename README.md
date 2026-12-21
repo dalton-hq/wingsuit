@@ -43,7 +43,7 @@ Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the
 
 **[Download Wingsuit for Mac ↓](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg)** · [Release notes and checksum](https://github.com/dalton-hq/wingsuit/releases/latest)
 
-**Apple silicon · macOS 26+ · No Homebrew or Terminal required.**
+**Apple silicon · macOS 26+ · Signed with Developer ID and notarized by Apple.** No Homebrew or Terminal required.
 
 1. Open **Wingsuit.dmg**. Drag **Wingsuit** onto **Applications**, then open it there.
 2. In **Setup**, choose a local model and click **Download**. Keep the suggested model for everyday use, or try [Qwen 2B (experimental)](docs/research/2026-12-20-compact-model.md) for a smaller download of about 1.9 GB. It can miss steps or write in the wrong place. Wingsuit reuses installed models. You can switch models or providers in **Settings → Models**.
@@ -52,7 +52,7 @@ Wingsuit lives in the macOS menu bar. You can talk, type in the panel or use the
 
 **Before your first task** · Wingsuit [acts without a countdown](docs/guide.md#automatic-approval-on-this-branch), including sends, purchases and deletes. Try the [example files](docs/demo/) first. Press **Esc twice** to stop pending work.
 
-**Apple signing** · The current interim builds use a consistent Wingsuit certificate to help [keep permissions across updates](docs/onboarding.md#why-rebuilds-stop-asking). Apple hasn’t notarized these builds, so macOS may block them. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open them. You can also build Wingsuit yourself.
+**Upgrading from 0.1.4 or earlier?** Choose **Check for Updates…** in the Wingsuit menu. If you’re on 0.1.0, install the disk image manually. Starting with 0.1.5, Wingsuit uses a new [signing identity](docs/onboarding.md#why-rebuilds-stop-asking). If macOS asks for access again, open **Setup…** to review permissions.
 
 <details>
 <summary><strong>Build from source</strong></summary>
@@ -122,7 +122,7 @@ wingsuit do "Read the current Safari page and put its three main points in a new
 
 **Wingsuit approves timed actions immediately.** Sending, deleting, paying and posting can happen without a countdown or spoken warning. Check the recipient, amount or file before asking. **Stop** cancels pending work and cannot undo an action already sent to an app. See [automatic approval](docs/guide.md#automatic-approval-on-this-branch) for details.
 
-Some apps only respond to your mouse or keyboard. Wingsuit asks before borrowing them by default. To let Wingsuit bring apps forward, click and type without asking, turn on **Settings → Safety → Always allow mouse and keyboard**.
+When an app needs your mouse, Wingsuit asks first. You can decline. If you [build from source](docs/guide.md#automatic-approval-on-this-branch) after 0.1.5, **Settings → Safety → Always allow mouse and keyboard** lets Wingsuit bring apps forward, click and type without asking each time.
 
 ## Models and privacy
 

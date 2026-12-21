@@ -19,31 +19,13 @@ See [Apple’s notarization workflow](https://developer.apple.com/documentation/
 
 Keep the bundle identifier `dev.wingsuit.app` and the same Apple developer team for every release. macOS uses the app’s [designated requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) to recognize an update. The standard Developer ID requirement allows certificate renewal within the team. The updater checks this requirement before replacing a signed installation. The ZIP signatures authenticate the downloads separately.
 
-Users moving from an ad-hoc download may need to approve access once more. Test both **Check for Updates…** and a manual reinstall using the disk image. Compare `codesign -d -r- /Applications/Wingsuit.app` before and after, then confirm the four permissions in **Setup…**. Test local builds separately because they use a per-Mac certificate.
+Users moving from an ad-hoc or interim download may need to approve access once more. Test both **Check for Updates…** and a manual reinstall using the disk image. Compare `codesign -d -r- /Applications/Wingsuit.app` before and after, then confirm the four permissions in **Setup…**. Test local builds separately because they use a per-Mac certificate.
 
-## Interim releases while Apple enrollment is pending
+## Upgrading from interim releases
 
-Use this option only if you need to distribute builds before Developer ID is ready. Each interim download uses the same self-signed **Wingsuit Interim** certificate. Customers do not install keys, change trust settings or run scripts. [Gatekeeper may block the first launch](https://support.apple.com/en-us/102445). Users may have to grant access when moving from an ad-hoc build to an interim build, and again when moving to Developer ID. If the next release can wait for Apple, skip the intermediate switch.
+Version 0.1.4 was the last interim release. Starting with 0.1.5, publish only Developer ID builds using `--notarize`. The app and the disk image each need their own Apple ticket.
 
-The release Mac holds the certificate and private key in `~/Library/Application Support/Wingsuit Release/interim.pem` with mode 600. Keep an encrypted backup outside Git. Only its public fingerprint, `shell/Resources/InterimSigner.sha1`, belongs in the repo. Restore the same file on any replacement release Mac. The one-time `scripts/sign-interim.sh --init` has already been run. Never regenerate this identity for an update. The separate updater key is still required.
-
-Follow the version, commit, tag and draft review steps below. Use the interim mode explicitly for each command. The first two commands run locally and put the installer and updates in `build/download/interim/vX.Y.Z/`.
-
-```sh
-scripts/sign-interim.sh --check
-# Optional for a smaller update. Point this at the previous published full ZIP.
-export WINGSUIT_PREVIOUS_INTERIM_ZIP="$PWD/build/download/interim/v0.1.4/Wingsuit-0.1.4-macOS-arm64.zip"
-scripts/package-mac.sh --interim
-```
-
-After testing the build and pushing the release tag, create the draft. Review the signing disclosure and uploaded files before publishing.
-
-```sh
-scripts/release_mac.py draft --interim --changes "Describe what changed for Mac users."
-scripts/release_mac.py publish --interim
-```
-
-Once Developer ID is ready, use `--notarize` and the normal release commands below. The updater allows the switch from a verified interim install to a notarized Developer ID app with Wingsuit’s bundle ID and authenticated update ZIP. Subsequent updates must match that Apple team. Never publish an interim build after switching to Developer ID.
+Keep the interim fingerprint in `shell/Resources/InterimSigner.sha1` for compatibility. To check the transition, stage both ZIPs against a copy of the published 0.1.4 app. Its updater verifies the ZIP signature, the app identifier and the notarized Developer ID signature before accepting the change. Subsequent updates must match the same Apple team. Preserve the existing ZIP signing key across this transition.
 
 ## Build a release
 
@@ -82,7 +64,7 @@ The disk image contains Wingsuit and an Applications shortcut. Always use the sa
 - `Wingsuit-X.Y.Z-macOS-arm64.zip` contains the complete `Wingsuit/Wingsuit.app`. Older versions and source builds need this archive.
 - `Wingsuit-X.Y.Z-macOS-arm64-compact.zip` is for the updater only. It replaces large runtime files with their SHA-256 hashes in `Wingsuit/Reuse.json`. The updater authenticates the ZIP, copies matching files from the installed app into a private staging folder, then checks the complete app signature. A missing or changed runtime triggers a fresh download of the full ZIP. A signature failure stops the update.
 
-The compact ZIP reuses the driver, Ollama, MLX and the speech models. It also reuses ONNX Runtime on ad-hoc builds. To reuse ONNX Runtime for an interim update, set `WINGSUIT_PREVIOUS_INTERIM_ZIP` to the absolute path of the previous full ZIP. The packager checks the pinned publisher and library identifier on both copies, strips signatures from temporary copies and compares their bytes. It carries forward the previous signed library only on an exact match, then checks its final hash again before omitting it. Invalid inputs fail the build. Leave the variable unset to include a fresh copy. Changed libraries and Developer ID builds always include the library. Packaging reconstructs and verifies the app before release. Keep the runtime paths in `scripts/release_mac.py` and `shell/Sources/Updates/RuntimeReuse.swift` in sync.
+The compact ZIP reuses unchanged copies of the driver, Ollama, MLX and speech models. Developer ID builds include ONNX Runtime. Packaging reconstructs and verifies the app before release. Keep the runtime paths in `scripts/release_mac.py` and `shell/Sources/Updates/RuntimeReuse.swift` in sync.
 
 After publication, open the public disk image, drag Wingsuit onto Applications and launch it there. Check Setup and **Check for Updates…**. Verify the previous version can update. Use a new version for subsequent changes.
 
