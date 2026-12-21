@@ -6559,7 +6559,7 @@ async fn changed_elsewhere(ctx: &AgentCtx, win: &WindowInfo, scratch: &mut Scrat
 }
 
 /// Guide the planner without assuming that a quiet command failed.
-const USE_CONTROL: &str = "No visible change. Check the result first. If still needed, click the visible control or open the item's menu. Do not repeat the command or type into an unconfirmed field.";
+const USE_CONTROL: &str = "Check the result first. If still needed, click the visible control or open the item's menu. Do not repeat the command or type into an unconfirmed field.";
 /// A spot clicked in the background that showed nothing in the window's pixels.
 const SPOT_STILL: &str = "clicked in the background, but nothing near it changed in the window's picture: the background may not reach it. If the next picture shows nothing there either, click the spot again with mouse_click";
 /// The same, when the person kept their mouse.
@@ -8880,7 +8880,9 @@ async fn run(
             {
                 scratch.stalled = Some((was, obs.state, hist.clone()));
                 scratch.recover = Some(was);
-                did.said = USE_CONTROL.into();
+                // Keep the delivery receipt even when the effect is invisible.
+                did.said.push_str(". ");
+                did.said.push_str(USE_CONTROL);
                 did.flow = Flow::Look;
             }
             // Progress releases the guard, including a click that only changes focus.
