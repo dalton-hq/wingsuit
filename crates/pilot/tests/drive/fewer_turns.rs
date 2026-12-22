@@ -373,7 +373,7 @@ async fn a_wait_reads_no_pixels_where_the_tree_answers() {
             says(turn("Waiting", vec![act(wait)], false)),
             Box::new(move |_: &str| {
                 assert_eq!(engine.calls(), reads);
-                turn("Done", vec![], true).to_string()
+                answer_turn("It is there.").to_string()
             }),
         ]);
         llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);

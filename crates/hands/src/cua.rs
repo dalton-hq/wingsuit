@@ -2512,12 +2512,14 @@ impl Driver for CuaMcpDriver {
         let args = json!({"text": text, "literal": true, "delay_ms": FRONT_KEY_MS});
         match self.act_on(&mut slot, win, "type_text", args).await {
             // Every key went out: only the driver's read of the field came up short.
-            Err(DriverError::Protocol(code)) if code == "type_text_incomplete" => Ok(ActionOutcome {
-                ok: true,
-                background: false,
-                effect: Effect::Unconfirmed,
-                detail: String::new(),
-            }),
+            Err(DriverError::Protocol(code)) if code == "type_text_incomplete" => {
+                Ok(ActionOutcome {
+                    ok: true,
+                    background: false,
+                    effect: Effect::Unconfirmed,
+                    detail: String::new(),
+                })
+            }
             done => done,
         }
     }
