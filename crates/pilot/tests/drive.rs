@@ -6309,12 +6309,9 @@ async fn compound_goal_rechecks_the_exact_url_before_clicking_an_identical_contr
     let h = harness(PilotConfig::default(), llm, vec![]);
     let page = browser_page("https://example.com/one");
     h.s.fake.add_window(page.clone());
-    h.s.ctx
-        .leases
-        .lock()
-        .unwrap()
-        .acquire(&h.s.ctx.name, MAIL)
-        .unwrap();
+    slow_reads(&h, &page.info);
+    h.s.fake
+        .set_latency_for("capture_png", Duration::from_millis(100));
     let request = goal("open example.com/one and click Reply");
     let (out, ()) = tokio::join!(
         drive(&h.s.ctx, &page.info, &request, h.host.as_ref()),
