@@ -6,7 +6,8 @@ const PROMPT: &str = r#"Independently check where the proposed actions would lan
 First identify the destination the user intends for this edit. Then identify the destination that actually owns the receiving editor, using its label, window, heading, selection and any picture. Focus identifies the input control, never the intended recipient. A name in navigation, message history, draft or proposed text cannot establish which item is open. A plan that depends on changing destinations must see the new view before writing. Replan if the evidence is missing, contradictory or ambiguous.
 In requested put ONLY the full name of the intended item as it appears in the request, without surrounding quotes, app name or description. Never shorten it to shared words. Leave requested empty only when the action needs no named destination, such as searching, navigation or editing the current field. In evidence identify the actual item using the active labels. Explain the comparison in reason, then decide. Only proceed if the proposed action fits the current view and the goal.
 Check for prior submissions in this run. An empty draft, a missing reply or different wording cannot justify repeating a request. A distinct additional message the user requested is fine. Never suggest or perform actions.
-Decide expects_reply from the user's goal. Asking a conversation a question to learn something normally means getting the answer back, even if waiting was left implicit. This is true for an interactive exchange or an explicitly requested response. Set false for delivery alone, including dictating a message that contains a question, notifying someone or leaving a note."#;
+Decide expects_reply from the user's goal. Asking a conversation a question to learn something normally means getting the answer back, even if waiting was left implicit. This is true for an interactive exchange or an explicitly requested response. Set false for delivery alone, including dictating a message that contains a question, notifying someone or leaving a note.
+Keep evidence and reason to a few words each."#;
 
 /// A shortcut and its menu command have the same effect.
 pub(super) fn menu<'a>(obs: &'a Observed, act: &'a Act) -> Option<&'a [String]> {
@@ -44,9 +45,12 @@ pub(super) fn submission(
                 let (x, y) = picture?.point(act.at?)?;
                 obs.at(x, y)
             })
-            .is_some_and(|el| {
-                !commit::is_text_role(&el.role) && sends(crate::risk::category(&el.label, None))
-            }),
+            .map_or_else(
+                || item_words(act).is_some_and(|w| sends(crate::risk::category(w, None))),
+                |el| {
+                    !commit::is_text_role(&el.role) && sends(crate::risk::category(&el.label, None))
+                },
+            ),
         Verb::Key => act.keys.as_deref().is_some_and(|keys| {
             sends(crate::risk::category("", Some(keys)))
                 || is_bare_return(keys) && field.is_some_and(|e| editor(obs, e))
@@ -269,6 +273,26 @@ fn cites(source: &str, name: &str) -> bool {
     })
 }
 
+/// What the review knows of the run so far, apart from the scratch a step writes to beside it.
+pub(super) struct SoFar {
+    /// Reviewed item and destination of each attempted change.
+    placements: Vec<(String, String)>,
+    /// This turn's picture, for the spots in it.
+    picture: Option<Picture>,
+    /// The last verified text, for the draft a click would submit.
+    last_entry: Option<keyboard::Entry>,
+}
+
+impl SoFar {
+    pub(super) fn of(scratch: &Scratch) -> Self {
+        Self {
+            placements: scratch.placements.clone(),
+            picture: scratch.picture,
+            last_entry: scratch.last_entry.clone(),
+        }
+    }
+}
+
 /// `traced` gets the model and its tokens for the span, whatever the decision.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn review(
@@ -277,7 +301,7 @@ pub(super) async fn review(
     goal: &Goal,
     obs: &Observed,
     plan: &TurnAnswer,
-    scratch: &Scratch,
+    so_far: &SoFar,
     submissions: &[String],
     image: Option<Vec<u8>>,
     traced: &mut Vec<(&'static str, Value)>,
@@ -293,7 +317,7 @@ pub(super) async fn review(
         .map(|(i, a)| {
             let mut proposed = json!({"do": a.verb.as_str()});
             let target = a.n.and_then(|n| element(obs, n)).or_else(|| {
-                let (x, y) = scratch.picture?.point(a.at?)?;
+                let (x, y) = so_far.picture?.point(a.at?)?;
                 obs.at(x, y)
             });
             if let Some(el) =
@@ -302,11 +326,11 @@ pub(super) async fn review(
                 proposed["control"] = json!(safe(&el.label));
             }
             let mark = risky::of_turn(&plan.risky, i, plan.actions.len());
-            let submits = submission(obs, a, mark, field, scratch.picture);
+            let submits = submission(obs, a, mark, field, so_far.picture);
             match a.verb {
                 Verb::Type | Verb::Set if a.n.is_some() => field = target,
                 Verb::Click if submits => {
-                    if let Some(draft) = scratch
+                    if let Some(draft) = so_far
                         .last_entry
                         .as_ref()
                         .and_then(|entry| entry.field(&obs.snap))
@@ -389,7 +413,7 @@ pub(super) async fn review(
     });
     let placing = plan.placement != Placement::None;
     if placing {
-        request["prior_changes"] = json!(scratch.placements);
+        request["prior_changes"] = json!(so_far.placements);
         request["screen"] = json!(obs.text);
     }
     parts.push(Part::Text(format!(
@@ -498,7 +522,7 @@ pub(super) async fn review(
                             "Check the result after one change before continuing.".into(),
                         );
                     }
-                    if scratch.placements.contains(&receipt) {
+                    if so_far.placements.contains(&receipt) {
                         return Decision::Replan("This change was already attempted. Inspect the destination without repeating it.".into());
                     }
                     effect = Some(receipt);
@@ -508,7 +532,7 @@ pub(super) async fn review(
                 Some(expects_reply) => Decision::Proceed {
                     expects_reply,
                     effect,
-                    titled: !placing || !requested.is_empty() || edits(obs, plan, scratch.picture),
+                    titled: !placing || !requested.is_empty() || edits(obs, plan, so_far.picture),
                 },
                 None => Decision::Unavailable,
             }

@@ -98,6 +98,27 @@ pub fn fit_for_claude(png: &[u8]) -> Option<(Vec<u8>, (u32, u32))> {
     Some((encode_rgba(&small, tw, th)?, (tw, th)))
 }
 
+/// The long edge of a turn's picture, in pixels. Models aimed at a full-screen window's rows and
+/// buttons as well at this size as at twice the pixels, and answered sooner.
+const TURN_EDGE: u32 = 1600;
+
+/// The picture of `area` a planner's turn or an audit gets, with its size: about a pixel per
+/// screen point, never more than [`claude_size`] and never blown up. `None` for an unreadable
+/// PNG.
+pub fn fit_for_turn(png: &[u8], area: Rect) -> Option<(Vec<u8>, (u32, u32))> {
+    let (w, h) = png_size(png)?;
+    let points = area.w.max(area.h).ceil() as u32;
+    let edge = f64::from(points.max(TURN_EDGE));
+    let scale = (edge / f64::from(w.max(h).max(1))).min(1.0);
+    let small = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+    let size = claude_size(small(w), small(h));
+    if size == (w, h) {
+        return Some((png.to_vec(), size));
+    }
+    let rgba = box_downscale(&decode_rgba(png)?, w, h, size.0, size.1);
+    Some((encode_rgba(&rgba, size.0, size.1)?, size))
+}
+
 pub(crate) fn decode_rgba(png: &[u8]) -> Option<Vec<u8>> {
     let mut dec = png::Decoder::new(Cursor::new(png));
     dec.set_transformations(png::Transformations::normalize_to_color8());
@@ -205,6 +226,21 @@ pub(crate) fn click_shows(
     }
     // A thin ring or a tick is about a hundredth of what is near.
     Some(near * 200 > near_all || far * 50 > w * h)
+}
+
+/// Whether `area` looks different in two captures of `window`, all in screen points: other text or
+/// another background, not a pixel of smoothing. `None` when the two can't be compared.
+pub(crate) fn redrawn(before: &[u8], after: &[u8], window: Rect, area: Rect) -> Option<bool> {
+    if png_size(before)? != png_size(after)? {
+        return None;
+    }
+    let (a, b) = (
+        decode_rgba(&crop(before, window, area)?)?,
+        decode_rgba(&crop(after, window, area)?)?,
+    );
+    let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+    let changed = pixels.filter(|(p, q)| differs(p, q)).count();
+    Some(changed * 50 > a.len() / 4)
 }
 
 /// What a press on a control left in the window's pixels, for a press its text says nothing of.
@@ -353,6 +389,42 @@ mod tests {
         let other = encode_rgba(&[0; 4 * 4 * 4], 4, 4).unwrap();
         assert_eq!(shows(&other), None, "another size can't be compared");
         assert_eq!(shows(b"not a picture"), None);
+    }
+
+    #[test]
+    fn a_turns_picture_keeps_about_a_pixel_per_point_and_is_never_blown_up() {
+        let area = |w: f64, h: f64| Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+        };
+        let size = |w: u32, h: u32, area| {
+            let png = encode_rgba(&vec![9; (w * h * 4) as usize], w, h).unwrap();
+            let (out, size) = fit_for_turn(&png, area).unwrap();
+            assert_eq!(png_size(&out), Some(size));
+            size
+        };
+        assert_eq!(size(2400, 1500, area(1200.0, 750.0)), (1600, 1000));
+        assert_eq!(size(800, 600, area(400.0, 300.0)), (800, 600));
+        assert!(size(3600, 2000, area(1800.0, 1000.0)).0 <= 1800);
+        assert!(fit_for_turn(b"not a picture", area(10.0, 10.0)).is_none());
+    }
+
+    #[test]
+    fn an_item_that_came_up_is_redrawn_and_one_that_was_there_is_not() {
+        let (plain, menu) = (shot(&[]), shot(&[(80, 90, 80, 40)]));
+        let item = Rect {
+            x: 140.0,
+            y: 95.0,
+            w: 40.0,
+            h: 20.0,
+        };
+        let redrawn = |after: &[u8]| redrawn(&plain, after, WINDOW, item);
+        assert_eq!(redrawn(&menu), Some(true));
+        assert_eq!(redrawn(&plain), Some(false));
+        assert_eq!(redrawn(&shot(&[(350, 10, 20, 12)])), Some(false));
+        assert_eq!(redrawn(b"not a picture"), None);
     }
 
     /// Live 2026-12-20: a sign-up form's "L" button turned blue and its text said nothing, so it

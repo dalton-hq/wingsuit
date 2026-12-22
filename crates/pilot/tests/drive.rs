@@ -5188,6 +5188,11 @@ async fn an_unconfirmed_press_on_an_unchanged_page_is_never_repeated() {
 
 /// A `w` × `h` grey image.
 fn grey_png(w: u32, h: u32) -> Vec<u8> {
+    shade_png(w, h, 200)
+}
+
+/// A `w` × `h` image of one `shade`.
+fn shade_png(w: u32, h: u32, shade: u8) -> Vec<u8> {
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
@@ -5195,7 +5200,7 @@ fn grey_png(w: u32, h: u32) -> Vec<u8> {
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().unwrap();
         writer
-            .write_image_data(&vec![200u8; (w * h * 4) as usize])
+            .write_image_data(&vec![shade; (w * h * 4) as usize])
             .unwrap();
     }
     out
@@ -5845,8 +5850,8 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
     let reqs = llm.requests();
     assert_eq!(reqs[1].0, REASON_MODEL);
     assert_eq!(images(&reqs[1].1), [(1600, 1000)]);
-    assert!(llm.seen(1).contains("Current image label centers"));
-    // One capture supplies both the words and the coordinates on a recovery turn.
+    // The picture says it all: no turn waits for its words to be read.
+    assert!(!llm.seen(1).contains("<screen_text>"), "{}", llm.seen(1));
     assert_eq!(captures(&h.s.fake), out.turns);
     assert_eq!(
         *ocr.seen.lock().unwrap(),
@@ -5904,10 +5909,9 @@ async fn at_most_three_turns_of_a_goal_get_a_picture() {
 }
 
 /// Whether an app's tree leaves words out is measured when a turn needs to see the window, in any
-/// app: from then on the words on screen join what the agent reads there. A tree that says them
-/// all never does.
+/// app: from then on every turn there sees it. A tree that says them all stays text.
 #[tokio::test(start_paused = true)]
-async fn an_app_whose_tree_misses_the_screens_words_is_read_from_the_screen_after() {
+async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
     for (missing, read) in [(true, true), (false, false)] {
         let llm = ScriptLlm::new(fail_then_settle("Item 1"));
         let (mut h, _, win) = ledger_harness(llm.clone(), true);
@@ -5923,13 +5927,12 @@ async fn an_app_whose_tree_misses_the_screens_words_is_read_from_the_screen_afte
         let ocr = wingsuit_pilot::vision::FakeOcr::new(words.collect());
         Arc::get_mut(&mut h.s.ctx).unwrap().ocr = Some(Arc::new(ocr));
         drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
-        assert!(!llm.seen(0).contains("<screen_text>"), "{}", llm.seen(0));
-        assert_eq!(
-            llm.seen(2).contains("<screen_text>"),
-            read,
-            "{}",
-            llm.seen(2)
-        );
+        let pictured: Vec<bool> = llm
+            .requests()
+            .iter()
+            .map(|(_, r)| !images(r).is_empty())
+            .collect();
+        assert_eq!(pictured[..3], [false, true, read]);
     }
 }
 

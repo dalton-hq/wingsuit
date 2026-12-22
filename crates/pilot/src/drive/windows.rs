@@ -61,8 +61,14 @@ fn directed(request: &str, app: &str) -> bool {
         if cue == Some("the") && padded[i + phrase.len()..].starts_with("app ") {
             cue = prefix.next();
         }
+        // “To my Reminders list” names the app that holds the list. “To my mail” may be any app.
+        let mine = cue == Some("my") && !padded[i + phrase.len()..].trim().is_empty();
+        if mine {
+            cue = prefix.next();
+        }
         let named = match cue {
             Some("in" | "on" | "use" | "using") => true,
+            Some("to") if mine => true,
             Some("to") => prefix.next() == Some("switch"),
             _ => false,
         };
@@ -577,5 +583,29 @@ impl Choices {
             .find(|v| target.matches(v, &frames) && allowed(v))
             .map(Some)
             .ok_or(STALE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::directed;
+
+    #[test]
+    fn a_request_names_its_app_and_an_incidental_mention_does_not() {
+        for (request, app) in [
+            ("add milk to my reminders list", "Reminders"),
+            ("find the invoice in my mail folder", "Mail"),
+            ("switch to mail", "Mail"),
+            ("use the mail app", "Mail"),
+        ] {
+            assert!(directed(request, app), "{request}");
+        }
+        for (request, app) in [
+            ("read my mail", "Mail"),
+            ("send it to my mail", "Mail"),
+            ("add milk to reminders", "Reminders"),
+        ] {
+            assert!(!directed(request, app), "{request}");
+        }
     }
 }

@@ -1,5 +1,5 @@
-//! Turns the loop saves: a box filled in one batch, a thin window seen on the first turn, and a
-//! wait that also reads what a thin window draws.
+//! Turns the loop saves: a box filled in one batch, a menu's item chosen in the batch that opens
+//! it, a thin window seen on every turn, and a wait that also reads what a thin window draws.
 
 use wingsuit_pilot::drive::{DRIVE_PROMPT, WAIT};
 use wingsuit_pilot::vision::{FakeOcr, Ocr};
@@ -103,8 +103,8 @@ fn the_prompt_fills_a_box_with_no_number_in_one_batch() {
     );
 }
 
-/// A window whose tree says little is seen on the first turn, so no turn goes to a look. The
-/// picture is the capture its words were read from.
+/// A window whose tree says little is seen on the first turn, so no turn goes to a look. Its
+/// words are read beside the turn, from the same capture.
 #[tokio::test(start_paused = true)]
 async fn a_thin_window_is_seen_on_the_first_turn_from_one_capture() {
     let llm = ScriptLlm::new(vec![says(answer_turn("The first row reads CAT."))]);
@@ -120,14 +120,14 @@ async fn a_thin_window_is_seen_on_the_first_turn_from_one_capture() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].0, SEE_MODEL);
     assert_eq!(images(&reqs[0].1), [(1600, 1200)]);
-    assert!(llm.seen(0).contains("Current image label centers"));
+    assert!(!llm.seen(0).contains("<screen_text>"), "{}", llm.seen(0));
     assert_eq!(captures(&h.s.fake), 1);
     assert_eq!(ocr.seen.lock().unwrap().len(), 1);
 }
 
-/// The first turn in a thin window the run moves to sees it too, and the turns after it do not.
+/// Every turn in a thin window the run moves to sees it, however quiet the step before.
 #[tokio::test(start_paused = true)]
-async fn a_thin_window_is_seen_on_the_first_turn_after_the_run_moves_to_it() {
+async fn a_thin_window_is_seen_on_every_turn_after_the_run_moves_to_it() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Opening Canvas",
@@ -151,7 +151,185 @@ async fn a_thin_window_is_seen_on_the_first_turn_after_the_run_moves_to_it() {
         .iter()
         .map(|(_, r)| images(r).len())
         .collect();
-    assert_eq!(pictures, [0, 1, 0]);
+    assert_eq!(pictures, [0, 1, 1]);
+}
+
+/// What a thin window drew goes with the run to the next window, though no turn waited for it.
+#[tokio::test(start_paused = true)]
+async fn the_words_of_a_thin_window_are_kept_when_the_run_leaves_it() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening Mail",
+            vec![act(json!({"do": "open", "app": "Mail"}))],
+            false,
+        )),
+        says(answer_turn("The first row reads CAT.")),
+    ]);
+    let (h, _) = seeing(&llm, drawn(), true);
+    h.s.fake.add_window(ledger());
+    drive(
+        &h.s.ctx,
+        &drawn().info,
+        &goal("find the first row's word in my email"),
+        h.host.as_ref(),
+    )
+    .await;
+    let seen = llm.seen(1);
+    let (_, before) = seen.split_once("<read_before>").expect("words read before");
+    assert!(before.contains("Row 1: C A T"), "{seen}");
+}
+
+// ---------------------------------------------------------------- a menu's item by its words
+
+/// OCR of a window whose menu opened: `menu`'s lines once the picture is not `closed`.
+struct MenuOcr {
+    closed: Vec<u8>,
+    menu: Vec<TextBox>,
+}
+
+#[async_trait]
+impl Ocr for MenuOcr {
+    async fn recognize(&self, png: &[u8], _origin: Rect) -> Result<Vec<TextBox>, String> {
+        Ok(if png == self.closed {
+            vec![]
+        } else {
+            self.menu.clone()
+        })
+    }
+}
+
+fn line_at(text: &str, y: f64) -> TextBox {
+    TextBox {
+        frame: r(300., y),
+        ..line(text)
+    }
+}
+
+/// A right-click at a spot and a click on "Add to jobs" by its words, in one batch.
+fn menu_batch() -> Turn {
+    let mut plan = turn(
+        "Queueing the report",
+        vec![
+            act(json!({"do": "right_click", "at": [800, 100]})),
+            act(json!({"do": "click", "text": "Add to jobs"})),
+        ],
+        true,
+    );
+    plan["placement"] = json!("ordered");
+    plan["places"] = json!(true);
+    says(plan)
+}
+
+/// Runs `llm` in the drawn window, where a right-click opens a menu with `menu`'s lines, and
+/// returns where it clicked.
+async fn with_menu(
+    llm: &Arc<ScriptLlm>,
+    menu: Vec<TextBox>,
+) -> (Vec<(f64, f64, bool)>, wingsuit_pilot::drive::Driven) {
+    let (mut h, _) = seeing(llm, drawn(), true);
+    Arc::get_mut(&mut h.s.ctx).unwrap().ocr = Some(Arc::new(MenuOcr {
+        closed: grey_png(1600, 1200),
+        menu,
+    }));
+    let (target, asked) = (drawn().info, goal("Queue the report first"));
+    let opens = async {
+        while mouse_clicks(&h.s.fake).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *h.menus.screen.lock().unwrap() = Some(shade_png(1600, 1200, 40));
+    };
+    let (out, ()) = tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), opens);
+    (mouse_clicks(&h.s.fake), out)
+}
+
+/// One turn opens the menu and chooses the item, and the review sees both before the item is
+/// clicked.
+#[tokio::test(start_paused = true)]
+async fn a_menu_s_item_is_chosen_by_its_words_in_the_turn_that_opens_the_menu() {
+    let llm = ScriptLlm::new(vec![menu_batch()]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    llm.script_verdicts(&[REPORT_FIRST]);
+    let menu = vec![line_at("Rename", 200.), line_at("+ Add to jobs", 300.)];
+    let (clicks, out) = with_menu(&llm, menu).await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    let (x, y) = r(300., 300.).center();
+    assert_eq!(clicks, [(400., 50., false), (x, y, false)]);
+    assert_eq!(llm.requests().len(), 1);
+    let reviewed = llm.reviewed.lock().unwrap();
+    assert!(
+        reviewed[0].contains(r#""gesture":"right""#) && reviewed[0].contains("Add to jobs"),
+        "{}",
+        reviewed[0]
+    );
+}
+
+/// The menu may open while the review reads; its item is never clicked against a veto.
+#[tokio::test(start_paused = true)]
+async fn a_vetoed_menu_item_is_never_clicked() {
+    let llm = ScriptLlm::new(vec![menu_batch(), says(answer_turn("I stopped."))]);
+    llm.reviews
+        .lock()
+        .unwrap()
+        .push_back(r#"{"decision":"replan","reason":"That row is another report."}"#);
+    let (clicks, _) = with_menu(&llm, vec![line_at("Add to jobs", 300.)]).await;
+    assert_eq!(clicks, [(400., 50., false)]);
+    let seen = llm.seen(1);
+    assert!(seen.contains("Only the menu opened"), "{seen}");
+    assert!(seen.contains("That row is another report"), "{seen}");
+}
+
+/// No item, two of them, or one that was there before the menu opened: nothing is chosen, and the
+/// next turn sees the menu.
+#[tokio::test(start_paused = true)]
+async fn only_one_item_that_just_came_up_is_clicked_by_its_words() {
+    let item = |y| line_at("Add to jobs", y);
+    for menu in [vec![line_at("Rename", 300.)], vec![item(300.), item(400.)]] {
+        let llm = ScriptLlm::new(vec![menu_batch(), says(answer_turn("I stopped."))]);
+        llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+        let (clicks, _) = with_menu(&llm, menu).await;
+        assert_eq!(clicks, [(400., 50., false)]);
+        assert!(
+            llm.seen(1).contains("nothing was clicked"),
+            "{}",
+            llm.seen(1)
+        );
+        assert_eq!(images(&llm.requests()[1].1).len(), 1);
+    }
+    // The menu never opens: the words were on screen all along.
+    let llm = ScriptLlm::new(vec![menu_batch(), says(answer_turn("I stopped."))]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    let (mut h, _) = seeing(&llm, drawn(), true);
+    Arc::get_mut(&mut h.s.ctx).unwrap().ocr = Some(Arc::new(FakeOcr::new(vec![item(300.)])));
+    drive(
+        &h.s.ctx,
+        &drawn().info,
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(mouse_clicks(&h.s.fake), [(400., 50., false)]);
+}
+
+/// The prompt teaches the batch for any app, and a turn's picture repeats it.
+#[test]
+fn the_prompt_opens_a_menu_and_chooses_its_item_in_one_batch() {
+    assert!(
+        DRIVE_PROMPT.contains(r#"{"do": "click", "text": "Rename"}"#),
+        "{DRIVE_PROMPT}"
+    );
+    let kinds = wingsuit_pilot::drive::drive_schema();
+    let kinds = kinds["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(kinds.iter().any(|k| {
+        k["required"] == json!(["do", "text"])
+            && k["properties"]["do"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("click"))
+    }));
 }
 
 /// An app draws a step's result a moment after it: the audit's picture shows the result.
