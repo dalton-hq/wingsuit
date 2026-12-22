@@ -5559,31 +5559,6 @@ async fn a_thin_page_gets_the_words_in_its_own_area_without_a_look() {
     assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT)]);
 }
 
-/// One capture supplies both the words and the coordinates on a recovery turn.
-#[tokio::test(start_paused = true)]
-async fn a_thin_page_reuses_the_ocr_capture_for_the_picture() {
-    let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Trying",
-            vec![act(json!({"do":"click","n":999}))],
-            false,
-        )),
-        says(answer_turn("CAT")),
-    ]);
-    let (mut h, ocr, page) = thin_page(llm.clone(), DOCUMENT);
-    Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
-    drive(
-        &h.s.ctx,
-        &page.info,
-        &goal("Read the first row"),
-        h.host.as_ref(),
-    )
-    .await;
-    assert_eq!(images_in(&llm.requests()[1].1).len(), 1);
-    assert!(llm.seen(1).contains("Current image label centers"));
-    assert_eq!(ocr.seen.lock().unwrap().len(), 2);
-}
-
 /// A thin page whose own area cannot be told apart from the browser's is
 /// never captured for its words.
 #[tokio::test(start_paused = true)]
@@ -5852,19 +5827,35 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
             false,
         )),
         says(answer_turn("The first row reads CAT.")),
+        says(answer_turn("The first row reads CAT.")),
     ]);
-    let (mut h, _, page) = thin_page(llm.clone(), DOCUMENT);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"The first row reads CAT."}"#]);
+    let (mut h, ocr, page) = thin_page(llm.clone(), DOCUMENT);
     Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
-    drive(
+    let out = drive(
         &h.s.ctx,
         &page.info,
         &goal("what does the first row of this word game say"),
         h.host.as_ref(),
     )
     .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The first row reads CAT.".into())
+        },
+        "{out:?}"
+    );
     let reqs = llm.requests();
     assert_eq!(reqs[1].0, REASON_MODEL);
     assert_eq!(images(&reqs[1].1), [(1600, 1000)]);
+    assert!(llm.seen(1).contains("Current image label centers"));
+    // One capture supplies both the words and the coordinates on a recovery turn.
+    assert_eq!(captures(&h.s.fake), out.turns);
+    assert_eq!(
+        *ocr.seen.lock().unwrap(),
+        vec![((1600, 1000), DOCUMENT); out.turns]
+    );
 }
 
 /// A thinking model that can't see the screen never gets a picture: the turn that carries one
