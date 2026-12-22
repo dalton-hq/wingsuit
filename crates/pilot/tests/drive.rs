@@ -16685,7 +16685,41 @@ async fn text_that_failed_in_front_is_never_sent_again() {
     assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
 }
 
-/// Return, Escape and chords never go in front: they keep the commit rules of the background.
+/// Select all goes in front with the typing after it, so the text replaces what the field held.
+#[tokio::test(start_paused = true)]
+async fn select_all_after_a_click_with_the_mouse_goes_in_front_with_the_typing() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        says(turn(
+            "Searching",
+            vec![
+                act(json!({"do": "click", "at": [20, 20], "how": "mouse"})),
+                act(json!({"do": "key", "keys": "cmd+a"})),
+                act(json!({"do": "type", "text": "night train"})),
+            ],
+            false,
+        )),
+        says(turn("Searched", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("find night train"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        keys_pressed(&h.s.fake),
+        [
+            ("cmd+a".to_string(), true),
+            ("night train".to_string(), true)
+        ]
+    );
+}
+
+/// Return, Escape and other chords never go in front: they keep the commit rules of the
+/// background.
 #[tokio::test(start_paused = true)]
 async fn a_return_after_a_click_with_the_persons_mouse_stays_in_the_background() {
     let llm = ScriptLlm::new(vec![

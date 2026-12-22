@@ -97,6 +97,10 @@ fn the_prompt_fills_a_box_with_no_number_in_one_batch() {
         DRIVE_PROMPT.contains("mouse_click its spot, type with no n, then the plain wait"),
         "{DRIVE_PROMPT}"
     );
+    assert!(
+        DRIVE_PROMPT.contains("put key cmd+a between the click and the typing"),
+        "{DRIVE_PROMPT}"
+    );
 }
 
 /// A window whose tree says little is seen on the first turn, so no turn goes to a look. The
@@ -119,6 +123,57 @@ async fn a_thin_window_is_seen_on_the_first_turn_from_one_capture() {
     assert!(llm.seen(0).contains("Current image label centers"));
     assert_eq!(captures(&h.s.fake), 1);
     assert_eq!(ocr.seen.lock().unwrap().len(), 1);
+}
+
+/// The first turn in a thin window the run moves to sees it too, and the turns after it do not.
+#[tokio::test(start_paused = true)]
+async fn a_thin_window_is_seen_on_the_first_turn_after_the_run_moves_to_it() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening Canvas",
+            vec![act(json!({"do": "open", "app": "Canvas"}))],
+            false,
+        )),
+        says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        says(answer_turn("The first row reads CAT.")),
+    ]);
+    let (h, _) = seeing(&llm, drawn(), true);
+    h.s.fake.add_window(ledger());
+    drive(
+        &h.s.ctx,
+        &ledger().info,
+        &goal("what does the first row in Canvas say"),
+        h.host.as_ref(),
+    )
+    .await;
+    let pictures: Vec<usize> = llm
+        .requests()
+        .iter()
+        .map(|(_, r)| images(r).len())
+        .collect();
+    assert_eq!(pictures, [0, 1, 0]);
+}
+
+/// An app draws a step's result a moment after it: the audit's picture shows the result.
+#[tokio::test(start_paused = true)]
+async fn the_audit_sees_what_the_last_step_drew() {
+    let add = json!({"do": "mouse_click", "at": [800, 100]});
+    let llm = ScriptLlm::new(vec![queueing(add, json!(true), true)]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    llm.script_verdicts(&[REPORT_FIRST]);
+    let (h, _) = seeing(&llm, drawn(), true);
+    let (target, asked) = (drawn().info, goal("Queue the report first"));
+    let draws = async {
+        while mouse_clicks(&h.s.fake).is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        *h.menus.screen.lock().unwrap() = Some(grey_png(1200, 900));
+    };
+    tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), draws);
+    let audits = llm.audits();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(images(&audits[0]), [(1200, 900)]);
 }
 
 /// The first picture is no recovery: a goal still gets its three pictures after setbacks.

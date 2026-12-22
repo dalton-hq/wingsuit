@@ -3900,6 +3900,8 @@ struct Scratch {
     stalled: Option<(WindowRef, u64, String)>,
     /// This turn's picture, for a click at a spot in it.
     picture: Option<Picture>,
+    /// The window the last planned turn looked at.
+    turn_window: Option<WindowRef>,
     /// The documents that lay over the page at the last turn: the turn one appears on sees it.
     in_front: Vec<Rect>,
     /// Where the documents embedded in the page sit that this run acted in: what changes there
@@ -6892,8 +6894,9 @@ fn front_text_keys(text: &str) -> Option<Vec<String>> {
     })
 }
 
-/// A key that may go in front: one key with no modifier that moves or edits within a field.
-/// Return, Escape and chords never do: they keep the commit rules of the background.
+/// A key that may go in front: one key with no modifier that moves or edits within a field, or
+/// select all, so the text typed next replaces what the field holds.
+/// Return, Escape and other chords never do: they keep the commit rules of the background.
 fn front_key(keys: &str) -> Option<String> {
     let key = keys.trim().to_ascii_lowercase();
     let single = key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric());
@@ -6901,7 +6904,8 @@ fn front_key(keys: &str) -> Option<String> {
         key.as_str(),
         "space" | "tab" | "delete" | "up" | "down" | "left" | "right" | "home" | "end"
     );
-    (single || moves).then_some(key)
+    let selects = matches!(key.as_str(), "cmd+a" | "command+a");
+    (single || moves || selects).then_some(key)
 }
 
 /// What a click with the person's mouse at `at` (screen points) focused, for keys with element
@@ -8252,8 +8256,8 @@ async fn run(
         let recover = (!read_screen || deep)
             && escalations < MAX_ESCALATIONS
             && scratch.recover == Some(win.win);
-        // The first turn sees the capture a thin window's words were just read from.
-        let first_look = turn == 1
+        // The first turn in a window sees the capture a thin one's words were just read from.
+        let first_look = scratch.turn_window.replace(win.win) != Some(win.win)
             && obs.screen_read.is_some()
             && llm.uses_cloud_for(mind.role())
             && llm.uses_cloud_for(LlmRole::Deep);
@@ -9510,6 +9514,14 @@ async fn run(
             && ran_steps == plan.actions.len()
             && llm.uses_cloud_for(LlmRole::Plan)
         {
+            // An app draws a step's result a moment after it, and the audit judges what it sees.
+            if plan.actions.last().is_some_and(|a| a.verb != Verb::Wait) {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
+                    () = sleep(WAIT) => {}
+                }
+            }
             claimed = Some(TurnAnswer {
                 actions: Vec::new(),
                 show: None,
