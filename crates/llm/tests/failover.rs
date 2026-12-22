@@ -248,10 +248,7 @@ async fn gemini_four_is_only_used_when_selected_as_the_primary() {
         let spans = sink.spans();
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].attrs["model"], "gemini-4-neon");
-        // Only the retry records the selected group’s weight.
-        assert!(spans[0].attrs.get("retry_weight").is_none());
         assert_eq!(spans[1].attrs["model"], "gemini-3.1-flash-lite");
-        assert_eq!(spans[1].attrs["retry_weight"], 8);
     }
 }
 

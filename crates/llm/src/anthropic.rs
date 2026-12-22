@@ -30,6 +30,7 @@ pub struct AnthropicClient {
     /// Held during a lookup, so requests that expire together run `ant` once.
     refreshing: tokio::sync::Mutex<()>,
     local_only: bool,
+    selected_only: bool,
     timeouts: Timeouts,
 }
 
@@ -45,8 +46,15 @@ impl AnthropicClient {
             refresh: None,
             refreshing: tokio::sync::Mutex::new(()),
             local_only,
+            selected_only: false,
             timeouts,
         }
+    }
+
+    /// Restrict model changes to the choices made by the router.
+    pub fn retry_selected_only(mut self, selected_only: bool) -> Self {
+        self.selected_only = selected_only;
+        self
     }
 
     pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
@@ -99,7 +107,7 @@ impl AnthropicClient {
         cred: &Credential,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, self.local_only)?;
-        let body = build_body(model, req, stream)?;
+        let body = build_body(model, req, stream, self.selected_only)?;
         let request = self.http.post(self.endpoint.clone()).json(&body);
         let mut rb = Self::authenticate(request, cred)?;
         // Server-side fallbacks are a beta feature and need their opt-in header.
@@ -353,7 +361,12 @@ impl Family {
     }
 }
 
-fn build_body(model: &str, req: &LlmRequest, stream: bool) -> Result<Value, LlmError> {
+fn build_body(
+    model: &str,
+    req: &LlmRequest,
+    stream: bool,
+    selected_only: bool,
+) -> Result<Value, LlmError> {
     // Assistant prefill is a 400 on every Wingsuit model, and every call is single-turn anyway.
     match req.messages.last() {
         None => return Err(LlmError::Parse("request has no messages".into())),
@@ -428,7 +441,7 @@ fn build_body(model: &str, req: &LlmRequest, stream: bool) -> Result<Value, LlmE
         body.insert("output_config".into(), Value::Object(output));
     }
     // Haiku has no server-side fallback: `"default"` would be a silent no-op.
-    if matches!(family, Family::Opus | Family::Fable) {
+    if !selected_only && matches!(family, Family::Opus | Family::Fable) {
         body.insert("fallbacks".into(), json!("default"));
     }
     Ok(Value::Object(body))

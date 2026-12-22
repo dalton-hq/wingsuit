@@ -210,6 +210,7 @@ fn models_messages_carry_the_request_id() {
                     keys_url: "https://openrouter.ai/settings/keys".into(),
                     state: ProviderState::Ready,
                     models: vec![CloudModel {
+                        manual_only: false,
                         id: "google/gemini-3.5-flash".into(),
                         name: "Google: Gemini 3.5 Flash".into(),
                         vision: true,

@@ -816,7 +816,10 @@ fn build_llm(
                 Some(c) => c.anthropic.clone(),
                 None => {
                     let base = Url::parse(ANTHROPIC_API).expect("constant URL");
-                    Arc::new(cloud_client(base, cred, credentials, gate))
+                    Arc::new(
+                        cloud_client(base, cred, credentials, gate)
+                            .retry_selected_only(cfg.models.retry_selected_only),
+                    )
                 }
             };
             Some(Arc::new(CloudGate {
@@ -866,7 +869,7 @@ fn managed_key(p: KeyProvider, account: &str) -> bool {
 }
 
 /// Use the same API and saved credential for discovery and task requests.
-fn key_client(p: KeyProvider, key: String) -> Arc<dyn LlmClient> {
+fn key_client(p: KeyProvider, key: String, selected_only: bool) -> Arc<dyn LlmClient> {
     match p.api {
         // Each compatible service has its own versioned base URL.
         KeyApi::Compat(compat) => {
@@ -876,7 +879,10 @@ fn key_client(p: KeyProvider, key: String) -> Arc<dyn LlmClient> {
         // Console keys use the native Claude API independently of sign-in.
         KeyApi::Anthropic => {
             let base = Url::parse(ANTHROPIC_API).expect("constant URL");
-            Arc::new(AnthropicClient::new(base, Credential::ApiKey(key), false))
+            Arc::new(
+                AnthropicClient::new(base, Credential::ApiKey(key), false)
+                    .retry_selected_only(selected_only),
+            )
         }
     }
 }
@@ -900,7 +906,7 @@ fn with_providers(
             continue;
         };
         // Keep the live consent check around every account client.
-        let inner = key_client(p, key.clone());
+        let inner = key_client(p, key.clone(), cfg.models.retry_selected_only);
         router = router.with_account(
             account,
             Arc::new(CloudGate {
@@ -1283,12 +1289,13 @@ async fn cloud_providers(
                 Some(_) if !allowed => (ProviderState::Unchecked, Vec::new()),
                 Some(key) => {
                     // Each client already knows how to list its own chat models.
-                    match key_client(p, key).models().await {
+                    match key_client(p, key, false).models().await {
                         Ok(listed) => (
                             ProviderState::Ready,
                             listed
                                 .into_iter()
                                 .map(|m| CloudModel {
+                                    manual_only: m.manual_only(),
                                     id: m.id,
                                     name: m.name,
                                     vision: m.vision,

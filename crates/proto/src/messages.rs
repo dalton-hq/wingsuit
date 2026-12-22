@@ -282,6 +282,9 @@ pub enum ProviderState {
 /// One model a cloud provider lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudModel {
+    /// The core resolves aliases before presenting automatic choices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_only: bool,
     /// The id without the provider's prefix.
     pub id: String,
     /// A readable name, or the id.

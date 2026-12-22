@@ -119,10 +119,6 @@ impl WithBackup {
             .attr("reason", json!(reason))
             .attr("stream", json!(stream))
             .attr("outcome", json!("cancelled"));
-        // Only a randomly selected retry has a group weight.
-        if reason != "preferred" {
-            span = span.attr("retry_weight", json!(choice.retry_weight()));
-        }
         if let Some(id) = route.utterance {
             span = span.utterance(id);
         }
@@ -245,7 +241,7 @@ impl WithBackup {
             if local {
                 return result;
             }
-            self.rests.note(&choice, result.as_ref().err());
+            self.rests.note(&choice, elapsed, result.as_ref().err());
             match result {
                 Ok(mut answer) => {
                     if choice.key() != primary.key() {

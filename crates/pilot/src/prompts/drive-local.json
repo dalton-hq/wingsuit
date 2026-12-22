@@ -327,6 +327,7 @@
     "note": {
       "type": "string"
     },
+    "placement": {"type":"string","enum":["none","destination","ordered"]},
     "risky": {
       "items": {
         "additionalProperties": false,
@@ -400,6 +401,7 @@
     "ask",
     "done",
     "note",
+    "placement",
     "risky",
     "show"
   ],

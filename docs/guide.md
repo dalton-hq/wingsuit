@@ -285,7 +285,7 @@ In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud
 | **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Unassigned |
 | **Think** | Helps when a step fails or before Wingsuit asks you | Same as Fast, or a separate Ollama model | Unassigned |
 | **Sees the screen** | Reads a picture of the window when its words aren't enough | Qwen on a clean packaged install, or your saved vision model | Unassigned |
-| **Backup** | Preferred within its price group | — | Unassigned |
+| **Backup** | Preferred backup for cloud retries | — | Unassigned |
 
 **Local recovery.** When Fast cannot produce a usable plan after a correction, a separate Think model can take over. With **Same as Fast**, Wingsuit can try once more from the original request and window without repeating the rejected answers. Pictures go to **Sees the screen**.
 
@@ -293,7 +293,7 @@ In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud
 
 **Screen actions.** When a shortcut leaves the screen unchanged, Wingsuit checks the result before typing into a field. It can use a visible control instead of repeating the shortcut. After a right-click or double-click on a screenshot, it checks the window before the next action.
 
-**Adding an item for later.** For English requests such as “Queue the report” or “Add this task to the backlog”, Wingsuit looks for the item’s own controls and checks the destination before reporting success. If it cannot confirm the result, check the destination before asking again.
+**Placing items.** The planner identifies the requested destination and whether order matters. Wingsuit checks the proposed action against the current screen. It records attempted changes by item and destination, so two different items can use the same control. If a position matters, the final check requires evidence of that position. If the result is unclear, inspect the destination before asking again.
 
 **Keyboard layouts.** When you let Wingsuit use the mouse and keyboard, it can type lowercase English letters into a field you can see even if your current keyboard layout uses another alphabet. Your keyboard layout stays the same.
 
@@ -307,17 +307,17 @@ In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud
 
 **Removal.** Wingsuit lists affected jobs before removing an account. Those jobs run locally until you pick another model. An empty Backup leaves the choice to Wingsuit. Keys set through environment variables are managed outside Wingsuit.
 
-**If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It skips models known to lack a required feature. You can select Gemini 4 manually for a primary role. **Pick for me** and automatic retries skip Gemini 4, even if it was saved as Backup.
+**If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It skips models known to lack a required feature. **Pick for me** and automatic retries skip Gemini 4 and GPT-6 Astra, including known aliases. You can choose them directly for a primary job.
 
-**Limit retries to your choices.** Set `retry_selected_only = true` under `[models]` in `config.toml` and restart Wingsuit. Only your Fast, Sees the screen, Think and Backup models can handle cloud retries. The default is `false`, which also allows other models from connected providers.
+**Limit retries to your choices.** Set `retry_selected_only = true` under `[models]` in `config.toml` and restart Wingsuit. Only your Fast, Sees the screen, Think and Backup models can handle cloud retries. Wingsuit also disables automatic server fallback for both Claude sign-in and API keys in this mode. The default is `false`, which also allows other models from connected providers.
 
-**Retry costs.** Wingsuit estimates cost from model names. It gives Flash-Lite and similar models a weight of 8, Flash and similar models 3, and other or unknown models 1. Each retry draws a group at random using these weights. Only groups with available models take part. Within that group, Wingsuit prefers a different provider, then your Backup, then a model known to support structured replies. It breaks remaining ties at random. It can try the same model on a second account if you set it as Backup. Actual prices and free quotas depend on your account.
+**Retry order.** Wingsuit prefers another provider first, then your Backup and models with faster past responses. It uses model capabilities and release dates to break ties. It can use a second account for the same model when you select that account as Backup.
 
 If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
 
 If you already use Cloud, Wingsuit stays with the accounts selected in your four slots. To include other connected accounts, switch **Runs on** to **On this Mac**, then choose **Cloud** and accept the updated question. Each provider may charge for requests.
 
-**Model attempts.** In `~/Library/Application Support/Wingsuit`, compare `logs/model-attempts.jsonl` with the `llm.attempt` rows in `traces.db` using the run and request ID. Each row records the model, provider, account ID, attempt number, timing and outcome. On a fallback, `retry_weight` shows the weight of the selected group. These rows leave out prompts, pictures and keys.
+**Model attempts.** In `~/Library/Application Support/Wingsuit`, compare `logs/model-attempts.jsonl` with the `llm.attempt` rows in `traces.db` using the run and request ID. Each row records the model, provider, account ID, attempt number, timing and outcome. These rows leave out prompts, pictures and keys.
 
 **Providers.** Claude (sign in with `ant auth login`, or an API key), plus OpenRouter, OpenAI, Google Gemini, xAI Grok, Groq, Cerebras, Mistral, DeepSeek, Together AI, Fireworks AI, DeepInfra, SambaNova, Moonshot Kimi, Z.ai GLM and Hyperbolic with an API key, and Ollama on your Mac. Keys are stored in `~/Library/Application Support/Wingsuit/keys.toml` (mode 0600) and never written to traces or logs.
 

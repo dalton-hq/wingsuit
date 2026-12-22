@@ -129,25 +129,20 @@ func modelChoiceTests() {
         expectEqual(see.first?.id, "openrouter:google/gemini-3.5-flash")
     }
 
-    test("slots: Gemini 4 is available only as a manual primary choice") {
-        let id = "openrouter:google/gemini-4-carbon"
-        let entry = ModelEntry(id: id, name: "Gemini Carbon", provider: "OpenRouter", vision: true)
-        // Only the display name says Gemini 4, so the check must read names too.
-        let alias = ModelEntry(id: "openrouter:alias", name: "Gemini 4 Neon", provider: "OpenRouter", vision: true)
-        let entries = [entry, alias]
-        // The same exclusion applies to every automatic choice.
+    test("slots: the core can reserve an alias for manual primary choices") {
+        let alias = CloudModel(id: "alias", name: "Custom", vision: true, manualOnly: true)
+        let available = report(claude: .signedOut, [provider("openrouter", "OpenRouter", .ready, [alias])])
+        let entries = ModelCatalog.entries(report: available)
+        let id = "openrouter:alias"
         for slot in ModelSlot.allCases {
-            expect(ModelCatalog.ranked(slot, entries).isEmpty, "no automatic Gemini 4 picks")
+            expect(ModelCatalog.ranked(slot, entries).isEmpty, "no automatic picks for this alias")
         }
-        let backups = ModelCatalog.sections(entries, query: "gemini", slot: .backup, report: report())
-        expect(backups.isEmpty, "no Gemini 4 backups")
-        // A user can still search and pick it for a primary job.
-        let manual = ModelCatalog.sections(entries, query: "carbon", slot: .fast, report: report())
+        let backups = ModelCatalog.sections(entries, query: "alias", slot: .backup, report: available)
+        expect(backups.isEmpty, "no manual-only backups")
+        let manual = ModelCatalog.sections(entries, query: "alias", slot: .fast, report: available)
         expectEqual(manual.first?.entries.first?.id, id)
-        // Typed ids follow the same rule as the list.
-        expectEqual(ModelCatalog.typed(id, entries: [], report: report(), slot: .backup), nil)
-        expectEqual(ModelCatalog.typed(id, entries: [], report: report(), slot: .fast), id)
-        expect(!ModelCatalog.isGemini4("gemma-4-26b-it"), "Gemma stays available")
+        expectEqual(ModelCatalog.typed(id, entries: [], report: available, slot: .backup), nil)
+        expectEqual(ModelCatalog.typed(id, entries: [], report: available, slot: .fast), id)
     }
 
     test("slots: a name's words count only where a word begins") {

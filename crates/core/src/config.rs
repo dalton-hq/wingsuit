@@ -204,7 +204,7 @@ pub struct Models {
     /// Whether `llm_reason` sees images. Settings sets it from the model's listing; a text-only
     /// thinking model hands pictures of the window to `llm_deep`.
     pub llm_reason_sees: bool,
-    /// Preferred backup within its retry group. Empty lets the router choose.
+    /// Preferred fallback within a provider. Empty leaves the choice to the router.
     pub llm_backup: String,
     /// Limit cloud retries to the four chosen slots.
     pub retry_selected_only: bool,
@@ -542,6 +542,16 @@ impl Config {
             return Err(ConfigError::WrongType {
                 key: key.into(),
                 expected,
+            });
+        }
+        if key == "models.llm_backup"
+            && value
+                .as_str()
+                .is_some_and(wingsuit_llm::compat::manual_only)
+        {
+            return Err(ConfigError::Invalid {
+                key: key.into(),
+                reason: "This model can only be selected for a primary job.".into(),
             });
         }
         let withdraws_consent = key == "privacy.cloud_consent" && value == Value::Bool(false);

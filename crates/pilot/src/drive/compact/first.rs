@@ -164,6 +164,12 @@ impl<'a> Offer<'a> {
         props["button"]["enum"] = json!(["", label]);
         *props = json!({"intent":props["intent"], (*key):props["button"], "risk":props["risk"]});
         control["required"][1] = json!(key);
+        control["properties"]["placement"] =
+            crate::drive::LOCAL_SCHEMA["properties"]["placement"].clone();
+        control["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("placement"));
         Some(control)
     }
 
@@ -229,8 +235,13 @@ impl<'a> Offer<'a> {
         if let Self::Control { key, label, action } = self
             && intent == Some("use_controls")
         {
+            let mut choice = choice;
+            let placement = choice
+                .as_object_mut()
+                .and_then(|v| v.remove("placement"))
+                .unwrap_or(json!("none"));
             if choice == json!({"intent":"use_controls",(*key):label,"risk":"none"}) {
-                return Reply::Plan(json!({"actions":[action],"done":false}));
+                return Reply::Plan(json!({"actions":[action],"done":false,"placement":placement}));
             }
             return Reply::Intent(json!({"intent":"use_controls"}));
         }

@@ -415,6 +415,12 @@ struct CloudModel: Codable, Equatable {
     var id: String
     var name: String
     var vision: Bool
+    var manualOnly: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, vision
+        case manualOnly = "manual_only"
+    }
 }
 
 /// Whether Claude jobs can go to Claude (`models.report`).

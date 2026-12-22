@@ -398,6 +398,25 @@ async fn stream_structured_output_for_opus_sends_fallback_header() {
 }
 
 #[tokio::test]
+async fn selected_only_disables_provider_fallback_on_both_transports() {
+    for stream in [false, true] {
+        let server = MockServer::start().await;
+        let client = client(&server).retry_selected_only(true);
+        if stream {
+            mount_sse(&server, "sse-opus-plan-structured-output.sse").await;
+            let (tx, _rx) = mpsc::channel(64);
+            client.stream(OPUS, &req(), tx).await.unwrap();
+        } else {
+            mount_json(&server, json_fixture("msg-fable-click-point.json")).await;
+            client.complete(FABLE, &req()).await.unwrap();
+        }
+        let got = last_request(&server).await;
+        assert!(header(&got, "anthropic-beta").is_none());
+        assert!(body_of(&got).get("fallbacks").is_none());
+    }
+}
+
+#[tokio::test]
 async fn refusal_maps_to_refused() {
     // Non-streaming, before any output.
     let server = MockServer::start().await;

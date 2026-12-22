@@ -2815,7 +2815,7 @@ async fn four_b_replans_when_it_names_another_app_but_clicks_here() {
     let variants = &requests[0].1.json_schema.as_ref().unwrap()["anyOf"];
     assert_eq!(
         variants[0]["required"],
-        json!(["action_app", "actions", "risky"])
+        json!(["action_app", "actions", "risky", "placement"])
     );
     let actions = &variants[0]["properties"]["actions"];
     assert_eq!(actions["minItems"], 1);
@@ -5557,6 +5557,31 @@ async fn a_thin_page_gets_the_words_in_its_own_area_without_a_look() {
         "{out:?}"
     );
     assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT)]);
+}
+
+/// One capture supplies both the words and the coordinates on a recovery turn.
+#[tokio::test(start_paused = true)]
+async fn a_thin_page_reuses_the_ocr_capture_for_the_picture() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Trying",
+            vec![act(json!({"do":"click","n":999}))],
+            false,
+        )),
+        says(answer_turn("CAT")),
+    ]);
+    let (mut h, ocr, page) = thin_page(llm.clone(), DOCUMENT);
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
+    drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("Read the first row"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(images_in(&llm.requests()[1].1).len(), 1);
+    assert!(llm.seen(1).contains("Current image label centers"));
+    assert_eq!(ocr.seen.lock().unwrap().len(), 2);
 }
 
 /// A thin page whose own area cannot be told apart from the browser's is
@@ -17306,55 +17331,79 @@ async fn text_that_cant_be_read_back_is_checked_in_the_next_picture() {
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
 }
 
+fn placement_turn(actions: Vec<serde_json::Value>) -> Turn {
+    let mut plan = turn("Organizing", actions, false);
+    plan["placement"] = json!("ordered");
+    says(plan)
+}
+
+const ADD_REPORT: &str = r#"{"requested":"","evidence":"Report selected","reason":"Adds the report","expects_reply":false,"decision":"proceed","item":"Report","destination":"Jobs"}"#;
+
 #[tokio::test(start_paused = true)]
-async fn a_deferred_job_cannot_advance_the_current_job_by_menu_or_shortcut() {
+async fn the_review_can_veto_advancing_even_with_a_localized_shortcut() {
     let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Queueing",
-            vec![act(json!({"do":"menu","path":["Jobs","Next"]}))],
-            false,
-        )),
-        says(turn(
-            "Queueing",
-            vec![act(json!({"do":"key","keys":"cmd+n"}))],
-            false,
-        )),
-        says(turn(
-            "Queueing",
-            vec![act(json!({"do":"menu","path":["Jobs","Next"]}))],
-            false,
-        )),
+        placement_turn(vec![act(json!({"do":"menu","path":["Jobs","Weiter"]}))]),
+        placement_turn(vec![act(json!({"do":"key","keys":"cmd+n"}))]),
+        placement_turn(vec![act(json!({"do":"menu","path":["Jobs","Weiter"]}))]),
     ]);
+    let veto = r#"{"decision":"replan","reason":"This changes the current job."}"#;
+    llm.reviews.lock().unwrap().extend([veto; 3]);
     let h = harness(
         PilotConfig::default(),
-        llm,
-        vec![menu(&["Jobs", "Next"], Some("cmd+n"))],
+        llm.clone(),
+        vec![menu(&["Jobs", "Weiter"], Some("cmd+n"))],
     );
     let result = drive(
         &h.s.ctx,
         &notes_win(),
-        &goal("Queue the report next"),
+        &goal("Setze den Bericht an die erste Stelle"),
         h.host.as_ref(),
     )
     .await;
     assert!(matches!(result.end, DriveEnd::Stopped(_)));
     assert!(h.menus.pressed.lock().unwrap().is_empty());
     assert!(marks_named(&h.s.sink, "driver.action").is_empty());
-    assert_eq!(marks_named(&h.s.sink, "drive.review").len(), 3);
+    let reviews = llm.reviewed.lock().unwrap();
+    assert_eq!(reviews.len(), 3);
+    assert!(reviews[1].contains("Jobs > Weiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_can_use_next_when_the_current_item_stays_unchanged() {
+    let llm = ScriptLlm::new(vec![
+        placement_turn(vec![act(json!({"do":"menu","path":["Wizard","Next"]}))]),
+        says(answer_turn("Ready.")),
+        says(answer_turn("Ready.")),
+    ]);
+    llm.reviews.lock().unwrap().push_back(r#"{"decision":"proceed","requested":"","evidence":"Page one","reason":"Opens the destination picker","expects_reply":false,"item":"","destination":""}"#);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Wizard", "Next"], None)],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Place the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn adding_an_item_needs_a_destination_check_even_when_the_model_claims_success() {
     let llm = ScriptLlm::new(vec![
-        says(turn(
-            "Adding",
-            vec![act(json!({"do":"menu","path":["Jobs","Add to queue"]}))],
-            false,
-        )),
+        placement_turn(vec![act(
+            json!({"do":"menu","path":["Jobs","Add to queue"]}),
+        )]),
         says(answer_turn("Added.")),
         says(answer_turn("Added.")),
     ]);
-    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    llm.script_verdicts(&[
+        r#"{"verdict":"achieved","reason":"Added to Jobs","item":"Report","destination":"Jobs"}"#,
+    ]);
     let h = harness(
         PilotConfig::default(),
         llm.clone(),
@@ -17363,7 +17412,7 @@ async fn adding_an_item_needs_a_destination_check_even_when_the_model_claims_suc
     let result = drive(
         &h.s.ctx,
         &notes_win(),
-        &goal("Queue the report"),
+        &goal("Queue the report first"),
         h.host.as_ref(),
     )
     .await;
@@ -17374,30 +17423,78 @@ async fn adding_an_item_needs_a_destination_check_even_when_the_model_claims_suc
 
 #[tokio::test(start_paused = true)]
 async fn a_shortcut_cannot_repeat_a_menu_in_the_same_placement_batch() {
-    let llm = ScriptLlm::new(vec![says(turn(
-        "Adding",
-        vec![
+    let llm = ScriptLlm::new(vec![
+        placement_turn(vec![
             act(json!({"do":"menu","path":["Jobs","Add to queue"]})),
             act(json!({"do":"key","keys":"cmd+j"})),
-        ],
-        false,
-    ))]);
+        ]),
+        says(answer_turn("Stopped.")),
+    ]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
     let h = harness(
         PilotConfig::default(),
         llm,
         vec![menu(&["Jobs", "Add to queue"], Some("cmd+j"))],
     );
-    let result = drive(
+    drive(
         &h.s.ctx,
         &notes_win(),
-        &goal("Queue the report"),
+        &goal("Queue the report first"),
         h.host.as_ref(),
     )
     .await;
-    assert!(matches!(result.end, DriveEnd::Stopped(_)));
-    let acts = marks_named(&h.s.sink, "drive.action");
-    assert_eq!(acts.len(), 2);
-    assert_eq!(acts[1].attrs["outcome"], "stopped: repeated command");
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_menu_can_place_two_items_but_a_shortcut_cannot_duplicate_one() {
+    let add = || placement_turn(vec![act(json!({"do":"menu","path":["Jobs","Add"]}))]);
+    let llm = ScriptLlm::new(vec![
+        add(),
+        add(),
+        placement_turn(vec![act(json!({"do":"key","keys":"cmd+j"}))]),
+        says(answer_turn("Done.")),
+    ]);
+    let second = r#"{"requested":"","evidence":"Summary selected","reason":"Adds the summary","expects_reply":false,"decision":"proceed","item":"Summary","destination":"Jobs"}"#;
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([ADD_REPORT, second, ADD_REPORT]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["Jobs", "Add"], Some("cmd+j"))],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Place Report then Summary in Jobs"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 2);
+    assert!(pressed(&h.s.fake).is_empty());
+    assert!(llm.reviewed.lock().unwrap()[2].contains("summary"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_about_a_destination_stays_read_only() {
+    let mut plan = answer_turn("The print queue is empty.");
+    plan["placement"] = json!("none");
+    let llm = ScriptLlm::new(vec![says(plan)]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Is the print queue empty?"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 0);
+    assert!(llm.reviewed.lock().unwrap().is_empty());
+    assert!(llm.audits().is_empty());
+    assert!(matches!(out.end, DriveEnd::Done { .. }));
 }
 
 #[tokio::test(start_paused = true)]

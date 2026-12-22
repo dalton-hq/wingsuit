@@ -640,6 +640,25 @@ pub struct ListedModel {
     pub canonical: Option<String>,
 }
 
+/// Automatic choices exclude families reserved for explicit primary selection.
+pub fn manual_only(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    ["gemini4", "gpt6astra"].iter().any(|family| {
+        normalized
+            .match_indices(*family)
+            .any(|(i, _)| !normalized[i + family.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+impl ListedModel {
+    /// Provider aliases must have the same policy as their canonical model.
+    pub fn manual_only(&self) -> bool {
+        manual_only(&self.id)
+            || manual_only(&self.name)
+            || self.canonical.as_deref().is_some_and(manual_only)
+    }
+}
+
 /// Words in the ids of models that don't chat: speech, pictures, embeddings, music and the like.
 const NOT_CHAT: [&str; 18] = [
     "tts",

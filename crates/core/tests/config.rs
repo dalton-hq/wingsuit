@@ -975,3 +975,12 @@ fn always_allow_mouse_keyboard_is_an_explicit_persisted_opt_in() {
     assert!(!wingsuit_core::convert::pilot_config(&Config::default()).always_allow_mouse_keyboard);
     assert!(wingsuit_core::convert::pilot_config(&saved).always_allow_mouse_keyboard);
 }
+
+#[test]
+fn manual_models_can_be_primaries_but_not_typed_backups() {
+    let mut cfg = Config::default();
+    for id in ["openrouter:google/gemini-4-neon", "openai:gpt-6-astra"] {
+        assert!(cfg.set_key("models.llm_backup", json!(id)).is_err());
+        cfg.set_key("models.llm_reason", json!(id)).unwrap();
+    }
+}

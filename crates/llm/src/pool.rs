@@ -1,7 +1,6 @@
 //! Candidate selection and shared provider health for one router.
 use crate::{LlmClient, LlmError, LlmRequest, Part, compat::ListedModel};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -58,51 +57,12 @@ impl Candidate {
         format!("{}:{id}", self.provider())
     }
 
-    /// Id, canonical id and display name in one lowercase, hyphenated form for name rules.
-    fn names(&self) -> impl Iterator<Item = String> {
-        let info = self.capabilities.as_ref();
-        [
-            Some(self.id()),
-            info.and_then(|m| m.canonical.as_deref()),
-            info.map(|m| m.name.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|name| name.to_ascii_lowercase().replace([' ', '_'], "-"))
-    }
-
-    /// Exclude Gemini 4 from retries without excluding versions like Gemini 40.
     pub(crate) fn allowed_backup(&self) -> bool {
-        !self.names().any(|name| {
-            name.replace('-', "")
-                .split_once("gemini4")
-                .is_some_and(|(_, tail)| !tail.starts_with(|c: char| c.is_ascii_digit()))
-        })
-    }
-
-    /// Use name-based price groups without requiring live pricing data.
-    pub(crate) fn retry_weight(&self) -> u64 {
-        let mut weight = 1;
-        // Any of the model's names can place it in a cheaper tier.
-        for name in self.names() {
-            // The cheapest tier wins at once.
-            if name.ends_with(":free")
-                || name.contains("gemma-4-")
-                || name.contains("flash-lite")
-                || name.contains("-nano")
-                || name.ends_with("gpt-6-luna")
-            {
-                return 8;
-            }
-            // Keep looking, since another name may still match the cheapest tier.
-            if ["-flash", "-mini", "claude-haiku-"]
-                .into_iter()
-                .any(|part| name.contains(part))
-            {
-                weight = 3;
-            }
-        }
-        weight
+        !crate::compat::manual_only(self.id())
+            && !self
+                .capabilities
+                .as_ref()
+                .is_some_and(ListedModel::manual_only)
     }
 
     fn eligible(&self, image: bool, structured: bool) -> bool {
@@ -124,6 +84,7 @@ struct History {
     required: bool,
     /// Failures in a row, which grow the backoff.
     failures: u32,
+    latency: Option<Duration>,
 }
 
 #[derive(Default, Clone)]
@@ -137,10 +98,11 @@ impl Rests {
     }
 
     /// Update the retry delay for the account or model affected by this result.
-    pub(crate) fn note(&self, candidate: &Candidate, error: Option<&LlmError>) {
+    pub(crate) fn note(&self, candidate: &Candidate, elapsed: Duration, error: Option<&LlmError>) {
         let mut records = self.records();
         let Some(error) = error else {
             let record = records.entry(candidate.key()).or_default();
+            record.latency = Some(record.latency.map_or(elapsed, |last| (last + elapsed) / 2));
             if !record.required || record.until.is_none_or(|until| until <= Instant::now()) {
                 record.until = None;
                 record.failures = 0;
@@ -201,54 +163,30 @@ impl Rests {
         .max_by_key(|(wait, _)| *wait)
     }
 
-    /// Choose an eligible retry group before ranking its models.
     pub(crate) fn choose(
         &self,
         choices: &[Candidate],
         previous: &str,
         tried: &HashSet<String>,
     ) -> Option<Candidate> {
-        // Draw a group first so a large catalog cannot drown out a few cheap models.
-        let mut groups = BTreeMap::<u64, Vec<&Candidate>>::new();
-        for choice in choices {
-            // Skip models already tried in this request and models still resting.
-            if !tried.contains(&choice.key()) && self.blocked(choice).is_none() {
-                groups
-                    .entry(choice.retry_weight())
-                    .or_default()
-                    .push(choice);
-            }
-        }
-        // Use one random seed for the group draw and tie breaks.
-        let random = RandomState::new();
-        draw_group(groups, random.hash_one(()))?
-            .into_iter()
+        choices
+            .iter()
+            .filter(|choice| !tried.contains(&choice.key()) && self.blocked(choice).is_none())
             .min_by_key(|choice| {
+                let latency = self.records().get(&choice.key()).and_then(|h| h.latency);
                 let info = choice.capabilities.as_ref();
                 (
                     choice.provider() == previous,
                     !choice.preferred,
+                    latency.unwrap_or(Duration::MAX),
                     !info.is_some_and(|m| m.structured == Some(true)),
-                    // Random last key spreads retries across equal models.
-                    random.hash_one(choice.key()),
+                    std::cmp::Reverse(info.map_or(0, |m| m.created)),
+                    choice.model.len(),
+                    choice.key(),
                 )
             })
             .cloned()
     }
-}
-
-/// Choose among available groups in proportion to their weights.
-fn draw_group(groups: BTreeMap<u64, Vec<&Candidate>>, draw: u64) -> Option<Vec<&Candidate>> {
-    let mut ticket = draw.checked_rem(groups.keys().sum())?;
-    // Walk the groups until the ticket lands inside one weight range.
-    for (weight, group) in groups {
-        // The remaining ticket is relative to the start of this group.
-        if ticket < weight {
-            return Some(group);
-        }
-        ticket -= weight;
-    }
-    None
 }
 
 type CatalogSnapshot = (Instant, Vec<Candidate>);
@@ -338,37 +276,16 @@ mod tests {
     use super::*;
     use crate::fake::FakeLlm;
 
-    /// A group of 100 regular models still gets only one of twelve tickets.
-    #[test]
-    fn a_large_catalog_does_not_change_the_odds_for_flash_lite() {
-        let client = Arc::new(FakeLlm::new(vec![]));
-        let model = |id: &str| Candidate::new(client.clone(), id.into(), "gemini".into());
-        let lite = model("gemini-3.1-flash-lite");
-        let flash = model("google/gemini-3.8-flash@low");
-        let other = model("unknown");
-        let groups = BTreeMap::from([
-            (lite.retry_weight(), vec![&lite]),
-            (flash.retry_weight(), vec![&flash]),
-            (other.retry_weight(), vec![&other; 100]),
-        ]);
-        let mut counts = HashMap::new();
-        // 12 is the total weight 8 + 3 + 1, so each ticket is drawn once.
-        for ticket in 0..12 {
-            let group = draw_group(groups.clone(), ticket).unwrap();
-            *counts.entry(group[0].id()).or_insert(0) += 1;
-        }
-        assert_eq!(counts[lite.id()], 8);
-        assert_eq!(counts[flash.id()], 3);
-        assert_eq!(counts[other.id()], 1);
-        assert!(draw_group(BTreeMap::new(), 0).is_none());
-    }
-
     /// Gemma 4 stays allowed, while Gemini 4 is caught by its canonical id or display name.
     #[test]
     fn retry_rules_cover_provider_aliases_and_distinguish_gemma() {
         let client = Arc::new(FakeLlm::new(vec![]));
         let mut model = Candidate::new(client, "gemma-4-26b-it".into(), "gemini".into());
         assert!(model.allowed_backup());
+        model.model = "gemini-40".into();
+        assert!(model.allowed_backup());
+        model.model = "openai/gpt-6-astra".into();
+        assert!(!model.allowed_backup());
         model.model = "alias".into();
         model.capabilities = Some(ListedModel {
             canonical: Some("google/gemini-4-carbon".into()),

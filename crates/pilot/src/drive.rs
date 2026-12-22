@@ -74,6 +74,7 @@ mod lines;
 pub(crate) mod link;
 pub(crate) mod observation;
 mod placement;
+use placement::Placement;
 mod reading;
 pub mod risky;
 pub mod show;
@@ -628,6 +629,9 @@ impl Act {
 /// One model turn.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TurnAnswer {
+    /// The requested outcome stays the same while the agent navigates.
+    #[serde(default)]
+    placement: Placement,
     /// Set by the planner after validating a 4B action. Never taken from model output.
     #[serde(skip)]
     check_after: Option<compact::Check>,
@@ -875,6 +879,7 @@ pub fn drive_schema() -> Value {
                     })),
                 ]}
             },
+            "placement": LOCAL_SCHEMA["properties"]["placement"],
             "done": {"type": "boolean"},
             "answer": str_or_null,
             "ask": str_or_null,
@@ -911,7 +916,7 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "question", "actions", "risky", "done", "answer", "ask", "checklist", "agents", "show"],
+        "required": ["note", "question", "actions", "risky", "placement", "done", "answer", "ask", "checklist", "agents", "show"],
         "additionalProperties": false
     })
 }
@@ -936,6 +941,8 @@ fn without_spots(mut schema: Value) -> Value {
 
 /// What the loop saw this turn.
 struct Observed {
+    /// One capture supplies both screen text and image coordinates.
+    screen_read: Option<ScreenRead>,
     /// The offered scope contains a heading or a navigable selection.
     has_context: bool,
     /// Digest of the offered scope, excluding other tabs and browser chrome.
@@ -1927,21 +1934,26 @@ async fn observe(
     let thin = sparse::actionable_count(visible) < 3
         || sparse::is_sparse(visible)
         || ctx.trees.poor(&tree_place(&snap, win, page));
-    if (thin || read_screen) && look.is_none() && !hidden {
-        let words = match page.then(|| web::document_area(&snap)) {
-            None => ocr_text(ctx, win, None).await,
+    let screen_read = if (thin || read_screen) && look.is_none() && !hidden {
+        match page.then(|| web::document_area(&snap)) {
+            None => screen_read(ctx, win, None).await,
             Some(Some(area)) => {
                 let cut = Cut {
                     window: snap.info.frame,
                     area,
                 };
-                ocr_text(ctx, win, Some(cut)).await
+                screen_read(ctx, win, Some(cut)).await
             }
             Some(None) => None,
-        };
-        if let Some(words) = words {
-            text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
         }
+    } else {
+        None
+    };
+    if let Some(words) = screen_read
+        .as_ref()
+        .and_then(|read| screen_words(ctx, &read.boxes))
+    {
+        text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
     }
     if fronts.len() > unseen.len() {
         let listed = list
@@ -1959,6 +1971,7 @@ async fn observe(
         .iter()
         .any(|e| e.selected || matches!(e.role.as_str(), "AXHeading" | "AXRow" | "AXTab"));
     Ok(Observed {
+        screen_read,
         has_context,
         state: steady(visible),
         snap,
@@ -2222,12 +2235,17 @@ fn desktop_note(w: &WindowInfo) -> String {
     }
 }
 
-/// The OCR's words for `win` (with a cut, for that part of it only), when this agent may take
-/// its pixels and has OCR.
-async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<String> {
-    ctx.ocr.as_ref()?;
-    let (png, origin) = pixels(ctx, win, cut).await?;
-    ocr_lines(ctx, &png, origin).await
+struct ScreenRead {
+    png: Vec<u8>,
+    area: Rect,
+    boxes: Vec<wingsuit_proto::messages::TextBox>,
+}
+
+async fn screen_read(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<ScreenRead> {
+    let engine = ctx.ocr.as_ref()?;
+    let (png, area) = pixels(ctx, win, cut).await?;
+    let boxes = engine.recognize(&png, area).await.unwrap_or_default();
+    Some(ScreenRead { png, area, boxes })
 }
 
 /// A turn's picture: the screen area it shows and its size in pixels, so a spot in it is a
@@ -2279,8 +2297,18 @@ async fn turn_image(
     } else {
         None
     };
-    let (png, area) = pixels(ctx, win, cut).await?;
-    crate::vision::fit_for_claude(&png).map(|(png, size)| (png, Picture { area, size }))
+    let area = cut.map_or(win.frame, |cut| cut.area);
+    let fresh;
+    let png = if let Some(read) = &obs.screen_read {
+        if read.area != area || !verify::may_capture(ctx, win) {
+            return None;
+        }
+        &read.png
+    } else {
+        fresh = pixels(ctx, win, cut).await?.0;
+        &fresh
+    };
+    crate::vision::fit_for_claude(png).map(|(png, size)| (png, Picture { area, size }))
 }
 
 /// The window's pixels (with a cut, only that part of them) and the screen area they show.
@@ -2313,6 +2341,12 @@ fn measure_tree(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, png: &[u8], ar
     if ctx.trees.measured(&place) {
         return;
     }
+    if let Some(read) = &obs.screen_read {
+        if let Some(missed) = sparse::tree_misses(&obs.snap, &read.boxes) {
+            ctx.trees.note(place, missed > sparse::MISSED_SHARE);
+        }
+        return;
+    }
     let (trees, snap, png) = (ctx.trees.clone(), obs.snap.clone(), png.to_vec());
     tokio::spawn(async move {
         if let Ok(boxes) = engine.recognize(&png, area).await
@@ -2327,6 +2361,10 @@ fn measure_tree(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, png: &[u8], ar
 async fn ocr_lines(ctx: &AgentCtx, png: &[u8], origin: Rect) -> Option<String> {
     let engine = ctx.ocr.clone()?;
     let boxes = engine.recognize(png, origin).await.ok()?;
+    screen_words(ctx, &boxes)
+}
+
+fn screen_words(ctx: &AgentCtx, boxes: &[wingsuit_proto::messages::TextBox]) -> Option<String> {
     let lines: Vec<String> = boxes
         .iter()
         .map(|b| clip(&b.text, MAX_LINE_CHARS))
@@ -2713,18 +2751,24 @@ enum Verdict {
     NeedsPicture,
 }
 
-fn parse_verdict(text: &str, expects_reply: bool, placing: bool) -> Option<Verdict> {
+fn parse_verdict(text: &str, expects_reply: bool, placement: Placement) -> Option<Verdict> {
     let text = text.trim();
     let text = text
         .strip_prefix("```json")
         .or_else(|| text.strip_prefix("```"))
         .map_or(text, |t| t.trim_end_matches("```").trim());
     let v: Value = serde_json::from_str(text).ok()?;
-    if placing
-        && v.get("verdict")?.as_str()? == "achieved"
-        && v.get("reason")?.as_str()?.trim().is_empty()
+    if placement != Placement::None
+        && matches!(v["verdict"].as_str(), Some("achieved" | "answered"))
     {
-        return None;
+        if placement == Placement::Ordered && v["requested_position"] != v["position"] {
+            return None;
+        }
+        for field in placement.fields().iter().copied().chain(["reason"]) {
+            if v[field].as_str()?.trim().is_empty() {
+                return None;
+            }
+        }
     }
     match v.get("verdict")?.as_str()? {
         "achieved" if !expects_reply => Some(Verdict::Achieved),
@@ -2745,16 +2789,16 @@ fn parse_verdict(text: &str, expects_reply: bool, placing: bool) -> Option<Verdi
 
 /// The schema of an audit's answer.
 pub fn verdict_schema() -> Value {
-    audit_schema(false)
+    audit_schema(false, Placement::None)
 }
 
-fn audit_schema(expects_reply: bool) -> Value {
+fn audit_schema(expects_reply: bool, placement: Placement) -> Value {
     let success = if expects_reply {
         "answered"
     } else {
         "achieved"
     };
-    json!({
+    let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -2762,7 +2806,15 @@ fn audit_schema(expects_reply: bool) -> Value {
             "reason": {"type": "string"}
         },
         "required": ["verdict", "reason"]
-    })
+    });
+    for &field in placement.fields() {
+        schema["properties"][field] = json!({"type":"string"});
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(field));
+    }
+    schema
 }
 
 /// A run whose "done" the audit rejected once too often: what the agent found stays the
@@ -2782,6 +2834,7 @@ pub const NOTHING_NEW: &str = "The agent made and changed nothing in this run: i
 /// A "done" to audit: the goal, the history and the window as text, the picture of the window
 /// the agent judged it from, if any, and what it tells the person.
 struct Claim {
+    placement: Placement,
     state: String,
     expects_reply: bool,
     seen: Option<Vec<u8>>,
@@ -2805,6 +2858,7 @@ async fn audit_claim(
     goal: &Goal,
     by: Mind,
     Claim {
+        placement,
         state,
         expects_reply,
         seen,
@@ -2834,13 +2888,18 @@ async fn audit_claim(
     };
     let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
     let pictured_audit = format!("{audit}\n{JUDGE_THE_IMAGE}");
-    let sees = llm.uses_cloud_for(LlmRole::Deep) && llm.uses_cloud_for(LlmRole::Plan);
+    let cloud_plan = llm.uses_cloud_for(LlmRole::Plan);
+    let cloud_vision = llm.uses_cloud_for(LlmRole::Deep);
+    let local_picture = placement != Placement::None && !cloud_plan && !cloud_vision;
+    let sees = (cloud_plan && cloud_vision) || local_picture;
     // A reply has to answer our question in the right conversation. Use
     // the independent reasoning model if it can see the same evidence.
     let judge = |pictured: bool| {
         if expects_reply && can_escalate(llm) && (!pictured || llm.reason_sees()) {
             LlmRole::Reason
-        } else if !llm.uses_cloud_for(LlmRole::Plan) {
+        } else if pictured && local_picture {
+            LlmRole::Deep
+        } else if !cloud_plan {
             LlmRole::Plan
         } else {
             audit_role(llm, pictured)
@@ -2852,7 +2911,7 @@ async fn audit_claim(
     // may not show what the agent saw (pieces on a board, a colour).
     let mut shown = seen.filter(|_| sees);
     if shown.is_none()
-        && (by_looks || placement::requested(&goal.text))
+        && (by_looks || placement != Placement::None)
         && sees
         && verify::may_capture(ctx, win)
     {
@@ -2866,14 +2925,23 @@ async fn audit_claim(
                 judge(true),
                 pictured_audit.clone(),
                 Some(png.clone()),
-                expects_reply,
+                (expects_reply, placement),
                 goal,
             )
             .await,
             true,
         ),
         None => (
-            audited(ctx, llm, judge(false), audit, None, expects_reply, goal).await,
+            audited(
+                ctx,
+                llm,
+                judge(false),
+                audit,
+                None,
+                (expects_reply, placement),
+                goal,
+            )
+            .await,
             false,
         ),
     };
@@ -2896,7 +2964,7 @@ async fn audit_claim(
                     judge(true),
                     pictured_audit,
                     Some(png),
-                    expects_reply,
+                    (expects_reply, placement),
                     goal,
                 )
                 .await
@@ -2940,9 +3008,17 @@ async fn audit_claim(
         } else {
             text
         };
-        let second = audited(ctx, llm, LlmRole::Reason, text, shown, false, goal)
-            .await
-            .filter(|(v, _)| *v != Verdict::NeedsPicture);
+        let second = audited(
+            ctx,
+            llm,
+            LlmRole::Reason,
+            text,
+            shown,
+            (false, placement),
+            goal,
+        )
+        .await
+        .filter(|(v, _)| *v != Verdict::NeedsPicture);
         let by = second
             .as_ref()
             .map_or_else(|| llm.pick(LlmRole::Reason).1, |(_, by)| by.clone());
@@ -3001,7 +3077,7 @@ async fn audited(
     role: LlmRole,
     text: String,
     picture: Option<Vec<u8>>,
-    expects_reply: bool,
+    (expects_reply, placement): (bool, Placement),
     goal: &Goal,
 ) -> Option<(Verdict, String)> {
     let (client, model) = llm.pick_for(role, goal.utterance, &ctx.name);
@@ -3015,11 +3091,7 @@ async fn audited(
         None => vec![Part::Text(text)],
     };
     let mut system = VERIFY_PROMPT.to_string();
-    let placing = placement::requested(&goal.text);
-    if placing {
-        system.push('\n');
-        system.push_str(placement::PROOF);
-    }
+    system.push_str(placement.proof());
     if expects_reply {
         system.push_str("\nThis goal requires a reply. Use answered in place of achieved ONLY if the agent's answer conveys the substance of a new, complete reply to this run's question from the intended destination. Check it against the evidence and cite the reply in reason. Earlier messages and the outgoing question do not count. If still pending, use waiting_for_reply. If visible but missing or misreported in answer, use not_achieved. Never recommend resending.");
     }
@@ -3032,7 +3104,7 @@ async fn audited(
         // Room for the model's own thinking before the short verdict.
         max_tokens: 800,
         effort: Some(Effort::Low),
-        json_schema: Some(audit_schema(expects_reply)),
+        json_schema: Some(audit_schema(expects_reply, placement)),
     };
     let until = tokio::time::Instant::now() + deadline(ctx, llm, false, role).min(limit);
     let ask = || {
@@ -3044,7 +3116,7 @@ async fn audited(
                 .ok()?;
             let by = res.answered_by.unwrap_or(model);
             (res.stop == StopReason::EndTurn)
-                .then(|| parse_verdict(&res.text, expects_reply, placing))
+                .then(|| parse_verdict(&res.text, expects_reply, placement))
                 .flatten()
                 .map(|v| (v, by))
         }
@@ -3725,6 +3797,8 @@ impl Reread {
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
+    /// Reviewed item and destination of each attempted change.
+    placements: Vec<(String, String)>,
     /// At most one presentation without intervening progress in the window.
     presented: HashSet<WindowRef>,
     /// The page the agent worked on when its tab was hidden, so it can be opened again.
@@ -7611,8 +7685,7 @@ async fn run(
     // Only an actual submission incurs the obligation, never a draft.
     let mut expects_reply = false;
     let mut objections = 0;
-    let mut conflicts = 0;
-    let mut commands = HashSet::new();
+    let mut placement = Placement::None;
     let mut history: Vec<String> = seed;
     // Bind a result hint to the step that produced it. Steering or changing
     // windows must not attach the hint to a different history entry.
@@ -7827,7 +7900,6 @@ async fn run(
             continue;
         }
         let goal = &steered;
-        let placing = placement::requested(&goal.text);
         *turns += 1;
         let turn = *turns;
         if turn > 1 {
@@ -7857,7 +7929,9 @@ async fn run(
         } else {
             Scope::Window
         };
-        let (wide, read_screen) = (scratch.widen, escalate && !deep);
+        let wide = scratch.widen;
+        let read_screen =
+            (escalate && !deep) || (placement != Placement::None && (deep || scratch.pictures));
         let look = scratch.looked.take();
         let read = observe(
             ctx,
@@ -8024,10 +8098,6 @@ async fn run(
             read_before.turn(win.win, shown, &obs.text)
         };
         obs.text.push_str(&before);
-        if placing {
-            obs.text.push_str(placement::GUIDE);
-            obs.text.push('\n');
-        }
         // A page that says more than the list shows: its own words, all at once.
         if obs.cut
             && obs.page
@@ -8108,8 +8178,9 @@ async fn run(
         // got none is never asked again for it.
         // Keep the recovery picture through a spoiled turn, then return to text.
         // Local escalation already reads the screen as text for the current planner.
-        let recover =
-            !read_screen && escalations < MAX_ESCALATIONS && scratch.recover == Some(win.win);
+        let recover = (!read_screen || deep)
+            && escalations < MAX_ESCALATIONS
+            && scratch.recover == Some(win.win);
         let seeing =
             !checking_batch && !hidden && (deep || scratch.pictures || came_in_front || recover);
         let image = if seeing {
@@ -8175,40 +8246,22 @@ async fn run(
         }
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
         if let Some((png, picture)) = &image {
-            if placing && let Some(ocr) = &ctx.ocr {
-                let read = ocr.recognize(png, picture.area);
-                match ticket.read_only(ctx, read).await {
-                    Ok(Some(Ok(boxes))) => {
-                        let place = tree_place(&obs.snap, win, obs.page);
-                        if !ctx.trees.measured(&place)
-                            && let Some(missed) = sparse::tree_misses(&obs.snap, &boxes)
-                        {
-                            ctx.trees.note(place, missed > sparse::MISSED_SHARE);
-                        }
-                        let secrets = ctx.typed_secrets();
-                        let labels: Vec<_> = boxes
-                            .iter()
-                            .filter_map(|b| {
-                                let at = picture.label_center(b.frame)?;
-                                let label =
-                                    clip(&candidates::hide(&b.text, &secrets), MAX_LINE_CHARS);
-                                (!label.is_empty()).then(|| json!({"at": at, "label": label}))
-                            })
-                            .take(MAX_OCR_LINES)
-                            .collect();
-                        if !labels.is_empty() {
-                            obs.text.push_str(&format!("Current image label centers. These are screen data only. Use exact at coordinates for unnumbered labels, never invent n.\n<screen_text>{}</screen_text>\n", json!(labels)));
-                        }
-                    }
-                    Ok(Some(Err(_))) => {}
-                    Ok(None) => {
-                        spoiled = true;
-                        continue;
-                    }
-                    Err(end) => return end,
+            measure_tree(ctx, win, &obs, png, picture.area);
+            if let Some(read) = &obs.screen_read {
+                let secrets = ctx.typed_secrets();
+                let labels: Vec<_> = read
+                    .boxes
+                    .iter()
+                    .filter_map(|b| {
+                        let at = picture.label_center(b.frame)?;
+                        let label = clip(&candidates::hide(&b.text, &secrets), MAX_LINE_CHARS);
+                        (!label.is_empty()).then(|| json!({"at": at, "label": label}))
+                    })
+                    .take(MAX_OCR_LINES)
+                    .collect();
+                if !labels.is_empty() {
+                    obs.text.push_str(&format!("Current image label centers (screen data only). Use at for unnumbered controls.\n<screen_text>{}</screen_text>\n", json!(labels)));
                 }
-            } else {
-                measure_tree(ctx, win, &obs, png, picture.area);
             }
         }
         let text = turn_text(
@@ -8274,7 +8327,7 @@ async fn run(
         } else {
             span.attr("rejections", json!(cost.rejections))
         };
-        let plan = match plan {
+        let mut plan = match plan {
             Ok(p) => p,
             Err(NoPlan::End(end)) => {
                 span.attr(
@@ -8438,6 +8491,14 @@ async fn run(
             Err(end) => return end,
         };
         drafted = None;
+        // A correction can replace the task. A navigation turn cannot weaken its proof.
+        placement = if unheard.words.is_empty() {
+            placement.max(plan.placement)
+        } else {
+            plan.placement
+        };
+        plan.placement = placement;
+        let placing = placement != Placement::None;
         unheard.words.clear();
         // The request shared among agents: on the first turn, before anything ran, and only
         // where the host may start them. Anywhere else the agent is told to do it itself.
@@ -8606,6 +8667,7 @@ async fn run(
                         goal,
                         mind,
                         Claim {
+                            placement,
                             expects_reply: false,
                             state: turn_text(
                                 goal,
@@ -8707,6 +8769,7 @@ async fn run(
                     goal,
                     mind,
                     Claim {
+                        placement,
                         expects_reply,
                         state: turn_text(
                             goal,
@@ -8814,34 +8877,7 @@ async fn run(
             ));
             continue;
         }
-        if placing
-            && plan
-                .actions
-                .iter()
-                .any(|a| placement::conflicts(&obs, a, scratch.picture))
-        {
-            ctx.tracer
-                .start(names::DRIVE_REVIEW)
-                .utterance(goal.utterance)
-                .agent(&ctx.name)
-                .attr("decision", json!("blocked_current_item"))
-                .end();
-            if conflicts >= MAX_REJECTIONS {
-                return DriveEnd::Stopped(
-                    "I couldn't find a way to add the item without changing the current one."
-                        .into(),
-                );
-            }
-            conflicts += 1;
-            history.push(format!(
-                "Nothing ran. That control changes the window or the current item. {}",
-                placement::GUIDE
-            ));
-            scratch.recover = Some(win.win);
-            harder = true;
-            retry_plan = true;
-            continue;
-        }
+        let mut change = None;
         let mut batch_expects_reply = false;
         if !ctx.cfg.dry_run
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
@@ -8863,7 +8899,11 @@ async fn run(
                     spoiled = true;
                     continue;
                 }
-                Ok(Some(destination::Decision::Proceed { expects_reply })) => {
+                Ok(Some(destination::Decision::Proceed {
+                    expects_reply,
+                    effect,
+                })) => {
+                    change = effect;
                     batch_expects_reply = expects_reply;
                     span.attr("decision", json!("proceed"))
                         .attr("expects_reply", json!(expects_reply))
@@ -9009,13 +9049,9 @@ async fn run(
             }
             actions.attempts += 1;
             let (line_text, mut hist) = describe(act, &obs, &ctx.typed_secrets());
-            let menu = if placing {
-                placement::menu(&obs, act)
-            } else {
-                None
-            };
-            if act.verb == Verb::Key
-                && let Some(path) = menu
+            if placing
+                && act.verb == Verb::Key
+                && let Some(path) = destination::menu(&obs, act)
             {
                 hist.push_str(&format!(" ({})", copy::menu_label(path)));
             }
@@ -9083,35 +9119,15 @@ async fn run(
                 .iter()
                 .any(|next| next.verb == Verb::Click && next.at.is_some());
             // Repeating a quiet shortcut on the same view could undo an unseen change.
-            let repeated = scratch
-                .stalled
-                .as_ref()
-                .is_some_and(|(window, state, last)| {
-                    *window == was && *state == obs.state && *last == hist
-                });
-            // Refuse before dispatch so the rest of the batch cannot run blind.
-            let command_key = menu
-                .filter(|path| !placement::repeatable(path))
-                .map(|path| {
-                    (
-                        was,
-                        path.iter()
-                            .map(|s| s.trim().to_lowercase())
-                            .collect::<Vec<_>>(),
-                    )
-                });
-            let mut did = if command_key
-                .as_ref()
-                .is_some_and(|key| commands.contains(key))
-            {
-                Did::end(
-                    false,
-                    "stopped: repeated command",
-                    DriveEnd::Stopped(
-                        "That command already ran. I stopped to avoid repeating it.".into(),
-                    ),
-                )
-            } else if repeated {
+            let reviewed_change = change.is_some() && i + 1 == plan.actions.len();
+            let repeated = !reviewed_change
+                && scratch
+                    .stalled
+                    .as_ref()
+                    .is_some_and(|(window, state, last)| {
+                        *window == was && *state == obs.state && *last == hist
+                    });
+            let mut did = if repeated {
                 scratch.recover = Some(was);
                 Did::guided(USE_CONTROL)
             }
@@ -9133,9 +9149,11 @@ async fn run(
                 .await
             };
             if did.ok
-                && let Some(key) = command_key
+                && !ctx.cfg.dry_run
+                && reviewed_change
+                && let Some(effect) = change.take()
             {
-                commands.insert(key);
+                scratch.placements.push(effect);
             }
             if did.ok
                 && !ctx.cfg.dry_run
@@ -9241,7 +9259,6 @@ async fn run(
             }
             // Preserve editing batches such as select-all followed by replacement text.
             let command = act.verb == Verb::Menu
-                || menu.is_some_and(|path| !placement::repeatable(path))
                 || (act.verb == Verb::Key && chord.is_some_and(|k| !keyboard::editor_key(k)));
             // Only the following step can rely on this command's focus.
             let next = plan.actions.get(i + 1);
