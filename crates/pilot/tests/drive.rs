@@ -6479,7 +6479,7 @@ async fn progress_between_actions_is_local_and_never_inflates_action_history() {
     for (calls, expected, lines) in [
         (1, "Planning the next step", 1),
         (2, "Trying another approach", 1),
-        (3, "Checking the result", 2),
+        (3, "Planning the next step", 2),
     ] {
         until(|| llm.requests().len() >= calls).await;
         let state = status(&p);
