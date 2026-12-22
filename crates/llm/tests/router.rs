@@ -126,6 +126,7 @@ fn ok(text: &str) -> Result<LlmResponse, LlmError> {
         text: text.into(),
         stop: StopReason::EndTurn,
         input_tokens: 3,
+        cached_tokens: 0,
         output_tokens: 4,
         answered_by: None,
     })
@@ -206,6 +207,7 @@ async fn fake_mimics_real_clients_on_refusal() {
             text: "Sure, here is".into(),
             stop: StopReason::Refusal(Some("no".into())),
             input_tokens: 1,
+            cached_tokens: 0,
             output_tokens: 1,
             answered_by: None,
         })

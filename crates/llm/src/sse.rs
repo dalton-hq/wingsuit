@@ -85,6 +85,7 @@ pub struct MessageAssembler {
     text: String,
     stop: Option<StopReason>,
     input_tokens: u32,
+    cached_tokens: u32,
     output_tokens: u32,
 }
 
@@ -106,6 +107,7 @@ impl MessageAssembler {
             "message_start" => {
                 let usage = &ev.data["message"]["usage"];
                 self.input_tokens = prompt_tokens(usage);
+                self.cached_tokens = tokens(usage, "cache_read_input_tokens");
                 self.output_tokens = tokens(usage, "output_tokens");
             }
             "content_block_delta" => {
@@ -141,13 +143,14 @@ impl MessageAssembler {
             text: self.text,
             stop,
             input_tokens: self.input_tokens,
+            cached_tokens: self.cached_tokens,
             output_tokens: self.output_tokens,
             answered_by: None,
         })
     }
 }
 
-fn tokens(usage: &Value, key: &str) -> u32 {
+pub(crate) fn tokens(usage: &Value, key: &str) -> u32 {
     usage.get(key).and_then(Value::as_u64).map_or(0, clamp_u32)
 }
 

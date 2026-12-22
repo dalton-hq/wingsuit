@@ -29,6 +29,7 @@ fn ok(text: &str) -> Result<LlmResponse, LlmError> {
         text: text.into(),
         stop: StopReason::EndTurn,
         input_tokens: 1,
+        cached_tokens: 0,
         output_tokens: 1,
         answered_by: None,
     })

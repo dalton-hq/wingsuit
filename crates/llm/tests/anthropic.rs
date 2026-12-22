@@ -347,6 +347,7 @@ async fn complete_parses_text_blocks_by_type_and_usage() {
     );
     assert_eq!(res.stop, StopReason::EndTurn);
     assert_eq!(res.input_tokens, 204 + 1480);
+    assert_eq!(res.cached_tokens, 1480);
     assert_eq!(res.output_tokens, 131);
     assert_eq!(client(&server).provider(), "anthropic");
 }

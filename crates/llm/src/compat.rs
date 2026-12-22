@@ -8,7 +8,7 @@ use crate::http::{
     Chunks, Timeouts, build_http, clamp_u32, endpoint_url, map_reqwest, open_stream,
 };
 use crate::sse::SseParser;
-use crate::types::{base64_encode, refusal_to_error};
+use crate::types::{cloud_image, refusal_to_error};
 use crate::{
     LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, Part, Role, StopReason, policy,
 };
@@ -246,6 +246,18 @@ fn least_unsaid(model: &str) -> bool {
     model.contains("flash-lite")
 }
 
+/// Whether `provider`'s `model` takes a marked cache breakpoint: OpenAI's GPT-5.6 and later.
+/// A name without a readable version does not count, as an unsupported field can fail the request.
+fn takes_breakpoint(provider: &str, model: &str) -> bool {
+    let Some(name) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let version = name.split_once('-').map_or(name, |(version, _)| version);
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    let parsed = major.parse::<u32>().ok().zip(minor.parse::<u32>().ok());
+    provider == "openai" && parsed.is_some_and(|version| version >= (5, 6))
+}
+
 pub struct CompatClient {
     provider: &'static CompatProvider,
     http: reqwest::Client,
@@ -363,17 +375,26 @@ fn build_body(
             .filter(|e| !(*e == crate::Effort::Low && least_unsaid(model)))
             .map(crate::Effort::as_str)
     });
-    let mut messages = vec![json!({"role": "system", "content": req.system})];
+    let system = if takes_breakpoint(p.name, model) {
+        // The automatic breakpoint ends at the latest message, which changes every turn.
+        json!([{"type": "text", "text": req.system, "prompt_cache_breakpoint": {"mode": "explicit"}}])
+    } else {
+        json!(req.system)
+    };
+    let mut messages = vec![json!({"role": "system", "content": system})];
     for m in &req.messages {
         let content: Vec<Value> = m
             .parts
             .iter()
             .map(|part| match part {
                 Part::Text(t) => json!({"type": "text", "text": t}),
-                Part::ImagePng(png) => json!({
-                    "type": "image_url",
-                    "image_url": {"url": format!("data:image/png;base64,{}", base64_encode(png))}
-                }),
+                Part::ImagePng(png) => {
+                    let (media_type, data) = cloud_image(png);
+                    json!({
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:{media_type};base64,{data}")}
+                    })
+                }
             })
             .collect();
         messages.push(match m.role {
@@ -522,6 +543,13 @@ fn usage(v: &Value, key: &str) -> u32 {
     v["usage"][key].as_u64().map_or(0, clamp_u32)
 }
 
+/// The prompt tokens read from the cache; 0 from a provider that does not say.
+fn cached(v: &Value) -> u32 {
+    v["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .map_or(0, clamp_u32)
+}
+
 fn parse_completion(v: &Value) -> Result<LlmResponse, LlmError> {
     let choice = v["choices"]
         .get(0)
@@ -535,6 +563,7 @@ fn parse_completion(v: &Value) -> Result<LlmResponse, LlmError> {
         text: msg["content"].as_str().unwrap_or("").to_string(),
         stop: stop_of(choice["finish_reason"].as_str().unwrap_or("stop"), refusal),
         input_tokens: usage(v, "prompt_tokens"),
+        cached_tokens: cached(v),
         output_tokens: usage(v, "completion_tokens"),
         answered_by: None,
     })
@@ -547,6 +576,7 @@ struct Assembler {
     refusal: String,
     finish: Option<String>,
     input_tokens: u32,
+    cached_tokens: u32,
     output_tokens: u32,
 }
 
@@ -560,6 +590,7 @@ impl Assembler {
         }
         if data.get("usage").is_some_and(Value::is_object) {
             self.input_tokens = usage(data, "prompt_tokens");
+            self.cached_tokens = cached(data);
             self.output_tokens = usage(data, "completion_tokens");
         }
         let Some(choice) = data["choices"].get(0) else {
@@ -591,6 +622,7 @@ impl Assembler {
             text: self.text,
             stop: stop_of(&finish, refusal),
             input_tokens: self.input_tokens,
+            cached_tokens: self.cached_tokens,
             output_tokens: self.output_tokens,
             answered_by: None,
         })

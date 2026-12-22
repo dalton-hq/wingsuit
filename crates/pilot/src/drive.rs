@@ -3161,6 +3161,8 @@ struct TurnCost {
     rejections: Vec<&'static str>,
     /// Input tokens across every attempt.
     input_tokens: u64,
+    /// Input tokens read from the provider's prompt cache, across every attempt.
+    cached_tokens: u64,
     /// Output tokens across every attempt.
     output_tokens: u64,
 }
@@ -3373,6 +3375,7 @@ async fn decide(
             Ok(Ok(res)) => res,
         };
         cost.input_tokens += u64::from(res.input_tokens);
+        cost.cached_tokens += u64::from(res.cached_tokens);
         cost.output_tokens += u64::from(res.output_tokens);
         // A backup's answer is traced as its own.
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
@@ -8320,6 +8323,7 @@ async fn run(
             .attr("ms", json!(ms))
             .attr("attempts", json!(cost.attempts))
             .attr("input_tokens", json!(cost.input_tokens))
+            .attr("cached_tokens", json!(cost.cached_tokens))
             .attr("output_tokens", json!(cost.output_tokens));
         // Rejections hold only fixed messages, so they are safe to trace.
         let span = if cost.rejections.is_empty() {

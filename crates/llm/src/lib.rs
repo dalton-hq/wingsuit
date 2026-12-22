@@ -7,6 +7,8 @@ pub mod credentials;
 pub mod error;
 pub mod fake;
 pub mod http;
+#[cfg(target_os = "macos")]
+mod jpeg;
 pub mod ollama;
 pub mod policy;
 mod pool;

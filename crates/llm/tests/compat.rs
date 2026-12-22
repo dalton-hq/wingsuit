@@ -258,6 +258,87 @@ async fn openai_gets_max_completion_tokens() {
     assert!(body.get("max_tokens").is_none());
 }
 
+/// The marked part ends a cached prefix at the fixed instructions.
+/// Only OpenAI's GPT-5.6 and later take the field: every other model gets the plain string.
+#[tokio::test]
+async fn only_openai_models_from_5_6_get_a_marked_cache_breakpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    let marked = json!([{
+        "type": "text",
+        "text": "You drive a Mac.",
+        "prompt_cache_breakpoint": {"mode": "explicit"}
+    }]);
+    let plain = json!("You drive a Mac.");
+    for (name, model, want) in [
+        ("openai", "gpt-5.6", &marked),
+        ("openai", "gpt-5.10-mini", &marked),
+        ("openai", "gpt-6-luna", &marked),
+        ("openai", "gpt-6.1-terra@low", &marked),
+        ("openai", "gpt-5.4-mini", &plain),
+        ("openai", "gpt-5", &plain),
+        ("openai", "gpt-4.1", &plain),
+        ("openai", "gpt-4o", &plain),
+        ("openai", "gpt-oss-120b", &plain),
+        ("openai", "gpt-6.x", &plain),
+        ("openai", "o3", &plain),
+        ("openrouter", "openai/gpt-6-luna", &plain),
+        ("groq", "gpt-6-luna", &plain),
+    ] {
+        client(&server, name)
+            .complete(model, &req(None))
+            .await
+            .unwrap();
+        let body = sent(&server).await;
+        assert_eq!(body["messages"][0]["role"], "system", "{name}:{model}");
+        assert_eq!(&body["messages"][0]["content"], want, "{name}:{model}");
+        // Automatic caching stays on beside the marker.
+        assert!(body.get("prompt_cache_options").is_none(), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn cached_prompt_tokens_are_read_and_zero_when_unsaid() {
+    let details = json!({"prompt_tokens": 9000, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 7168}});
+    let silent = json!({"prompt_tokens": 9000, "completion_tokens": 7});
+    for (usage, cached) in [(details, 7168), (silent, 0)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"stream": true}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse(&[
+                    json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+                    json!({"choices": [], "usage": usage}),
+                ]),
+                "text/event-stream",
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": usage
+            })))
+            .mount(&server)
+            .await;
+        let c = client(&server, "openai");
+        let whole = c.complete("gpt-6-luna", &req(None)).await.unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let streamed = c.stream("gpt-6-luna", &req(None), tx).await.unwrap();
+        for res in [whole, streamed] {
+            assert_eq!((res.input_tokens, res.cached_tokens), (9000, cached));
+        }
+    }
+}
+
 #[tokio::test]
 async fn stream_forwards_deltas_and_reads_the_usage_chunk() {
     let server = MockServer::start().await;

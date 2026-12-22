@@ -749,6 +749,7 @@ impl LlmClient for InstantAgent {
             text: Self::answer(req),
             stop: StopReason::EndTurn,
             input_tokens: 0,
+            cached_tokens: 0,
             output_tokens: 0,
             answered_by: None,
         })

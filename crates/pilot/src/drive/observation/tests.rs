@@ -134,6 +134,7 @@ impl Window {
                         text: (*s).into(),
                         stop: StopReason::EndTurn,
                         input_tokens: 1,
+                        cached_tokens: 0,
                         output_tokens: 1,
                         answered_by: None,
                     })

@@ -153,6 +153,7 @@ impl LlmClient for ScriptLlm {
                 text: text.into(),
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
+                cached_tokens: 0,
                 output_tokens: 1,
                 answered_by: None,
             });
@@ -172,6 +173,7 @@ impl LlmClient for ScriptLlm {
                 text,
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
+                cached_tokens: 0,
                 output_tokens: 1,
                 answered_by: None,
             });
@@ -229,6 +231,7 @@ impl LlmClient for ScriptLlm {
                 text: "{}".into(),
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
+                cached_tokens: 0,
                 output_tokens: 1,
                 answered_by: None,
             });
@@ -247,6 +250,7 @@ impl LlmClient for ScriptLlm {
             text: turn(&last),
             stop: StopReason::EndTurn,
             input_tokens: 10,
+            cached_tokens: 4,
             output_tokens: 5,
             answered_by: None,
         })
@@ -9731,6 +9735,7 @@ async fn planner_speed_traces_include_the_retry_cost_without_content() {
     let t = &marks_named(&h.s.sink, "drive.turn")[0];
     assert_eq!(t.attrs["attempts"], 2);
     assert_eq!(t.attrs["input_tokens"], 20);
+    assert_eq!(t.attrs["cached_tokens"], 8);
     assert_eq!(t.attrs["output_tokens"], 10);
     assert!(!t.attrs.to_string().contains("secret request"));
     assert!(!t.attrs.to_string().contains("invalid output"));
