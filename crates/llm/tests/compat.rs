@@ -209,6 +209,53 @@ async fn strict_mode_gets_kinds_of_an_object_as_one_flat_object() {
     );
 }
 
+/// OpenAI's strict mode takes the union as it is, so its models write only the fields of the
+/// kind they chose.
+#[tokio::test]
+async fn openai_gets_kinds_of_an_object_as_they_are() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    let kind = |verb: &str, field: &str| json!({"type": "object", "properties": {"do": {"type": "string", "enum": [verb]}, field: {"type": "string"}}, "required": ["do", field], "additionalProperties": false});
+    let schema = json!({
+        "type": "object",
+        "properties": {"actions": {"type": "array", "items": {"anyOf": [kind("type", "text"), kind("key", "keys")]}}},
+        "required": ["actions"],
+        "additionalProperties": false
+    });
+    client(&server, "openai")
+        .complete("gpt-6.2-sol@low", &req(Some(schema.clone())))
+        .await
+        .unwrap();
+    let body = sent(&server).await;
+    assert_eq!(body["response_format"]["json_schema"]["schema"], schema);
+    assert!(body.get("service_tier").is_none());
+}
+
+/// ":fast" asks OpenAI for its faster, dearer tier, as it does for Claude.
+#[tokio::test]
+async fn a_fast_suffix_asks_openai_for_the_faster_tier() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]
+        })))
+        .mount(&server)
+        .await;
+    client(&server, "openai")
+        .complete("gpt-6.2-sol:fast@low", &req(None))
+        .await
+        .unwrap();
+    let body = sent(&server).await;
+    assert_eq!(body["model"], "gpt-6.2-sol");
+    assert_eq!(body["reasoning_effort"], "low");
+    assert_eq!(body["service_tier"], "priority");
+}
+
 #[tokio::test]
 async fn an_effort_suffix_is_sent_as_reasoning_effort() {
     let server = MockServer::start().await;
