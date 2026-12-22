@@ -826,6 +826,19 @@ fn harness_with(
     }
 }
 
+/// Leases `win` and slows the reads: a risky step then has a read between its preview and its
+/// dispatch, for a stop to meet.
+fn slow_reads(h: &Harness, win: &WindowInfo) {
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, win.win)
+        .unwrap();
+    h.s.fake
+        .set_latency_for("snapshot", Duration::from_millis(100));
+}
+
 /// A step harness with an LLM, driving `driver`.
 fn llm_step_harness_with_driver(
     fake: Arc<FakeDriver>,
@@ -3567,6 +3580,7 @@ async fn stop_during_preview_still_cancels_a_risky_action() {
         .to_string()
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
+    slow_reads(&h, &mail_win());
     let ctx = h.s.ctx.clone();
     let host = h.host.clone();
     let run = tokio::spawn(async move {
@@ -5853,6 +5867,7 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
     // The picture says it all: no turn waits for its words to be read.
     assert!(!llm.seen(1).contains("<screen_text>"), "{}", llm.seen(1));
     assert_eq!(captures(&h.s.fake), out.turns);
+    until(|| ocr.seen.lock().unwrap().len() == out.turns).await;
     assert_eq!(
         *ocr.seen.lock().unwrap(),
         vec![((1600, 1000), DOCUMENT); out.turns]
@@ -5926,6 +5941,9 @@ async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
         });
         let ocr = wingsuit_pilot::vision::FakeOcr::new(words.collect());
         Arc::get_mut(&mut h.s.ctx).unwrap().ocr = Some(Arc::new(ocr));
+        // The measure runs beside the turn, and a real read leaves it time.
+        h.s.fake
+            .set_latency_for("snapshot", Duration::from_millis(1));
         drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
         let pictured: Vec<bool> = llm
             .requests()
@@ -6256,12 +6274,10 @@ async fn an_existing_page_change_during_preview_does_not_redirect_the_click() {
     let h = harness(PilotConfig::default(), llm, vec![]);
     let page = browser_with_tabs();
     h.s.fake.add_window(page.clone());
-    h.s.ctx
-        .leases
-        .lock()
-        .unwrap()
-        .acquire(&h.s.ctx.name, MAIL)
-        .unwrap();
+    slow_reads(&h, &page.info);
+    // An ordinary click takes only a capture there.
+    h.s.fake
+        .set_latency_for("capture_png", Duration::from_millis(100));
     let request = goal("continue the lesson");
     let (out, ()) = tokio::join!(
         drive(&h.s.ctx, &page.info, &request, h.host.as_ref()),
@@ -8405,6 +8421,7 @@ async fn stop_during_the_first_write_preview_adds_nothing() {
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake.add_window(doc());
+    slow_reads(&h, &doc().info);
     let ctx = h.s.ctx.clone();
     let host = h.host.clone();
     let run = tokio::spawn(async move {

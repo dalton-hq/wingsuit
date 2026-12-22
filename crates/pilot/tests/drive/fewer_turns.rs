@@ -122,7 +122,7 @@ async fn a_thin_window_is_seen_on_the_first_turn_from_one_capture() {
     assert_eq!(images(&reqs[0].1), [(1600, 1200)]);
     assert!(!llm.seen(0).contains("<screen_text>"), "{}", llm.seen(0));
     assert_eq!(captures(&h.s.fake), 1);
-    assert_eq!(ocr.seen.lock().unwrap().len(), 1);
+    until(|| ocr.seen.lock().unwrap().len() == 1).await;
 }
 
 /// Every turn in a thin window the run moves to sees it, however quiet the step before.
@@ -167,6 +167,9 @@ async fn the_words_of_a_thin_window_are_kept_when_the_run_leaves_it() {
     ]);
     let (h, _) = seeing(&llm, drawn(), true);
     h.s.fake.add_window(ledger());
+    // The words are read beside the turn, and a real read leaves them time.
+    h.s.fake
+        .set_latency_for("list_windows", Duration::from_millis(1));
     drive(
         &h.s.ctx,
         &drawn().info,

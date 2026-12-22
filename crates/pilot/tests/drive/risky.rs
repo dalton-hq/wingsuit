@@ -96,6 +96,7 @@ async fn a_stop_during_preview_keeps_the_window_open() {
         false,
     ))]);
     let h = harness(PilotConfig::default(), llm, vec![]);
+    slow_reads(&h, &notes_win());
     let (ctx, host) = (h.s.ctx.clone(), h.host.clone());
     let run =
         tokio::spawn(

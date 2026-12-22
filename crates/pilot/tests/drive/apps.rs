@@ -143,6 +143,9 @@ async fn a_stop_keeps_a_listed_app_closed() {
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake
         .set_installed(&[("Terminal", "com.apple.Terminal")]);
+    // Whether the app already runs is read between the preview and the launch.
+    h.s.fake
+        .set_latency_for("list_windows", Duration::from_millis(100));
     let (ctx, host) = (h.s.ctx.clone(), h.host.clone());
     let run = tokio::spawn(async move {
         drive(&ctx, &mail_win(), &goal("open it"), host.as_ref())
