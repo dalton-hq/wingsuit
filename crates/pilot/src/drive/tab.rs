@@ -121,6 +121,8 @@ pub(super) struct Looking {
     pub(super) look: Option<String>,
     pub(super) wide: bool,
     pub(super) read_screen: bool,
+    /// See [`super::observe`].
+    pub(super) pictured: bool,
     /// Whether a page that can't be read is given time. Not again on the turns right after one.
     pub(super) patient: bool,
 }
@@ -240,6 +242,7 @@ pub(super) async fn sight(
             Scope::Page,
             looking.wide,
             looking.read_screen,
+            looking.pictured,
             None,
         );
         match ticket.read_only(ctx, read).await? {

@@ -8377,6 +8377,7 @@ async fn run(
                 look,
                 wide,
                 read_screen,
+                pictured: sees,
                 patient: unread == 0,
             };
             let found = tab::sight(
