@@ -12,7 +12,7 @@ import SwiftUI
 enum SettingsControl: String, CaseIterable {
     case listenMode, microphone, speakConfirms, trainingLog
     case stt, endOfTurn, pickerEndpoint, pickerModel, quickEndpoint, quickModel, decideTimeout, ollamaURL
-    case llmPlan, llmDeep, llmReason, localPlan, localDeep
+    case llmPlan, llmDeep, llmReason, localPlan, localDeep, localReason
     case alwaysAllowMouseKeyboard, sensitiveApps, captureOnlyLeased, blackout
     case localOnly
     case barCorner, barOrientation, cursorSpeed, markTtl, maxAgents, loopLimit
@@ -63,6 +63,8 @@ func settingsKey(for control: SettingsControl) -> String {
     case .llmReason: return "models.llm_reason"
     case .localPlan: return "models.local_plan"
     case .localDeep: return "models.local_deep"
+    // An empty saved tag preserves the link to Fast.
+    case .localReason: return "models.local_reason"
     case .alwaysAllowMouseKeyboard: return "safety.always_allow_mouse_keyboard"
     case .captureOnlyLeased: return "safety.capture_only_leased"
     case .blackout: return "safety.blackout"
@@ -138,6 +140,7 @@ extension SettingsControl {
         case .llmReason: return .model(.think, .claude)
         case .localPlan: return .model(.fast, .local)
         case .localDeep: return .model(.see, .local)
+        case .localReason: return .model(.think, .local)
         case .barCorner:
             return .choice(options([("Bottom center", "bottom_center"), ("Bottom left", "bottom_left"),
                                     ("Bottom right", "bottom_right"), ("Top left", "top_left"),
@@ -200,8 +203,7 @@ struct SettingsRow: Equatable {
         }
     }
 
-    /// What a slot row says where its model would be, when the provider has none for it (Think and
-    /// Backup on this Mac).
+    /// A slot without a local model, such as Backup, explains why in the row.
     func note(_ values: [String: JSONValue]) -> String? {
         guard let slot, visible(values).isEmpty, Provider.current(values) == .local else { return nil }
         return slot.localNote
@@ -217,6 +219,14 @@ struct SettingsRow: Equatable {
         }
         return nil
     }
+
+    /// Think shares Fast’s memory estimate unless it has its own model.
+    func memory(_ values: [String: JSONValue], report: ModelsReport?) -> StatusLine? {
+        // Only rows with a local model, while running on this Mac, show a fit line.
+        guard Provider.current(values) == .local, let control = slot?.local,
+              let name = values[settingsKey(for: control)]?.stringValue else { return nil }
+        return ModelOptions.memoryLine(name, report: report)
+    }
 }
 
 struct SettingsGroup: Equatable {
@@ -225,6 +235,9 @@ struct SettingsGroup: Equatable {
     var kind: Kind = .rows
     /// Closed until its heading is clicked: knobs most people never need.
     var folded = false
+
+    /// The slot rows that have an Ollama model on this Mac.
+    var localModelRows: [SettingsRow] { rows.filter { $0.slot?.local != nil } }
 
     enum Kind: Equatable {
         /// Its rows, one under the other.
@@ -293,7 +306,7 @@ enum SettingsSection: String, CaseIterable {
         case .models:
             return [
                 SettingsGroup(heading: "Model", rows: [
-                    row("Runs on", "On this Mac keeps requests local. Cloud asks you first", .localOnly),
+                    row("Runs on", "On this Mac uses Ollama. Cloud asks you first.", .localOnly),
                 ] + ModelSlot.allCases.map(slotRow), kind: .model),
                 SettingsGroup(heading: "Providers", rows: [], kind: .providers),
                 SettingsGroup(heading: "Advanced", rows: [
@@ -610,13 +623,15 @@ final class SettingsModel: ObservableObject {
         let ranked = ModelCatalog.ranked(slot, ModelCatalog.entries(report: report), report: report)
         guard slot == .backup else { return ranked.first }
         let fast = providerName(of: current(.fast))
-        return ranked.first { $0.providerName != fast } ?? ranked.first
+        return ranked.first { providerName(of: $0.id) != fast } ?? ranked.first
     }
 
     /// "openrouter" for "openrouter:google/gemini-3.5-flash"; "claude" for Claude's.
     private func providerName(of id: String) -> String {
         guard let colon = id.firstIndex(of: ":"), !id.hasPrefix("claude-") else { return "claude" }
-        return String(id[..<colon].prefix { $0 != "#" })
+        let vendor = String(id[..<colon].prefix { $0 != "#" })  // Provider name without the account suffix.
+        // The API key and the sign-in both reach Anthropic, so they count as one provider.
+        return vendor == "anthropic-api" ? "claude" : vendor
     }
 
     /// `id` for `slot`. Sees the screen never takes a model the list says can't see;
@@ -734,7 +749,7 @@ final class SettingsModel: ObservableObject {
         let p = Provider.current(values)
         return ProviderStatus.line(p, report: p == .claude ? claudeReport : ollamaReport,
                                    ollamaURL: value(.ollamaURL)?.stringValue ?? SettingsOptions.ollamaURL,
-                                   models: CloudJobs.models(values))
+                                   models: ModelJobs.models(values, provider: p))
     }
 
     /// The report, if its Claude answer is for the privacy settings in effect now.
@@ -794,6 +809,8 @@ final class SettingsModel: ObservableObject {
         permissions.privacyVisible = false
         permissionFocus = nil
         editing = nil
+        // Reopening starts without a half-finished provider form.
+        adding = nil
     }
 
     /// Keep background checks tied to the selected page.
@@ -1118,6 +1135,10 @@ struct SettingsRowView: View {
                 Text(hint ?? row.subtitle).font(.system(size: 12))
                     .foregroundStyle(hint == nil ? Theme.secondary : Theme.amberInk)
                     .fixedSize(horizontal: false, vertical: true)
+                // Show the fit check under the subtitle when the core sent one.
+                if let memory = row.memory(model.values, report: model.ollamaReport) {
+                    StatusLineView(line: memory) {}
+                }
             }
             .frame(width: row.controls.isEmpty ? nil : SettingsView.titleColumn, alignment: .leading)
             HStack(spacing: shown.count > 1 ? 24 : 10) {
@@ -1219,6 +1240,8 @@ struct ProviderControl: View {
                 ConsentPromptView(prompt: prompt) { model.press($0) }
             } else {
                 StatusLineView(line: model.statusLine) { model.press(.checkAgain) }
+                // Keep downloads next to the Ollama status so they use the selected jobs.
+                if current == .local { OllamaDownloadControls() }
             }
         }
     }
@@ -1354,8 +1377,8 @@ struct ModelGroupView: View {
                     }
                 }
             } else {
-                LocalModelCard()
-                ForEach(Array(group.rows.dropFirst()), id: \.title) {
+                // Fast, Think and Sees the screen each pick from the same Ollama list.
+                ForEach(group.localModelRows, id: \.title) {
                     SettingsRowView(row: $0, model: model, pickApp: pickApp)
                 }
             }
@@ -1451,7 +1474,7 @@ struct ModelBrowserView: View {
     var body: some View {
         let entries = ModelCatalog.entries(report: model.report)
         let sections = ModelCatalog.sections(entries, query: text, slot: slot, report: model.report)
-        let raw = ModelCatalog.typed(text, entries: entries, report: model.report)
+        let raw = ModelCatalog.typed(text, entries: entries, report: model.report, slot: slot)
         let more = ProviderDirectory.addable(model.report).filter { $0.state == .noKey }.count
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -1575,14 +1598,14 @@ struct ProvidersView: View {
     /// Keep the selected id while the confirmation is open, even across a report refresh.
     @State private var removal: CloudProvider?
 
-    /// Claude uses a system login instead of the API key form.
+    /// The external Claude login is independent of saved Claude API accounts.
     private let claude = CloudProvider(name: "claude", label: "Claude", keysURL: "", state: .noKey, models: [])
 
     /// Present the account list and the selected edit or connection card.
     var body: some View {
         let cloudOn = Provider.current(model.values) == .claude
         // Only the external login is limited to one connection.
-        let addable = ProviderDirectory.addable(model.report) + (model.claudeEnabled ? [] : [claude])
+        let addable = (model.claudeEnabled ? [] : [claude]) + ProviderDirectory.addable(model.report)
         VStack(alignment: .leading, spacing: 18) {
             // The login stays disconnected across refreshes and restarts.
             if model.claudeEnabled {
@@ -1732,6 +1755,8 @@ struct KeyCard: View {
             // Return and the button must enforce the same rules.
             guard canSave else { return }
             model.connect(provider.name, key, label: name)
+            // Do not keep the secret in the field after it is sent.
+            key = ""
         }
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
@@ -1833,8 +1858,12 @@ struct ModelPicker: View {
                     model.setTyped(control, $0)
                 }
             } else {
-                Dropdown(label: SettingsOptions.label(for: model.value(control), in: options),
-                         options: Self.menu(options, editing: false)) { model.pick(control, $0) }
+                // A bare saved name selects its installed tag, such as `:latest`.
+                let installed = ModelOptions.model(current, in: model.ollamaReport)
+                // An unset Think reads as following Fast.
+                let saved = installed.map { JSONValue.string($0.name) } ?? model.value(control) ?? (slot == .think ? .string("") : nil)
+                Dropdown(label: SettingsOptions.label(for: saved, in: options),
+                         options: Self.menu(options, editing: false), selected: saved) { model.pick(control, $0) }
                     .help(current)
             }
         }

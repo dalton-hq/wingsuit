@@ -104,6 +104,11 @@ if [[ -d "$target" && -f "$target/Contents/Info.plist" ]]; then
     for item in "$target/Contents/$dir"/*; do
       [[ -e "$item" && ! -L "$item" ]] || continue
       name="$(basename "$item")"
+      # Our source build needs its own screen and automation entitlements.
+      if [[ "$dir/$name" == Helpers/wingsuit-cua-driver ]]; then
+        sign_one "$item" ${prefix[@]+"${prefix[@]}"} --entitlements "$target/Contents/Resources/UpdateSigning/CuaDriver.entitlements"
+        continue
+      fi
       if [[ "$dir/$name" == Helpers/cua-driver ]]; then
         # Keep the vendor's entitlements, Team ID and secure timestamp.
         codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7" and identifier "cua-driver"' "$item"

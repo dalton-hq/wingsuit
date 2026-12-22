@@ -104,7 +104,7 @@ func modelChoiceTests() {
         expectEqual(ModelSlot.think.cloud, .llmReason)
         expectEqual(ModelSlot.see.cloud, .llmDeep)
         expectEqual(ModelSlot.fast.local, .localPlan)
-        expectEqual(ModelSlot.think.local, nil)
+        expectEqual(ModelSlot.think.local, .localReason)
         expectEqual(ModelSlot.see.local, .localDeep)
     }
 
@@ -127,6 +127,22 @@ func modelChoiceTests() {
         let see = ModelCatalog.ranked(.see, all)
         expect(see.allSatisfy(\.vision), "only models that see")
         expectEqual(see.first?.id, "openrouter:google/gemini-3.5-flash")
+    }
+
+    test("slots: the core can reserve an alias for manual primary choices") {
+        let alias = CloudModel(id: "alias", name: "Custom", vision: true, manualOnly: true)
+        let available = report(claude: .signedOut, [provider("openrouter", "OpenRouter", .ready, [alias])])
+        let entries = ModelCatalog.entries(report: available)
+        let id = "openrouter:alias"
+        for slot in ModelSlot.allCases {
+            expect(ModelCatalog.ranked(slot, entries).isEmpty, "no automatic picks for this alias")
+        }
+        let backups = ModelCatalog.sections(entries, query: "alias", slot: .backup, report: available)
+        expect(backups.isEmpty, "no manual-only backups")
+        let manual = ModelCatalog.sections(entries, query: "alias", slot: .fast, report: available)
+        expectEqual(manual.first?.entries.first?.id, id)
+        expectEqual(ModelCatalog.typed(id, entries: [], report: available, slot: .backup), nil)
+        expectEqual(ModelCatalog.typed(id, entries: [], report: available, slot: .fast), id)
     }
 
     test("slots: a name's words count only where a word begins") {
@@ -222,6 +238,36 @@ func modelChoiceTests() {
         }
         expectEqual(ProviderDirectory.blurb("openrouter"), "One key for hundreds of models from every lab")
         expectEqual(ProviderDirectory.blurb("unknown"), "")
+    }
+
+    test("providers: Claude API and sign-in keep separate choices") {
+        let id = "claude-haiku-5-5"
+        let api = provider("anthropic-api", "Claude API", .ready, [
+            CloudModel(id: id, name: "Claude Haiku 5.5", vision: true)
+        ])
+        let o = Outbox()
+        o.model.report = report(claude: .signedOut, [api])
+        let keyID = "anthropic-api:" + id  // The same model reached through the API key account.
+        // The API key works while the sign-in is out, and accepts only Claude ids.
+        expectEqual(ModelCatalog.typed("anthropic-api:gpt", entries: [], report: o.model.report), nil)
+        expectEqual(ModelCatalog.typed(keyID, entries: [], report: o.model.report), keyID)
+        expectEqual(ModelCatalog.entries(report: o.model.report).map(\.id), [keyID])
+        expectEqual(ModelCatalog.title(keyID, report: o.model.report), "Claude Haiku 5.5 · Claude API")
+        expectEqual(ProviderDirectory.blurb(api.name), "Use an Anthropic Console API key")
+        o.model.report = report(claude: .ready, [api] + providers)
+        // When Fast uses a Claude key, suggest a different provider for Backup.
+        o.model.values = jobs(keyID, id, id)
+        expectEqual(o.model.suggestion(.backup)?.providerName, "openrouter")
+        // Each account tracks only the jobs that use it.
+        o.model.values = jobs("openai:gpt", id, id)
+        o.model.choose(.think, keyID)
+        expectEqual(o.model.jobs(using: "claude"), [.see])
+        expectEqual(o.model.jobs(using: api.name), [.think])
+        // Removing the API key leaves the sign-in and other jobs alone.
+        o.model.removeKey(api.name)
+        expect(o.msgs.contains(.keysSet(provider: api.name, key: nil)), "remove only the key")
+        expectEqual(o.model.current(.fast), "openai:gpt")
+        expect(o.model.claudeEnabled, "keep the login")
     }
 
     test("providers: two accounts can list the same model without sharing a selection") {
@@ -341,7 +387,8 @@ func modelChoiceTests() {
 
     test("providers: every provider and Claude has a mark that draws") {
         MainActor.assumeIsolated {
-            for name in ["claude", "openrouter", "xai", "gemini", "openai", "groq", "cerebras", "mistral", "deepseek",
+            // The two Claude account types share one provider icon.
+            for name in ["claude", "anthropic-api", "openrouter", "xai", "gemini", "openai", "groq", "cerebras", "mistral", "deepseek",
                          "together", "fireworks", "deepinfra", "sambanova", "moonshot", "zai", "hyperbolic"] {
                 let image = ProviderIcon.image(name)
                 expect(image != nil, "\(name) has a mark")

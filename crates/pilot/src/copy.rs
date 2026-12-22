@@ -305,7 +305,7 @@ pub const DRIVE_THEIRS_STEP: &str = "the person is working in that window right 
 pub const DRIVE_SLOW: &str = "The model took too long, so I stopped.";
 /// The task loop ran past its time for one goal.
 pub const DRIVE_TOO_LONG: &str = "That was taking too long, so I stopped.";
-/// The model's answer did not parse, twice.
+/// Fallback when a more specific planning error is unavailable.
 pub const DRIVE_CONFUSED: &str = "I couldn't make sense of the model's answer, so I stopped.";
 /// What a request that held a private value shows as, in place of its words.
 pub const PRIVATE_REQUEST: &str = "Private request";

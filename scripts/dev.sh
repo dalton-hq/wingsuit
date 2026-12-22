@@ -41,9 +41,8 @@ mkdir -p "$res/models" "$res/scripts"
 # Bundle the download tools so users can choose when to install models.
 cp models/compose.yaml "$res/models/"
 cp scripts/{fetch-models,fetch-voxtral}.sh "$res/scripts/"
-# Include the tools for speech, app control and local models.
+# Stage speech and Ollama here. The shared app target builds the screen driver.
 scripts/stage-speech-runtime.sh "$contents"
-scripts/stage-cua-driver.sh "$contents"
 scripts/stage-ollama.sh "$contents"
 
 # Build the Rust core with the dependency versions recorded in the repository.

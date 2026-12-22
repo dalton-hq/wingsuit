@@ -587,10 +587,15 @@ async fn click_in_the_editor(p: &P) {
 /// again, since the click may have changed what it planned on.
 #[tokio::test(start_paused = true)]
 async fn a_click_in_a_window_the_loop_only_looked_at_pauses_nothing() {
-    let llm = script();
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(5), resize()),
+        (Duration::ZERO, finished()),
+    ]);
     let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
     type_in(&p, "bump the font up a bit").await;
     until(|| llm.seen().len() == 1).await;
+    // Only a fresh read between user input and the planned click can validate the target.
+    let before = p.fake.calls().len();
     click_in_the_editor(&p).await;
     idle(&p).await;
 
@@ -599,8 +604,14 @@ async fn a_click_in_a_window_the_loop_only_looked_at_pauses_nothing() {
         "{:#?}",
         p.ui.rec.bars()
     );
-    assert_eq!(clicked(&p.fake).len(), 1, "the step ran once");
-    assert_eq!(llm.seen().len(), 3, "planned again on a fresh look");
+    assert_eq!(clicked(&p.fake), vec![BIGGER], "the step ran once");
+    let calls = p.fake.calls();
+    let rechecked = calls[before..]
+        .iter()
+        .take_while(|call| !matches!(call, DriverCall::Click { .. }))
+        .any(|call| matches!(call, DriverCall::Snapshot { win: EDITOR, .. }));
+    assert!(rechecked, "read the editor again before clicking");
+    assert_eq!(llm.seen().len(), 2, "kept the plan for the same button");
 }
 
 /// The user clicks in the editor while the loop works in it: it pauses for them.

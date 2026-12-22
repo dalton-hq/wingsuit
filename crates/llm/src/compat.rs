@@ -147,15 +147,74 @@ pub fn provider(name: &str) -> Option<&'static CompatProvider> {
 
 /// Resolve a primary or named account against the same provider directory.
 pub fn account_provider(account: &str) -> Option<&'static CompatProvider> {
+    provider(account_name(account)?)
+}
+
+/// The provider name of a primary or `name#<uuid>` account, or `None` for a malformed id.
+fn account_name(account: &str) -> Option<&str> {
     // The primary account: the provider's own name.
     let Some((name, uuid)) = account.split_once('#') else {
-        return provider(account);
+        return Some(account);
     };
     // Another account: its id is a nonempty run of ASCII letters, digits or hyphens.
     if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
-    provider(name)
+    Some(name)
+}
+
+/// Saved keys share the account picker, even when they use different HTTP APIs.
+#[derive(Clone, Copy)]
+pub struct KeyProvider {
+    /// Account id prefix saved with the key, such as `anthropic-api`.
+    pub name: &'static str,
+    /// Provider name shown in Settings.
+    pub label: &'static str,
+    /// Page where the user creates a key.
+    pub keys_url: &'static str,
+    /// HTTP API that the saved key calls.
+    pub api: KeyApi,
+}
+
+/// Selects the wire protocol for a saved provider key.
+#[derive(Clone, Copy)]
+pub enum KeyApi {
+    /// Claude Messages API with an `x-api-key` header.
+    Anthropic,
+    /// OpenAI Chat Completions API at this provider.
+    Compat(&'static CompatProvider),
+}
+
+/// Claude API keys get their own account name, separate from the Claude sign-in.
+const CONSOLE: KeyProvider = KeyProvider {
+    name: "anthropic-api",
+    label: "Claude API",
+    keys_url: "https://platform.claude.com/settings/keys",
+    api: KeyApi::Anthropic,
+};
+
+/// Every provider that accepts a saved key, with the Claude API first.
+pub fn key_providers() -> impl Iterator<Item = KeyProvider> {
+    std::iter::once(CONSOLE).chain(PROVIDERS.iter().map(|p| KeyProvider {
+        name: p.name,
+        label: p.label,
+        keys_url: p.keys_url,
+        api: KeyApi::Compat(p),
+    }))
+}
+
+/// The key provider for a primary or named account id.
+pub fn key_provider(account: &str) -> Option<KeyProvider> {
+    let name = account_name(account)?;
+    key_providers().find(|p| p.name == name)
+}
+
+/// Strip only the account prefix, keeping Claude speed presets intact.
+pub fn console_model(id: &str) -> Option<(&str, &str)> {
+    let (account, model) = id.split_once(':')?;
+    // Only Claude ids on a valid Claude API account qualify, so other ids stay on their provider.
+    (account_name(account)? == CONSOLE.name && model.starts_with("claude-"))
+        .then_some((account, model))
 }
 
 /// `openrouter:google/gemini-3.5-flash` or `openrouter#<uuid>:google/gemini-3.5-flash` →
@@ -579,6 +638,25 @@ pub struct ListedModel {
     pub structured: Option<bool>,
     pub created: u64,
     pub canonical: Option<String>,
+}
+
+/// Automatic choices exclude families reserved for explicit primary selection.
+pub fn manual_only(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    ["gemini4", "gpt6astra"].iter().any(|family| {
+        normalized
+            .match_indices(*family)
+            .any(|(i, _)| !normalized[i + family.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+impl ListedModel {
+    /// Provider aliases must have the same policy as their canonical model.
+    pub fn manual_only(&self) -> bool {
+        manual_only(&self.id)
+            || manual_only(&self.name)
+            || self.canonical.as_deref().is_some_and(manual_only)
+    }
 }
 
 /// Words in the ids of models that don't chat: speech, pictures, embeddings, music and the like.

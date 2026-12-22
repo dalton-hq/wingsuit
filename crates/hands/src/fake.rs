@@ -28,6 +28,8 @@ pub enum DriverCall {
     ClickPoint {
         session: String,
         win: WindowRef,
+        /// None records a single left click.
+        press: Option<Press>,
         x: f64,
         y: f64,
     },
@@ -1105,6 +1107,7 @@ impl Driver for FakeDriver {
         }
     }
 
+    /// Send a single left click at a screen point.
     async fn click_point(
         &self,
         session: &str,
@@ -1112,10 +1115,23 @@ impl Driver for FakeDriver {
         x: f64,
         y: f64,
     ) -> Result<ActionOutcome, DriverError> {
+        self.click_point_as(session, win, x, y, None).await
+    }
+
+    /// Apply the gesture to the same screen point as a plain click.
+    async fn click_point_as(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+        press: Option<Press>,
+    ) -> Result<ActionOutcome, DriverError> {
         if !self
             .enter(DriverCall::ClickPoint {
                 session: session.into(),
                 win,
+                press,
                 x,
                 y,
             })
@@ -1137,7 +1153,12 @@ impl Driver for FakeDriver {
                 .iter()
                 .rev()
                 .find(|e| e.frame.contains(x, y))
-                .and_then(|e| s.on_click.get(&e.token).cloned());
+                .and_then(|e| match press {
+                    // Separate menu and open effects from ordinary activation.
+                    Some(p) => s.on_press_as.get(&(e.token.clone(), p)).cloned(),
+                    // A plain click uses the same handler as a numbered click.
+                    None => s.on_click.get(&e.token).cloned(),
+                });
             (snap.clone(), effect)
         };
         if let Some(effect) = effect {

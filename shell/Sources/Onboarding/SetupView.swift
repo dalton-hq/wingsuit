@@ -165,7 +165,7 @@ struct SetupView: View {
                     .fixedSize(horizontal: false, vertical: true).padding(.bottom, 12)
             }
             VStack(spacing: 8) {
-                LocalModelCard(local: local, setup: true)
+                LocalModelCard(local: local)
                 KevCard(kev: kev)
             }
             HStack {

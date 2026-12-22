@@ -42,3 +42,4 @@ Update: Cancel the launch. Use Play in this window.
 Original: Open Calendar.
 Update: Stay here and use Next after the download finishes.
 {"intent":"explain"}
+For a control, set placement to ordered when placing an item at a specific position, destination when placing it without an order, or none otherwise.

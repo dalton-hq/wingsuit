@@ -89,6 +89,31 @@ fn header<'a>(r: &'a wiremock::Request, name: &str) -> Option<&'a str> {
     r.headers.get(name).map(|v| v.to_str().unwrap())
 }
 
+/// A Claude API key lists models with its own header and skips retired ones.
+#[tokio::test]
+async fn console_catalog_uses_the_key_and_reports_names_and_vision() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "id": HAIKU,
+                "display_name": "Claude Haiku 5.5",
+                "capabilities": {"image_input": {"supported": true}}
+            }, {"id": "claude-retired", "lifecycle": "retired"}]
+        })))
+        .mount(&server)
+        .await;
+    let models = client(&server).models().await.unwrap();
+    let got = last_request(&server).await;
+    assert_eq!(header(&got, "x-api-key"), Some("sk-test-key"));
+    assert_eq!(header(&got, "authorization"), None);
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, HAIKU);
+    assert_eq!(models[0].name, "Claude Haiku 5.5");
+    assert!(models[0].vision);
+}
+
 #[tokio::test]
 async fn request_body_matches_reference() {
     for (model, fixture_name, effort, fallbacks) in [
@@ -370,6 +395,25 @@ async fn stream_structured_output_for_opus_sends_fallback_header() {
     rx.close();
     let v: Value = serde_json::from_str(&res.text).expect("concatenated deltas parse as JSON");
     assert_eq!(v["subtasks"][1]["depends_on"], json!(["A"]));
+}
+
+#[tokio::test]
+async fn selected_only_disables_provider_fallback_on_both_transports() {
+    for stream in [false, true] {
+        let server = MockServer::start().await;
+        let client = client(&server).retry_selected_only(true);
+        if stream {
+            mount_sse(&server, "sse-opus-plan-structured-output.sse").await;
+            let (tx, _rx) = mpsc::channel(64);
+            client.stream(OPUS, &req(), tx).await.unwrap();
+        } else {
+            mount_json(&server, json_fixture("msg-fable-click-point.json")).await;
+            client.complete(FABLE, &req()).await.unwrap();
+        }
+        let got = last_request(&server).await;
+        assert!(header(&got, "anthropic-beta").is_none());
+        assert!(body_of(&got).get("fallbacks").is_none());
+    }
 }
 
 #[tokio::test]

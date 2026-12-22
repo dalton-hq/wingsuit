@@ -93,6 +93,7 @@ impl WithBackup {
         }
     }
 
+    /// Record the account and retry decision without including request content.
     fn attempt(
         &self,
         choice: &Candidate,
@@ -127,6 +128,7 @@ impl WithBackup {
         Some(span)
     }
 
+    /// Keep streaming and single-response requests on the same retry policy.
     async fn run(
         &self,
         model: &str,
@@ -151,7 +153,7 @@ impl WithBackup {
                 Some(primary.clone())
             } else {
                 if choices.is_none() {
-                    let options = match &self.routing {
+                    let mut options = match &self.routing {
                         Some(r) => {
                             r.catalog
                                 .candidates(&r.providers, &primary, self.alternatives.clone(), req)
@@ -159,6 +161,8 @@ impl WithBackup {
                         }
                         None => self.alternatives.clone(),
                     };
+                    // Some models are never retry targets, even as a fixed backup.
+                    options.retain(Candidate::allowed_backup);
                     choices = Some(options);
                 }
                 if count == 0 {

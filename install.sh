@@ -244,9 +244,11 @@ cua_is_pinned() {   # the cua-driver we can find reports exactly the pinned vers
   bin="$(find_cua)" || return 1
   "$bin" --version 2>/dev/null | grep -Eq "(^|[^0-9.])${CUA_VERSION//./\\.}($|[^0-9.])"
 }
-cua_ok=0
-if cua_is_pinned; then cua_ok=1; fi
-if [[ $cua_ok == 1 ]]; then
+# The app already carries the macOS click fix and needs no second driver.
+if [[ -x "$app_dest/Contents/Helpers/wingsuit-cua-driver" ]]; then
+  say ok "Using the driver bundled with Wingsuit"
+# Source installs can reuse the pinned standalone driver.
+elif cua_is_pinned; then
   say ok "already installed: $("$(find_cua)" --version 2>/dev/null | head -1)"
 elif [[ $dry == 1 ]]; then
   say would "download $CUA_INSTALL_URL to install.sh, then run:"
@@ -317,7 +319,7 @@ fi
 
 if [[ $pull_models == 1 ]]; then
   if [[ $dry == 1 ]]; then
-    say would "run: ollama pull <each of models.local_plan, models.local_deep>"
+    say would "run: ollama pull <each of models.local_plan, models.local_reason, models.local_deep>"
     say "" "defaults: ${DEFAULT_LOCAL_MODELS[*]}"
   elif ! command -v ollama >/dev/null 2>&1; then
     say error "ollama is missing. Install it from https://ollama.com/download, then run $installer --pull-models again."
@@ -328,7 +330,8 @@ if [[ $pull_models == 1 ]]; then
   else
     # Use the configured models when the built CLI can say what they are, else the defaults.
     models=()
-    for key in models.local_plan models.local_deep; do
+    # An empty Think setting follows Fast and needs no separate pull.
+    for key in models.local_plan models.local_reason models.local_deep; do
       value=""
       if [[ -x "$cli" ]]; then value="$("$cli" config get "$key" 2>/dev/null | head -1 || true)"; fi
       [[ "$value" =~ ^[A-Za-z0-9._:/-]+$ ]] && models+=("$value")

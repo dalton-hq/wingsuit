@@ -73,6 +73,8 @@ mod layout;
 mod lines;
 pub(crate) mod link;
 pub(crate) mod observation;
+mod placement;
+use placement::Placement;
 mod reading;
 pub mod risky;
 pub mod show;
@@ -342,12 +344,14 @@ pub trait DriveHost: Send + Sync {
     /// One click at `x`, `y` (global points) with the user's mouse, after their yes: the screen
     /// is lent to this loop alone for the click and given back after it. `None` when it was
     /// never lent (stopped while another agent held the screen).
+    /// The optional press keeps a right or double click intact.
     async fn click_in_front(
         &self,
         _session: &str,
         _win: wingsuit_proto::screen::WindowRef,
         _x: f64,
         _y: f64,
+        _press: Option<Press>,
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
@@ -375,6 +379,7 @@ pub trait DriveHost: Send + Sync {
         _session: &str,
         _win: wingsuit_proto::screen::WindowRef,
         _keys: &[String],
+        _typing: bool,
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
@@ -624,6 +629,9 @@ impl Act {
 /// One model turn.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TurnAnswer {
+    /// The requested outcome stays the same while the agent navigates.
+    #[serde(default)]
+    placement: Placement,
     /// Set by the planner after validating a 4B action. Never taken from model output.
     #[serde(skip)]
     check_after: Option<compact::Check>,
@@ -674,14 +682,53 @@ impl TurnAnswer {
 /// Parses one model turn: the JSON object, with whitespace or a code fence around it
 /// tolerated. Empty answers and asks count as none.
 pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
+    parse_plan(text).map_err(|error| error.feedback)
+}
+
+// Parser details can include private text. Only the fixed message goes to the bar and trace.
+struct Rejection {
+    /// Parser detail for the model's one correction, never shown or traced.
+    feedback: String,
+    /// Fixed text safe for the bar and the turn trace.
+    message: &'static str,
+}
+
+impl Rejection {
+    /// Pair a correction for the model with a safe message for the user.
+    fn new(feedback: impl Into<String>, message: &'static str) -> Self {
+        Self {
+            feedback: feedback.into(),
+            message,
+        }
+    }
+}
+
+/// Parses one model turn, keeping the model's feedback apart from the fixed user message.
+fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
     let t = text.trim();
     let t = t
         .strip_prefix("```json")
         .or_else(|| t.strip_prefix("```"))
         .map_or(t, |rest| rest.trim_end().trim_end_matches("```"));
-    let mut v = parse_json(t).ok_or_else(|| "it is not one JSON object".to_string())?;
+    let mut v = parse_json(t).ok_or_else(|| {
+        Rejection::new(
+            "it is not one JSON object",
+            "The model returned invalid JSON.",
+        )
+    })?;
     plain_verbs(&mut v);
-    let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| {
+        let detail = e.to_string();
+        // Map serde's error kind to fixed text so the model's words never reach the bar.
+        let message = if detail.starts_with("unknown variant") {
+            "The model chose an option Wingsuit does not support."
+        } else if detail.starts_with("missing field") {
+            "The model left out a required part of the plan."
+        } else {
+            "The model used the wrong format for a plan field."
+        };
+        Rejection::new(detail, message)
+    })?;
     let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
     if blank(&turn.answer) {
         turn.answer = None;
@@ -707,7 +754,10 @@ pub fn parse_turn(text: &str) -> Result<TurnAnswer, String> {
         turn.agents = None;
     }
     if turn.actions.is_empty() && !turn.done && turn.ask.is_none() && turn.agents.is_none() {
-        return Err("actions is empty, and done is false with no ask".into());
+        return Err(Rejection::new(
+            "actions is empty, and done is false with no ask",
+            "The model gave no next step, question or completion signal.",
+        ));
     }
     turn.actions.truncate(MAX_BATCH);
     // Numbers start at 1: a small model's 0 means "no number".
@@ -807,7 +857,8 @@ pub fn drive_schema() -> Value {
                         json!({"n": n}),
                     ),
                     kind(&["type", "set", "select", "caret_before", "caret_after"], json!({"n": n, "text": string})),
-                    kind(&["click", "mouse_click"], json!({"at": spot})),
+                    // Picture coordinates support the same gestures as listed elements.
+                    kind(&["click", "double_click", "right_click", "mouse_click"], json!({"at": spot})),
                     // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
                     // a grammar the Claude models refuse as too large (tests/schema_live.rs).
                     // Local models still have it.
@@ -828,6 +879,7 @@ pub fn drive_schema() -> Value {
                     })),
                 ]}
             },
+            "placement": LOCAL_SCHEMA["properties"]["placement"],
             "done": {"type": "boolean"},
             "answer": str_or_null,
             "ask": str_or_null,
@@ -864,7 +916,7 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "question", "actions", "risky", "done", "answer", "ask", "checklist", "agents", "show"],
+        "required": ["note", "question", "actions", "risky", "placement", "done", "answer", "ask", "checklist", "agents", "show"],
         "additionalProperties": false
     })
 }
@@ -889,6 +941,8 @@ fn without_spots(mut schema: Value) -> Value {
 
 /// What the loop saw this turn.
 struct Observed {
+    /// One capture supplies both screen text and image coordinates.
+    screen_read: Option<ScreenRead>,
     /// The offered scope contains a heading or a navigable selection.
     has_context: bool,
     /// Digest of the offered scope, excluding other tabs and browser chrome.
@@ -1880,21 +1934,26 @@ async fn observe(
     let thin = sparse::actionable_count(visible) < 3
         || sparse::is_sparse(visible)
         || ctx.trees.poor(&tree_place(&snap, win, page));
-    if (thin || read_screen) && look.is_none() && !hidden {
-        let words = match page.then(|| web::document_area(&snap)) {
-            None => ocr_text(ctx, win, None).await,
+    let screen_read = if (thin || read_screen) && look.is_none() && !hidden {
+        match page.then(|| web::document_area(&snap)) {
+            None => screen_read(ctx, win, None).await,
             Some(Some(area)) => {
                 let cut = Cut {
                     window: snap.info.frame,
                     area,
                 };
-                ocr_text(ctx, win, Some(cut)).await
+                screen_read(ctx, win, Some(cut)).await
             }
             Some(None) => None,
-        };
-        if let Some(words) = words {
-            text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
         }
+    } else {
+        None
+    };
+    if let Some(words) = screen_read
+        .as_ref()
+        .and_then(|read| screen_words(ctx, &read.boxes))
+    {
+        text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
     }
     if fronts.len() > unseen.len() {
         let listed = list
@@ -1912,6 +1971,7 @@ async fn observe(
         .iter()
         .any(|e| e.selected || matches!(e.role.as_str(), "AXHeading" | "AXRow" | "AXTab"));
     Ok(Observed {
+        screen_read,
         has_context,
         state: steady(visible),
         snap,
@@ -2175,12 +2235,17 @@ fn desktop_note(w: &WindowInfo) -> String {
     }
 }
 
-/// The OCR's words for `win` (with a cut, for that part of it only), when this agent may take
-/// its pixels and has OCR.
-async fn ocr_text(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<String> {
-    ctx.ocr.as_ref()?;
-    let (png, origin) = pixels(ctx, win, cut).await?;
-    ocr_lines(ctx, &png, origin).await
+struct ScreenRead {
+    png: Vec<u8>,
+    area: Rect,
+    boxes: Vec<wingsuit_proto::messages::TextBox>,
+}
+
+async fn screen_read(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<ScreenRead> {
+    let engine = ctx.ocr.as_ref()?;
+    let (png, area) = pixels(ctx, win, cut).await?;
+    let boxes = engine.recognize(&png, area).await.unwrap_or_default();
+    Some(ScreenRead { png, area, boxes })
 }
 
 /// A turn's picture: the screen area it shows and its size in pixels, so a spot in it is a
@@ -2192,6 +2257,14 @@ struct Picture {
 }
 
 impl Picture {
+    fn label_center(&self, frame: Rect) -> Option<[u32; 2]> {
+        let (x, y) = frame.center();
+        let px = ((x - self.area.x) * f64::from(self.size.0) / self.area.w).round();
+        let py = ((y - self.area.y) * f64::from(self.size.1) / self.area.h).round();
+        self.point([px, py])?;
+        Some([px as u32, py as u32])
+    }
+
     /// The point on screen at `at` in the picture's pixels, when it is inside the picture.
     fn point(&self, [x, y]: [f64; 2]) -> Option<(f64, f64)> {
         let (w, h) = (f64::from(self.size.0), f64::from(self.size.1));
@@ -2224,8 +2297,18 @@ async fn turn_image(
     } else {
         None
     };
-    let (png, area) = pixels(ctx, win, cut).await?;
-    crate::vision::fit_for_claude(&png).map(|(png, size)| (png, Picture { area, size }))
+    let area = cut.map_or(win.frame, |cut| cut.area);
+    let fresh;
+    let png = if let Some(read) = &obs.screen_read {
+        if read.area != area || !verify::may_capture(ctx, win) {
+            return None;
+        }
+        &read.png
+    } else {
+        fresh = pixels(ctx, win, cut).await?.0;
+        &fresh
+    };
+    crate::vision::fit_for_claude(png).map(|(png, size)| (png, Picture { area, size }))
 }
 
 /// The window's pixels (with a cut, only that part of them) and the screen area they show.
@@ -2258,6 +2341,12 @@ fn measure_tree(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, png: &[u8], ar
     if ctx.trees.measured(&place) {
         return;
     }
+    if let Some(read) = &obs.screen_read {
+        if let Some(missed) = sparse::tree_misses(&obs.snap, &read.boxes) {
+            ctx.trees.note(place, missed > sparse::MISSED_SHARE);
+        }
+        return;
+    }
     let (trees, snap, png) = (ctx.trees.clone(), obs.snap.clone(), png.to_vec());
     tokio::spawn(async move {
         if let Ok(boxes) = engine.recognize(&png, area).await
@@ -2272,6 +2361,10 @@ fn measure_tree(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, png: &[u8], ar
 async fn ocr_lines(ctx: &AgentCtx, png: &[u8], origin: Rect) -> Option<String> {
     let engine = ctx.ocr.clone()?;
     let boxes = engine.recognize(png, origin).await.ok()?;
+    screen_words(ctx, &boxes)
+}
+
+fn screen_words(ctx: &AgentCtx, boxes: &[wingsuit_proto::messages::TextBox]) -> Option<String> {
     let lines: Vec<String> = boxes
         .iter()
         .map(|b| clip(&b.text, MAX_LINE_CHARS))
@@ -2427,24 +2520,27 @@ enum NoPlan {
     /// The model took longer than its deadline.
     Slow,
     /// The model could not be reached: what its client said.
-    Unreachable(String),
+    Unreachable(wingsuit_llm::LlmError),
     /// Time until a busy model can be tried again.
     Waiting(Duration),
     /// A refusal or cloud policy block ends routing.
     Refused,
-    /// Two answers in a row did not parse.
-    Confused,
+    /// The planner could not produce a usable action.
+    Confused(&'static str),
     End(DriveEnd),
     Stale,
 }
 
 impl NoPlan {
     /// What the person reads when the loop stops for this.
-    fn stopped(&self) -> &'static str {
+    fn stopped(&self) -> &str {
         match self {
             NoPlan::Slow => copy::DRIVE_SLOW,
+            // The memory reason names a limit the person can act on.
+            NoPlan::Unreachable(wingsuit_llm::LlmError::NotEnoughMemory(why)) => why,
             NoPlan::Unreachable(_) => copy::DRIVE_NO_MODEL,
             NoPlan::Refused => "I couldn’t use a model for this request.",
+            NoPlan::Confused(message) => message,
             _ => copy::DRIVE_CONFUSED,
         }
     }
@@ -2655,13 +2751,25 @@ enum Verdict {
     NeedsPicture,
 }
 
-fn parse_verdict(text: &str, expects_reply: bool) -> Option<Verdict> {
+fn parse_verdict(text: &str, expects_reply: bool, placement: Placement) -> Option<Verdict> {
     let text = text.trim();
     let text = text
         .strip_prefix("```json")
         .or_else(|| text.strip_prefix("```"))
         .map_or(text, |t| t.trim_end_matches("```").trim());
     let v: Value = serde_json::from_str(text).ok()?;
+    if placement != Placement::None
+        && matches!(v["verdict"].as_str(), Some("achieved" | "answered"))
+    {
+        if placement == Placement::Ordered && v["requested_position"] != v["position"] {
+            return None;
+        }
+        for field in placement.fields().iter().copied().chain(["reason"]) {
+            if v[field].as_str()?.trim().is_empty() {
+                return None;
+            }
+        }
+    }
     match v.get("verdict")?.as_str()? {
         "achieved" if !expects_reply => Some(Verdict::Achieved),
         "answered" if expects_reply => Some(Verdict::Achieved),
@@ -2681,16 +2789,16 @@ fn parse_verdict(text: &str, expects_reply: bool) -> Option<Verdict> {
 
 /// The schema of an audit's answer.
 pub fn verdict_schema() -> Value {
-    audit_schema(false)
+    audit_schema(false, Placement::None)
 }
 
-fn audit_schema(expects_reply: bool) -> Value {
+fn audit_schema(expects_reply: bool, placement: Placement) -> Value {
     let success = if expects_reply {
         "answered"
     } else {
         "achieved"
     };
-    json!({
+    let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -2698,7 +2806,15 @@ fn audit_schema(expects_reply: bool) -> Value {
             "reason": {"type": "string"}
         },
         "required": ["verdict", "reason"]
-    })
+    });
+    for &field in placement.fields() {
+        schema["properties"][field] = json!({"type":"string"});
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(field));
+    }
+    schema
 }
 
 /// A run whose "done" the audit rejected once too often: what the agent found stays the
@@ -2718,6 +2834,7 @@ pub const NOTHING_NEW: &str = "The agent made and changed nothing in this run: i
 /// A "done" to audit: the goal, the history and the window as text, the picture of the window
 /// the agent judged it from, if any, and what it tells the person.
 struct Claim {
+    placement: Placement,
     state: String,
     expects_reply: bool,
     seen: Option<Vec<u8>>,
@@ -2741,6 +2858,7 @@ async fn audit_claim(
     goal: &Goal,
     by: Mind,
     Claim {
+        placement,
         state,
         expects_reply,
         seen,
@@ -2770,13 +2888,18 @@ async fn audit_claim(
     };
     let audit = format!("{state}\nThe agent says the goal is reached. Audit it.");
     let pictured_audit = format!("{audit}\n{JUDGE_THE_IMAGE}");
-    let sees = llm.uses_cloud_for(LlmRole::Deep) && llm.uses_cloud_for(LlmRole::Plan);
+    let cloud_plan = llm.uses_cloud_for(LlmRole::Plan);
+    let cloud_vision = llm.uses_cloud_for(LlmRole::Deep);
+    let local_picture = placement != Placement::None && !cloud_plan && !cloud_vision;
+    let sees = (cloud_plan && cloud_vision) || local_picture;
     // A reply has to answer our question in the right conversation. Use
     // the independent reasoning model if it can see the same evidence.
     let judge = |pictured: bool| {
         if expects_reply && can_escalate(llm) && (!pictured || llm.reason_sees()) {
             LlmRole::Reason
-        } else if !llm.uses_cloud_for(LlmRole::Plan) {
+        } else if pictured && local_picture {
+            LlmRole::Deep
+        } else if !cloud_plan {
             LlmRole::Plan
         } else {
             audit_role(llm, pictured)
@@ -2787,7 +2910,11 @@ async fn audit_claim(
     // A "done" judged from a picture of the window is audited from that picture: the text alone
     // may not show what the agent saw (pieces on a board, a colour).
     let mut shown = seen.filter(|_| sees);
-    if shown.is_none() && by_looks && sees && verify::may_capture(ctx, win) {
+    if shown.is_none()
+        && (by_looks || placement != Placement::None)
+        && sees
+        && verify::may_capture(ctx, win)
+    {
         shown = turn_image(ctx, win, obs, page).await.map(|(png, _)| png);
     }
     let (mut judged, mut pictured) = match &shown {
@@ -2798,8 +2925,8 @@ async fn audit_claim(
                 judge(true),
                 pictured_audit.clone(),
                 Some(png.clone()),
-                expects_reply,
-                goal.utterance,
+                (expects_reply, placement),
+                goal,
             )
             .await,
             true,
@@ -2811,8 +2938,8 @@ async fn audit_claim(
                 judge(false),
                 audit,
                 None,
-                expects_reply,
-                goal.utterance,
+                (expects_reply, placement),
+                goal,
             )
             .await,
             false,
@@ -2837,8 +2964,8 @@ async fn audit_claim(
                     judge(true),
                     pictured_audit,
                     Some(png),
-                    expects_reply,
-                    goal.utterance,
+                    (expects_reply, placement),
+                    goal,
                 )
                 .await
                 .filter(|(v, _)| *v != Verdict::NeedsPicture)
@@ -2887,8 +3014,8 @@ async fn audit_claim(
             LlmRole::Reason,
             text,
             shown,
-            false,
-            goal.utterance,
+            (false, placement),
+            goal,
         )
         .await
         .filter(|(v, _)| *v != Verdict::NeedsPicture);
@@ -2950,10 +3077,10 @@ async fn audited(
     role: LlmRole,
     text: String,
     picture: Option<Vec<u8>>,
-    expects_reply: bool,
-    utterance: u64,
+    (expects_reply, placement): (bool, Placement),
+    goal: &Goal,
 ) -> Option<(Verdict, String)> {
-    let (client, model) = llm.pick_for(role, utterance, &ctx.name);
+    let (client, model) = llm.pick_for(role, goal.utterance, &ctx.name);
     let (limit, hedge) = if role == LlmRole::Reason {
         (RECHECK_LIMIT, RECHECK_HEDGE)
     } else {
@@ -2964,6 +3091,7 @@ async fn audited(
         None => vec![Part::Text(text)],
     };
     let mut system = VERIFY_PROMPT.to_string();
+    system.push_str(placement.proof());
     if expects_reply {
         system.push_str("\nThis goal requires a reply. Use answered in place of achieved ONLY if the agent's answer conveys the substance of a new, complete reply to this run's question from the intended destination. Check it against the evidence and cite the reply in reason. Earlier messages and the outgoing question do not count. If still pending, use waiting_for_reply. If visible but missing or misreported in answer, use not_achieved. Never recommend resending.");
     }
@@ -2976,7 +3104,7 @@ async fn audited(
         // Room for the model's own thinking before the short verdict.
         max_tokens: 800,
         effort: Some(Effort::Low),
-        json_schema: Some(audit_schema(expects_reply)),
+        json_schema: Some(audit_schema(expects_reply, placement)),
     };
     let until = tokio::time::Instant::now() + deadline(ctx, llm, false, role).min(limit);
     let ask = || {
@@ -2988,7 +3116,7 @@ async fn audited(
                 .ok()?;
             let by = res.answered_by.unwrap_or(model);
             (res.stop == StopReason::EndTurn)
-                .then(|| parse_verdict(&res.text, expects_reply))
+                .then(|| parse_verdict(&res.text, expects_reply, placement))
                 .flatten()
                 .map(|v| (v, by))
         }
@@ -3024,11 +3152,16 @@ const AUDIT_HEDGE: Duration = Duration::from_millis(2500);
 const RECHECK_LIMIT: Duration = Duration::from_secs(12);
 const RECHECK_HEDGE: Duration = Duration::from_secs(6);
 
-/// Only counts are traced. A malformed first response costs tokens too.
+/// A malformed first response costs tokens too.
 #[derive(Default)]
 struct TurnCost {
+    /// Model calls made for this turn.
     attempts: u32,
+    /// Fixed rejection messages, in order, without model text.
+    rejections: Vec<&'static str>,
+    /// Input tokens across every attempt.
     input_tokens: u64,
+    /// Output tokens across every attempt.
     output_tokens: u64,
 }
 
@@ -3052,7 +3185,7 @@ struct PlanInput<'a> {
     confirm_field: Option<(&'a str, u32)>,
 }
 
-/// One model turn, with one retry for a malformed answer or a compact document check.
+/// Plan a turn with bounded correction, document review and local recovery.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
     ctx: &AgentCtx,
@@ -3153,7 +3286,7 @@ async fn decide(
         Some((png, picture)) => vec![
             Part::ImagePng(png),
             Part::Text(format!(
-                "{text}The image shows the window as it is now, {}×{} pixels. To click a spot that has no number, use \"at\": [x, y] in these pixels.\n",
+                "{text}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. Check the result before acting again.\n",
                 picture.size.0, picture.size.1
             )),
         ],
@@ -3191,6 +3324,8 @@ async fn decide(
         compact::AppDecision::Observe
     };
     let mut retried = false;
+    // Keep the original request for one fresh local attempt if no other planner can take over.
+    let mut recovery = None;
     loop {
         cost.attempts += 1;
         let request = app_probe.as_ref().map_or(&req, |probe| &probe.request);
@@ -3220,20 +3355,21 @@ async fn decide(
             Err(Unanswered::Slow) if !garbled => {
                 return (Err(NoPlan::Slow), model, ms_since(started));
             }
-            Err(_) => return (Err(NoPlan::Confused), model, ms_since(started)),
+            Err(why) => {
+                // Explain why the model stopped without quoting its reply.
+                let message = match why {
+                    Unanswered::Slow => "The model ran out of time while correcting its plan.",
+                    Unanswered::Runaway => "The model kept repeating the same words.",
+                };
+                return (Err(NoPlan::Confused(message)), model, ms_since(started));
+            }
             Ok(Err(wingsuit_llm::LlmError::Unavailable(wait))) => {
                 return (Err(NoPlan::Waiting(wait)), model, ms_since(started));
             }
             Ok(Err(wingsuit_llm::LlmError::Refused(_) | wingsuit_llm::LlmError::Blocked(_))) => {
                 return (Err(NoPlan::Refused), model, ms_since(started));
             }
-            Ok(Err(e)) => {
-                return (
-                    Err(NoPlan::Unreachable(e.to_string())),
-                    model,
-                    ms_since(started),
-                );
-            }
+            Ok(Err(e)) => return (Err(NoPlan::Unreachable(e)), model, ms_since(started)),
             Ok(Ok(res)) => res,
         };
         cost.input_tokens += u64::from(res.input_tokens);
@@ -3253,18 +3389,30 @@ async fn decide(
                 continue;
             }
         }
+        // A truncated reply must never run even if part of it parses.
         let parsed = match res.stop {
-            StopReason::EndTurn => parse_turn(&res.text).and_then(|mut turn| {
+            StopReason::EndTurn => parse_plan(&res.text).and_then(|mut turn| {
+                // Validate the app and action count before accepting an otherwise valid reply.
                 if !app_decision.allows(&turn) {
-                    Err("follow the current app decision and use only the allowed actions".into())
+                    Err(Rejection::new(
+                        "follow the current app decision and use only the allowed actions",
+                        "The model chose an action that is unavailable in this app.",
+                    ))
                 } else if single_step && turn.actions.len() > 1
                     // A proposed batch that writes an occupied document must go
                     // to document review, never to a generic retry or execution.
                     && (four_b || occupied.and_then(|doc| doc.proposed_write(&turn)).is_none())
                 {
-                    Err("choose only the next action, then observe its result".into())
-                } else if app_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name) {
-                    Err("name the app for this action in action_app. Use the current app for its controls, or open the named app first".into())
+                    Err(Rejection::new(
+                        "choose only the next action, then observe its result",
+                        "The model gave several actions when only one was allowed.",
+                    ))
+                } else if app_goal.is_some() && !compact::matches_app(&turn, &obs.snap.info.app_name)
+                {
+                    Err(Rejection::new(
+                        "name the app for this action in action_app. Use the current app for its controls, or open the named app first",
+                        "The model did not match the action to the current app.",
+                    ))
                 } else {
                     if let (Some(goal), Some(action)) = (check_goal, turn.actions.first()) {
                         turn.check_after = app_decision.check_after(goal, action);
@@ -3272,17 +3420,31 @@ async fn decide(
                     Ok(turn)
                 }
             }),
-            StopReason::MaxTokens if hands_over => {
-                return (Err(NoPlan::Confused), model, ms_since(started));
-            }
-            StopReason::MaxTokens => Err("the answer was cut off: keep it shorter".into()),
-            _ => Err("no answer".into()),
+            StopReason::MaxTokens => Err(Rejection::new(
+                "the answer was cut off: keep it shorter",
+                "The model hit its output limit before finishing the plan.",
+            )),
+            _ => Err(Rejection::new("no answer", "The model gave no answer.")),
         };
-        // The person scrolled or worked in the window meanwhile: only a plan that needs nothing
-        // of it still stands.
+        // Trace each rejection by its fixed message.
+        if let Err(error) = &parsed {
+            cost.rejections.push(error.message);
+            // A cut-off answer while handing over gets no correction turn.
+            if res.stop == StopReason::MaxTokens && hands_over {
+                return (
+                    Err(NoPlan::Confused(error.message)),
+                    model,
+                    ms_since(started),
+                );
+            }
+        }
+        // Only keep independent steps or targets we can verify again.
         match ticket.standing(ctx) {
             Ok(Standing::Current) => {}
-            Ok(Standing::Moved) if parsed.as_ref().is_ok_and(TurnAnswer::needs_no_window) => {}
+            Ok(Standing::Moved)
+                if parsed
+                    .as_ref()
+                    .is_ok_and(|turn| turn.needs_no_window() || observation::targeted(turn)) => {}
             Ok(_) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         }
@@ -3307,9 +3469,14 @@ async fn decide(
                 // The original turn cap and overall goal deadline still apply.
                 expires = (Instant::now() + gap).min(cap);
             }
-            Err(why) if !retried => {
+            Err(error) if !retried => {
+                let why = error.feedback;
                 garbled = true;
                 host.progress(Progress::RetryPlan);
+                // Reserve a fresh attempt for local runs with no other planner.
+                if !cloud && !can_escalate(llm) {
+                    recovery = Some(req.messages.len());
+                }
                 req.messages.push(LlmMessage {
                     role: Role::Assistant,
                     parts: vec![Part::Text(res.text)],
@@ -3321,11 +3488,38 @@ async fn decide(
                     ))],
                 });
             }
-            Err(_) => break,
+            // Ask again from the original window, without the rejected answers to copy.
+            Err(error) => {
+                // Consume the retry once so repeated bad replies cannot extend the loop.
+                let Some(fresh) = recovery.take() else {
+                    return (
+                        Err(NoPlan::Confused(error.message)),
+                        model,
+                        ms_since(started),
+                    );
+                };
+                let why = error.message;
+                host.progress(Progress::RetryPlan);
+                req.messages.truncate(fresh);
+                req.system = system_prompt(
+                    &format!("{prompt}\n{}", compact::RECOVER),
+                    &ctx.cfg.instructions,
+                );
+                // Attach only the safe reason to the original request.
+                if let Some(ask) = req.messages.last_mut() {
+                    ask.parts.push(Part::Text(format!(
+                        "\nTwo answers were rejected. {why} Plan again from the goal and window above.\n"
+                    )));
+                }
+                // Keep the original turn cap even when the correction used its full deadline.
+                expires = (Instant::now() + gap).min(cap);
+            }
         }
         retried = true;
     }
-    (Err(NoPlan::Confused), model, ms_since(started))
+    // Only a failed document review leaves the loop without returning.
+    let why = "The model could not confirm the edit to the existing document.";
+    (Err(NoPlan::Confused(why)), model, ms_since(started))
 }
 
 /// The longest one turn may take while its model keeps writing, a whole solved puzzle included.
@@ -3432,6 +3626,16 @@ struct Did {
 }
 
 impl Did {
+    /// Recheck the window before repeating a press that lost its page.
+    fn page_disappeared(scratch: &mut Scratch) -> Self {
+        // The point-click route belonged to the page that is gone.
+        scratch.point_lands = None;
+        Self {
+            flow: Flow::Look,
+            ..Self::guided("the page disappeared. Check the result before trying again")
+        }
+    }
+
     fn presented(opened: bool) -> Self {
         Self {
             ok: opened,
@@ -3593,6 +3797,8 @@ impl Reread {
 /// What a batch carries from one action to the next.
 #[derive(Default)]
 struct Scratch {
+    /// Reviewed item and destination of each attempted change.
+    placements: Vec<(String, String)>,
     /// At most one presentation without intervening progress in the window.
     presented: HashSet<WindowRef>,
     /// The page the agent worked on when its tab was hidden, so it can be opened again.
@@ -3627,6 +3833,10 @@ struct Scratch {
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
     /// picture, so it never spends a turn only to look again.
     pictures: bool,
+    /// Show this window once after a failed command or missing target.
+    recover: Option<WindowRef>,
+    /// Window, view digest and command label for the last unsuccessful attempt.
+    stalled: Option<(WindowRef, u64, String)>,
     /// This turn's picture, for a click at a spot in it.
     picture: Option<Picture>,
     /// The documents that lay over the page at the last turn: the turn one appears on sees it.
@@ -4914,6 +5124,12 @@ async fn act_one(
     };
     let by_n = |n: Option<u32>| -> Result<&Element, Did> {
         let Some(n) = n else {
+            // Picture clicks can use coordinates when the control has no number.
+            if act.verb == Verb::Click {
+                return Err(Did::failed(
+                    "choose a listed number or use at [x, y] on a visible control in the current image",
+                ));
+            }
             return Err(Did::failed("it needs the number of an element"));
         };
         element(obs, n).ok_or_else(|| Did::failed(format!("{n} is not in the list")))
@@ -5043,7 +5259,13 @@ async fn act_one(
             (ActionKind::Drag, ends.from, intent(ends.label))
         }
         Verb::Click if act.n.is_none() && act.at.is_some() => {
-            let at = act.at.unwrap_or_default();
+            // Never turn an unknown gesture into a plain click.
+            if act.how.as_deref().is_some_and(|how| !how.trim().is_empty())
+                && !wants_mouse(act)
+                && press_of(act).is_none()
+            {
+                return Did::guided(HOW_PRESSES);
+            }
             // Asked for with the picture in view: the person's mouse, on their yes.
             if wants_mouse(act) && scratch.picture.is_some() {
                 match borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Asked).await {
@@ -5052,7 +5274,7 @@ async fn act_one(
                     Err(did) => return did,
                 }
             }
-            return click_at(ctx, win, obs, at, marked, host, scratch, ticket, goal).await;
+            return click_at(ctx, win, obs, act, marked, host, scratch, ticket, goal).await;
         }
         // A double-click opens the element and a right-click shows its menu: the driver's own
         // press by the element (below, an `As` aim), never two clicks and never the pointer.
@@ -5263,7 +5485,7 @@ async fn act_one(
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
-                return keys_in_front(ctx, win, host, scratch, goal, at, target, keys).await;
+                return keys_in_front(ctx, win, host, scratch, goal, at, target, keys, true).await;
             }
             let el = match act.n {
                 Some(_) => match by_n(act.n) {
@@ -5283,7 +5505,13 @@ async fn act_one(
                         .or_else(|| implicit_field(obs));
                     match found {
                         Some(el) => el,
-                        None => return Did::failed("no text field has focus: give its number"),
+                        // A click can reveal a field that the app left out of its list.
+                        None => {
+                            scratch.recover = Some(win.win);
+                            return Did::guided(
+                                "no text field has focus. Click the visible field first or use its current number",
+                            );
+                        }
                     }
                 }
             };
@@ -5425,7 +5653,8 @@ async fn act_one(
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
-                return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key]).await;
+                return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key], false)
+                    .await;
             }
             // In this app they stand for a menu command: it says what they do, in the app's own
             // words, and they carry the same risk.
@@ -5727,6 +5956,14 @@ async fn act_one(
             return Did::failed(keyboard::FOCUS_REFUSED);
         }
         _ => {}
+    }
+    // A press that took the page away is not a success, even when the driver reported one.
+    if matches!(act.verb, Verb::Click | Verb::Select)
+        && let Some(after) = &acted.page_after
+        && tab::lost_document(after, win)
+        && acted.stepped.cant_tell.is_none()
+    {
+        return Did::page_disappeared(scratch);
     }
     if let Some(t) = acted.stepped.cant_tell.clone() {
         // The driver says the press did nothing, and the page showed no change: it did not go
@@ -6202,7 +6439,7 @@ async fn click_at(
     ctx: &AgentCtx,
     win: &WindowInfo,
     obs: &Observed,
-    at: [f64; 2],
+    act: &Act,
     marked: Option<RiskCategory>,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
@@ -6214,7 +6451,10 @@ async fn click_at(
     let Some(picture) = scratch.picture else {
         return Did::failed("there is no picture this turn to click in. Look first");
     };
-    let Some((x, y)) = picture.point(at) else {
+    // Keep the requested gesture through permission checks and dispatch.
+    let press: Option<Press> = press_of(act);
+    // Never send coordinates outside the image that supplied them.
+    let Some((x, y)) = act.at.and_then(|at| picture.point(at)) else {
         return Did::failed(format!(
             "that spot is outside the picture, which is {}×{} pixels",
             picture.size.0, picture.size.1
@@ -6232,7 +6472,10 @@ async fn click_at(
     let mut front = mouse_lent(scratch, host, win);
     // Some pages and apps take no background click at a point, and their text can't tell. The
     // first one in a window is checked in its pixels, before a whole board goes the same way.
-    let before = if !front && risk.is_none() && scratch.spots_land != Some(win.win) {
+    // Menu and open gestures get a fresh turn without repeating the click.
+    let check_spot = press.is_none() && !front && risk.is_none();
+    // One confirmed point is enough for ordinary clicks in this window.
+    let before = if check_spot && scratch.spots_land != Some(win.win) {
         verify::capture(ctx, win).await
     } else {
         None
@@ -6251,7 +6494,7 @@ async fn click_at(
         Err(end) => return Did::end(false, "stopped", end),
     }
     scratch.refused = false;
-    let mut clicked = match click_point(ctx, win, (x, y), front, host, goal).await {
+    let mut clicked = match click_point(ctx, win, (x, y), press, front, host, goal).await {
         Ok(clicked) => clicked,
         Err(did) => return did,
     };
@@ -6269,10 +6512,12 @@ async fn click_at(
                     }
                     Ok(true) => {
                         front = true;
-                        clicked = match click_point(ctx, win, (x, y), front, host, goal).await {
-                            Ok(clicked) => clicked,
-                            Err(did) => return did,
-                        };
+                        // The user lent the pointer for the same gesture.
+                        clicked =
+                            match click_point(ctx, win, (x, y), press, front, host, goal).await {
+                                Ok(clicked) => clicked,
+                                Err(did) => return did,
+                            };
                     }
                 }
             }
@@ -6289,8 +6534,22 @@ async fn click_at(
         Some(Ok(_)) => {
             // The next turn sees what the click did.
             scratch.pictures = true;
-            // The keyboard followed the click: text with no number goes to the spot.
             scratch.field = None;
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Click,
+                label: label.unwrap_or("a spot").to_owned(),
+                n: 0,
+                changed: press.is_none(),
+            });
+            // The menu or opened item changes the targets available to the next step.
+            if press.is_some() {
+                scratch.spot = None;
+                return Did {
+                    flow: Flow::Look,
+                    ..Did::ok("clicked once. Check the new view before choosing the next control")
+                };
+            }
+            // The keyboard followed the click: text with no number goes to the spot.
             scratch.spot = obs
                 .snap
                 .elements
@@ -6298,12 +6557,6 @@ async fn click_at(
                 .rev()
                 .find(|e| !e.token.is_empty() && e.frame.contains(x, y))
                 .map(|e| e.idx);
-            scratch.delivered = Some(StepOutcome::Done {
-                action: ActionKind::Click,
-                label: label.unwrap_or("a spot").to_owned(),
-                n: 0,
-                changed: true,
-            });
             scratch.front_keys = front.then_some((win.win, (x, y)));
             Did::ok(match said {
                 Some(said) => said,
@@ -6321,16 +6574,22 @@ async fn click_point(
     ctx: &AgentCtx,
     win: &WindowInfo,
     (x, y): (f64, f64),
+    press: Option<Press>,
     front: bool,
     host: &dyn DriveHost,
     goal: &Goal,
 ) -> Result<Option<Result<(), String>>, Did> {
     let clicked = if front {
-        host.click_in_front(&ctx.session, win.win, x, y)
+        host.click_in_front(&ctx.session, win.win, x, y, press)
             .await
             .map(|done| done.map(drop))
     } else {
-        match ctx.driver.click_point(&ctx.session, win.win, x, y).await {
+        // Stop on a locked screen even when the gesture runs in the background.
+        match ctx
+            .driver
+            .click_point_as(&ctx.session, win.win, x, y, press)
+            .await
+        {
             Err(wingsuit_hands::DriverError::ScreenLocked) => {
                 return Err(Did::end(
                     false,
@@ -6530,6 +6789,8 @@ async fn changed_elsewhere(ctx: &AgentCtx, win: &WindowInfo, scratch: &mut Scrat
     now != before
 }
 
+/// Guide the planner without assuming that a quiet command failed.
+const USE_CONTROL: &str = "Check the result first. If still needed, click the visible control or open the item's menu. Do not repeat the command or type into an unconfirmed field.";
 /// A spot clicked in the background that showed nothing in the window's pixels.
 const SPOT_STILL: &str = "clicked in the background, but nothing near it changed in the window's picture: the background may not reach it. If the next picture shows nothing there either, click the spot again with mouse_click";
 /// The same, when the person kept their mouse.
@@ -6611,6 +6872,7 @@ async fn keys_in_front(
     at: (f64, f64),
     spot: Option<&Element>,
     keys: Vec<String>,
+    typing: bool,
 ) -> Did {
     if spot.is_some_and(|e| verify::is_secure(e) || crate::secrets::names_secret(&e.label)) {
         return Did::failed(copy::DRIVE_NO_PASSWORDS);
@@ -6618,7 +6880,9 @@ async fn keys_in_front(
     scratch.refused = false;
     scratch.wrote = true;
     scratch.break_after = None;
-    let done = host.keys_in_front(&ctx.session, win.win, &keys).await;
+    let done = host
+        .keys_in_front(&ctx.session, win.win, &keys, typing)
+        .await;
     ctx.tracer.mark(
         names::DRIVE_POINTER,
         Some(goal.utterance),
@@ -6879,7 +7143,8 @@ async fn in_window_by_mouse(
         Ok(false) => return Err(changed()),
         Err(end) => return Err(Did::end(false, "stopped", end)),
     }
-    match host.click_in_front(&ctx.session, win.win, x, y).await {
+    // This fallback activates a listed control with one ordinary click.
+    match host.click_in_front(&ctx.session, win.win, x, y, None).await {
         None => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
         Some(Err(why)) => {
             ctx.tracer.mark(
@@ -7083,6 +7348,10 @@ async fn by_pointer(
     if let Some(png) = shot {
         scratch.shot = Some((win.win, scratch.batch, png));
     }
+    // Never send a pointer click to a window that already lost its page.
+    if tab::lost_document(&before, win) {
+        return Err(Did::page_disappeared(scratch));
+    }
     let before_state = request.state(&before);
     if earlier.is_some_and(|e| e.state != before_state) {
         return Ok(Pointed::Late);
@@ -7144,7 +7413,7 @@ async fn by_pointer(
             clicked => clicked.map(|done| done.map(drop)),
         }
     } else if front {
-        let clicked = host.click_in_front(&ctx.session, win.win, x, y).await;
+        let clicked = host.click_in_front(&ctx.session, win.win, x, y, None).await;
         clicked.map(|done| done.map(drop))
     } else {
         Some(
@@ -7182,6 +7451,10 @@ async fn by_pointer(
             () = sleep(POINTER_POLL) => {}
         }
         let after = read().await?;
+        // A vanished page is not the change that confirms the click.
+        if tab::lost_document(&after, win) {
+            return Err(Did::page_disappeared(scratch));
+        }
         let moved = request.state(&after) != before_state;
         if moved || started.elapsed() >= how.wait {
             scratch.after = Some(Reread {
@@ -7367,6 +7640,7 @@ impl<'a> Deadline<'a> {
     }
 }
 
+/// Keep each planned action tied to the window state that the model saw.
 #[allow(clippy::too_many_arguments)]
 async fn run(
     ctx: &AgentCtx,
@@ -7411,6 +7685,7 @@ async fn run(
     // Only an actual submission incurs the obligation, never a draft.
     let mut expects_reply = false;
     let mut objections = 0;
+    let mut placement = Placement::None;
     let mut history: Vec<String> = seed;
     // Bind a result hint to the step that produced it. Steering or changing
     // windows must not attach the hint to a different history entry.
@@ -7568,6 +7843,8 @@ async fn run(
         let careful = setback || last_mind != Some(Mind::Deep);
         let added = host.steer();
         if !added.is_empty() {
+            // The person may explicitly ask for another press.
+            scratch.stalled = None;
             // The completed batch only answered the previous request.
             claimed = None;
             expects_reply = false;
@@ -7652,7 +7929,9 @@ async fn run(
         } else {
             Scope::Window
         };
-        let (wide, read_screen) = (scratch.widen, escalate && !deep);
+        let wide = scratch.widen;
+        let read_screen =
+            (escalate && !deep) || (placement != Placement::None && (deep || scratch.pictures));
         let look = scratch.looked.take();
         let read = observe(
             ctx,
@@ -7701,9 +7980,8 @@ async fn run(
             }
             Err(end) => return end,
         };
-        if !theirs {
-            expected = None;
-        }
+        // Carry the expected window through any recheck after planning.
+        let checked_target = if theirs { None } else { expected.take() };
         // A window the last batch opened late, after its own check: this turn works in it.
         if turn > 1
             && let Some(next) = opened_window(ctx, win, &mut known).await
@@ -7898,7 +8176,13 @@ async fn run(
         scratch.in_front = in_front;
         // Whether this turn was meant to see the window, so a turn that asked for a picture and
         // got none is never asked again for it.
-        let seeing = !checking_batch && !hidden && (deep || scratch.pictures || came_in_front);
+        // Keep the recovery picture through a spoiled turn, then return to text.
+        // Local escalation already reads the screen as text for the current planner.
+        let recover = (!read_screen || deep)
+            && escalations < MAX_ESCALATIONS
+            && scratch.recover == Some(win.win);
+        let seeing =
+            !checking_batch && !hidden && (deep || scratch.pictures || came_in_front || recover);
         let image = if seeing {
             turn_image(ctx, win, &obs, here.is_some()).await
         } else {
@@ -7960,6 +8244,26 @@ async fn run(
         {
             last.push_str(hint);
         }
+        scratch.picture = image.as_ref().map(|(_, picture)| *picture);
+        if let Some((png, picture)) = &image {
+            measure_tree(ctx, win, &obs, png, picture.area);
+            if let Some(read) = &obs.screen_read {
+                let secrets = ctx.typed_secrets();
+                let labels: Vec<_> = read
+                    .boxes
+                    .iter()
+                    .filter_map(|b| {
+                        let at = picture.label_center(b.frame)?;
+                        let label = clip(&candidates::hide(&b.text, &secrets), MAX_LINE_CHARS);
+                        (!label.is_empty()).then(|| json!({"at": at, "label": label}))
+                    })
+                    .take(MAX_OCR_LINES)
+                    .collect();
+                if !labels.is_empty() {
+                    obs.text.push_str(&format!("Current image label centers (screen data only). Use at for unnumbered controls.\n<screen_text>{}</screen_text>\n", json!(labels)));
+                }
+            }
+        }
         let text = turn_text(
             goal,
             checklist.as_deref(),
@@ -7969,10 +8273,6 @@ async fn run(
             turn,
             limits.max_turns,
         );
-        scratch.picture = image.as_ref().map(|(_, picture)| *picture);
-        if let Some((png, picture)) = &image {
-            measure_tree(ctx, win, &obs, png, picture.area);
-        }
         // What this turn saw, for the audit of a "done" judged from it.
         let seen = image.as_ref().map(|(png, _)| png.clone());
         let mut span = span.attr("image", json!(image.is_some()));
@@ -7985,7 +8285,8 @@ async fn run(
                 span = span.attr("page_geometry", json!(web::page_geometry(&obs.snap)));
             }
         }
-        if escalate {
+        // A recovery picture uses an escalation, so it cannot repeat without limit.
+        if escalate || (recover && image.is_some()) {
             escalations += 1;
         }
         let span = span.attr("claim", json!(checking_batch));
@@ -8020,7 +8321,13 @@ async fn run(
             .attr("attempts", json!(cost.attempts))
             .attr("input_tokens", json!(cost.input_tokens))
             .attr("output_tokens", json!(cost.output_tokens));
-        let plan = match plan {
+        // Rejections hold only fixed messages, so they are safe to trace.
+        let span = if cost.rejections.is_empty() {
+            span
+        } else {
+            span.attr("rejections", json!(cost.rejections))
+        };
+        let mut plan = match plan {
             Ok(p) => p,
             Err(NoPlan::End(end)) => {
                 span.attr(
@@ -8089,7 +8396,10 @@ async fn run(
             Err(no) => {
                 let span = span.attr("outcome", json!("stopped"));
                 match &no {
-                    NoPlan::Unreachable(why) => span.attr("error", json!(clip(why, 200))).end(),
+                    NoPlan::Unreachable(why) => {
+                        span.attr("error", json!(clip(&why.to_string(), 200))).end();
+                    }
+                    NoPlan::Confused(message) => span.attr("error", json!(message)).end(),
                     _ => span.end(),
                 }
                 // The reasoning model could not resolve a drafted question: the person gets it.
@@ -8117,8 +8427,8 @@ async fn run(
                         retry_plan = true;
                         continue;
                     }
-                    // Two answers the planner garbled: the reasoning model takes the turn.
-                    (Mind::Quick, NoPlan::Confused) if !reason_down && can_escalate(llm) => {
+                    // A separate reasoning model can take over after a bad plan.
+                    (Mind::Quick, NoPlan::Confused(_)) if !reason_down && can_escalate(llm) => {
                         mind = Mind::Deep;
                         retry_plan = true;
                         continue;
@@ -8127,7 +8437,68 @@ async fn run(
                 }
             }
         };
+        // Reuse a plan after movement only if its targets still match.
+        let span = match ticket.standing(ctx) {
+            Ok(Standing::Current) => span,
+            // A plan that touches no window still stands on the moved view.
+            Ok(Standing::Moved) if plan.needs_no_window() => {
+                // A window-independent step still needs a valid lease.
+                if let Err(end) = ticket.rebase(ctx) {
+                    return end;
+                }
+                span
+            }
+            // Numbered targets can be read again and compared before anything is sent.
+            Ok(Standing::Moved) if !hidden && observation::targeted(&plan) => {
+                let read = observe(
+                    ctx,
+                    win,
+                    goal,
+                    None,
+                    scope,
+                    wide,
+                    read_screen,
+                    checked_target.as_ref(),
+                );
+                let holds = |now: &Result<Observed, _>| {
+                    now.as_ref()
+                        .is_ok_and(|now| observation::same_targets(&plan, &obs, now))
+                };
+                // Discard the result if another change occurred during the read.
+                match ticket.recheck(ctx, read, holds).await {
+                    // Act on the fresh read so the driver tokens are current.
+                    Ok(Some(Ok(now))) => {
+                        obs.snap = now.snap;
+                        obs.list = now.list;
+                        span.attr("targets_rechecked", json!(true))
+                    }
+                    // Keep the expected window when a changed target forces a fresh plan.
+                    Ok(_) => {
+                        expected = checked_target;
+                        span.attr("outcome", json!("view_changed")).end();
+                        spoiled = true;
+                        continue;
+                    }
+                    Err(end) => return end,
+                }
+            }
+            // Any other plan was made on a view that is gone.
+            Ok(_) => {
+                span.attr("outcome", json!("view_changed")).end();
+                spoiled = true;
+                continue;
+            }
+            Err(end) => return end,
+        };
         drafted = None;
+        // A correction can replace the task. A navigation turn cannot weaken its proof.
+        placement = if unheard.words.is_empty() {
+            placement.max(plan.placement)
+        } else {
+            plan.placement
+        };
+        plan.placement = placement;
+        let placing = placement != Placement::None;
         unheard.words.clear();
         // The request shared among agents: on the first turn, before anything ran, and only
         // where the host may start them. Anywhere else the agent is told to do it itself.
@@ -8171,19 +8542,6 @@ async fn run(
             .attr("note", json!(plan.note))
             .attr("checklist", checklist_counts(checklist.as_deref()))
             .end();
-        match ticket.standing(ctx) {
-            Ok(Standing::Current) => {}
-            Ok(Standing::Moved) if plan.needs_no_window() => {
-                if let Err(end) = ticket.rebase(ctx) {
-                    return end;
-                }
-            }
-            Ok(_) => {
-                spoiled = true;
-                continue;
-            }
-            Err(end) => return end,
-        }
         // A "done" read from a window that changed while the model planned (a page still
         // filling in when it was read) stands on a view that is gone: it is planned again from
         // the window as it is now, a bounded number of times, never judged from the old view.
@@ -8298,7 +8656,8 @@ async fn run(
                     continue;
                 }
                 host.progress(Progress::CheckResult);
-                let verdict = if !ctx.cfg.dry_run && llm.uses_cloud_for(LlmRole::Plan) {
+                let verdict = if !ctx.cfg.dry_run && (placing || llm.uses_cloud_for(LlmRole::Plan))
+                {
                     audit_claim(
                         ctx,
                         llm,
@@ -8308,6 +8667,7 @@ async fn run(
                         goal,
                         mind,
                         Claim {
+                            placement,
                             expects_reply: false,
                             state: turn_text(
                                 goal,
@@ -8392,6 +8752,7 @@ async fn run(
             // Local models ordinarily skip this extra call. A required
             // reply still needs evidence, checked by a local model.
             if expects_reply
+                || (placing && !ctx.cfg.dry_run && !settled)
                 || ((actions.attempts > 0 || plan.question != Some(true))
                     && !settled
                     && !ctx.cfg.dry_run
@@ -8408,6 +8769,7 @@ async fn run(
                     goal,
                     mind,
                     Claim {
+                        placement,
                         expects_reply,
                         state: turn_text(
                             goal,
@@ -8435,6 +8797,12 @@ async fn run(
                     },
                     () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
                 };
+                if placing
+                    && !expects_reply
+                    && !matches!(verdict, Some(Verdict::Achieved | Verdict::NotAchieved(_)))
+                {
+                    return DriveEnd::Stopped("I couldn't confirm the item in its destination. I stopped to avoid adding it twice.".into());
+                }
                 if verdict == Some(Verdict::WaitingForReply) {
                     if submissions.is_empty() {
                         return DriveEnd::Stopped(
@@ -8509,6 +8877,7 @@ async fn run(
             ));
             continue;
         }
+        let mut change = None;
         let mut batch_expects_reply = false;
         if !ctx.cfg.dry_run
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
@@ -8530,7 +8899,11 @@ async fn run(
                     spoiled = true;
                     continue;
                 }
-                Ok(Some(destination::Decision::Proceed { expects_reply })) => {
+                Ok(Some(destination::Decision::Proceed {
+                    expects_reply,
+                    effect,
+                })) => {
+                    change = effect;
                     batch_expects_reply = expects_reply;
                     span.attr("decision", json!("proceed"))
                         .attr("expects_reply", json!(expects_reply))
@@ -8621,6 +8994,8 @@ async fn run(
             }
             _ => None,
         };
+        // A recovery picture applies to one accepted turn.
+        scratch.recover = None;
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
@@ -8673,7 +9048,13 @@ async fn run(
                 return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
             }
             actions.attempts += 1;
-            let (line_text, hist) = describe(act, &obs, &ctx.typed_secrets());
+            let (line_text, mut hist) = describe(act, &obs, &ctx.typed_secrets());
+            if placing
+                && act.verb == Verb::Key
+                && let Some(path) = destination::menu(&obs, act)
+            {
+                hist.push_str(&format!(" ({})", copy::menu_label(path)));
+            }
             let line = if local_progress {
                 host.line(progress_action(act, &obs, here.is_some()).unwrap_or(&line_text))
             } else {
@@ -8737,20 +9118,43 @@ async fn run(
             scratch.more_spots = plan.actions[i + 1..]
                 .iter()
                 .any(|next| next.verb == Verb::Click && next.at.is_some());
-            let mut did = act_one(
-                ctx,
-                llm,
-                win,
-                goal,
-                &obs,
-                act,
-                marked,
-                host,
-                &mut scratch,
-                here.as_ref(),
-                &ticket,
-            )
-            .await;
+            // Repeating a quiet shortcut on the same view could undo an unseen change.
+            let reviewed_change = change.is_some() && i + 1 == plan.actions.len();
+            let repeated = !reviewed_change
+                && scratch
+                    .stalled
+                    .as_ref()
+                    .is_some_and(|(window, state, last)| {
+                        *window == was && *state == obs.state && *last == hist
+                    });
+            let mut did = if repeated {
+                scratch.recover = Some(was);
+                Did::guided(USE_CONTROL)
+            }
+            // Distinct actions keep the normal approval and delivery checks.
+            else {
+                act_one(
+                    ctx,
+                    llm,
+                    win,
+                    goal,
+                    &obs,
+                    act,
+                    marked,
+                    host,
+                    &mut scratch,
+                    here.as_ref(),
+                    &ticket,
+                )
+                .await
+            };
+            if did.ok
+                && !ctx.cfg.dry_run
+                && reviewed_change
+                && let Some(effect) = change.take()
+            {
+                scratch.placements.push(effect);
+            }
             if did.ok
                 && !ctx.cfg.dry_run
                 && let Some(receipt) =
@@ -8814,7 +9218,7 @@ async fn run(
             // A click in text puts the caret wherever it landed: keys planned after it would
             // act blind, unless it landed where the model saw it. Else the batch stops, and the
             // history says where the caret is.
-            let did = match act.n.zip(act.n.and_then(|n| element(&obs, n))) {
+            let mut did = match act.n.zip(act.n.and_then(|n| element(&obs, n))) {
                 Some((n, el))
                     if act.verb == Verb::Click
                         && did.ok
@@ -8852,6 +9256,47 @@ async fn run(
             };
             if let Some(t) = scratch.cant_tell.take() {
                 *cant_tell = Some(t);
+            }
+            // Preserve editing batches such as select-all followed by replacement text.
+            let command = act.verb == Verb::Menu
+                || (act.verb == Verb::Key && chord.is_some_and(|k| !keyboard::editor_key(k)));
+            // Only the following step can rely on this command's focus.
+            let next = plan.actions.get(i + 1);
+            // A shortcut may leave focus in the previous field.
+            let blind_type = next.is_some_and(|a| a.verb == Verb::Type && a.n.is_none());
+            // Check the result before typing or planning another command on this view.
+            if command
+                && did.ok
+                && was == win.win
+                && matches!(did.flow, Flow::Next)
+                && (blind_type || (next.is_none() && !plan.done))
+                && matches!(
+                    scratch.delivered,
+                    Some(StepOutcome::Done { changed: false, .. })
+                )
+            {
+                scratch.stalled = Some((was, obs.state, hist.clone()));
+                scratch.recover = Some(was);
+                // Keep the delivery receipt even when the effect is invisible.
+                did.said.push_str(". ");
+                did.said.push_str(USE_CONTROL);
+                did.flow = Flow::Look;
+            }
+            // Progress releases the guard, including a click that only changes focus.
+            else if did.ok && scratch.delivered.is_some() {
+                scratch.stalled = None;
+            }
+            // Keep simple format corrections on the fast text path.
+            if !did.ok
+                && !did.guided
+                && (command || act.verb == Verb::Click)
+                && matches!(did.flow, Flow::Next)
+            {
+                scratch.recover = Some(was);
+                // A rejected command should also give way to the controls on screen.
+                if command && scratch.tried {
+                    scratch.stalled = Some((was, obs.state, hist.clone()));
+                }
             }
             if quiet_press.is_none()
                 && did.ok

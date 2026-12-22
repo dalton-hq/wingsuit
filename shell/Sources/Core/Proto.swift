@@ -415,6 +415,12 @@ struct CloudModel: Codable, Equatable {
     var id: String
     var name: String
     var vision: Bool
+    var manualOnly: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, vision
+        case manualOnly = "manual_only"
+    }
 }
 
 /// Whether Claude jobs can go to Claude (`models.report`).
@@ -433,6 +439,23 @@ struct OllamaModel: Codable, Equatable {
     var name: String
     /// Ollama lists "vision" among the model's capabilities.
     var vision: Bool
+    /// The core's memory check. Nil from an older core, or when it couldn't tell.
+    var memory: ModelMemory? = nil
+}
+
+/// The core's estimate of whether an Ollama model fits Wingsuit's memory limit.
+struct ModelMemory: Codable, Equatable {
+    var estimateMib: UInt64  // MiB the model is expected to use when loaded.
+    var limitMib: UInt64  // MiB Wingsuit allows a local model to use on this Mac.
+    /// The core checks the limit before rounding.
+    var fits: Bool
+
+    /// The core sends snake_case keys.
+    enum CodingKeys: String, CodingKey {
+        case fits
+        case estimateMib = "estimate_mib"
+        case limitMib = "limit_mib"
+    }
 }
 
 struct LatencyRow: Codable, Equatable {

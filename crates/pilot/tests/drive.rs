@@ -445,6 +445,7 @@ impl Driver for Menus {
         }
         Ok(out)
     }
+    /// Send a single left click at a screen point.
     async fn click_point(
         &self,
         session: &str,
@@ -454,6 +455,19 @@ impl Driver for Menus {
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.click_point(session, win, x, y).await
     }
+
+    /// Forward screen gestures to the same fake window.
+    async fn click_point_as(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+        press: Option<Press>,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake.click_point_as(session, win, x, y, press).await
+    }
+
     async fn type_text(
         &self,
         session: &str,
@@ -702,17 +716,19 @@ impl DriveHost for RecHost {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.mouse.lock().unwrap().is_some()
     }
+    /// Keep the chosen gesture inside the user's mouse loan.
     async fn click_in_front(
         &self,
         session: &str,
         win: WindowRef,
         x: f64,
         y: f64,
+        press: Option<Press>,
     ) -> Option<Result<ActionOutcome, String>> {
         let fake = self.mouse.lock().unwrap().clone()?;
         fake.set_foreground_allowed(session, true).await.ok()?;
         let done = fake
-            .click_point(session, win, x, y)
+            .click_point_as(session, win, x, y, press)
             .await
             .map_err(|e| e.to_string());
         let _ = fake.set_foreground_allowed(session, false).await;
@@ -737,6 +753,7 @@ impl DriveHost for RecHost {
         session: &str,
         win: WindowRef,
         keys: &[String],
+        _typing: bool,
     ) -> Option<Result<ActionOutcome, String>> {
         let fake = self.mouse.lock().unwrap().clone()?;
         fake.set_foreground_allowed(session, true).await.ok()?;
@@ -2798,7 +2815,7 @@ async fn four_b_replans_when_it_names_another_app_but_clicks_here() {
     let variants = &requests[0].1.json_schema.as_ref().unwrap()["anyOf"];
     assert_eq!(
         variants[0]["required"],
-        json!(["action_app", "actions", "risky"])
+        json!(["action_app", "actions", "risky", "placement"])
     );
     let actions = &variants[0]["properties"]["actions"];
     assert_eq!(actions["minItems"], 1);
@@ -3204,6 +3221,107 @@ async fn four_b_retries_an_oversized_plan_before_any_action_lands() {
     assert_eq!(out.actions, 0);
     assert!(h.menus.pressed.lock().unwrap().is_empty());
     assert_eq!(llm.requests()[1].1.messages.len(), 3);
+}
+
+/// Two actions where the 4B planner may take only one, so the turn is rejected.
+fn oversized() -> Turn {
+    says(json!({"actions":[{"do":"menu","path":["File","New Note"]},{"do":"wait"}]}))
+}
+
+/// The recovery rules added only to the one fresh ask.
+const RECOVER_PROMPT: &str = include_str!("../src/prompts/drive-compact-recover.md");
+
+/// With no other planner, a failed correction gets one fresh ask from the original window.
+#[tokio::test(start_paused = true)]
+async fn four_b_alone_asks_once_more_from_the_window_after_a_failed_correction() {
+    let llm = ScriptLlm::new(vec![
+        oversized(),
+        oversized(),
+        says(answer_turn("It says Old note.")),
+    ]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read this note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("It says Old note.".into())
+        }
+    );
+    assert_eq!(out.actions, 0);
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    let requests = llm.requests();
+    assert_eq!(requests[1].1.messages.len(), 3);
+    // The fresh ask drops the rejected answers and names the last problem.
+    let fresh = &requests[2].1;
+    assert_eq!(fresh.messages.len(), 1);
+    assert_eq!(fresh.messages[0].role, Role::User);
+    assert!(fresh.system.contains(RECOVER_PROMPT.trim()));
+    assert!(!requests[1].1.system.contains(RECOVER_PROMPT.trim()));
+    let seen = llm.seen(2);
+    assert!(seen.contains("Two answers were rejected"), "{seen}");
+    assert!(seen.contains("only one was allowed"), "{seen}");
+    assert_eq!(fresh.json_schema, requests[1].1.json_schema);
+}
+
+/// A third rejection stops the planner with a safe message.
+#[tokio::test(start_paused = true)]
+async fn four_b_alone_stops_after_one_fresh_ask_and_runs_nothing() {
+    let llm = ScriptLlm::new(vec![oversized(), oversized(), oversized(), oversized()]);
+    let h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read this note"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped("The model gave several actions when only one was allowed.".into())
+    );
+    assert_eq!(out.actions, 0);
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert_eq!(llm.requests().len(), 3);
+}
+
+/// A separate reasoning model takes over, so the fresh local ask is never used.
+#[tokio::test(start_paused = true)]
+async fn four_b_with_a_distinct_reasoning_model_hands_over_without_the_fresh_ask() {
+    use wingsuit_llm::router::{LlmConfig, LlmRouter};
+    let llm = ScriptLlm::new(vec![
+        oversized(),
+        oversized(),
+        says(answer_turn("It says Old note.")),
+    ]);
+    let mut h = local_preset_harness(llm.clone(), "qwen3.5:4b");
+    let mut cfg = LlmConfig::default();
+    // Only Think uses a different model in this setup.
+    for slot in [&mut cfg.plan, &mut cfg.deep] {
+        slot.1.model = "qwen3.5:4b".into();
+    }
+    cfg.reason.1.model = "qwen3.5:9b".into();
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm =
+        Some(Arc::new(LlmRouter::new(cfg, None, llm.clone(), false)));
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read this note"),
+        h.host.as_ref(),
+    )
+    .await;
+    let requests = llm.requests();
+    assert_eq!(requests[2].0, "qwen3.5:9b");
+    assert!(
+        requests
+            .iter()
+            .all(|(_, req)| !req.system.contains(RECOVER_PROMPT.trim()))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -3779,9 +3897,10 @@ async fn a_parse_retry_shares_the_first_turn_deadline() {
         h.host.as_ref(),
     )
     .await;
-    // A garbled answer and then no time left: the planner could not answer, which reads as
-    // confused (with nothing stronger to hand the turn to).
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_CONFUSED.into()));
+    assert_eq!(
+        out.end,
+        DriveEnd::Stopped("The model ran out of time while correcting its plan.".into())
+    );
     assert!(started.elapsed() < Duration::from_secs(46));
 }
 
@@ -3832,13 +3951,33 @@ async fn invalid_json_gets_one_retry_with_the_error() {
     assert_eq!(out.turns, 1);
 }
 
+/// A lone local planner gets a correction and one fresh ask, then stops with the last reason.
 #[tokio::test(start_paused = true)]
-async fn invalid_json_twice_stops_with_a_clear_message() {
-    let llm = ScriptLlm::new(vec![raw("nope"), raw("{\"note\": 3}")]);
+async fn a_single_local_planner_stops_after_one_fresh_try_with_a_clear_message() {
+    let llm = ScriptLlm::new(vec![raw("nope"), raw("{}"), raw("{\"note\": 3}")]);
     let h = harness(PilotConfig::default(), llm.clone(), vec![]);
     let out = drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
-    assert_eq!(out.end, DriveEnd::Stopped(copy::DRIVE_CONFUSED.into()));
-    assert_eq!(llm.requests().len(), 2);
+    let message = "The model used the wrong format for a plan field.";
+    assert_eq!(out.end, DriveEnd::Stopped(message.into()));
+    assert_eq!(llm.requests().len(), 3);
+    let trace = &marks_named(&h.s.sink, "drive.turn")[0].attrs;
+    assert_eq!(trace["error"], message);
+    assert_eq!(trace["rejections"][0], "The model returned invalid JSON.");
+    assert_eq!(trace["rejections"][2], message);
+}
+
+/// Parser details can hold private text, so the bar and trace show only fixed messages.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_never_echoes_the_models_private_text() {
+    let bad = r#"{"actions":[{"do":"private text"}]}"#;
+    let llm = ScriptLlm::new(vec![raw(bad), raw(bad), raw(bad)]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    let out = drive(&h.s.ctx, &notes_win(), &goal("anything"), h.host.as_ref()).await;
+    let message = "The model chose an option Wingsuit does not support.";
+    assert_eq!(out.end, DriveEnd::Stopped(message.into()));
+    let trace = &marks_named(&h.s.sink, "drive.turn")[0].attrs;
+    assert_eq!(trace["error"], message);
+    assert!(!trace.to_string().contains("private text"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -4583,6 +4722,24 @@ async fn a_refused_or_blocked_call_stops_without_another_model() {
         assert!(matches!(out.end, DriveEnd::Stopped(_)));
         assert_eq!(cloud.asked(), [PLAN_MODEL]);
     }
+}
+
+/// A local model too big for this Mac stops with the reason the person can act on.
+#[tokio::test(start_paused = true)]
+async fn a_model_without_enough_memory_stops_with_its_reason() {
+    let why = "The model needs about 6.4 GiB. Wingsuit allows 5.6 GiB per model.";
+    let local = Outage::new(
+        vec![LlmError::NotEnoughMemory(why.into())],
+        ScriptLlm::new(vec![]),
+    );
+    let fake = mail_driver();
+    let router = llm_router(ScriptLlm::new(vec![]), local.clone(), false);
+    let s = llm_step_harness_with_driver(fake.clone(), fake, PilotConfig::default(), router);
+    let out = drive(&s.ctx, &mail_win(), &goal("anything"), &RecHost::default()).await;
+    assert_eq!(out.end, DriveEnd::Stopped(why.into()));
+    assert_eq!(local.asked().len(), 1);
+    let turns = marks_named(&s.sink, wingsuit_trace::names::DRIVE_TURN);
+    assert_eq!(turns[0].attrs["error"], why);
 }
 
 /// Tells the turn the server is working (as a thinking model does before its first words), stays
@@ -5670,19 +5827,35 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
             false,
         )),
         says(answer_turn("The first row reads CAT.")),
+        says(answer_turn("The first row reads CAT.")),
     ]);
-    let (mut h, _, page) = thin_page(llm.clone(), DOCUMENT);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"The first row reads CAT."}"#]);
+    let (mut h, ocr, page) = thin_page(llm.clone(), DOCUMENT);
     Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(llm.clone(), llm.clone(), true));
-    drive(
+    let out = drive(
         &h.s.ctx,
         &page.info,
         &goal("what does the first row of this word game say"),
         h.host.as_ref(),
     )
     .await;
+    assert_eq!(
+        out.end,
+        DriveEnd::Done {
+            answer: Some("The first row reads CAT.".into())
+        },
+        "{out:?}"
+    );
     let reqs = llm.requests();
     assert_eq!(reqs[1].0, REASON_MODEL);
     assert_eq!(images(&reqs[1].1), [(1600, 1000)]);
+    assert!(llm.seen(1).contains("Current image label centers"));
+    // One capture supplies both the words and the coordinates on a recovery turn.
+    assert_eq!(captures(&h.s.fake), out.turns);
+    assert_eq!(
+        *ocr.seen.lock().unwrap(),
+        vec![((1600, 1000), DOCUMENT); out.turns]
+    );
 }
 
 /// A thinking model that can't see the screen never gets a picture: the turn that carries one
@@ -9561,6 +9734,7 @@ async fn planner_speed_traces_include_the_retry_cost_without_content() {
     assert_eq!(t.attrs["output_tokens"], 10);
     assert!(!t.attrs.to_string().contains("secret request"));
     assert!(!t.attrs.to_string().contains("invalid output"));
+    assert_eq!(t.attrs["rejections"][0], "The model returned invalid JSON.");
 }
 
 /// An advert can hold a button that reads like the page's own, placed above it. The page's own
@@ -12036,7 +12210,7 @@ fn each_kind_of_action_carries_only_its_fields() {
         .unwrap();
     assert_eq!(
         spot["properties"]["do"]["enum"],
-        json!(["click", "mouse_click"])
+        json!(["click", "double_click", "right_click", "mouse_click"])
     );
     assert_eq!(spot["required"], json!(["do", "at"]), "{spot}");
     // Inside Anthropic's limits: 24 optional and 16 union-typed parameters per request.
@@ -14186,7 +14360,10 @@ async fn the_local_schema_takes_a_click_at_a_spot() {
     let spots = spot_kinds(&reqs[pictured].1);
     let at = spots
         .iter()
-        .find(|k| k["properties"]["do"]["enum"] == json!(["click", "mouse_click"]))
+        .find(|k| {
+            k["properties"]["do"]["enum"]
+                == json!(["click", "double_click", "right_click", "mouse_click"])
+        })
         .unwrap_or_else(|| panic!("{spots:?}"));
     assert_eq!(at["required"], json!(["at", "do"]));
 }
@@ -15042,10 +15219,8 @@ async fn the_cloud_planner_double_clicks() {
     assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
 }
 
-/// Both planners are offered the double, right and mouse clicks, by number and the mouse's by
-/// spot too, and both prompts show them. A cmd- or shift-click is not offered while every one
-/// is refused in the background: a model given one flat object fills every enum it sees, and
-/// would modify clicks by rote.
+/// Both planners offer the same gestures by number and by spot.
+/// Keep unsupported modifiers out of the schema so models cannot add them by rote.
 #[test]
 fn both_planners_can_double_right_and_mouse_click() {
     use wingsuit_pilot::drive::{DRIVE_PROMPT, LOCAL_DRIVE_PROMPT, drive_schema};
@@ -15066,10 +15241,11 @@ fn both_planners_can_double_right_and_mouse_click() {
                             .contains(&json!(verb))
                 })
         };
+        // A gesture keeps its meaning for both kinds of target.
         for verb in ["double_click", "right_click", "mouse_click"] {
             assert!(taking("n", verb), "{verb}: {schema}");
+            assert!(taking("at", verb), "{verb}: {schema}");
         }
-        assert!(taking("at", "mouse_click"), "{schema}");
     }
     for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
         for verb in ["double_click", "right_click", "mouse_click"] {
@@ -16049,6 +16225,95 @@ async fn a_board_the_background_cant_reach_stops_when_the_mouse_is_kept() {
     let next = llm.seen(2);
     assert!(next.contains("kept their mouse"), "{next}");
     assert!(!next.contains("again with mouse_click"), "{next}");
+}
+
+/// Replan from the menu or opened item before acting on the old picture again.
+#[tokio::test(start_paused = true)]
+async fn special_picture_clicks_keep_their_gesture_and_end_the_batch() {
+    // Exercise background delivery and a mouse already lent by the user.
+    for (verb, press, lent) in [
+        ("right_click", Press::Right, false),
+        ("double_click", Press::Double, true),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            look(),
+            says(turn(
+                "Opening",
+                vec![
+                    act(json!({"do": verb, "at": [20, 20]})),
+                    act(json!({"do": "click", "at": [40, 40]})),
+                ],
+                false,
+            )),
+            says(answer_turn("Checked.")),
+        ]);
+        let h = mouse_harness(llm.clone());
+        h.host
+            .lent_before
+            .store(lent, std::sync::atomic::Ordering::SeqCst);
+        drive(&h.s.ctx, &mail_win(), &goal("inspect it"), h.host.as_ref()).await;
+        // The second target belonged to the view before the gesture.
+        let clicks = mouse_clicks(&h.s.fake);
+        assert_eq!(clicks.len(), 1);
+        assert_eq!(clicks[0].2, lent);
+        assert!(h.s.fake.calls().iter().any(|call| matches!(
+            call,
+            DriverCall::ClickPoint { press: Some(p), .. } if *p == press
+        )));
+        assert_eq!(images_in(&llm.requests()[2].1).len(), 1);
+    }
+}
+
+/// Missing focus and invalid click targets must lead back to the visible window.
+#[tokio::test(start_paused = true)]
+async fn missing_targets_offer_a_picture_before_borrowing_the_mouse() {
+    // The failed action must never send input or ask for permission.
+    for action in [
+        json!({"do": "type", "text": "song"}),
+        json!({"do": "mouse_click"}),
+        json!({"do": "right_click", "n": 350}),
+    ] {
+        let llm = ScriptLlm::new(vec![
+            says(turn("Finding", vec![act(action)], false)),
+            click_flag(Some("mouse")),
+            says(answer_turn("Checked.")),
+        ]);
+        let h = mouse_harness(llm.clone());
+        let mut window = mail();
+        // Both editable fields are present, neither is focused.
+        for element in &mut window.elements {
+            element.focused = false;
+        }
+        h.s.fake.add_window(window);
+        drive(&h.s.ctx, &mail_win(), &goal("flag it"), h.host.as_ref()).await;
+        assert!(typed(&h.s.fake).is_empty());
+        assert_eq!(images_in(&llm.requests()[1].1).len(), 1);
+        assert_eq!(mouse_asks(&h), 1);
+        assert_eq!(label_in_mail(&h.s.fake, 3), "Unflag");
+    }
+}
+
+/// A search shortcut that did nothing must never send text to the previous field.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_shortcut_before_typing_shows_the_controls_instead() {
+    let shortcut = || act(json!({"do": "key", "keys": "cmd+k"}));
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Searching",
+            vec![shortcut(), act(json!({"do": "type", "text": "song"}))],
+            false,
+        )),
+        says(turn("Searching again", vec![shortcut()], false)),
+        click_flag(None),
+        says(answer_turn("Checked.")),
+    ]);
+    let h = mouse_harness_on(llm.clone());
+    drive(&h.s.ctx, &mail_win(), &goal("find a song"), h.host.as_ref()).await;
+    assert!(typed(&h.s.fake).is_empty());
+    assert_eq!(images_in(&llm.requests()[1].1).len(), 1);
+    assert!(llm.seen(1).contains("visible control"));
+    assert_eq!(pressed(&h.s.fake), ["cmd+k"]);
+    assert_eq!(clicks(&h.s.fake), [token_of("Flag")]);
 }
 
 /// One spot alone may be one that shows nothing (a click to deselect): the next turn is told
@@ -17055,4 +17320,196 @@ async fn text_that_cant_be_read_back_is_checked_in_the_next_picture() {
         "the rest of the batch never ran: {calls:?}"
     );
     assert!(matches!(out.end, DriveEnd::Done { .. }), "{:?}", out.end);
+}
+
+fn placement_turn(actions: Vec<serde_json::Value>) -> Turn {
+    let mut plan = turn("Organizing", actions, false);
+    plan["placement"] = json!("ordered");
+    says(plan)
+}
+
+const ADD_REPORT: &str = r#"{"requested":"","evidence":"Report selected","reason":"Adds the report","expects_reply":false,"decision":"proceed","item":"Report","destination":"Jobs"}"#;
+
+#[tokio::test(start_paused = true)]
+async fn the_review_can_veto_advancing_even_with_a_localized_shortcut() {
+    let llm = ScriptLlm::new(vec![
+        placement_turn(vec![act(json!({"do":"menu","path":["Jobs","Weiter"]}))]),
+        placement_turn(vec![act(json!({"do":"key","keys":"cmd+n"}))]),
+        placement_turn(vec![act(json!({"do":"menu","path":["Jobs","Weiter"]}))]),
+    ]);
+    let veto = r#"{"decision":"replan","reason":"This changes the current job."}"#;
+    llm.reviews.lock().unwrap().extend([veto; 3]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["Jobs", "Weiter"], Some("cmd+n"))],
+    );
+    let result = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Setze den Bericht an die erste Stelle"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(result.end, DriveEnd::Stopped(_)));
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert!(marks_named(&h.s.sink, "driver.action").is_empty());
+    let reviews = llm.reviewed.lock().unwrap();
+    assert_eq!(reviews.len(), 3);
+    assert!(reviews[1].contains("Jobs > Weiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_can_use_next_when_the_current_item_stays_unchanged() {
+    let llm = ScriptLlm::new(vec![
+        placement_turn(vec![act(json!({"do":"menu","path":["Wizard","Next"]}))]),
+        says(answer_turn("Ready.")),
+        says(answer_turn("Ready.")),
+    ]);
+    llm.reviews.lock().unwrap().push_back(r#"{"decision":"proceed","requested":"","evidence":"Page one","reason":"Opens the destination picker","expects_reply":false,"item":"","destination":""}"#);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Wizard", "Next"], None)],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Place the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn adding_an_item_needs_a_destination_check_even_when_the_model_claims_success() {
+    let llm = ScriptLlm::new(vec![
+        placement_turn(vec![act(
+            json!({"do":"menu","path":["Jobs","Add to queue"]}),
+        )]),
+        says(answer_turn("Added.")),
+        says(answer_turn("Added.")),
+    ]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    llm.script_verdicts(&[
+        r#"{"verdict":"achieved","reason":"Added to Jobs","item":"Report","destination":"Jobs"}"#,
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["Jobs", "Add to queue"], None)],
+    );
+    let result = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(result.end, DriveEnd::Stopped(_)));
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert!(!llm.audits().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shortcut_cannot_repeat_a_menu_in_the_same_placement_batch() {
+    let llm = ScriptLlm::new(vec![
+        placement_turn(vec![
+            act(json!({"do":"menu","path":["Jobs","Add to queue"]})),
+            act(json!({"do":"key","keys":"cmd+j"})),
+        ]),
+        says(answer_turn("Stopped.")),
+    ]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Jobs", "Add to queue"], Some("cmd+j"))],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(h.menus.pressed.lock().unwrap().is_empty());
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_menu_can_place_two_items_but_a_shortcut_cannot_duplicate_one() {
+    let add = || placement_turn(vec![act(json!({"do":"menu","path":["Jobs","Add"]}))]);
+    let llm = ScriptLlm::new(vec![
+        add(),
+        add(),
+        placement_turn(vec![act(json!({"do":"key","keys":"cmd+j"}))]),
+        says(answer_turn("Done.")),
+    ]);
+    let second = r#"{"requested":"","evidence":"Summary selected","reason":"Adds the summary","expects_reply":false,"decision":"proceed","item":"Summary","destination":"Jobs"}"#;
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([ADD_REPORT, second, ADD_REPORT]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["Jobs", "Add"], Some("cmd+j"))],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Place Report then Summary in Jobs"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 2);
+    assert!(pressed(&h.s.fake).is_empty());
+    assert!(llm.reviewed.lock().unwrap()[2].contains("summary"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_about_a_destination_stays_read_only() {
+    let mut plan = answer_turn("The print queue is empty.");
+    plan["placement"] = json!("none");
+    let llm = ScriptLlm::new(vec![says(plan)]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Is the print queue empty?"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.actions, 0);
+    assert!(llm.reviewed.lock().unwrap().is_empty());
+    assert!(llm.audits().is_empty());
+    assert!(matches!(out.end, DriveEnd::Done { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_request_to_advance_still_works() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Advancing",
+            vec![act(json!({"do":"menu","path":["Jobs","Next"]}))],
+            false,
+        )),
+        says(turn("Done", vec![], true)),
+        says(turn("Done", vec![], true)),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm,
+        vec![menu(&["Jobs", "Next"], Some("cmd+n"))],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Advance to the next job"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
 }

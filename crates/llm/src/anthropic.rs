@@ -30,6 +30,7 @@ pub struct AnthropicClient {
     /// Held during a lookup, so requests that expire together run `ant` once.
     refreshing: tokio::sync::Mutex<()>,
     local_only: bool,
+    selected_only: bool,
     timeouts: Timeouts,
 }
 
@@ -45,8 +46,15 @@ impl AnthropicClient {
             refresh: None,
             refreshing: tokio::sync::Mutex::new(()),
             local_only,
+            selected_only: false,
             timeouts,
         }
+    }
+
+    /// Restrict model changes to the choices made by the router.
+    pub fn retry_selected_only(mut self, selected_only: bool) -> Self {
+        self.selected_only = selected_only;
+        self
     }
 
     pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
@@ -99,12 +107,21 @@ impl AnthropicClient {
         cred: &Credential,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         policy::check_url(&self.endpoint, self.local_only)?;
-        let body = build_body(model, req, stream)?;
-        let mut rb = self
-            .http
-            .post(self.endpoint.clone())
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body);
+        let body = build_body(model, req, stream, self.selected_only)?;
+        let request = self.http.post(self.endpoint.clone()).json(&body);
+        let mut rb = Self::authenticate(request, cred)?;
+        // Server-side fallbacks are a beta feature and need their opt-in header.
+        if body.get("fallbacks").is_some() {
+            rb = rb.header("anthropic-beta", FALLBACK_BETA);
+        }
+        Ok(rb)
+    }
+
+    /// Adds the API version and one hidden credential header, shared by messages and the catalog.
+    fn authenticate(
+        request: reqwest::RequestBuilder,
+        cred: &Credential,
+    ) -> Result<reqwest::RequestBuilder, LlmError> {
         // Exactly one credential header.
         let (name, value) = match cred {
             Credential::ApiKey(k) => ("x-api-key", k.clone()),
@@ -113,11 +130,9 @@ impl AnthropicClient {
         let mut value = HeaderValue::from_str(&value)
             .map_err(|_| LlmError::Parse("credential is not a valid header value".into()))?;
         value.set_sensitive(true);
-        rb = rb.header(HeaderName::from_static(name), value);
-        if body.get("fallbacks").is_some() {
-            rb = rb.header("anthropic-beta", FALLBACK_BETA);
-        }
-        Ok(rb)
+        Ok(request
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header(HeaderName::from_static(name), value))
     }
 
     async fn complete_as(
@@ -197,19 +212,17 @@ impl AnthropicClient {
 
 #[async_trait]
 impl LlmClient for AnthropicClient {
+    /// List active Claude models available to this credential.
     async fn models(&self) -> Result<Vec<crate::compat::ListedModel>, LlmError> {
         let mut url = self.endpoint.clone();
         url.set_path("/v1/models");
         policy::check_url(&url, self.local_only)?;
-        let request = self
-            .http
-            .get(url)
-            .header("anthropic-version", ANTHROPIC_VERSION);
-        let request = match self.credential() {
-            Credential::Bearer(token) => request.bearer_auth(token),
-            Credential::ApiKey(key) => request.header("x-api-key", key),
-        };
-        let response = request.send().await.map_err(map_reqwest)?;
+        // A short timeout keeps Settings responsive when the catalog is slow.
+        let response = Self::authenticate(self.http.get(url), &self.credential())?
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(map_reqwest)?;
         if !response.status().is_success() {
             return Err(LlmError::Status(
                 response.status().as_u16(),
@@ -217,16 +230,21 @@ impl LlmClient for AnthropicClient {
             ));
         }
         let data: Value = response.json().await.map_err(map_reqwest)?;
-        Ok(data["data"]
+        // Claude models from the key's catalog, sorted by id for a stable picker order.
+        let mut models: Vec<_> = data["data"]
             .as_array()
-            .into_iter()
-            .flatten()
+            // Reject incomplete responses so Settings can report a failed lookup.
+            .ok_or_else(|| LlmError::Parse("missing model list".into()))?
+            .iter()
+            // Retired models can no longer answer requests.
+            .filter(|item| item["lifecycle"] != "retired")
             .filter_map(|item| {
                 let id = item["id"].as_str()?.to_owned();
                 let capabilities = &item["capabilities"];
                 let images = capabilities["image_input"]["supported"].as_bool();
                 Some(crate::compat::ListedModel {
-                    name: id.clone(),
+                    // Show the readable name when the catalog gives one.
+                    name: item["display_name"].as_str().unwrap_or(&id).to_owned(),
                     id,
                     vision: images == Some(true),
                     text_only: images == Some(false),
@@ -234,7 +252,9 @@ impl LlmClient for AnthropicClient {
                     ..Default::default()
                 })
             })
-            .collect())
+            .collect();
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(models)
     }
 
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -341,7 +361,12 @@ impl Family {
     }
 }
 
-fn build_body(model: &str, req: &LlmRequest, stream: bool) -> Result<Value, LlmError> {
+fn build_body(
+    model: &str,
+    req: &LlmRequest,
+    stream: bool,
+    selected_only: bool,
+) -> Result<Value, LlmError> {
     // Assistant prefill is a 400 on every Wingsuit model, and every call is single-turn anyway.
     match req.messages.last() {
         None => return Err(LlmError::Parse("request has no messages".into())),
@@ -416,7 +441,7 @@ fn build_body(model: &str, req: &LlmRequest, stream: bool) -> Result<Value, LlmE
         body.insert("output_config".into(), Value::Object(output));
     }
     // Haiku has no server-side fallback: `"default"` would be a silent no-op.
-    if matches!(family, Family::Opus | Family::Fable) {
+    if !selected_only && matches!(family, Family::Opus | Family::Fable) {
         body.insert("fallbacks".into(), json!("default"));
     }
     Ok(Value::Object(body))

@@ -130,6 +130,61 @@ async fn tries_another_vendor_before_the_same_vendor_backup_and_traces_each_call
 }
 
 #[tokio::test(start_paused = true)]
+async fn selected_only_never_retries_unselected_models_even_after_exhaustion() {
+    for stream in [true, false] {
+        let a = vendor(
+            "gemini",
+            &["first", "backup", "extra"],
+            vec![busy(), success(), busy(), success()],
+        );
+        let b = vendor("openai", &["other"], vec![success()]);
+        let r = router(a.clone(), b.clone(), Arc::new(MemorySink::new())).retry_selected_only(true);
+        let (client, model) = r.pick(LlmRole::Deep);
+        let call = || async {
+            let (tx, _rx) = mpsc::channel(64);
+            if stream {
+                client.stream(&model, &request(), tx).await
+            } else {
+                client.complete(&model, &request()).await
+            }
+        };
+        assert_eq!(call().await.unwrap().answered_by.as_deref(), Some("backup"));
+        assert!(matches!(call().await, Err(LlmError::Unavailable(_))));
+        assert_eq!(a.calls.requests().len(), 3);
+        assert!(b.calls.requests().is_empty());
+    }
+}
+
+/// Keep the screenshot when the named backup is the busy vision model itself.
+#[tokio::test(start_paused = true)]
+async fn a_busy_vision_model_hands_the_picture_to_another_provider() {
+    // Both overload and rate limits should keep the original image.
+    for status in [503, 429] {
+        let error = LlmError::Status(status, "busy".into());
+        let first = vendor("gemini", &["first"], vec![Err(error)]);
+        let other = vendor("openai", &["other"], vec![success()]);
+        // Only the connected provider has a different vision model.
+        let mut cfg = LlmConfig::default();
+        cfg.deep.0 = ModelRef::cloud("gemini:first");
+        cfg.backup = Some(cfg.deep.0.clone());
+        let router = LlmRouter::new(cfg, None, Arc::new(FakeLlm::new(vec![])), true)
+            .with_compat(first.name, first.clone())
+            .with_compat(other.name, other.clone())
+            .with_failover(Tracer::new("run", Arc::new(MemorySink::new())));
+
+        let (client, model) = router.pick(LlmRole::Deep);
+        client.complete(&model, &request()).await.unwrap();
+        assert_eq!(first.calls.requests().len(), 1);
+        let calls = other.calls.requests();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(
+            calls[0].1.messages[0].parts.as_slice(),
+            [Part::ImagePng(bytes)] if bytes.as_slice() == [1]
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn stops_at_five_distinct_models_and_avoids_busy_models() {
     let a = vendor(
         "gemini",
@@ -156,6 +211,45 @@ async fn stops_at_five_distinct_models_and_avoids_busy_models() {
     tokio::time::advance(Duration::from_secs(31)).await;
     let _ = client.complete(&model, &request()).await;
     assert_eq!(sink.spans()[7].attrs["model"], "first");
+}
+
+/// Gemini 4 runs as the selected model, but retries skip it by id and by canonical alias.
+#[tokio::test]
+async fn gemini_four_is_only_used_when_selected_as_the_primary() {
+    // Streaming and plain calls share the same retry path.
+    for stream in [true, false] {
+        let mut a = vendor(
+            "gemini",
+            &[
+                "gemini-4-neon",
+                "alias",
+                "gemini-4-live",
+                "gemini-3.1-flash-lite",
+            ],
+            vec![busy(), success()],
+        );
+        // `alias` hides Gemini 4 behind its canonical id.
+        Arc::get_mut(&mut a).unwrap().models[1].canonical = Some("google/gemini-4-carbon".into());
+        let mut cfg = LlmConfig::default();
+        cfg.deep.0 = ModelRef::cloud("gemini:gemini-4-neon");
+        cfg.plan.0 = ModelRef::cloud("gemini:gemini-4-live");
+        cfg.backup = Some(ModelRef::cloud("gemini:gemini-4-hydrogen"));
+        let sink = Arc::new(MemorySink::new());
+        let router = LlmRouter::new(cfg, None, Arc::new(FakeLlm::new(vec![])), true)
+            .with_compat("gemini", a)
+            .with_failover(Tracer::new("run", sink.clone()));
+        let (client, model) = router.pick(LlmRole::Deep);
+        let (tx, _rx) = mpsc::channel(64);
+        if stream {
+            client.stream(&model, &request(), tx).await.unwrap();
+        } else {
+            client.complete(&model, &request()).await.unwrap();
+        }
+        let spans = sink.spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].attrs["model"], "gemini-4-neon");
+        assert_eq!(spans[1].attrs["model"], "gemini-3.1-flash-lite");
+    }
 }
 
 #[tokio::test]

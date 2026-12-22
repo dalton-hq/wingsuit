@@ -90,6 +90,7 @@ enum SettingsSamples {
         "models.llm_reason": .string("claude-opus-5-5"),
         "models.local_plan": .string("qwen3.5:9b"),
         "models.local_deep": .string("hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M"),
+        "models.local_reason": .string(""),
         "safety.countdown_ms": .int(3000),
         "safety.confirm_send": .bool(true),
         "safety.confirm_delete": .bool(true),

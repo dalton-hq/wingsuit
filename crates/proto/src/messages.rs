@@ -282,6 +282,9 @@ pub enum ProviderState {
 /// One model a cloud provider lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudModel {
+    /// The core resolves aliases before presenting automatic choices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_only: bool,
     /// The id without the provider's prefix.
     pub id: String,
     /// A readable name, or the id.
@@ -313,6 +316,20 @@ pub struct OllamaModel {
     /// Ollama lists `"vision"` among the model's capabilities. False on older Ollama versions,
     /// which list none.
     pub vision: bool,
+    /// Omitted for unknown sizes and for reports from older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<ModelMemory>,
+}
+
+/// A local model’s estimated size and the per-model budget on this Mac.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMemory {
+    /// Expected memory while running, including overhead.
+    pub estimate_mib: u64,
+    /// Wingsuit’s allowance for one model, independent of current free memory.
+    pub limit_mib: u64,
+    /// The runtime checks the unrounded estimate.
+    pub fits: bool,
 }
 
 /// A speech-to-text engine (`stt.engine`).

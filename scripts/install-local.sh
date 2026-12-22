@@ -101,6 +101,8 @@ setting() {
 # The models to install are the ones the config names. On a Mac that cannot carry the stock 9B
 # writer, the stock value (and only the stock value) is moved to the 4B model.
 plan="$(setting models.local_plan)"; plan="${plan:-$writer}"
+# Empty means Think follows the final Fast choice, including on a smaller Mac.
+reason="$(setting models.local_reason)"
 deep="$(setting models.local_deep)"; deep="${deep:-$STOCK_DEEP}"
 set_plan=0
 if [[ $big == 0 && "$plan" == "$STOCK_WRITER" ]]; then plan="$writer"; set_plan=1; fi
@@ -166,6 +168,8 @@ fi
 step 2 "Language models (about 4 GB for a 4B writer, 6.5 GB for the vision model)"
 # Writing and plans often share one model: pull each name once.
 wanted=("$plan")
+# Only a distinct Think model adds a download.
+if [[ -n "$reason" && "$reason" != "$plan" && "$reason" != "$deep" ]]; then wanted+=("$reason"); fi
 if [[ "$deep" != "$plan" ]]; then wanted+=("$deep"); fi
 models=()
 for m in "${wanted[@]}"; do

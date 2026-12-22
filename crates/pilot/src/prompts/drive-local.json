@@ -68,6 +68,8 @@
               "do": {
                 "enum": [
                   "click",
+                  "double_click",
+                  "right_click",
                   "mouse_click"
                 ],
                 "type": "string"
@@ -325,6 +327,7 @@
     "note": {
       "type": "string"
     },
+    "placement": {"type":"string","enum":["none","destination","ordered"]},
     "risky": {
       "items": {
         "additionalProperties": false,
@@ -398,6 +401,7 @@
     "ask",
     "done",
     "note",
+    "placement",
     "risky",
     "show"
   ],

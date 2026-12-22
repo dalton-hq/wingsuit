@@ -272,6 +272,21 @@ fn the_reason_role_escalates_to_opus_in_the_cloud_and_to_the_local_planner_offli
     assert_eq!(model, "qwen3.5:9b");
 }
 
+/// Offline, the reason model sees pictures only when it is also the screen-reading model.
+#[test]
+fn a_local_thinker_only_handles_images_when_selected_for_screen_reading() {
+    let mut cfg = LlmConfig::default();
+    cfg.reason.1.model = "think:4b".into();
+    let local = LlmRouter::new(cfg.clone(), Some(fake()), fake(), false);
+    assert_eq!(local.pick(LlmRole::Reason).1, "think:4b");
+    assert!(!local.reason_sees());
+    assert!(LlmRouter::new(cfg.clone(), Some(fake()), fake(), true).reason_sees());
+    // The same local model in both roles sees pictures, whatever the cloud setting says.
+    cfg.deep.1 = cfg.reason.1.clone();
+    cfg.reason_sees = false;
+    assert!(LlmRouter::new(cfg, None, fake(), false).reason_sees());
+}
+
 #[test]
 fn a_saved_config_without_a_reason_role_still_loads() {
     let mut old = serde_json::to_value(LlmConfig::default()).unwrap();
@@ -363,6 +378,20 @@ fn an_account_model_goes_to_that_accounts_client() {
     assert!(same(&r.pick(LlmRole::Plan).0, &local));
 }
 
+/// A Claude API model uses only its own key account, and runs locally when that account is missing.
+#[test]
+fn a_console_model_never_borrows_the_login_or_another_key() {
+    let (login, key, local) = (fake(), fake(), fake());
+    let mut cfg = LlmConfig::default();
+    cfg.deep.0 = ModelRef::cloud("anthropic-api:claude-haiku-5-5");
+    cfg.reason.0 = ModelRef::cloud("anthropic-api#missing:claude-haiku-5-5");
+    let router = LlmRouter::new(cfg, Some(login.clone()), local.clone(), true)
+        .with_account("anthropic-api", key.clone());
+    assert!(same(&router.pick(LlmRole::Plan).0, &login));
+    assert!(same(&router.pick(LlmRole::Deep).0, &key));
+    assert!(same(&router.pick(LlmRole::Reason).0, &local));
+}
+
 /// An empty or invalid cloud slot never reaches Claude: it runs locally.
 #[test]
 fn an_empty_or_invalid_cloud_slot_never_goes_to_claude() {
@@ -371,6 +400,9 @@ fn an_empty_or_invalid_cloud_slot_never_goes_to_claude() {
         " ",
         "openrouter#",
         "openrouter#a b:m",
+        // An empty account id and a non-Claude model on the Claude API account.
+        "anthropic-api#:claude-haiku-5-5",
+        "anthropic-api:gpt",
         "nowhere:m",
         "openrouter:",
     ];

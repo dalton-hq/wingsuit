@@ -33,10 +33,10 @@ use wingsuit_hands::Driver;
 use wingsuit_hands::cua::CuaMcpDriver;
 use wingsuit_hands::fake::FakeDriver;
 use wingsuit_llm::anthropic::{AnthropicClient, CredentialSource};
-use wingsuit_llm::compat::CompatClient;
+use wingsuit_llm::compat::{CompatClient, KeyApi, KeyProvider, key_provider, key_providers};
 use wingsuit_llm::credentials::{self, Credential};
 use wingsuit_llm::ollama::OllamaClient;
-use wingsuit_llm::router::{LlmRouter, ModelRef, Provider};
+use wingsuit_llm::router::LlmRouter;
 use wingsuit_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmResponse, policy};
 use wingsuit_pilot::config::PilotConfig;
 use wingsuit_pilot::copy;
@@ -816,7 +816,10 @@ fn build_llm(
                 Some(c) => c.anthropic.clone(),
                 None => {
                     let base = Url::parse(ANTHROPIC_API).expect("constant URL");
-                    Arc::new(cloud_client(base, cred, credentials, gate))
+                    Arc::new(
+                        cloud_client(base, cred, credentials, gate)
+                            .retry_selected_only(cfg.models.retry_selected_only),
+                    )
                 }
             };
             Some(Arc::new(CloudGate {
@@ -826,7 +829,8 @@ fn build_llm(
         }
         _ => None,
     };
-    let router = LlmRouter::new(llm_config(cfg), anthropic, ollama, use_cloud);
+    let router = LlmRouter::new(llm_config(cfg), anthropic, ollama, use_cloud)
+        .retry_selected_only(cfg.models.retry_selected_only);
     // Injected clients are a test's whole cloud: no real provider is added to them.
     let keys = match clients {
         None if use_cloud => crate::keys::load(home),
@@ -836,19 +840,51 @@ fn build_llm(
     Ok(Arc::new(router.with_failover(tracer.clone())))
 }
 
+/// Limit earlier cloud consent to accounts selected for a job.
 fn account_allowed(cfg: &Config, account: &str) -> bool {
     let m = &cfg.models;
     cfg.privacy.connected_provider_consent
         || [&m.llm_plan, &m.llm_deep, &m.llm_reason, &m.llm_backup]
             .into_iter()
             .any(|id| {
+                // Only bare Claude IDs belong to the external sign-in.
                 if account == "anthropic" {
-                    ModelRef::cloud(id).provider == Provider::Anthropic
+                    id.starts_with("claude-")
                 } else {
+                    // Match the full account prefix, including a named key.
                     id.split_once(':')
                         .is_some_and(|(prefix, _)| prefix == account)
                 }
             })
+}
+
+/// Identify credentials that Settings cannot replace or remove.
+fn managed_key(p: KeyProvider, account: &str) -> bool {
+    // The external Claude connection owns environment credentials, so saved API keys stay editable.
+    match p.api {
+        KeyApi::Anthropic => false,
+        // An environment override controls only the primary account.
+        KeyApi::Compat(c) => account == p.name && std::env::var_os(c.key_env).is_some(),
+    }
+}
+
+/// Use the same API and saved credential for discovery and task requests.
+fn key_client(p: KeyProvider, key: String, selected_only: bool) -> Arc<dyn LlmClient> {
+    match p.api {
+        // Each compatible service has its own versioned base URL.
+        KeyApi::Compat(compat) => {
+            let base = Url::parse(compat.base).expect("constant URL");
+            Arc::new(CompatClient::new(compat, base, key, false))
+        }
+        // Console keys use the native Claude API independently of sign-in.
+        KeyApi::Anthropic => {
+            let base = Url::parse(ANTHROPIC_API).expect("constant URL");
+            Arc::new(
+                AnthropicClient::new(base, Credential::ApiKey(key), false)
+                    .retry_selected_only(selected_only),
+            )
+        }
+    }
 }
 
 /// Connect only accounts covered by the user's cloud consent.
@@ -865,12 +901,13 @@ fn with_providers(
         if !account_allowed(cfg, account) {
             continue;
         }
-        let Some(p) = wingsuit_llm::compat::account_provider(account) else {
+        // Unknown saved accounts cannot supply a request destination.
+        let Some(p) = key_provider(account) else {
             continue;
         };
-        let base = Url::parse(p.base).expect("constant URL");
-        let inner = Arc::new(CompatClient::new(p, base, key.clone(), false));
-        router = router.with_compat(
+        // Keep the live consent check around every account client.
+        let inner = key_client(p, key.clone(), cfg.models.retry_selected_only);
+        router = router.with_account(
             account,
             Arc::new(CloudGate {
                 inner,
@@ -1222,18 +1259,16 @@ struct Looked {
     providers: Vec<CloudProvider>,
 }
 
-/// Every provider besides Claude: none without a key, unchecked before cloud consent, else
-/// what it lists for its key. Only keyed providers are asked, all at once.
+/// Check saved accounts together only after cloud consent.
 async fn cloud_providers(
     keys: std::collections::HashMap<String, String>,
     labels: std::collections::HashMap<String, String>,
     allowed: bool,
 ) -> Vec<CloudProvider> {
-    use wingsuit_llm::compat::{PROVIDERS, list_models};
     // (provider, account id) pairs in display order.
     let mut accounts = Vec::new();
     // A base row keeps each provider available in Add, even without a primary key.
-    for p in &PROVIDERS {
+    for p in key_providers() {
         accounts.push((p, p.name.to_string()));
         // Keep account order stable across refreshes.
         let prefix = format!("{}#", p.name);
@@ -1244,21 +1279,23 @@ async fn cloud_providers(
     let asks = accounts.into_iter().map(|(p, name)| {
         let key = keys.get(&name).cloned();
         // Only the primary id can come from the provider's environment variable.
-        let managed = name == p.name && std::env::var_os(p.key_env).is_some();
+        let managed = managed_key(p, &name);
         // Only saved keys can have a display name.
         let account = labels.get(&name).cloned();
         async move {
+            // Show saved accounts before consent without contacting providers.
             let (state, models) = match key {
                 None => (ProviderState::NoKey, Vec::new()),
                 Some(_) if !allowed => (ProviderState::Unchecked, Vec::new()),
                 Some(key) => {
-                    let base = Url::parse(p.base).expect("constant URL");
-                    match list_models(p, &base, &key, false).await {
+                    // Each client already knows how to list its own chat models.
+                    match key_client(p, key, false).models().await {
                         Ok(listed) => (
                             ProviderState::Ready,
                             listed
                                 .into_iter()
                                 .map(|m| CloudModel {
+                                    manual_only: m.manual_only(),
                                     id: m.id,
                                     name: m.name,
                                     vision: m.vision,
@@ -1844,14 +1881,14 @@ impl Core {
     /// Keeps or removes a provider's key, then puts it to work. The key is never echoed.
     async fn set_key(&mut self, provider: &str, key: Option<&str>, label: Option<&str>) {
         // Validate account ids before using them as file keys.
-        let Some(p) = wingsuit_llm::compat::account_provider(provider) else {
+        let Some(p) = key_provider(provider) else {
             self.link.send(system_bar(&format!(
                 "{provider} is not a provider Wingsuit knows."
             )));
             return;
         };
         // Editing the file cannot replace an environment override.
-        if provider == p.name && std::env::var_os(p.key_env).is_some() {
+        if managed_key(p, provider) {
             self.link
                 .send(system_bar("This key is set in the environment."));
             return;
@@ -2395,6 +2432,36 @@ mod tests {
         assert!(!router_for(&cfg, &[("xai", "xai-1")]).uses_cloud_for(LlmRole::Reason));
         cfg.privacy.local_only = true;
         assert!(!router_for(&cfg, &[("openrouter", "sk-or-1")]).uses_cloud_for(LlmRole::Reason));
+    }
+
+    /// Account prefixes keep Console keys separate from each other and from sign-in.
+    #[test]
+    fn console_keys_route_by_account_without_enabling_the_claude_login() {
+        let mut cfg = Config::default();
+        cfg.privacy.cloud_consent = true;
+        cfg.privacy.local_only = false;
+        cfg.models.llm_plan = "openai:gpt".into();
+        cfg.models.llm_reason = "anthropic-api#work:claude-opus-5-5:fast".into();
+        cfg.models.llm_deep = "anthropic-api:claude-haiku-5-5".into();
+        cfg.set_key("models.claude_enabled", serde_json::json!(false))
+            .unwrap();
+        assert!(cfg.models.llm_backup.is_empty());
+        // Selecting the work key must never fall back to the personal key.
+        let keys = [
+            ("anthropic-api", "personal"),
+            ("anthropic-api#work", "work"),
+        ];
+        let router = router_for(&cfg, &keys);
+        let (client, model) = router.pick(LlmRole::Reason);
+        assert_eq!(client.provider(), "anthropic");
+        assert_eq!(model, "claude-opus-5-5:fast");
+        assert_eq!(router.pick(LlmRole::Deep).1, "claude-haiku-5-5");
+        assert_eq!(router.deep_effort(), Some(wingsuit_llm::Effort::Low));
+        assert!(!router.uses_cloud_for(LlmRole::Plan));
+        assert!(!account_allowed(&cfg, "anthropic"));
+        assert!(!router_for(&cfg, &keys[..1]).uses_cloud_for(LlmRole::Reason));
+        cfg.privacy.local_only = true;
+        assert!(!router_for(&cfg, &keys).uses_cloud());
     }
 
     #[test]

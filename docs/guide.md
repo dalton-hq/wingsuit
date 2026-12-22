@@ -133,13 +133,15 @@ A few things are settled without asking a model, because they must be instant or
 
 Speech is acted on only once its final transcript is in. With no model set up, nothing runs and the pill says so: "No model is set up. Open Settings › Models."
 
-Local-only is the default: **Runs on** in Settings › Models reads On this Mac. In the downloaded app, click **Download** under **Local models** if your model is missing. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
+Wingsuit starts with **On this Mac** selected in **Settings → Models**. **Fast**, **Think** and **Sees the screen** all list the models installed in Ollama. Choose **Same as Fast** for **Think** to follow your Fast choice. For **Sees the screen**, choose a model that can read screenshots. A model marked **too large** exceeds the memory limit. Click **Check again** to refresh the list after installing a model in Ollama.
+
+To use a model by its Ollama name, choose **Other…** and enter its full name. If a selected model is missing, the downloaded app offers **Download** under **Runs on**. The first request can still take several seconds while Ollama loads the model. See the [planner timings and test plan](research/2026-12-16-speed-and-accuracy.md).
 
 ## Quick start
 
 Open [Wingsuit.dmg](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg), drag **Wingsuit** onto **Applications**, then open it there. See [first launch](../README.md#quick-start) for signing and permissions.
 
-**Local models.** In Setup or **Settings → Models**, click **Download**. A clean install uses the same Qwen 3.5 vision model for **Fast** and **Sees the screen**. Macs with less than 32 GB of memory get the 4B model. Others get 9B. Downloads take several GB. You can cancel, retry or select a cloud provider instead. Existing choices are preserved. Model weights are separate from the app.
+**Local models.** During setup, choose a suggested model and click **Download** if needed. A clean install uses the same Qwen 3.5 vision model for **Fast** and **Sees the screen**. Macs with less than 32 GB of memory get the 4B model. Others get 9B. Downloads take several GB. You can cancel, retry or select a cloud provider instead. Existing choices are preserved. Model weights are separate from the app.
 
 Wingsuit reuses Ollama at `http://127.0.0.1:11434` or starts its bundled copy for local use. It stops only its own copy on quit. A custom Ollama address points at a server you manage yourself. **Always** listening needs the optional picker described below. Holding or tapping **⌥ Space** uses the included speech tools.
 
@@ -276,22 +278,42 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 
 ## Models
 
-Settings › Models has one switch and four model slots. **Runs on** chooses On this Mac (the default: every model is local, and nothing leaves loopback) or Cloud. Each slot takes any model from a provider you've connected. **Pick for me** fills the slots with the best model of each kind your providers list.
+In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud**. On this Mac is the default. The three local menus use the same list of installed Ollama models. Cloud adds **Backup** and lets you choose models from connected accounts or use **Pick for me**.
 
 | Slot | What it does | On this Mac (16 GB) | Cloud on first launch |
 |---|---|---|---|
 | **Fast** | Writes, plans and takes the simple steps | `qwen3.5:4b` (`qwen3.5:9b` from 32 GB) through Ollama | Unassigned |
-| **Think** | Hard steps: after a failure, when stuck, or before it asks you | the Fast model | Unassigned |
-| **Sees the screen** | Reads a picture of the window when its words aren't enough | Holo-3.1-9B through Ollama | Unassigned |
-| **Backup** | Preferred backup when Wingsuit switches models | — | Unassigned |
+| **Think** | Helps when a step fails or before Wingsuit asks you | Same as Fast, or a separate Ollama model | Unassigned |
+| **Sees the screen** | Reads a picture of the window when its words aren't enough | Qwen on a clean packaged install, or your saved vision model | Unassigned |
+| **Backup** | Preferred backup for cloud retries | — | Unassigned |
+
+**Local recovery.** When Fast cannot produce a usable plan after a correction, a separate Think model can take over. With **Same as Fast**, Wingsuit can try once more from the original request and window without repeating the rejected answers. Pictures go to **Sees the screen**.
+
+**Memory.** Wingsuit asks Ollama to unload the previous model when switching. Settings compares each model’s estimated memory use with the same limit Wingsuit checks before loading it. On a 16 GiB Mac, the limit is 5.6 GiB per model. Qwen 3.5 4B needs an estimated 3.4 GiB and Holo 9B needs 6.4 GiB. If Wingsuit cannot estimate the size, it says so. A model that fits can still fail if the Mac is short on free memory.
+
+**Screen actions.** When a shortcut leaves the screen unchanged, Wingsuit checks the result before typing into a field. It can use a visible control instead of repeating the shortcut. After a right-click or double-click on a screenshot, it checks the window before the next action.
+
+**Placing items.** The planner identifies the requested destination and whether order matters. Wingsuit checks the proposed action against the current screen. It records attempted changes by item and destination, so two different items can use the same control. If a position matters, the final check requires evidence of that position. If the result is unclear, inspect the destination before asking again.
+
+**Keyboard layouts.** When you let Wingsuit use the mouse and keyboard, it can type lowercase English letters into a field you can see even if your current keyboard layout uses another alphabet. Your keyboard layout stays the same.
+
+**Working while Wingsuit plans.** You can work in another window. If the view changes in the agent’s window, Wingsuit checks numbered controls again before using them. If the document, target or page changed, it plans again. A click based on an old screenshot always needs a fresh plan after a view change. If planning fails, the bar shows the reason.
 
 **Accounts.** Choose **Add a provider** again to save another key for the same service. Give it a name such as Work. Use **Edit** to rename it or replace its key. Leave the key blank to keep it. Choose the account in each model list, including Backup.
 
 **Claude.** Choose **Add a provider → Claude** to use your external sign-in. Use **Remove** to disconnect it from Wingsuit. This leaves your Terminal login alone.
 
+**Claude API.** In **Settings › Models › Providers › Add a provider**, choose **Claude API** and paste an Anthropic Console API key in the hidden field. Click **Connect**. With Cloud on, pick a model under **Claude API** for each job you want to use the key. **Claude** keeps using the existing sign-in. Removing the key clears only the jobs assigned to that account.
+
 **Removal.** Wingsuit lists affected jobs before removing an account. Those jobs run locally until you pick another model. An empty Backup leaves the choice to Wingsuit. Keys set through environment variables are managed outside Wingsuit.
 
-**If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It can try the same model on a second account if you set it as Backup. It prefers another provider after a failure and skips models known to lack a required feature. A provider may leave some features out of its list. If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
+**If a cloud model is busy.** Wingsuit makes up to five attempts per request, starting with your selected model when available. It skips models known to lack a required feature. **Pick for me** and automatic retries skip Gemini 4 and GPT-6 Astra, including known aliases. You can choose them directly for a primary job.
+
+**Limit retries to your choices.** Set `retry_selected_only = true` under `[models]` in `config.toml` and restart Wingsuit. Only your Fast, Sees the screen, Think and Backup models can handle cloud retries. Wingsuit also disables automatic server fallback for both Claude sign-in and API keys in this mode. The default is `false`, which also allows other models from connected providers.
+
+**Retry order.** Wingsuit prefers another provider first, then your Backup and models with faster past responses. It uses model capabilities and release dates to break ties. It can use a second account for the same model when you select that account as Backup.
+
+If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
 
 If you already use Cloud, Wingsuit stays with the accounts selected in your four slots. To include other connected accounts, switch **Runs on** to **On this Mac**, then choose **Cloud** and accept the updated question. Each provider may charge for requests.
 

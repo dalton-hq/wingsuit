@@ -30,6 +30,7 @@ REUSE = "Wingsuit/Reuse.json"
 ONNX_LIBRARY = "Frameworks/libonnxruntime.dylib"
 ONNX_TAIL = "Wingsuit/ONNX.tail"
 ONNX_TAIL_SIZE = 128 * 1024
+# Compact updates ship their own patched driver even when other files are reused.
 RUNTIME_FILES = (
     ONNX_LIBRARY,
     "Frameworks/libmlx.dylib",
@@ -37,7 +38,6 @@ RUNTIME_FILES = (
     "Frameworks/libollama_xgrammar.dylib",
     "Helpers/ollama",
     "Helpers/llama-server",
-    "Helpers/cua-driver",
     "Resources/mlx.metallib",
     "Resources/Speech/silero_vad.onnx",
     "Resources/Speech/smart-turn-v3.2-cpu.onnx",

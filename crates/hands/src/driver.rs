@@ -369,6 +369,22 @@ pub trait Driver: Send + Sync {
         y: f64,
     ) -> Result<ActionOutcome, DriverError>;
 
+    /// Click a screen point with an optional gesture, preserving plain-click drivers.
+    async fn click_point_as(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+        press: Option<Press>,
+    ) -> Result<ActionOutcome, DriverError> {
+        // A left click could play the item instead of opening its menu.
+        if press.is_some() {
+            return Err(DriverError::BackgroundUnsupported("point gesture".into()));
+        }
+        self.click_point(session, win, x, y).await
+    }
+
     /// Insert `text` into the element (appends; it does not replace).
     async fn type_text(
         &self,
@@ -394,6 +410,16 @@ pub trait Driver: Send + Sync {
     /// while it is open, and it stays open only while its window is in front.
     async fn take_open_menu(&self, _win: WindowRef, _wait: std::time::Duration) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Type a letter in the lent window independently of the active keyboard layout.
+    async fn type_front_letter(
+        &self,
+        _session: &str,
+        _win: WindowRef,
+        _letter: char,
+    ) -> Result<ActionOutcome, DriverError> {
+        Err(DriverError::BackgroundUnsupported("literal letter".into()))
     }
 
     /// One key (`return`) or a chord (`cmd+z`), sent to `win`.

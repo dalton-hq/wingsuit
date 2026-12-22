@@ -1208,6 +1208,7 @@ async fn models_report(shell: &mut FakeShell, id: u64) -> ModelsReport {
 /// answer carries the question's `id`.
 #[tokio::test]
 async fn models_report_lists_installed_ollama_models() {
+    use wingsuit_core::ollama_tags::memory_report;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let env = env().await;
@@ -1230,6 +1231,8 @@ async fn models_report_lists_installed_ollama_models() {
     let mut shell = connect(&env).await;
     shell.recv_until(is_settings, T).await.unwrap();
     let report = models_report(&mut shell, 7).await;
+    let ram = wingsuit_core::sysinfo::total_ram_bytes();
+    let holo = "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M";
     assert!(
         report
             .providers
@@ -1247,10 +1250,12 @@ async fn models_report_lists_installed_ollama_models() {
                 OllamaModel {
                     name: "qwen3.5:9b".into(),
                     vision: false,
+                    memory: memory_report("qwen3.5:9b", ram),
                 },
                 OllamaModel {
-                    name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
+                    name: holo.into(),
                     vision: true,
+                    memory: memory_report(holo, ram),
                 },
             ],
         }
@@ -1303,6 +1308,58 @@ async fn a_provider_key_typed_in_settings_is_kept_privately() {
     let report = models_report(&mut shell, 2).await;
     assert_eq!(state(&report, "openrouter"), Some(ProviderState::NoKey));
     assert!(!std::fs::read_to_string(&keys).unwrap().contains("sk-or"));
+    rt.shutdown().await;
+}
+
+/// Disconnecting a saved key clears only jobs that reference that account.
+#[tokio::test]
+async fn removing_a_console_key_preserves_the_login_and_other_models() {
+    let env = env().await;
+    let r = rig(Some(env.socket()), EarsChoice::Off);
+    let mut cfg = ollama_at(NO_OLLAMA);
+    cfg.models.claude_enabled = true;
+    cfg.models.llm_plan = "openai:gpt".into();
+    cfg.models.llm_reason = "claude-opus-5-5".into();
+    cfg.models.llm_backup = "anthropic-api:claude-haiku-5-5".into();
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "anthropic-api".into(),
+            label: Some("Work".into()),
+            key: Some(Secret("fake-console-key".into())),
+        })
+        .await
+        .unwrap();
+    let report = models_report(&mut shell, 1).await;
+    let api = report
+        .providers
+        .iter()
+        .find(|p| p.name == "anthropic-api")
+        .unwrap();
+    // Saving a key while local must neither contact Claude nor echo the secret.
+    assert_eq!(api.state, ProviderState::Unchecked);
+    assert_eq!(api.account.as_deref(), Some("Work"));
+    assert!(!format!("{report:?}").contains("fake-console-key"));
+    shell
+        .send(ShellMsg::KeysSet {
+            provider: "anthropic-api".into(),
+            label: None,
+            key: None,
+        })
+        .await
+        .unwrap();
+    shell.recv_until(is_settings, T).await.unwrap();
+    let saved = Config::load_or_default(&env.config_path()).unwrap();
+    assert!(saved.models.claude_enabled);
+    assert_eq!(saved.models.llm_plan, "openai:gpt");
+    assert_eq!(saved.models.llm_reason, "claude-opus-5-5");
+    assert!(saved.models.llm_backup.is_empty());
+    let keys = env.config_path().parent().unwrap().join("keys.toml");
+    let contents = std::fs::read_to_string(keys).unwrap();
+    assert!(!contents.contains("anthropic-api"));
+    assert!(!contents.contains("fake-console-key"));
     rt.shutdown().await;
 }
 

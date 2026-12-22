@@ -41,7 +41,12 @@ struct LocalPlan: Equatable {
               settings["models.ollama_url"]?.stringValue == Self.endpoint,
               let fast = settings["models.local_plan"]?.stringValue, !fast.isEmpty,
               let vision = settings["models.local_deep"]?.stringValue, !vision.isEmpty else { return nil }
-        models = fast == vision ? [fast] : [fast, vision]
+        var selected = fast == vision ? [fast] : [fast, vision]  // Ollama tags to install, without repeats.
+        // An empty Think follows Fast, so only its own distinct model adds a download.
+        if let think = settings["models.local_reason"]?.stringValue, !think.isEmpty, !selected.contains(think) {
+            selected.append(think)
+        }
+        models = selected
     }
 
     func missing(from tags: [String]) -> [String] {
@@ -324,9 +329,45 @@ private extension LocalModels.Phase {
     }
 }
 
+/// Settings downloads only the models assigned to the three jobs.
+struct OllamaDownloadControls: View {
+    @ObservedObject var local = LocalModels.shared
+
+    /// Keep downloads under Runs on without adding a second model picker.
+    var body: some View {
+        switch local.phase {
+        // Keep setup controls hidden until a download needs attention.
+        case .hidden, .ready, .starting:
+            EmptyView()
+        // A shared model needs only one download.
+        case let .missing(names):
+            let models = names.map(ModelOptions.label).joined(separator: ", ")
+            Text("\(models) · not installed").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            PillButton.secondary("Download") {
+                // Clear the setup preset so Download uses the saved job choices.
+                local.choice = nil
+                local.installOrUse()
+            }
+        // Identify the active tag when several jobs need downloads.
+        case let .pulling(name, progress):
+            Text("Downloading \(ModelOptions.label(name))…").font(.system(size: 12))
+            // Only show a percentage when the server reports progress.
+            if let progress { ProgressView(value: progress).progressViewStyle(.linear) }
+            // Refresh cancels the pull and reads what is installed again.
+            PillButton.secondary("Cancel") { local.refresh() }
+        // Show the reason and let the user check again.
+        case let .failed(reason):
+            Text(reason).font(.system(size: 12)).foregroundStyle(Theme.amberInk)
+                .fixedSize(horizontal: false, vertical: true)
+            PillButton.secondary("Try again") { local.refresh() }
+        }
+    }
+}
+
+/// First-time setup can assign a suggested model to several jobs at once.
 struct LocalModelCard: View {
     @ObservedObject var local = LocalModels.shared
-    var setup = false
     @Environment(\.snapshot) private var snapshot
 
     private var current: LocalPreset? {
@@ -334,7 +375,6 @@ struct LocalModelCard: View {
         case let .missing(names):
             if snapshot, names.count == 1 { return LocalPreset(rawValue: names[0]) }
             return local.preset
-        case .ready where !setup: return local.preset
         default: return nil
         }
     }
@@ -364,9 +404,9 @@ struct LocalModelCard: View {
 
     @ViewBuilder private var action: some View {
         switch local.phase {
-        case .hidden: EmptyView()
-        case .ready where setup: EmptyView()
-        case .missing, .ready:
+        // Installed models need no action in the card.
+        case .hidden, .ready: EmptyView()
+        case .missing:
             switch local.step {
             case .ready: EmptyView()
             case .use: PillButton.primary("Use model") { local.installOrUse() }
@@ -382,7 +422,7 @@ struct LocalModelCard: View {
         switch local.phase {
         case .hidden: return ""
         case .starting: return "Checking what’s already on this Mac…"
-        case .ready: return "Ready to work on this Mac."
+        case .ready: return "Local models installed."
         case let .missing(models):
             return "\(models.joined(separator: " and ")) · \(LocalPlan.size(models)) from Ollama"
         case let .pulling(name, progress):
@@ -395,7 +435,7 @@ struct LocalModelCard: View {
     var body: some View {
         // Hide the download controls when local models are outside the current plan.
         if local.phase != .hidden {
-            ModelDownloadCard(title: setup ? "Run AI on this Mac" : "Local models",
+            ModelDownloadCard(title: "Run AI on this Mac",
                               detail: current == nil ? detail : nil, ready: local.phase == .ready) {
                 if let current { picker(current) }
                 // Only show a percentage when the server reports progress.
@@ -403,7 +443,7 @@ struct LocalModelCard: View {
                     ProgressView(value: progress).progressViewStyle(.linear)
                 }
                 // Let users finish Setup with a different provider if a download is impractical.
-                if setup && local.phase != .ready {
+                if local.phase != .ready {
                     Button("Choose a different model or provider…", action: local.openSettings)
                         .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.accentInk)
                 }

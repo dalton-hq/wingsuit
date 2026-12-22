@@ -60,7 +60,9 @@ pub const KEYS: &[&str] = &[
     "models.llm_reason",
     "models.llm_reason_sees",
     "models.llm_backup",
+    "models.retry_selected_only",
     "models.local_plan",
+    "models.local_reason",
     "models.local_deep",
     "safety.countdown_ms",
     "safety.confirm_send",
@@ -204,7 +206,13 @@ pub struct Models {
     pub llm_reason_sees: bool,
     /// Preferred fallback within a provider. Empty leaves the choice to the router.
     pub llm_backup: String,
+    /// Limit cloud retries to the four chosen slots.
+    pub retry_selected_only: bool,
+    /// Ollama tag for Fast and the default for Think.
     pub local_plan: String,
+    /// Empty follows Fast, including after the user changes it.
+    pub local_reason: String,
+    /// Ollama tag for requests that include screenshots.
     pub local_deep: String,
 }
 
@@ -227,7 +235,9 @@ impl Default for Models {
             llm_reason: wingsuit_llm::router::DEFAULT_REASON_MODEL.into(),
             llm_reason_sees: true,
             llm_backup: wingsuit_llm::router::DEFAULT_CLOUD_MODEL.into(),
+            retry_selected_only: false,
             local_plan: LOCAL_WRITER_SMALL.into(),
+            local_reason: String::new(),
             local_deep: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
         }
     }
@@ -534,6 +544,16 @@ impl Config {
                 expected,
             });
         }
+        if key == "models.llm_backup"
+            && value
+                .as_str()
+                .is_some_and(wingsuit_llm::compat::manual_only)
+        {
+            return Err(ConfigError::Invalid {
+                key: key.into(),
+                reason: "This model can only be selected for a primary job.".into(),
+            });
+        }
         let withdraws_consent = key == "privacy.cloud_consent" && value == Value::Bool(false);
         *slot = value;
         if withdraws_consent {
@@ -642,10 +662,11 @@ impl Config {
     }
 }
 
-/// True for a cloud model id: Anthropic's (every one starts with `claude-`), or an
-/// OpenAI-compatible provider's with its prefix (`openrouter:google/gemini-3.5-flash`).
+/// Claude sign-in models are bare ids. Saved accounts use a prefix.
 fn is_cloud_model(model: &str) -> bool {
-    model.starts_with("claude-") || wingsuit_llm::compat::compat_model(model).is_some()
+    model.starts_with("claude-")
+        || wingsuit_llm::compat::console_model(model).is_some()
+        || wingsuit_llm::compat::compat_model(model).is_some()
 }
 
 /// True when `url` is an `http` or `https` URL whose host is loopback (`localhost`, an

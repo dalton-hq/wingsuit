@@ -24,6 +24,9 @@ pub(super) const PROMPT: &str = concat!(
     include_str!("../prompts/drive-compact.md"),
 );
 
+/// Added to the system prompt for the one fresh ask after a failed correction.
+pub(super) const RECOVER: &str = include_str!("../prompts/drive-compact-recover.md");
+
 fn latest_words(goal: &str) -> &str {
     goal.rsplit_once(super::ADDITION).map_or(goal, |(_, s)| s)
 }
@@ -1002,8 +1005,8 @@ pub(super) fn step_or_answer(mut schema: serde_json::Value) -> serde_json::Value
     actions["minItems"] = json!(1);
     let step = json!({
         "type":"object",
-        "properties":{"action_app":props["action_app"],"actions":actions,"risky":props["risky"]},
-        "required":["action_app","actions","risky"],
+        "properties":{"action_app":props["action_app"],"actions":actions,"risky":props["risky"],"placement":props["placement"]},
+        "required":["action_app","actions","risky","placement"],
         "additionalProperties":false
     });
     json!({"anyOf":[step,schema]})

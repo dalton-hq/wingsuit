@@ -1192,6 +1192,32 @@ fn assert_close(got: &Value, want: f64) {
     assert!((got - want).abs() < 1e-9, "{got} != {want}");
 }
 
+/// Check the button and count without losing the capture's scale or identity.
+#[tokio::test]
+async fn picture_clicks_keep_their_button_and_count() {
+    // Each gesture must take exactly one trip to the driver.
+    for press in [Press::Right, Press::Double] {
+        let fake = FakeCua::new(&[]);
+        fake.set(
+            "get_window_state",
+            capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-7"),
+        );
+        fake.driver()
+            .click_point_as("A", TEXTEDIT, 205.0, 134.0, Some(press))
+            .await
+            .unwrap();
+
+        let click = fake.last_args("click");
+        assert_eq!(fake.count("click"), 1);
+        assert_eq!(click["capture_id"], "cap-7");
+        assert_close(&click["x"], 20.0);
+        assert_close(&click["y"], 84.0);
+        assert_eq!(click["button"] == "right", press == Press::Right);
+        assert_eq!(click["count"] == 2, press == Press::Double);
+        assert_background_no_wait(&click, "click_point");
+    }
+}
+
 #[tokio::test]
 async fn click_point_scale_is_per_window() {
     // The same screen point lands on different pixels in a 1x window, a 2x
@@ -1523,6 +1549,26 @@ async fn unsupported_driver_version_is_refused() {
         fake.driver().permissions().await.unwrap()["accessibility"],
         true
     );
+}
+
+#[tokio::test]
+async fn typed_letters_use_literal_text_only_in_the_lent_window() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    assert!(d.type_front_letter("A", TEXTEDIT, 'm').await.is_err());
+    d.set_foreground_allowed("A", true).await.unwrap();
+    d.type_front_letter("A", TEXTEDIT, 'm').await.unwrap();
+    let args = fake.last_args("type_text");
+    assert_eq!(args["delivery_mode"], "foreground");
+    assert_eq!(args["window_id"], TEXTEDIT.window_id);
+    assert_eq!(args["pid"], TEXTEDIT.pid);
+    assert_eq!(args["text"], "m");
+    assert_eq!(args["literal"], true);
+    d.press_keys("A", TEXTEDIT, "k").await.unwrap();
+    assert_eq!(fake.last_args("press_key")["key"], "k");
+    d.set_foreground_allowed("A", false).await.unwrap();
+    assert!(d.type_front_letter("A", TEXTEDIT, 'k').await.is_err());
+    assert_eq!(fake.count("type_text"), 1);
 }
 
 #[tokio::test]

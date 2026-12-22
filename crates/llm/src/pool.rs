@@ -57,6 +57,14 @@ impl Candidate {
         format!("{}:{id}", self.provider())
     }
 
+    pub(crate) fn allowed_backup(&self) -> bool {
+        !crate::compat::manual_only(self.id())
+            && !self
+                .capabilities
+                .as_ref()
+                .is_some_and(ListedModel::manual_only)
+    }
+
     fn eligible(&self, image: bool, structured: bool) -> bool {
         !(image && self.text_only)
             && self.capabilities.as_ref().is_none_or(|m| {
@@ -65,11 +73,16 @@ impl Candidate {
     }
 }
 
+/// Rest state for one model, account or provider key.
 #[derive(Default)]
 struct History {
+    /// End of the current rest, or `None` when the key may be used.
     until: Option<Instant>,
+    /// Whether a manual retry may end the rest early.
     retryable: bool,
+    /// Whether the rest must run out, as after a rate limit or a server delay.
     required: bool,
+    /// Failures in a row, which grow the backoff.
     failures: u32,
     latency: Option<Duration>,
 }
@@ -84,6 +97,7 @@ impl Rests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Update the retry delay for the account or model affected by this result.
     pub(crate) fn note(&self, candidate: &Candidate, elapsed: Duration, error: Option<&LlmError>) {
         let mut records = self.records();
         let Some(error) = error else {
@@ -179,6 +193,7 @@ type CatalogSnapshot = (Instant, Vec<Candidate>);
 
 #[derive(Clone, Default)]
 pub(crate) struct Catalog {
+    pub(crate) selected_only: bool,
     cache: Arc<tokio::sync::Mutex<Option<CatalogSnapshot>>>,
 }
 
@@ -238,7 +253,9 @@ impl Catalog {
                 choice.capabilities = found.capabilities.clone();
             }
         }
-        selected.extend(cached.1.iter().cloned());
+        if !self.selected_only {
+            selected.extend(cached.1.iter().cloned());
+        }
         let image = req
             .messages
             .iter()
@@ -251,5 +268,34 @@ impl Catalog {
                 && choice.eligible(image, req.json_schema.is_some())
         });
         selected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeLlm;
+
+    /// Gemma 4 stays allowed, while Gemini 4 is caught by its canonical id or display name.
+    #[test]
+    fn retry_rules_cover_provider_aliases_and_distinguish_gemma() {
+        let client = Arc::new(FakeLlm::new(vec![]));
+        let mut model = Candidate::new(client, "gemma-4-26b-it".into(), "gemini".into());
+        assert!(model.allowed_backup());
+        model.model = "gemini-40".into();
+        assert!(model.allowed_backup());
+        model.model = "openai/gpt-6-astra".into();
+        assert!(!model.allowed_backup());
+        model.model = "alias".into();
+        model.capabilities = Some(ListedModel {
+            canonical: Some("google/gemini-4-carbon".into()),
+            ..Default::default()
+        });
+        assert!(!model.allowed_backup());
+        model.capabilities = Some(ListedModel {
+            name: "Gemini 4 Neon".into(),
+            ..Default::default()
+        });
+        assert!(!model.allowed_backup());
     }
 }

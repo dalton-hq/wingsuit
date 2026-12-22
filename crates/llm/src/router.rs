@@ -1,6 +1,7 @@
 //! Role router: picks the client and model for plan, deep-think and reason calls.
 
 use crate::backup::{Routing, WithBackup};
+use crate::compat::console_model;
 use crate::pool::{Candidate, Catalog};
 use crate::{Effort, LlmClient};
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,7 @@ impl ModelRef {
     /// Only explicit Claude ids can reach the Anthropic client.
     pub fn cloud(id: &str) -> Self {
         Self {
-            provider: if id.starts_with("claude-") {
+            provider: if id.starts_with("claude-") || console_model(id).is_some() {
                 Provider::Anthropic
             } else {
                 Provider::Compat
@@ -118,8 +119,8 @@ impl Default for LlmConfig {
 pub struct LlmRouter {
     cfg: LlmConfig,
     anthropic: Option<Arc<dyn LlmClient>>,
-    /// OpenAI-compatible clients by account (`openrouter` or `openrouter#<uuid>`), one per key.
-    compat: HashMap<String, Arc<dyn LlmClient>>,
+    /// Each saved account has its own client, independent of the Claude login.
+    accounts: HashMap<String, Arc<dyn LlmClient>>,
     ollama: Arc<dyn LlmClient>,
     use_cloud: bool,
     tracer: Option<Tracer>,
@@ -140,7 +141,7 @@ impl LlmRouter {
         Self {
             cfg,
             anthropic,
-            compat: HashMap::new(),
+            accounts: HashMap::new(),
             ollama,
             use_cloud,
             tracer: None,
@@ -149,21 +150,31 @@ impl LlmRouter {
         }
     }
 
+    pub fn retry_selected_only(mut self, enabled: bool) -> Self {
+        self.catalog.selected_only = enabled;
+        self
+    }
+
     pub fn with_failover(mut self, tracer: Tracer) -> Self {
         self.tracer = Some(tracer);
         self
     }
 
     /// Adds the client for an OpenAI-compatible account (`openrouter`, `xai#<uuid>`, …).
-    pub fn with_compat(mut self, account: &str, client: Arc<dyn LlmClient>) -> Self {
-        self.compat.insert(account.to_string(), client);
+    pub fn with_compat(self, account: &str, client: Arc<dyn LlmClient>) -> Self {
+        self.with_account(account, client)
+    }
+
+    /// Adds the client for any saved key account, including `anthropic-api` Claude API keys.
+    pub fn with_account(mut self, account: &str, client: Arc<dyn LlmClient>) -> Self {
+        self.accounts.insert(account.to_string(), client);
         self
     }
 
     /// Whether roles with a cloud model run in the cloud: consent given, local-only off, and a
     /// cloud client present.
     pub fn uses_cloud(&self) -> bool {
-        self.use_cloud && (self.anthropic.is_some() || !self.compat.is_empty())
+        self.use_cloud && (self.anthropic.is_some() || !self.accounts.is_empty())
     }
 
     /// The cloud client, model id and account for `role`, when its account has a client.
@@ -175,16 +186,21 @@ impl LlmRouter {
     /// a client.
     fn client_for(&self, cloud: &ModelRef) -> Option<(Arc<dyn LlmClient>, String, String)> {
         match cloud.provider {
-            // Claude's one account is named by its client's provider.
-            Provider::Anthropic => self
+            // A missing Console account must never fall through to the external login.
+            Provider::Anthropic if cloud.model.starts_with("claude-") => self
                 .anthropic
                 .as_ref()
                 .map(|c| (Arc::clone(c), cloud.model.clone(), c.provider().to_string())),
             // Routed by the full account; the provider gets the model without it.
-            Provider::Compat => {
-                let (_, model) = crate::compat::compat_model(&cloud.model)?;
-                let (account, _) = cloud.model.split_once(':')?;
-                self.compat
+            Provider::Anthropic | Provider::Compat => {
+                // Preserve model suffixes such as the Claude speed preset.
+                let (account, model) = if cloud.provider == Provider::Anthropic {
+                    console_model(&cloud.model)?
+                } else {
+                    crate::compat::compat_model(&cloud.model)?;
+                    cloud.model.split_once(':')?
+                };
+                self.accounts
                     .get(account)
                     .map(|c| (Arc::clone(c), model.to_string(), account.to_string()))
             }
@@ -208,7 +224,13 @@ impl LlmRouter {
 
     /// Whether a picture may go to the reason role's model (see [`LlmConfig::reason_sees`]).
     pub fn reason_sees(&self) -> bool {
-        self.cfg.reason_sees
+        // Only the cloud catalog supplies the saved vision flag.
+        if self.uses_cloud_for(LlmRole::Reason) {
+            self.cfg.reason_sees
+        } else {
+            // Offline, pictures go only to the local model that is also the screen reader.
+            self.cfg.reason.1 == self.cfg.deep.1
+        }
     }
 
     /// The backup's client and model for `role`'s cloud turns: set, its account has a client,
@@ -225,11 +247,13 @@ impl LlmRouter {
     /// Haiku is the low-effort option even when selected for recovery or vision.
     /// Local image models have their own format and take no Claude controls.
     pub fn deep_effort(&self) -> Option<Effort> {
-        self.uses_cloud_for(LlmRole::Deep)
-            .then_some(match self.cfg.deep.0.model.as_str() {
-                "claude-haiku-5-5" | "claude-haiku-5-5:no-thinking" => Effort::Low,
-                _ => Effort::High,
-            })
+        let id = self.cfg.deep.0.model.as_str();
+        // A Claude API account prefix must not hide Haiku from the effort check.
+        let model = console_model(id).map_or(id, |(_, model)| model);
+        self.uses_cloud_for(LlmRole::Deep).then_some(match model {
+            "claude-haiku-5-5" | "claude-haiku-5-5:no-thinking" => Effort::Low,
+            _ => Effort::High,
+        })
     }
 
     /// The local model unless `use_cloud` is true **and** the role's cloud provider has a client. The local
@@ -278,7 +302,7 @@ impl LlmRouter {
                         .map(|client| (client.provider().to_string(), client.clone())),
                 );
                 providers.extend(
-                    self.compat
+                    self.accounts
                         .iter()
                         .map(|(id, client)| (id.clone(), client.clone())),
                 );

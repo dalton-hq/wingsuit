@@ -254,6 +254,24 @@ fn cfg(backup: Option<&str>) -> LlmConfig {
     }
 }
 
+/// The Gemini 4 rule also applies to a backup the user named, so the busy error is returned.
+#[tokio::test]
+async fn a_fixed_backup_cannot_retry_on_gemini_four() {
+    let busy = LlmError::Status(503, "busy".into());
+    let main = Arc::new(FakeLlm::new(vec![Err(busy.clone())]));
+    let backup = Arc::new(FakeLlm::new(vec![ok("unexpected")]));
+    let router = LlmRouter::new(
+        cfg(Some("openrouter:google/gemini-4-neon@low")),
+        Some(main),
+        Arc::new(FakeLlm::new(vec![])),
+        true,
+    )
+    .with_compat("openrouter", backup.clone());
+    let (client, model) = router.pick(LlmRole::Plan);
+    assert_eq!(client.complete(&model, &req()).await, Err(busy));
+    assert!(backup.requests().is_empty());
+}
+
 #[tokio::test]
 async fn the_router_puts_the_backup_behind_every_cloud_role() {
     let claude = Arc::new(FakeLlm::new(vec![Err(LlmError::Status(

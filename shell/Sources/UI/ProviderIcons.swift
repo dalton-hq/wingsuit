@@ -28,6 +28,7 @@ enum ProviderIcon {
     /// The provider's mark, or nil for one without.
     @MainActor
     static func image(_ name: String) -> NSImage? {
+        let name = name == "anthropic-api" ? "claude" : name  // The API key account uses Claude's mark.
         if let hit = cache[name] { return hit }
         guard let svg = svgs[name], let image = NSImage(data: Data(svg.utf8)) else { return nil }
         cache[name] = image

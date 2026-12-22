@@ -138,7 +138,7 @@ pub(super) enum Sight {
 
 /// Whether `win` itself, on screen, shows no page at all: its bars but no document. The title is
 /// not asked: a crashed tab can take the browser's own.
-fn lost_document(snap: &WindowSnapshot, win: &WindowInfo) -> bool {
+pub(super) fn lost_document(snap: &WindowSnapshot, win: &WindowInfo) -> bool {
     web::checked_address(snap, &titled(win, snap)) == Err("document_missing")
 }
 

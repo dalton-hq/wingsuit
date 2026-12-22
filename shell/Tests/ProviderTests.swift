@@ -62,12 +62,12 @@ func providerTests() {
     test("provider: the same four slots on this Mac and in the cloud") {
         expectEqual(ModelSlot.allCases.map(\.title), ["Fast", "Think", "Sees the screen", "Backup"])
         expectEqual(ModelSlot.allCases.map { $0.control(.claude) }, [.llmPlan, .llmReason, .llmDeep, nil])
-        expectEqual(ModelSlot.allCases.map { $0.control(.local) }, [.localPlan, nil, .localDeep, nil])
-        // On this Mac Think runs on the Fast model (wingsuit-core convert.rs), and the backup only
-        // stands in for cloud models (wingsuit-llm's router).
-        expectEqual(ModelSlot.think.localNote, "Uses the Fast model")
+        expectEqual(ModelSlot.allCases.map { $0.control(.local) }, [.localPlan, .localReason, .localDeep, nil])
+        expectEqual(settingsKey(for: .localReason), "models.local_reason")
+        // The backup only stands in for cloud models (wingsuit-llm's router).
+        expectEqual(ModelSlot.think.localNote, nil)
         expectEqual(ModelSlot.backup.localNote, "Only used with cloud models")
-        expectEqual(ModelSlot.allCases.filter { $0.localNote != nil }, [.think, .backup])
+        expectEqual(ModelSlot.allCases.filter { $0.localNote != nil }, [.backup])
     }
 
     test("provider: the Claude models are Claude ids, Opus Fast marked for its pricing") {
@@ -77,26 +77,84 @@ func providerTests() {
         expectEqual(ModelCatalog.claude[3].detail, "Claude · smartest, quicker · premium pricing")
     }
 
-    test("provider: Ollama lists show what is installed, by short name, vision marked for Sees the screen") {
-        let writing = ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: report())
-        expectEqual(ids(writing), ["qwen3.5:9b", holo])
-        expectEqual(labels(writing), ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M"])
-        let deep = ModelOptions.ollama(.see, current: holo, report: report())
-        expectEqual(ids(deep), ["qwen3.5:9b", holo])
-        expectEqual(labels(deep), ["qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M · vision"])
-        // A saved model that isn't installed stays first, marked.
-        let missing = ModelOptions.ollama(.fast, current: "qwen3.5:4b", report: report())
-        expectEqual(ids(missing), ["qwen3.5:4b", "qwen3.5:9b", holo])
-        expectEqual(labels(missing), ["qwen3.5:4b · not installed", "qwen3.5:9b", "Holo-3.1-9B-GGUF:Q4_K_M"])
-        // With nothing known: the saved model and the defaults, once each.
-        expectEqual(ModelOptions.localDefaults, ["qwen3.5:9b", holo])
-        expectEqual(ids(ModelOptions.ollama(.fast, current: "llama4", report: nil)), ["llama4", "qwen3.5:9b", holo])
-        expectEqual(ids(ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: nil)), ["qwen3.5:9b", holo])
+    test("provider: every local slot lists the same installed Ollama models with readable labels") {
+        let tags = ["qwen3.5:4b", "qwen3.5:4b-q4_K_M", "lfm3:1.7b-q4_K_M", holo, "mystery/llama4:8b"]
+        let installed = report(models: tags.map { OllamaModel(name: $0, vision: $0 == holo || $0.hasPrefix("qwen")) })
+        let names = ["Qwen 3.5 4B", "Qwen 3.5 4B · Q4_K_M", "LFM3 1.7B · Q4_K_M", "Holo 3.1 9B · Q4_K_M", "mystery/llama4:8b"]
+        // Variants of one model must never share a label.
+        expectEqual(Set(names).count, names.count)
+        let fast = ModelOptions.ollama(.fast, current: "qwen3.5:4b", report: installed)
+        expectEqual(ids(fast), tags)
+        expectEqual(labels(fast), names)
+        let think = ModelOptions.ollama(.think, current: "qwen3.5:4b", report: installed)
+        expectEqual(ids(think), [""] + tags)
+        expectEqual(labels(think), ["Same as Fast"] + names)
+        let see = ModelOptions.ollama(.see, current: holo, report: installed)
+        expectEqual(ids(see), tags)
+        expectEqual(labels(see), ["Qwen 3.5 4B · sees the screen", "Qwen 3.5 4B · Q4_K_M · sees the screen", "LFM3 1.7B · Q4_K_M · text only",
+                                  "Holo 3.1 9B · Q4_K_M · sees the screen", "mystery/llama4:8b · text only"])
+        // A saved model that isn't installed stays first, marked, with its raw value.
+        let missing = ModelOptions.ollama(.fast, current: "qwen3.5:9b", report: installed)
+        expectEqual(ids(missing), ["qwen3.5:9b"] + tags)
+        expectEqual(labels(missing).first, "Qwen 3.5 9B · not installed")
+        expectEqual(labels(ModelOptions.ollama(.fast, current: "custom:1b", report: installed)).first, "custom:1b · not installed")
+        // With nothing known: only the saved model, never made-up defaults.
+        expectEqual(ids(ModelOptions.ollama(.fast, current: "llama4", report: nil)), ["llama4"])
+        expectEqual(ids(ModelOptions.ollama(.fast, current: "", report: nil)), [])
         let down = report(running: false, models: [])
-        expectEqual(ids(ModelOptions.ollama(.see, current: holo, report: down)), [holo, "qwen3.5:9b"])
+        expectEqual(labels(ModelOptions.ollama(.see, current: holo, report: down)), ["Holo 3.1 9B · Q4_K_M"])
         expectEqual(ModelOptions.other, "Other…")
-        expectEqual(ModelOptions.label("hf.co/a/b/c:Q8_0"), "c:Q8_0")
-        expectEqual(ModelOptions.label("qwen3.5:9b"), "qwen3.5:9b")
+        // Unknown tags keep the full name so the user sees what Ollama has.
+        expectEqual(ModelOptions.label("hf.co/a/b/c:Q8_0"), "hf.co/a/b/c:Q8_0")
+        expectEqual(ModelOptions.label("qwen3.5:9b"), "Qwen 3.5 9B")
+    }
+
+    test("provider: local Think offers Same as Fast first, then installed models with memory") {
+        let fits = ModelMemory(estimateMib: 6144, limitMib: 12288, fits: true)
+        let big = ModelMemory(estimateMib: 20480, limitMib: 12288, fits: false)
+        let r = report(models: [OllamaModel(name: "qwen3.5:9b", vision: false, memory: fits),
+                                OllamaModel(name: "qwen3.5:27b", vision: false, memory: big)])
+        let think = ModelOptions.ollama(.think, current: "", report: r)
+        expectEqual(think.first, ModelOptions.sameAsFast)
+        expectEqual(think.first?.value, .string(""))
+        expectEqual(labels(think), ["Same as Fast", "Qwen 3.5 9B", "qwen3.5:27b · too large"])
+        // Fast and Sees the screen never offer it.
+        expect(!ModelOptions.ollama(.fast, current: "", report: r).contains(ModelOptions.sameAsFast), "Fast has no follow item")
+        expect(!ModelOptions.ollama(.see, current: "", report: r).contains(ModelOptions.sameAsFast), "Sees has no follow item")
+        // With nothing known it still comes first.
+        expectEqual(ids(ModelOptions.ollama(.think, current: "", report: nil)), [""])
+        expectEqual(ModelPicker.menu(think, editing: false).last?.value, .null)
+        expectEqual(SettingsOptions.label(for: .string(""), in: think), "Same as Fast")
+
+        var settings = saved(localOnly: true, consent: false)
+        settings["models.local_plan"] = .string("qwen3.5:9b")
+        settings["models.local_deep"] = .string("qwen3.5:9b")
+        settings["models.local_reason"] = .string("")
+        let row = SettingsSection.models.rows.first { $0.slot == .think }
+        // Following Fast: no memory line or pull hint of its own, and the status line stays green.
+        expectEqual(row?.memory(settings, report: r), nil)
+        expectEqual(row?.hint(settings, report: r), nil)
+        expect(!ModelJobs.models(settings, provider: .local).contains { $0.0 == .think }, "an empty Think is checked as Fast")
+        let recorder = Recorder(settings, report: r)
+        expectEqual(recorder.model.statusLine.tone, .ok)
+        // Picking its own model shows its memory and checks it.
+        recorder.model.pick(.localReason, .string("qwen3.5:27b"))
+        expectEqual(recorder.take(), [.settingsSet(key: "models.local_reason", value: .string("qwen3.5:27b"))])
+        expectEqual(row?.memory(recorder.model.values, report: r)?.tone, .warn)
+        expectEqual(recorder.model.statusLine.text, "Choose a smaller model for Think to stay within Wingsuit’s memory limit.")
+        recorder.model.pick(.localReason, .string("missing:1b"))
+        _ = recorder.take()
+        expectEqual(row?.hint(recorder.model.values, report: r), "Run ollama pull missing:1b")
+        expectEqual(recorder.model.statusLine.text, "Install or select a local model for Think.")
+        // Same as Fast saves the empty string, not "Other…".
+        recorder.model.pick(.localReason, .string(""))
+        expectEqual(recorder.take(), [.settingsSet(key: "models.local_reason", value: .string(""))])
+        expectEqual(recorder.model.editing, nil)
+        expectEqual(recorder.model.statusLine.tone, .ok)
+        // The cloud Think is unchanged.
+        settings["privacy.local_only"] = .bool(false)
+        expectEqual(row?.visible(settings), [.llmReason])
+        expectEqual(row?.memory(settings, report: r), nil)
     }
 
     test("provider: a bare saved name matches its latest tag") {
@@ -118,12 +176,12 @@ func providerTests() {
         }
         expectEqual(line(.local, nil), StatusLine(tone: .plain, text: "Checking Ollama…", checkAgain: false))
         expectEqual(line(.local, report()),
-                    StatusLine(tone: .ok, text: "Nothing leaves this Mac · Ollama has 2 models", checkAgain: false))
-        expectEqual(line(.local, report(models: [qwen])).text, "Nothing leaves this Mac · Ollama has 1 model")
+                    StatusLine(tone: .ok, text: "2 models installed in Ollama.", checkAgain: true))
+        expectEqual(line(.local, report(models: [qwen])).text, "1 model installed in Ollama.")
         expectEqual(line(.local, report(models: [qwen, holoModel, qwen])).text,
-                    "Nothing leaves this Mac · Ollama has 3 models")
+                    "3 models installed in Ollama.")
         expectEqual(line(.local, report(models: [])),
-                    StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:9b in Terminal, then Check again.",
+                    StatusLine(tone: .warn, text: "Ollama has no models yet. Run ollama pull qwen3.5:4b in Terminal, then Check again.",
                                checkAgain: true))
         expectEqual(line(.local, report(running: false, models: [])),
                     StatusLine(tone: .warn, text: "Ollama isn't answering at 127.0.0.1:11434. Start it with ollama serve, or get it at ollama.com.",
@@ -462,7 +520,7 @@ func providerTests() {
         r.model.update(from: state(saved(localOnly: false, consent: true), report(id: 1, models: [qwen])))
         // To this Mac: the address is the same, so Ollama's answer holds and shows at once.
         r.model.update(from: state(saved(localOnly: true, consent: true), report(id: 1, models: [qwen])))
-        expectEqual(r.model.statusLine.text, "Nothing leaves this Mac · Ollama has 1 model")
+        expectEqual(r.model.statusLine.text, "1 model installed in Ollama.")
         expectEqual(r.model.ollamaReport?.id, 1)
         // A new address: that answer was about the old one, for the line and the rows' menus alike.
         var moved = saved(localOnly: true, consent: true)
@@ -508,5 +566,44 @@ func providerTests() {
         expectEqual(ConsentPrompt.away.buttons, [.stayLocal, .tryAgain])
         expectEqual([PromptButton.stayLocal, .useClaude, .checkAgain, .tryAgain].map(\.title),
                     ["Stay local", "Use cloud", "Check again", "Try again"])
+    }
+
+    test("provider: local rows show the core's memory fit") {
+        let wire = try ProtoCoding.decode(CoreMsg.self, from: Data(
+            #"{"type":"models.report","id":1,"claude":"ready","ollama_running":true,"ollama_models":[{"name":"qwen3.5:9b","vision":false,"memory":{"estimate_mib":6144,"limit_mib":12288,"fits":true}},{"name":"big","vision":true}]}"#.utf8))
+        let fits = ModelMemory(estimateMib: 6144, limitMib: 12288, fits: true)
+        expectEqual(wire, .modelsReport(report(models: [OllamaModel(name: "qwen3.5:9b", vision: false, memory: fits),
+                                                        OllamaModel(name: "big", vision: true)])))
+        let tooBig = OllamaModel(name: holo, vision: true, memory: ModelMemory(estimateMib: 20480, limitMib: 12288, fits: false))
+        let r = report(models: [OllamaModel(name: "qwen3.5:9b", vision: false, memory: fits), tooBig])
+        expectEqual(ModelOptions.memoryLine("qwen3.5:9b", report: r)?.text, "Fits · Est. 6.0 GiB · Limit 12.0 GiB")
+        expectEqual(ModelOptions.memoryLine(holo, report: r),
+                    StatusLine(tone: .warn, text: "Over limit · Est. 20.0 GiB · Limit 12.0 GiB", checkAgain: false))
+        // No check from the core is not a pass.
+        expectEqual(ModelOptions.memoryLine(holo, report: report())?.tone, .plain)
+        expectEqual(ModelOptions.memoryLine(holo, report: report(running: false)), nil)
+        expectEqual(ModelOptions.memoryLine("missing:1b", report: r), nil)
+        // Menus mark a model that does not fit, in every slot.
+        expectEqual(labels(ModelOptions.ollama(.see, current: holo, report: r)),
+                    ["Qwen 3.5 9B · text only", "Holo 3.1 9B · Q4_K_M · sees the screen · too large"])
+        expectEqual(labels(ModelOptions.ollama(.fast, current: holo, report: r)),
+                    ["Qwen 3.5 9B", "Holo 3.1 9B · Q4_K_M · too large"])
+        var settings = saved(localOnly: true, consent: false)
+        settings["models.local_plan"] = .string("qwen3.5:9b")
+        settings["models.local_deep"] = .string(holo)
+        let recorder = Recorder(settings, report: r)
+        let model = recorder.model
+        let screen = SettingsSection.models.rows.first { $0.slot == .see }
+        expectEqual(screen?.memory(settings, report: r)?.tone, .warn)
+        expectEqual(model.statusLine.tone, .warn)
+        expectEqual(model.statusLine.text, "Choose a smaller model for Sees the screen to stay within Wingsuit’s memory limit.")
+        // The status line must reflect the model saved for the job.
+        model.values["models.local_deep"] = .string("qwen3.5:9b")
+        expectEqual(model.statusLine.tone, .ok)
+        model.values["models.local_deep"] = .string("missing:1b")
+        expectEqual(model.statusLine.tone, .warn)
+        // Cloud rows never show a local memory line.
+        settings["privacy.local_only"] = .bool(false)
+        expectEqual(screen?.memory(settings, report: r), nil)
     }
 }

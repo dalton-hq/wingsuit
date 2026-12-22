@@ -23,6 +23,7 @@ private let coreConfigKeys = [
     "models.llm_reason_sees",
     "models.llm_backup",
     "models.local_plan",
+    "models.local_reason",
     "models.local_deep",
     "safety.countdown_ms",
     "safety.confirm_send",
@@ -125,6 +126,10 @@ func settingsTests() {
         func row(_ title: String) -> SettingsRow? { rows.first { $0.title == title } }
         let local: [String: JSONValue] = ["privacy.local_only": .bool(true)]
         let claude: [String: JSONValue] = ["privacy.local_only": .bool(false)]
+        // Backup belongs to the cloud panel only.
+        let group = SettingsSection.models.groups[0]
+        expectEqual(group.localModelRows.map(\.title), ["Fast", "Think", "Sees the screen"])
+        expectEqual(group.localModelRows.flatMap { $0.visible(local) }, [.localPlan, .localReason, .localDeep])
         // Both slots stay in the row, so each control is still placed once; one is shown.
         expectEqual(row("Fast")?.controls, [.llmPlan, .localPlan])
         expectEqual(row("Fast")?.visible(local), [.localPlan])
@@ -132,10 +137,10 @@ func settingsTests() {
         expectEqual(row("Fast")?.visible([:]), [.localPlan])  // no snapshot yet reads as this Mac
         expectEqual(row("Sees the screen")?.visible(local), [.localDeep])
         expectEqual(row("Sees the screen")?.visible(claude), [.llmDeep])
-        // Think has no model of its own on this Mac: the row says which one it uses.
-        expectEqual(row("Think")?.controls, [.llmReason])
-        expectEqual(row("Think")?.visible(local), [])
-        expectEqual(row("Think")?.note(local), "Uses the Fast model")
+        // Think has its own Ollama model on this Mac; empty follows Fast.
+        expectEqual(row("Think")?.controls, [.llmReason, .localReason])
+        expectEqual(row("Think")?.visible(local), [.localReason])
+        expectEqual(row("Think")?.note(local), nil)
         expectEqual(row("Think")?.visible(claude), [.llmReason])
         expectEqual(row("Think")?.note(claude), nil)
         expectEqual(row("Fast")?.note(local), nil)
@@ -161,7 +166,7 @@ func settingsTests() {
         expect(!SettingsSection.general.groups.contains { $0.heading == "Privacy" }, "no Privacy group on General")
         expect(!SettingsControl.allCases.contains { settingsKey(for: $0) == "privacy.cloud_consent" },
                "no control of its own for consent")
-        expectEqual(first?.subtitle, "On this Mac keeps requests local. Cloud asks you first")
+        expectEqual(first?.subtitle, "On this Mac uses Ollama. Cloud asks you first.")
     }
 
     test("Advanced keeps the picker's knobs and the Ollama address, folded until opened") {
@@ -430,7 +435,7 @@ func settingsTests() {
         expectEqual(Array(rows.prefix(7)), [
             "Runs on", "Fast", "Think", "Sees the screen", "Backup", "Quick questions", "Quick questions model",
         ])
-        expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac keeps requests local. Cloud asks you first")
+        expectEqual(SettingsSection.models.rows.first?.subtitle, "On this Mac uses Ollama. Cloud asks you first.")
         expectEqual(SettingsSection.modelsAndSafety, .models)
     }
 

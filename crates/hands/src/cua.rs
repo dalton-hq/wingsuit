@@ -101,6 +101,7 @@ pub fn find_binary() -> Option<PathBuf> {
     )
 }
 
+/// Prefer the bundled driver with the timestamp fix over standalone installations.
 fn install_locations(exe: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut locations = Vec::new();
     // macOS may report the CLI symlink instead of the app it points into.
@@ -109,7 +110,7 @@ fn install_locations(exe: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
         && macos.ends_with("Contents/MacOS")
         && let Some(contents) = macos.parent()
     {
-        locations.push(contents.join("Helpers/cua-driver"));
+        locations.push(contents.join("Helpers/wingsuit-cua-driver"));
     }
     locations.push(PathBuf::from(APP_BINARY));
     if let Some(home) = home {
@@ -2311,12 +2312,25 @@ impl Driver for CuaMcpDriver {
             .map_err(press_refused)
     }
 
+    /// Send a single left click at a screen point.
     async fn click_point(
         &self,
         session: &str,
         win: WindowRef,
         x: f64,
         y: f64,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.click_point_as(session, win, x, y, None).await
+    }
+
+    /// Apply the gesture to the same screen point as a plain click.
+    async fn click_point_as(
+        &self,
+        session: &str,
+        win: WindowRef,
+        x: f64,
+        y: f64,
+        press: Option<Press>,
     ) -> Result<ActionOutcome, DriverError> {
         // cua-driver takes pixels of a window capture: origin at the window's
         // top-left, in that capture's own scale. The scale is per capture
@@ -2327,6 +2341,10 @@ impl Driver for CuaMcpDriver {
         // atomically (click schema), so the capture is taken out of the cache:
         // its id serves exactly one click. Its pixels serve the clicks right
         // after it, which name no id.
+        // Modified clicks require a different input path.
+        if press.and_then(Press::modifier).is_some() {
+            return Err(DriverError::BackgroundUnsupported("modified_click".into()));
+        }
         let channel = self.session(session);
         let mut slot = channel.lock().await;
         let capture = self.point_capture(&mut slot, win).await?;
@@ -2345,6 +2363,15 @@ impl Driver for CuaMcpDriver {
                 "x": (x - c.bounds.x) * c.scale,
                 "y": (y - c.bounds.y) * c.scale,
             });
+            // A stale capture retry must keep the original gesture.
+            if press == Some(Press::Right) {
+                args["button"] = json!("right");
+            }
+            // Let the driver send both presses as one double-click.
+            else if press == Some(Press::Double) {
+                args["count"] = json!(2);
+            }
+            // Bind the gesture to the exact capture when the driver supplies an ID.
             if !c.id.is_empty() {
                 args["capture_id"] = json!(c.id);
             }
@@ -2453,6 +2480,21 @@ impl Driver for CuaMcpDriver {
             "delay_ms": SLOW_KEY_MS,
         });
         self.act(session, target.win, "type_text", args).await
+    }
+
+    async fn type_front_letter(
+        &self,
+        session: &str,
+        win: WindowRef,
+        letter: char,
+    ) -> Result<ActionOutcome, DriverError> {
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        if !letter.is_ascii_lowercase() || !slot.as_ref().is_some_and(|t| t.foreground) {
+            return Err(DriverError::BackgroundUnsupported("literal letter".into()));
+        }
+        let args = json!({"text": letter, "literal": true});
+        self.act_on(&mut slot, win, "type_text", args).await
     }
 
     async fn press_keys(
@@ -2754,7 +2796,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let contents = root.join("My Apps/Wingsuit.app/Contents");
         let core = contents.join("MacOS/wingsuit-core");
-        let helper = contents.join("Helpers/cua-driver");
+        let helper = contents.join("Helpers/wingsuit-cua-driver");
         let cli = root.join("wingsuit");
         std::fs::create_dir_all(core.parent().unwrap()).unwrap();
         std::fs::write(&core, b"").unwrap();

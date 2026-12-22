@@ -41,7 +41,9 @@ fn expected_json(picker_model: &str, writer: &str, stt: &str) -> Value {
             "llm_reason": "claude-opus-5-5",
             "llm_reason_sees": true,
             "llm_backup": "claude-haiku-5-5",
+            "retry_selected_only": false,
             "local_plan": writer,
+            "local_reason": "",
             "local_deep": vision,
         },
         "safety": {
@@ -161,6 +163,8 @@ fn installed_local_model_choices_survive_new_defaults() {
     for ram in [16 * GIB, 32 * GIB] {
         let c = Config::load_or(&path, Config::defaults_for_ram(ram)).unwrap();
         assert_eq!(c.models.local_plan, "writer:4b");
+        // An existing config without a Think entry keeps following Fast.
+        assert!(c.models.local_reason.is_empty());
         assert_eq!(c.models.local_deep, "vision:7b");
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
@@ -412,7 +416,9 @@ fn keys_cover_every_leaf() {
         "models.llm_reason",
         "models.llm_reason_sees",
         "models.llm_backup",
+        "models.retry_selected_only",
         "models.local_plan",
+        "models.local_reason",
         "models.local_deep",
         "safety.countdown_ms",
         "safety.confirm_send",
@@ -968,4 +974,13 @@ fn always_allow_mouse_keyboard_is_an_explicit_persisted_opt_in() {
     assert_eq!(saved.get_key(key), Some(json!(true)));
     assert!(!wingsuit_core::convert::pilot_config(&Config::default()).always_allow_mouse_keyboard);
     assert!(wingsuit_core::convert::pilot_config(&saved).always_allow_mouse_keyboard);
+}
+
+#[test]
+fn manual_models_can_be_primaries_but_not_typed_backups() {
+    let mut cfg = Config::default();
+    for id in ["openrouter:google/gemini-4-neon", "openai:gpt-6-astra"] {
+        assert!(cfg.set_key("models.llm_backup", json!(id)).is_err());
+        cfg.set_key("models.llm_reason", json!(id)).unwrap();
+    }
 }

@@ -193,10 +193,12 @@ fn models_messages_carry_the_request_id() {
                 OllamaModel {
                     name: "qwen3.5:9b".into(),
                     vision: true,
+                    memory: None,
                 },
                 OllamaModel {
                     name: "hf.co/prithivMLmods/Holo-3.1-9B-GGUF:Q4_K_M".into(),
                     vision: true,
+                    memory: None,
                 },
             ],
             providers: vec![
@@ -208,6 +210,7 @@ fn models_messages_carry_the_request_id() {
                     keys_url: "https://openrouter.ai/settings/keys".into(),
                     state: ProviderState::Ready,
                     models: vec![CloudModel {
+                        manual_only: false,
                         id: "google/gemini-3.5-flash".into(),
                         name: "Google: Gemini 3.5 Flash".into(),
                         vision: true,

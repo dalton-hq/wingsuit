@@ -18,6 +18,8 @@ struct ModelEntry: Equatable {
     /// Said instead of what the model sees (Claude's: "fastest Claude").
     var note: String? = nil
 
+    var manualOnly = false
+
     /// "OpenRouter · sees the screen · very fast host".
     var detail: String {
         var parts = [provider, note ?? (vision ? "sees the screen" : "text only")]
@@ -43,9 +45,9 @@ enum ModelSlot: CaseIterable {
 
     var subtitle: String {
         switch self {
-        case .fast: return "Writes, plans and takes the simple steps"
-        case .think: return "Hard steps: after a failure, or before asking you"
-        case .see: return "Reads a picture of the screen when words aren't enough"
+        case .fast: return "Handles everyday requests and plans each step"
+        case .think: return "Helps when a step fails or before Wingsuit asks you"
+        case .see: return "Reads screenshots when text alone isn’t enough"
         case .backup: return "Preferred backup when Wingsuit switches models"
         }
     }
@@ -67,24 +69,18 @@ enum ModelSlot: CaseIterable {
     /// Only models that see fill it: Sees the screen, and the backup, which stands in for it.
     var needsVision: Bool { self == .see || self == .backup }
 
-    /// Its Ollama model's control on this Mac. Think has none: it uses the Fast model there
-    /// (wingsuit-core `convert.rs`), and the backup only stands in for cloud models.
+    /// An empty local Think choice follows Fast.
     var local: SettingsControl? {
         switch self {
         case .fast: return .localPlan
         case .see: return .localDeep
-        case .think, .backup: return nil
+        case .think: return .localReason
+        case .backup: return nil
         }
     }
 
     /// What the row says on this Mac in place of a model of its own.
-    var localNote: String? {
-        switch self {
-        case .think: return "Uses the Fast model"
-        case .backup: return "Only used with cloud models"
-        case .fast, .see: return nil
-        }
-    }
+    var localNote: String? { self == .backup ? "Only used with cloud models" : nil }
 
     /// The control the row shows for `p`, if it has one.
     func control(_ p: Provider) -> SettingsControl? { p == .claude ? cloud : local }
@@ -113,7 +109,7 @@ enum ModelCatalog {
         for p in report?.providers ?? [] where p.state == .ready {
             for m in p.models {
                 out.append(ModelEntry(id: "\(p.name):\(m.id)", name: ModelOptions.modelName(m), provider: p.title,
-                                      providerName: p.vendor, vision: m.vision, fast: fastHosts.contains(p.vendor)))
+                                      providerName: p.vendor, vision: m.vision, fast: fastHosts.contains(p.vendor), manualOnly: m.manualOnly == true))
             }
         }
         return out
@@ -176,7 +172,9 @@ enum ModelCatalog {
     /// given a report, Claude counts only while signed in. Ties keep the list's order.
     static func ranked(_ slot: ModelSlot, _ entries: [ModelEntry], report: ModelsReport? = nil) -> [ModelEntry] {
         let claudeOut = report?.claude == .signedOut
+        // The core resolves automatic eligibility for all provider aliases.
         return entries.enumerated()
+            .filter { !$0.element.manualOnly }
             .filter { !slot.needsVision || $0.element.vision }
             .filter { !(claudeOut && $0.element.provider == "Claude") }
             .sorted { a, b in
@@ -190,7 +188,8 @@ enum ModelCatalog {
     /// searching, only matches. Sees the screen lists only models that see.
     static func sections(_ entries: [ModelEntry], query: String, slot: ModelSlot,
                          report: ModelsReport?) -> [(title: String, entries: [ModelEntry])] {
-        let usable = slot == .see ? entries.filter(\.vision) : entries
+        // Manual choices remain available for primary roles.
+        let usable = entries.filter { (slot != .see || $0.vision) && (slot != .backup || !$0.manualOnly) }
         let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
         var out: [(title: String, entries: [ModelEntry])] = []
         if !searching {
@@ -209,14 +208,18 @@ enum ModelCatalog {
 
     /// A model id typed in the search, usable as it is: one word, not listed, naming Claude or a
     /// provider the core knows.
-    static func typed(_ query: String, entries: [ModelEntry], report: ModelsReport?) -> String? {
+    static func typed(_ query: String, entries: [ModelEntry], report: ModelsReport?, slot: ModelSlot = .fast) -> String? {
         let id = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A filtered listing cannot be bypassed by typing the same id.
+        if slot == .backup && Self.entries(report: report).contains(where: { $0.id == id && $0.manualOnly }) { return nil }
         guard !id.isEmpty, !id.contains(where: \.isWhitespace), !entries.contains(where: { $0.id == id }) else { return nil }
         // Manually typed ids obey the same connection rules as the list.
         if id.hasPrefix("claude-") { return report?.claude == .ready ? id : nil }
         // A removed or unavailable account cannot receive a custom model.
         guard let colon = id.firstIndex(of: ":"), id.index(after: colon) < id.endIndex,
-              report?.provider(String(id[..<colon]))?.state == .ready else { return nil }
+              let account = report?.provider(String(id[..<colon])), account.state == .ready else { return nil }
+        // An Anthropic API key serves only Claude models.
+        if account.vendor == "anthropic-api", !id[id.index(after: colon)...].hasPrefix("claude-") { return nil }
         return id
     }
 
@@ -256,6 +259,7 @@ extension CloudProvider {
 enum ProviderDirectory {
     private static let blurbs = [
         "claude": "Use your Claude sign-in",
+        "anthropic-api": "Use an Anthropic Console API key",
         "openrouter": "One key for hundreds of models from every lab",
         "xai": "Grok models",
         "gemini": "Google's Gemini models, including Flash",

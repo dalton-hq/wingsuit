@@ -72,10 +72,17 @@ pub fn llm_config(cfg: &Config) -> LlmConfig {
             },
         )
     };
+    // Resolve the link each time so changing Fast also updates an unassigned Think.
+    let reason = if m.local_reason.is_empty() {
+        &m.local_plan
+    } else {
+        // An explicit Think choice survives later changes to Fast.
+        &m.local_reason
+    };
     LlmConfig {
         plan: pair(&m.llm_plan, &m.local_plan),
         deep: pair(&m.llm_deep, &m.local_deep),
-        reason: pair(&m.llm_reason, &m.local_plan),
+        reason: pair(&m.llm_reason, reason),
         reason_sees: m.llm_reason_sees,
         backup: (!m.llm_backup.is_empty()).then(|| ModelRef::cloud(&m.llm_backup)),
     }
@@ -381,6 +388,19 @@ mod tests {
         assert_eq!(l.reason.0.provider, Provider::Anthropic);
         assert_eq!(l.reason.1.model, "llama4:8b");
         assert_eq!(l.reason.1.provider, Provider::Ollama);
+
+        cfg.set_key("models.local_reason", serde_json::json!("think:4b"))
+            .unwrap();
+        // A local override must leave cloud routing and both other jobs alone.
+        let split = llm_config(&cfg);
+        assert_eq!(split.reason.1.model, "think:4b");
+        assert_eq!(split.reason.1.provider, Provider::Ollama);
+        assert_eq!(split.reason.0, l.reason.0);
+        assert_eq!(split.plan, l.plan);
+        assert_eq!(split.deep, l.deep);
+        cfg.set_key("models.local_reason", serde_json::json!(""))
+            .unwrap();
+        assert_eq!(llm_config(&cfg), l);
     }
 
     #[test]

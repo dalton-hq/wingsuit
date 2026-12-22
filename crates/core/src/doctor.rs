@@ -707,8 +707,10 @@ pub async fn quick_check(cfg: &Config, picker_ok: bool) -> Check {
 fn local_models(cfg: &Config) -> Vec<String> {
     let m = &cfg.models;
     let mut out: Vec<String> = Vec::new();
-    for model in [&m.local_plan, &m.local_deep] {
-        if !out.contains(model) {
+    // Follow the order of the three local menus in Settings.
+    for model in [&m.local_plan, &m.local_reason, &m.local_deep] {
+        // Think can follow Fast, and any two jobs can share a download.
+        if !model.is_empty() && !out.contains(model) {
             out.push(model.clone());
         }
     }
@@ -943,8 +945,7 @@ fn anthropic_check(
 fn cloud_keys_check(home: &Path, env: impl Fn(&str) -> Option<String>) -> Check {
     let file = std::fs::read_to_string(crate::keys::keys_path(home)).ok();
     let keys = crate::keys::provider_keys(env, file.as_deref());
-    let labels: Vec<&str> = wingsuit_llm::compat::PROVIDERS
-        .iter()
+    let labels: Vec<&str> = wingsuit_llm::compat::key_providers()
         // An extra account is usable even after the primary key is removed.
         .filter(|p| keys.keys().any(|id| id.split('#').next() == Some(p.name)))
         .map(|p| p.label)
@@ -1048,13 +1049,13 @@ mod tests {
 
         std::fs::write(
             crate::keys::keys_path(home.path()),
-            "xai = \"xai-secret-1\"\n",
+            "xai = \"xai-secret-1\"\n\"anthropic-api#work\" = \"secret-3\"\n",
         )
         .unwrap();
         let env = |k: &str| (k == "OPENROUTER_API_KEY").then(|| "sk-or-secret-2".to_string());
         let some = cloud_keys_check(home.path(), env);
         assert!(some.ok && some.fix.is_none(), "{some:?}");
-        assert_eq!(some.detail, "keys for OpenRouter, xAI Grok");
+        assert_eq!(some.detail, "keys for Claude API, OpenRouter, xAI Grok");
         let shown = format!("{some:?}");
         assert!(!shown.contains("secret"), "{shown}");
     }
@@ -1457,6 +1458,11 @@ mod tests {
         let check = ollama_check(&cfg).await;
         assert!(check.ok && check.fix.is_none(), "{check:?}");
         assert_eq!(check.detail, format!("{at} has qwen3.5:9b"));
+        // A separate Think model can be missing even when Fast is ready.
+        cfg.models.local_reason = "think:4b".into();
+        let check = ollama_check(&cfg).await;
+        assert_eq!(check.detail, format!("{at} is missing think:4b"));
+        cfg.models.local_reason.clone_from(&cfg.models.local_plan);
         cfg.models.local_deep = "holo".into();
         let check = ollama_check(&cfg).await;
         assert!(!check.ok);
