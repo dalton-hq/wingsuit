@@ -259,9 +259,9 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
 /// the first.
 const SLOW_KEY_MS: u64 = 60;
 
-/// The pause between keys typed in front: the shortest that was measured to land every key. With
-/// none, the driver sends several letters as one key press.
-const FRONT_KEY_MS: u64 = 40;
+/// The pause between keys typed in front. With none, the driver sends several letters as one key
+/// press.
+const FRONT_KEY_MS: u64 = 20;
 
 /// cua-driver's code for a call that threw: its text is the only account of why.
 const GENERIC_FAILURE: &str = "tool_invocation_failed";

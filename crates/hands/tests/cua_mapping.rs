@@ -1564,7 +1564,7 @@ async fn text_in_front_goes_whole_in_one_call_only_in_the_lent_window() {
     assert_eq!(args["pid"], TEXTEDIT.pid);
     assert_eq!(args["text"], "Café 7:30");
     assert_eq!(args["literal"], true);
-    assert_eq!(args["delay_ms"], 40);
+    assert_eq!(args["delay_ms"], 20);
     // A line break would press Return.
     assert!(d.type_front_text("A", TEXTEDIT, "yes\n").await.is_err());
     d.press_keys("A", TEXTEDIT, "k").await.unwrap();

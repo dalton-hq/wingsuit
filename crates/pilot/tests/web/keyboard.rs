@@ -1144,7 +1144,7 @@ async fn text_in_front_goes_in_stretches_under_one_lend() {
     panel(&p, PLAY).await;
     assert_eq!(
         typed_in_front(&p),
-        ["the quick brown fox ", "jumps over the lazy"],
+        ["the quick brown fox jumps over", " the lazy"],
         "{:?}",
         outcomes(&p)
     );
@@ -1174,7 +1174,7 @@ async fn nothing_more_is_typed_in_front_after_a_stop_or_a_withdrawn_permission()
         until(|| !typed_in_front(&p).is_empty()).await;
         send(&p, event).await;
         idle(&p).await;
-        assert_eq!(typed_in_front(&p), ["the quick brown fox "]);
+        assert_eq!(typed_in_front(&p), ["the quick brown fox jumps over"]);
         assert_eq!(foreground_calls(&p).last(), Some(&false));
         assert!(typed(&p.fake).is_empty() && pressed(&p.fake).is_empty());
     }
