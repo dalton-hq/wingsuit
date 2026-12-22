@@ -246,6 +246,8 @@ fn fake_driver() -> Arc<FakeDriver> {
     let driver = Arc::new(FakeDriver::default());
     driver.add_window(mail());
     driver.set_apps(vec!["Mail".into()]);
+    // A click takes a capture between its preview and its dispatch: time to stop it.
+    driver.set_latency_for("capture_png", Duration::from_millis(300));
     driver
 }
 

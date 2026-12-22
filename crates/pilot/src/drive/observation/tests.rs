@@ -124,7 +124,8 @@ impl Window {
             tracer,
             Arc::new(Default::default()),
         );
-        Arc::make_mut(&mut ctx.cfg).cursor_speed_ms = 100;
+        // A click takes a capture between its preview and its dispatch: time to change something.
+        driver.set_latency_for("capture_png", Duration::from_millis(100));
         ctx.leases.lock().unwrap().acquire("A", WIN).unwrap();
         let model = Arc::new(Model(FakeLlm::new(
             replies

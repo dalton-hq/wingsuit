@@ -214,21 +214,12 @@ async fn runtime(
     socket: Option<std::path::PathBuf>,
     headless: bool,
 ) -> (Runtime, Arc<FakeDriver>) {
-    runtime_with_config(target, socket, headless, Config::default()).await
-}
-
-async fn runtime_with_config(
-    target: &'static str,
-    socket: Option<std::path::PathBuf>,
-    headless: bool,
-    cfg: Config,
-) -> (Runtime, Arc<FakeDriver>) {
     let driver = Arc::new(FakeDriver::default());
     driver.add_window(mail());
     driver.set_apps(vec!["Mail".into()]);
     let decider = Arc::new(FakeDecider::new(respond(target))) as Arc<dyn Decider>;
     let rt = Runtime::start(
-        cfg,
+        Config::default(),
         RunOpts {
             socket,
             driver: DriverChoice::Fake(driver.clone()),
@@ -273,11 +264,15 @@ async fn rig_full(target: &'static str, headless: bool) -> Rig {
 async fn send_rig(options: McpOptions) -> (Rig, FakeShell) {
     let (guard, home) = home().await;
     let socket = home.path().join("core.sock");
-    let mut cfg = Config::default();
-    cfg.bar.cursor_speed_ms = 500;
-    let (rt, driver) = runtime_with_config("Send", Some(socket.clone()), false, cfg).await;
+    let (rt, driver) = runtime("Send", Some(socket.clone()), false).await;
+    hold_before_a_click(&driver, 500);
     let shell = attached_shell(&socket).await;
     (serve_rig(guard, home, rt, driver, options), shell)
+}
+
+/// A click takes a capture between its preview and its dispatch: a slow one leaves time to stop.
+fn hold_before_a_click(driver: &FakeDriver, ms: u64) {
+    driver.set_latency_for("capture_png", Duration::from_millis(ms));
 }
 
 /// Race Stop, cancellation or EOF against the cursor preview, before dispatch.
@@ -1130,6 +1125,7 @@ async fn with_the_app_running_tasks_go_through_its_core() {
     assert!(shell.received().iter().any(ghost), "on the user's overlay");
 
     // Stop during the Send preview still cancels it.
+    hold_before_a_click(&app_driver, 500);
     rig.client
         .send(call(501, "do_task", json!({"text": "click send"})))
         .await;
@@ -1286,10 +1282,9 @@ async fn over_the_relay_status_shows_only_our_own_tasks() {
 async fn startup_takes_no_slot_and_an_idle_relay_is_released() {
     let (guard, home) = home().await;
     let socket = home.path().join("core.sock");
-    // Keep the fake cursor in flight longer than the idle interval.
-    let mut cfg = Config::default();
-    cfg.bar.cursor_speed_ms = 2000;
-    let (app, app_driver) = runtime_with_config("Send", Some(socket.clone()), false, cfg).await;
+    let (app, app_driver) = runtime("Send", Some(socket.clone()), false).await;
+    // Longer than the idle interval, within the capture's own deadline.
+    hold_before_a_click(&app_driver, 1900);
     let mut shell = attached_shell(&socket).await;
     let (own, own_driver) = runtime("Send", None, true).await;
     let mut rig = serve_rig(

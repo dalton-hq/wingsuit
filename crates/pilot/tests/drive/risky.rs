@@ -45,7 +45,6 @@ async fn send_is_immediate_even_with_a_saved_spoken_countdown() {
         speak_confirms: true,
         ..PilotConfig::default()
     };
-    let glide = Duration::from_millis(u64::from(cfg.cursor_speed_ms));
     let h = harness(
         cfg,
         ScriptLlm::new(vec![click_on("Send", &[]), done()]),
@@ -54,7 +53,7 @@ async fn send_is_immediate_even_with_a_saved_spoken_countdown() {
     let start = tokio::time::Instant::now();
     run(&h, &mail_win(), "send it").await;
     assert_eq!(clicks(&h.s.fake), [token_of("Send")]);
-    assert_eq!(start.elapsed(), glide);
+    assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(!cursors(&h.s.ui).is_empty());
     assert_eq!(approvals(&h), ["send"]);
     assert!(

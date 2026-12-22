@@ -62,7 +62,12 @@ pub enum Progress {
     CheckPageControls,
     Plan,
     RetryPlan,
+    /// Looks at the exact point of a click before the click is sent.
+    CheckTarget,
     CheckResult,
+    /// The final check confirmed the task. The end of the request reads it, and it keeps the
+    /// words of the check it ends.
+    Confirmed,
     /// Every model is cooling down after transient errors; the loop waits, then plans again.
     WaitModel,
     /// No work remains for this agent, but the question was closed
@@ -77,7 +82,8 @@ impl Progress {
             Self::CheckPageControls => "Checking the page controls",
             Self::Plan => "Planning the next step",
             Self::RetryPlan => "Trying another approach",
-            Self::CheckResult => "Checking the result",
+            Self::CheckTarget => "Checking the target",
+            Self::CheckResult | Self::Confirmed => "Checking the result",
             Self::WaitModel => "Models are busy. I’ll retry automatically.",
             Self::QuestionDismissed => "Question dismissed",
         }
@@ -88,7 +94,8 @@ impl Progress {
             Self::ReadWindow => "Couldn’t read the window",
             Self::CheckPageControls => "Couldn’t verify the controls needed to continue",
             Self::Plan | Self::RetryPlan => "Couldn’t plan the next step",
-            Self::CheckResult => "Couldn’t verify the result",
+            Self::CheckTarget => "Couldn’t check the target",
+            Self::CheckResult | Self::Confirmed => "Couldn’t verify the result",
             Self::WaitModel => "Couldn’t reach the model",
             Self::QuestionDismissed => "Question dismissed",
         }
@@ -207,6 +214,9 @@ fn progress_step(line: &StepLine, status: StepStatus) -> StepLine {
     }
 }
 
+/// A wait step's words. They name the app themselves, so no app name follows them.
+pub(crate) const WAITING: &str = "Waiting for the app";
+
 /// The same bounded vocabulary is used by the pill and the history panel: what kind of step it
 /// is, never what it was on. Treat even action labels from the planner as untrusted free text.
 pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
@@ -218,9 +228,10 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
     let verb = line.split_whitespace().next().unwrap_or_default();
     // One row per kind of step: while it runs, once it is done, and when it failed.
     let (active, done, failed) = match verb.to_ascii_lowercase().as_str() {
-        "click" | "double-click" | "right-click" | "cmd-click" | "shift-click" => {
+        "click" | "double-click" | "cmd-click" | "shift-click" => {
             ("Clicking", "Clicked", "Couldn’t click that")
         }
+        "right-click" => ("Right-clicking", "Right-clicked", "Couldn’t click that"),
         "type" => ("Typing", "Typed", "Couldn’t type there"),
         "press" => ("Pressing keys", "Pressed keys", "Couldn’t press those keys"),
         "choose" => (
@@ -241,7 +252,7 @@ pub(crate) fn progress_label(line: &str, status: StepStatus) -> &'static str {
             "Worked with your files",
             "Couldn’t finish with your files",
         ),
-        "wait" => ("Waiting", "Waited", "It didn’t show up in time"),
+        "wait" => (WAITING, "Waited", "It didn’t show up in time"),
         "look" => (
             "Looking at the window",
             "Looked at the window",
@@ -306,7 +317,9 @@ mod tests {
             None,
             Some(Progress::CheckPageControls),
             Some(Progress::ReadWindow),
+            Some(Progress::CheckTarget),
             Some(Progress::CheckResult),
+            Some(Progress::Confirmed),
         ] {
             let steps = progress_steps(&state.agents[0], phase);
             assert_eq!(steps.len(), 2);
@@ -391,10 +404,9 @@ mod tests {
     }
 
     #[test]
-    fn double_right_cmd_and_shift_clicks_are_clicks() {
+    fn double_cmd_and_shift_clicks_are_clicks() {
         for line in [
             "Double-click private-label",
-            "Right-click private-label",
             "Cmd-click private-label",
             "Shift-click private-label",
         ] {
@@ -404,6 +416,36 @@ mod tests {
                 "Couldn’t click that"
             );
         }
+    }
+
+    #[test]
+    fn a_right_click_and_a_wait_have_their_own_words() {
+        for (line, active, done, failed) in [
+            (
+                "Right-click private-label",
+                "Right-clicking",
+                "Right-clicked",
+                "Couldn’t click that",
+            ),
+            (
+                "Wait for private-label",
+                "Waiting for the app",
+                "Waited",
+                "It didn’t show up in time",
+            ),
+        ] {
+            assert_eq!(progress_label(line, StepStatus::Active), active);
+            assert_eq!(progress_label(line, StepStatus::Done), done);
+            assert_eq!(progress_label(line, StepStatus::Failed), failed);
+        }
+    }
+
+    /// The words change once per phase: the confirmed end adds none of its own.
+    #[test]
+    fn the_target_check_has_its_own_words_and_a_confirmed_check_keeps_them() {
+        assert_eq!(Progress::CheckTarget.label(), "Checking the target");
+        assert_eq!(Progress::CheckTarget.failure(), "Couldn’t check the target");
+        assert_eq!(Progress::Confirmed.label(), Progress::CheckResult.label());
     }
 
     /// A drag line ("Drag Report.pdf onto Archive") names neither end.

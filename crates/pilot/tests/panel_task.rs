@@ -4,9 +4,16 @@ mod common;
 
 use common::*;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_llm::{Part, fake::FakeLlm};
-use wingsuit_pilot::{config::PilotConfig, events::PilotEvent, step::StepOutcome};
+use wingsuit_pilot::{
+    config::{ListenMode, PilotConfig},
+    copy,
+    events::PilotEvent,
+    step::StepOutcome,
+};
 use wingsuit_proto::{
     clock::now_ns,
     messages::{AgentState, BarFeedback},
@@ -31,12 +38,16 @@ fn board() -> WindowSnapshot {
 }
 
 fn harness(driver: Arc<FakeDriver>, replies: &[&str]) -> (P, Arc<FakeLlm>) {
+    harness_cfg(driver, replies, PilotConfig::default())
+}
+
+fn harness_cfg(driver: Arc<FakeDriver>, replies: &[&str], cfg: PilotConfig) -> (P, Arc<FakeLlm>) {
     let brain = Arc::new(FakeLlm::new(replies.iter().map(|s| end_turn(s)).collect()));
     let router = llm_router(brain.clone(), brain.clone(), true);
     let p = llm_pilot_harness(
         driver,
         picker(&[rule("type", "Body", "type")]),
-        PilotConfig::default(),
+        cfg,
         tokio::sync::watch::channel(router).1,
     );
     (p, brain)
@@ -542,4 +553,53 @@ async fn a_polite_app_request_cannot_become_text_in_the_current_editor() {
         assert_eq!(snapshots_of(&p.fake, MAIL), 0, "{launch}");
         assert_eq!(snapshots_of(&p.fake, VAULT), 0);
     }
+}
+
+const ACHIEVED: &str = r#"{"verdict":"achieved","reason":"it shows"}"#;
+
+/// "Done" needs the final check's own yes. A check with no answer says that instead. In Always
+/// mode the words sit beside the microphone, never in place of the person's speech.
+#[tokio::test(start_paused = true)]
+async fn the_pill_ends_on_what_the_final_check_said() {
+    for (script, words) in [
+        (&[GLOW, DONE, ACHIEVED][..], copy::DONE),
+        (&[GLOW, DONE][..], copy::UNCONFIRMED),
+    ] {
+        for listen_mode in [ListenMode::Hold, ListenMode::Always] {
+            let cfg = PilotConfig {
+                listen_mode,
+                ..PilotConfig::default()
+            };
+            let (p, _) = harness_cfg(board_in_front(), script, cfg);
+            panel(&p, "Illuminate the illustration").await;
+            assert_eq!(board_clicks(&p.fake), ["m:0"], "{:?}", status(&p));
+            let bar = p.ui.rec.bars().pop().unwrap();
+            let shown = match listen_mode {
+                ListenMode::Always => bar.detail.as_deref(),
+                _ => Some(bar.text.as_str()),
+            };
+            assert_eq!(shown, Some(words), "{listen_mode:?}: {bar:?}");
+        }
+    }
+}
+
+/// The pointer only shows an action: its speed never holds one back.
+#[tokio::test(start_paused = true)]
+async fn an_action_never_waits_for_the_pointer() {
+    let cfg = PilotConfig {
+        cursor_speed_ms: 600_000,
+        ..PilotConfig::default()
+    };
+    let (p, _) = harness_cfg(board_in_front(), &[GLOW, DONE, ACHIEVED], cfg);
+    let start = Instant::now();
+    panel(&p, "Illuminate the illustration").await;
+    assert!(!cursors(&p.ui).is_empty(), "the pointer is shown");
+    let click = p
+        .fake
+        .calls()
+        .iter()
+        .position(|c| matches!(c, DriverCall::Click { .. }))
+        .expect("a click");
+    let after = p.fake.call_times()[click] - start;
+    assert!(after < Duration::from_secs(60), "{after:?}");
 }

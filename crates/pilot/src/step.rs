@@ -9,7 +9,7 @@
 //! nothing landed: the loop looks again and plans afresh.
 //!
 //! A pause (barge-in, or the user taking the window back) holds the step before its commit
-//! point, both at the start and after the cursor glide. A paused step redraws its ghost
+//! point, both at the start and after the last read. A paused step redraws its ghost
 //! cursor on resume. A step whose cursor was drawn more than half its TTL ago refreshes
 //! it too, so the cursor is on screen when the action lands.
 //!
@@ -20,7 +20,8 @@
 //! After the action, the check (`verify`): did the window change the way the action should
 //! change it? What it saw goes back to the loop, whose next turn sees the window as it is.
 //!
-//! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
+//! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark,
+//! and no action waits for it to arrive.
 
 use std::time::Duration;
 
@@ -268,7 +269,7 @@ struct Landed<'a> {
     /// The verified editor behind a proposed submission by click.
     click_draft: Option<&'a Element>,
     /// Generic planner actions must retain the same observation through
-    /// the glide and the last pre-dispatch check.
+    /// the reads and the last pre-dispatch check.
     ticket: Option<crate::drive::observation::Ticket>,
     role: Option<String>,
     opened: Option<WindowInfo>,
@@ -321,12 +322,11 @@ pub(crate) fn glide_ms(cursor_speed_ms: u32) -> u64 {
     }
 }
 
-/// A launch has no on-screen element to point at. Give its destination a few
-/// frames on the pill before dispatch. A pause replaces the pill, so show the
+/// A launch has no on-screen element to point at. The pill names its destination
+/// before dispatch. A pause replaces the pill, so show the
 /// preview again on resume. Paths and URLs never belong in the event trace.
 pub(crate) async fn preview_open(ctx: &AgentCtx, utterance: u64, label: &str) -> bool {
     let text = copy::step_text(ActionKind::Open, label);
-    let lead = Duration::from_millis(glide_ms(ctx.cfg.cursor_speed_ms).clamp(FLASH_MS, 100));
     loop {
         tokio::select! {
             biased;
@@ -341,11 +341,9 @@ pub(crate) async fn preview_open(ctx: &AgentCtx, utterance: u64, label: &str) ->
             Some(&ctx.name),
             json!({"mark": "bar", "action": "open"}),
         );
-        tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return false,
-            () = ctx.gate.wait_paused() => continue,
-            () = tokio::time::sleep(lead) => return !ctx.cancel.is_cancelled(),
+        // Speech can close the gate again while the preview is sent.
+        if !ctx.gate.is_paused() {
+            return !ctx.cancel.is_cancelled();
         }
     }
 }
@@ -511,11 +509,10 @@ async fn attempt(
         }
     }
 
-    // 8. Show it immediately. Take the one read needed for verification during
-    // the glide. Neither the read nor the preview may outlive a stop.
+    // 8. Show it immediately and take the one read needed for verification.
+    // The action never waits for the pointer. The read may not outlive a stop.
     let cursor = show_cursor(ctx, win, intent, &target, action);
     let mut drawn_at = Instant::now();
-    let glide_end = drawn_at + Duration::from_millis(glide_ms(ctx.cfg.cursor_speed_ms));
     let mut viewport = None;
     let scroll_guard = if action == ActionKind::Scroll && !page_link {
         scroll::ReceiptGuard::watch(ctx, win)
@@ -526,7 +523,7 @@ async fn attempt(
         biased;
         () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
         before = async {
-            let baseline = match action {
+            match action {
                 ActionKind::Open => (Some(app_running(ctx, &target.label).await), None, None),
                 ActionKind::Scroll if !page_link => {
                     viewport = scroll_position(ctx, win, &target).await;
@@ -537,9 +534,7 @@ async fn attempt(
                     if seen.is_some() =>
                     (None, None, verify::capture(ctx, win).await),
                 _ => (None, None, None),
-            };
-            tokio::time::sleep_until(glide_end).await;
-            baseline
+            }
         } => before,
     };
 
@@ -623,7 +618,7 @@ async fn attempt(
         if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
             return review_lost(ctx, &[cursor]);
         }
-        // Recheck the browser origin after the glide or pause. Use the new
+        // Recheck the browser origin after the read or pause. Use the new
         // element token only while the proof still holds.
         if page_link || reviewed {
             let f = forced;
@@ -1353,28 +1348,63 @@ fn draw_cursor(
         (ActionKind::Shortcut, Some(keys)) => copy::keys_label(keys),
         _ => target.label.clone(),
     };
-    // Nobody sees a window on another desktop: a cursor there would point at whatever is on
-    // screen in its place.
-    if win.other_desktop {
-        return;
+    if send_cursor(ctx, id, win, (x, y), action, &shown) {
+        ctx.tracer.mark(
+            names::OVERLAY_SHOWN,
+            Some(intent.utterance),
+            Some(&ctx.name),
+            json!({"mark": "ghost_cursor", "action": action, "label": target.label, "n": intent.n}),
+        );
     }
+}
+
+/// Shows the agent's own pointer at `at`, the point an action made with the person's mouse is
+/// about to use. Sends the mark and returns its id at once.
+pub(crate) fn show_press(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    at: (f64, f64),
+    action: ActionKind,
+) -> u64 {
+    let id = ctx.ids.next();
+    if send_cursor(ctx, id, win, at, action, "") {
+        ctx.tracer.mark(
+            names::OVERLAY_SHOWN,
+            None,
+            Some(&ctx.name),
+            json!({"mark": "ghost_cursor", "action": action}),
+        );
+    }
+    id
+}
+
+/// Sends the ghost cursor at `(x, y)`, with a fresh TTL. False when nothing was drawn: nobody
+/// sees a window on another desktop, and a cursor there would point at whatever is on screen in
+/// its place.
+fn send_cursor(
+    ctx: &AgentCtx,
+    id: u64,
+    win: &WindowInfo,
+    (x, y): (f64, f64),
+    action: ActionKind,
+    label: &str,
+) -> bool {
+    if win.other_desktop {
+        return false;
+    }
+    let doing = copy::step_text(action, label);
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
         mark: Mark::GhostCursor {
             agent: ctx.name.clone(),
             x,
             y,
-            label: format!("{} · {}", ctx.name, copy::step_text(action, &shown)),
+            label: format!("{} · {}", ctx.name, doing.trim_end()),
             state: AgentState::Working,
         },
         ttl_ms: Some(ctx.cfg.mark_ttl_ms),
     });
-    ctx.tracer.mark(
-        names::OVERLAY_SHOWN,
-        Some(intent.utterance),
-        Some(&ctx.name),
-        json!({"mark": "ghost_cursor", "action": action, "label": target.label, "n": intent.n}),
-    );
+    true
 }
 
 /// The plain verb for an action: "click", "type", …
@@ -2255,4 +2285,68 @@ fn cancelled(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
     clear(ctx, ids);
     ctx.ui.send(CoreMsg::Bar(bar_idle()));
     StepOutcome::Cancelled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::RecordingUi;
+    use std::sync::Arc;
+    use wingsuit_decide::{FakeDecider, Router};
+    use wingsuit_hands::fake::FakeDriver;
+    use wingsuit_trace::{MemorySink, Tracer};
+
+    /// The pointer of a click made with the person's mouse goes to the exact point, names no
+    /// target and is only sent. A window on another desktop shows none.
+    #[test]
+    fn a_press_shows_the_pointer_at_its_point_and_never_on_another_desktop() {
+        let ui = Arc::new(RecordingUi::default());
+        let tracer = Tracer::new("test", Arc::new(MemorySink::new()));
+        let fake = Arc::new(FakeDecider::new(|_| panic!("unexpected decision")));
+        let driver = Arc::new(FakeDriver::default());
+        let (ctx, _) = AgentCtx::new(
+            "A",
+            driver.clone(),
+            Arc::new(Router::new(fake.clone(), fake, tracer.clone())),
+            ui.clone(),
+            tracer,
+            Arc::new(Default::default()),
+        );
+        let mut win = WindowInfo {
+            win: WindowRef {
+                pid: 1,
+                window_id: 2,
+            },
+            app_name: "Easel".into(),
+            bundle_id: "org.example.canvas".into(),
+            title: "Private title".into(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 700.0,
+                h: 400.0,
+            },
+            on_screen: true,
+            other_desktop: false,
+            focused: true,
+        };
+        let first = show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
+        let second = show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
+        assert_ne!(first, second, "each press is a mark of its own");
+        win.other_desktop = true;
+        show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
+        let marks = ui.marks();
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert_eq!(
+            marks[0],
+            Mark::GhostCursor {
+                agent: "A".into(),
+                x: 40.0,
+                y: 60.0,
+                label: "A · Clicking".into(),
+                state: AgentState::Working,
+            }
+        );
+        assert!(driver.calls().is_empty(), "the pointer sends no input");
+    }
 }

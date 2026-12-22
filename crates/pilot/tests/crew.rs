@@ -374,6 +374,8 @@ async fn two_separate_tasks_in_two_apps_run_as_two_agents_at_once() {
     assert!(outcomes.contains(&GROCERIES.to_string()), "{outcomes:?}");
     assert!(outcomes.contains(&FLIGHTS.to_string()), "{outcomes:?}");
     assert!(!outcomes.contains(&said.to_string()), "{outcomes:?}");
+    // The final check confirmed both, so the request ends on one word.
+    assert_eq!(p.ui.rec.bars().pop().unwrap().text, copy::DONE);
 }
 
 /// Live 2026-12-20: "… and in TextEdit write a haiku": TextEdit ran with no window open, and its
@@ -655,6 +657,7 @@ async fn stop_all_stops_every_agent_of_the_request() {
         "{:?}",
         cards(&p)
     );
+    assert_eq!(p.ui.rec.bars().pop().unwrap().text, copy::STOPPED);
 }
 
 #[tokio::test(start_paused = true)]
@@ -684,6 +687,7 @@ async fn a_task_in_a_blacked_out_app_is_refused_and_the_other_runs() {
                 && matches!(o, StepOutcome::Blocked(_))),
         "{outcomes:?}"
     );
+    assert!(p.ui.rec.bars().iter().all(|b| b.text != copy::DONE));
 }
 
 /// An agent opening a sensitive app still needs a live shell.
