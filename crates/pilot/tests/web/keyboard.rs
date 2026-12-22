@@ -1227,8 +1227,7 @@ async fn disabling_always_allow_requires_a_fresh_loan_before_return() {
         }
     });
     // A real read leaves the pilot time to take the setting in.
-    p.fake
-        .set_latency_for("snapshot", Duration::from_millis(1));
+    p.fake.set_latency_for("snapshot", ms(1));
     send(&p, input_policy(true)).await;
     type_in(&p, "Type a question and submit it with Return").await;
     until(|| bars(&p.ui).iter().any(|b| b.borrow_id.is_some())).await;
