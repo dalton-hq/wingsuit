@@ -9,7 +9,8 @@
 //! **Observe.** Structure before pixels: the window's numbered candidates (the step's builder,
 //! with typed secrets hidden), the other text it shows, the app's menu-bar commands
 //! (`Driver::menu_commands`), the other windows on screen (with their titles; a browser by app name), and the OCR's text
-//! when the tree is thin. Pixels go to the Deep role only when the model asks to `look`.
+//! when the tree is thin. Pixels go to a model that sees when the planner asks to `look`, after
+//! a setback, and on the first turn in a window with a thin tree.
 //!
 //! **Act.** Every action goes through the step's own pipeline ([`step::drive_planned_action`]): the
 //! blackout check, the commit rules with their risk floor and shell checks, the ghost cursor,
@@ -633,6 +634,10 @@ pub struct TurnAnswer {
     /// The requested outcome stays the same while the agent navigates.
     #[serde(default)]
     placement: Placement,
+    /// Whether this batch makes the placement. Only a plain `false` skips its review: a missing
+    /// or malformed value counts as true.
+    #[serde(default)]
+    places: Value,
     /// Set by the planner after validating a 4B action. Never taken from model output.
     #[serde(skip)]
     check_after: Option<compact::Check>,
@@ -881,6 +886,7 @@ pub fn drive_schema() -> Value {
                 ]}
             },
             "placement": LOCAL_SCHEMA["properties"]["placement"],
+            "places": boolean,
             "done": {"type": "boolean"},
             "answer": str_or_null,
             "ask": str_or_null,
@@ -917,7 +923,7 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "question", "actions", "risky", "placement", "done", "answer", "ask", "checklist", "agents", "show"],
+        "required": ["note", "question", "actions", "risky", "placement", "places", "done", "answer", "ask", "checklist", "agents", "show"],
         "additionalProperties": false
     })
 }
@@ -1932,9 +1938,7 @@ async fn observe(
     // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
     // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
     // apart from the browser's.
-    let thin = sparse::actionable_count(visible) < 3
-        || sparse::is_sparse(visible)
-        || ctx.trees.poor(&tree_place(&snap, win, page));
+    let thin = is_thin(ctx, win, &snap, visible, page);
     let screen_read = if (thin || read_screen) && look.is_none() && !hidden {
         match page.then(|| web::document_area(&snap)) {
             None => screen_read(ctx, win, None).await,
@@ -2026,22 +2030,24 @@ fn fold_words(text: &str) -> String {
 }
 
 /// Waits until `words` show in the window (`show`), or are gone from it, reading it every
-/// moment, up to `WORDS_WAIT`. Words waited on to go that stay while the window keeps still for
-/// `STILL_WAIT` are part of it, and the wait ends. Secure fields are never read. The next turn
-/// looks either way.
+/// moment, up to `WORDS_WAIT`. A window whose tree says too little is read from its pixels too.
+/// Words waited on to go that stay while the window keeps still for `STILL_WAIT` are part of it,
+/// and the wait ends. Secure fields are never read. The next turn looks either way.
 async fn wait_for_words(
     ctx: &AgentCtx,
     win: &WindowInfo,
+    obs: &Observed,
     words: &str,
     show: bool,
-    page: bool,
 ) -> Did {
     let started = Instant::now();
     let want = fold_words(words);
     let quoted = clip(words, 60);
     let mut still: Option<(u64, Instant)> = None;
+    // Whether the last pixels that could be read showed the words.
+    let mut drawn = false;
     loop {
-        let snap = match read_window(ctx, win, page).await {
+        let snap = match read_window(ctx, win, obs.page).await {
             Ok(snap) => snap,
             Err(e) => return Did::failed(e.to_string()),
         };
@@ -2051,13 +2057,31 @@ async fn wait_for_words(
             _ => Instant::now(),
         };
         still = Some((now, since));
-        let shows = snap.elements.iter().filter(|e| !e.secure).any(|e| {
+        let told = snap.elements.iter().filter(|e| !e.secure).any(|e| {
             fold_words(&e.label).contains(&want)
                 || e.value
                     .as_deref()
                     .is_some_and(|v| fold_words(v).contains(&want))
         });
-        if shows == show {
+        let document = obs.page.then(|| embedded::page(&snap, &obs.hidden).0);
+        let visible = document.as_ref().unwrap_or(&snap);
+        if told || obs.unread || !is_thin(ctx, win, &snap, visible, obs.page) {
+            drawn = false;
+        } else {
+            let left = WORDS_WAIT.saturating_sub(started.elapsed());
+            let read = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    return Did::end(false, "stopped", DriveEnd::Cancelled);
+                }
+                read = timeout(left, drawn_text(ctx, &snap, obs.page)) => read.ok().flatten(),
+            };
+            // A read that failed says nothing about words the one before it showed.
+            if let Some(boxes) = read {
+                drawn = boxes.iter().any(|b| fold_words(&b.text).contains(&want));
+            }
+        }
+        if (told || drawn) == show {
             return Did {
                 ok: true,
                 said: format!(
@@ -2329,6 +2353,39 @@ fn tree_place(snap: &WindowSnapshot, win: &WindowInfo, page: bool) -> String {
         .flatten()
         .and_then(|url| url.split('/').nth(2));
     format!("{} {}", win.bundle_id, site.unwrap_or_default())
+}
+
+/// Whether the tree says too little of what is `visible` in `snap`, so its pixels are read too.
+fn is_thin(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    snap: &WindowSnapshot,
+    visible: &WindowSnapshot,
+    page: bool,
+) -> bool {
+    sparse::actionable_count(visible) < 3
+        || sparse::is_sparse(visible)
+        || ctx.trees.poor(&tree_place(snap, win, page))
+}
+
+/// The text in the pixels of `snap`'s window as it is now, read on this Mac: on a page, only in
+/// the document's own area. `None` when it may not be captured or could not be read.
+async fn drawn_text(
+    ctx: &AgentCtx,
+    snap: &WindowSnapshot,
+    page: bool,
+) -> Option<Vec<wingsuit_proto::messages::TextBox>> {
+    let engine = ctx.ocr.as_ref()?;
+    let cut = if page {
+        Some(Cut {
+            window: snap.info.frame,
+            area: web::document_area(snap)?,
+        })
+    } else {
+        None
+    };
+    let (png, area) = pixels(ctx, &snap.info, cut).await?;
+    engine.recognize(&png, area).await.ok()
 }
 
 /// Measures once, beside the turn that took `png` (an image of `area`), how many of the words
@@ -3145,9 +3202,9 @@ async fn audited(
 
 /// The longest an audit may take.
 const AUDIT_LIMIT: Duration = Duration::from_secs(8);
-/// When an audit that has not answered is asked again alongside. Live, audits answered in 2 s
-/// at the median, but one in ten took over 5.6 s, and some ran out the limit.
-const AUDIT_HEDGE: Duration = Duration::from_millis(2500);
+/// When an audit that has not answered is asked again alongside. Live, audits answered in 3 s
+/// at the median, but a slow tail took over 6 s, and some ran out the limit.
+const AUDIT_HEDGE: Duration = Duration::from_millis(4000);
 /// The longest the reasoning model's second check may take, and when it is asked again
 /// alongside. Live, Opus audited a window in 2.3 to 5.2 s.
 const RECHECK_LIMIT: Duration = Duration::from_secs(12);
@@ -3284,12 +3341,12 @@ async fn decide(
         Mind::Deep if careful => (Effort::Medium, REASON_MAX_TOKENS),
         Mind::Deep => (Effort::Low, REASON_MAX_TOKENS),
     };
-    // After a setback in the cloud, the window as it is now (cut to the page on a page).
+    // In the cloud, the window as it is now (cut to the page on a page).
     let parts = match image {
         Some((png, picture)) => vec![
             Part::ImagePng(png),
             Part::Text(format!(
-                "{text}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. Check the result before acting again.\n",
+                "{text}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. End the batch before any step that needs a view this image does not show.\n",
                 picture.size.0, picture.size.1
             )),
         ],
@@ -5201,10 +5258,10 @@ async fn act_one(
             let words =
                 |w: Option<&String>| w.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
             if let Some(w) = words(act.text.as_ref()) {
-                return wait_for_words(ctx, win, &w, true, page.is_some()).await;
+                return wait_for_words(ctx, win, obs, &w, true).await;
             }
             if let Some(w) = words(act.gone.as_ref()) {
-                return wait_for_words(ctx, win, &w, false, page.is_some()).await;
+                return wait_for_words(ctx, win, obs, &w, false).await;
             }
             tokio::select! {
                 biased;
@@ -7762,6 +7819,8 @@ async fn run(
     let mut doubted = false;
     // Whether a "done" after a failed step was already sent back for a check.
     let mut failure_doubted = false;
+    // Whether a placement the audit couldn't confirm was already sent back once to be inspected.
+    let mut inspecting = false;
     // The last look was spoiled before anything came of it.
     let mut spoiled = false;
     // The last turn, planned without the person's window, only waited for it or tried to use it:
@@ -8193,8 +8252,14 @@ async fn run(
         let recover = (!read_screen || deep)
             && escalations < MAX_ESCALATIONS
             && scratch.recover == Some(win.win);
-        let seeing =
-            !checking_batch && !hidden && (deep || scratch.pictures || came_in_front || recover);
+        // The first turn sees the capture a thin window's words were just read from.
+        let first_look = turn == 1
+            && obs.screen_read.is_some()
+            && llm.uses_cloud_for(mind.role())
+            && llm.uses_cloud_for(LlmRole::Deep);
+        let seeing = !checking_batch
+            && !hidden
+            && (deep || scratch.pictures || came_in_front || recover || first_look);
         let image = if seeing {
             turn_image(ctx, win, &obs, here.is_some()).await
         } else {
@@ -8644,8 +8709,11 @@ async fn run(
                 }
             }
             // A menu command that changed nothing is evidence against "done". The agent checks
-            // the window once more, on an escalated turn; a second "done" stands.
-            if !doubted && let Some(press) = quiet_press.take() {
+            // the window once more, on an escalated turn; a second "done" stands. A finished
+            // placement goes straight to its audit, which needs visible evidence anyway.
+            if !doubted
+                && let Some(press) = quiet_press.take().filter(|_| !(checking_batch && placing))
+            {
                 doubted = true;
                 retry_plan = true;
                 harder = true;
@@ -8814,6 +8882,14 @@ async fn run(
                     && !expects_reply
                     && !matches!(verdict, Some(Verdict::Achieved | Verdict::NotAchieved(_)))
                 {
+                    // The planner has not seen what its last batch did: it looks once itself.
+                    if checking_batch && !inspecting {
+                        inspecting = true;
+                        retry_plan = true;
+                        scratch.widen = true;
+                        history.push("The last change ran and may have landed, but the check could not confirm it. Inspect its destination now. Never repeat the change.".into());
+                        continue;
+                    }
                     return DriveEnd::Stopped("I couldn't confirm the item in its destination. I stopped to avoid adding it twice.".into());
                 }
                 if verdict == Some(Verdict::WaitingForReply) {
@@ -8892,12 +8968,26 @@ async fn run(
         }
         let mut change = None;
         let mut batch_expects_reply = false;
+        // An unconfirmed change may have landed, so no later batch skips the review.
+        if inspecting {
+            plan.places = Value::Null;
+        }
         if !ctx.cfg.dry_run
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
         {
-            let check =
-                destination::review(ctx, llm, goal, &obs, &plan, &scratch, &submissions, seen);
-            let span = ctx
+            let mut traced = Vec::new();
+            let check = destination::review(
+                ctx,
+                llm,
+                goal,
+                &obs,
+                &plan,
+                &scratch,
+                &submissions,
+                seen,
+                &mut traced,
+            );
+            let mut span = ctx
                 .tracer
                 .start(names::DRIVE_REVIEW)
                 .utterance(goal.utterance)
@@ -8906,6 +8996,9 @@ async fn run(
                 result = ticket.read_only(ctx,check) => result,
                 () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
             };
+            for (key, value) in traced {
+                span = span.attr(key, value);
+            }
             match review {
                 Err(end) => return end,
                 Ok(None) => {
@@ -8915,6 +9008,7 @@ async fn run(
                 Ok(Some(destination::Decision::Proceed {
                     expects_reply,
                     effect,
+                    titled,
                 })) => {
                     change = effect;
                     batch_expects_reply = expects_reply;
@@ -8922,7 +9016,7 @@ async fn run(
                         .attr("expects_reply", json!(expects_reply))
                         .end();
                     match ticket
-                        .read_only(ctx, destination::still_current(ctx, &obs))
+                        .read_only(ctx, destination::still_current(ctx, &obs, titled))
                         .await
                     {
                         Err(end) => return end,
@@ -8930,16 +9024,24 @@ async fn run(
                             spoiled = true;
                             continue;
                         }
-                        Ok(Some(false)) => {
+                        Ok(Some(None)) => {
                             retry_plan = true;
                             history.push(CHANGED_SINCE_READ.into());
                             continue;
                         }
-                        Ok(Some(true)) => objections = 0,
+                        Ok(Some(Some(title))) => {
+                            // A press on a page is refused under an older title.
+                            if obs.page {
+                                win.title = title;
+                            }
+                            objections = 0;
+                        }
                     }
                 }
                 Ok(Some(destination::Decision::Replan(reason))) => {
-                    span.attr("decision", json!("replan")).end();
+                    span.attr("decision", json!("replan"))
+                        .attr("reason", json!(reason))
+                        .end();
                     if objections >= MAX_REJECTIONS {
                         return DriveEnd::Stopped(format!("I paused before acting. {reason}"));
                     }

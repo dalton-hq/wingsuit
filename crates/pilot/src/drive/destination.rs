@@ -69,7 +69,8 @@ fn editor(obs: &Observed, e: &Element) -> bool {
 }
 
 /// Extra eyes where there are competing destinations or a previous
-/// submission. Ordinary navigation, reading and document edits stay cheap.
+/// submission, and on the batch that makes a placement. Ordinary navigation,
+/// reading and document edits stay cheap.
 pub(super) fn needed(
     obs: &Observed,
     plan: &TurnAnswer,
@@ -80,6 +81,7 @@ pub(super) fn needed(
         return false;
     }
     if plan.placement != Placement::None
+        && plan.places.as_bool() != Some(false)
         && plan.actions.iter().any(|a| {
             matches!(
                 a.verb,
@@ -95,9 +97,11 @@ pub(super) fn needed(
     {
         return true;
     }
-    if !previous && !obs.has_context {
-        return false;
-    }
+    (previous || obs.has_context) && edits(obs, plan, picture)
+}
+
+/// Whether the batch submits or writes in an editor, so it matters whose editor it is.
+fn edits(obs: &Observed, plan: &TurnAnswer, picture: Option<Picture>) -> bool {
     plan.actions.iter().enumerate().any(|(i, act)| {
         let mark = risky::of_turn(&plan.risky, i, plan.actions.len());
         if submission(obs, act, mark, focused(obs), picture) {
@@ -177,12 +181,12 @@ fn focused(obs: &Observed) -> Option<&Element> {
 
 /// An external app may change selection while the review is under way
 /// without a user input event. Compare the editors and active context,
-/// ignoring unrelated animation and refreshed driver tokens.
-pub(super) async fn still_current(ctx: &AgentCtx, obs: &Observed) -> bool {
+/// ignoring unrelated animation and refreshed driver tokens. The title counts
+/// only when `titled`: some apps put what is playing in it. Returns the title
+/// the window has now, or `None` when the plan no longer stands.
+pub(super) async fn still_current(ctx: &AgentCtx, obs: &Observed, titled: bool) -> Option<String> {
     let win = &obs.snap.info;
-    let Ok(now) = read_window(ctx, win, obs.page).await else {
-        return false;
-    };
+    let now = read_window(ctx, win, obs.page).await.ok()?;
     fn identity(
         s: &WindowSnapshot,
     ) -> impl Iterator<Item = (&str, &str, Option<&str>, bool, bool)> {
@@ -199,19 +203,22 @@ pub(super) async fn still_current(ctx: &AgentCtx, obs: &Observed) -> bool {
                 )
             })
     }
-    now.info.win == win.win
+    let same = now.info.win == win.win
         && now.info.bundle_id == win.bundle_id
         && now.info.on_screen == win.on_screen
         && now.info.other_desktop == win.other_desktop
-        && now.info.title == win.title
+        && (!titled || now.info.title == win.title)
         && (!obs.page || web::page_address(&now, &now.info) == web::page_address(&obs.snap, win))
-        && identity(&obs.snap).eq(identity(&now))
+        && identity(&obs.snap).eq(identity(&now));
+    same.then_some(now.info.title)
 }
 
 pub(super) enum Decision {
     Proceed {
         expects_reply: bool,
         effect: Option<(String, String)>,
+        /// The approval rests on the window's title too, so a title change ends it.
+        titled: bool,
     },
     Replan(String),
     Unavailable,
@@ -262,6 +269,7 @@ fn cites(source: &str, name: &str) -> bool {
     })
 }
 
+/// `traced` gets the model and its tokens for the span, whatever the decision.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn review(
     ctx: &AgentCtx,
@@ -272,6 +280,7 @@ pub(super) async fn review(
     scratch: &Scratch,
     submissions: &[String],
     image: Option<Vec<u8>>,
+    traced: &mut Vec<(&'static str, Value)>,
 ) -> Decision {
     let secrets = ctx.typed_secrets();
     let safe = |s: &str| clip(&candidates::hide(s, &secrets), 300);
@@ -423,8 +432,16 @@ pub(super) async fn review(
     let (client, model) = llm.pick_for(role, goal.utterance, &ctx.name);
     let limit = deadline(ctx, llm, false, role).min(RECHECK_LIMIT);
     let Ok(Ok(answer)) = timeout(limit, client.complete(&model, &req)).await else {
+        traced.push(("model", json!(model)));
         return Decision::Unavailable;
     };
+    // A backup's answer is traced as its own.
+    let by = answer.answered_by.as_ref().unwrap_or(&model);
+    traced.extend([
+        ("model", json!(by)),
+        ("input_tokens", json!(answer.input_tokens)),
+        ("output_tokens", json!(answer.output_tokens)),
+    ]);
     let Some(v) = parse_json(&answer.text).filter(|_| answer.stop == StopReason::EndTurn) else {
         return Decision::Unavailable;
     };
@@ -491,6 +508,7 @@ pub(super) async fn review(
                 Some(expects_reply) => Decision::Proceed {
                     expects_reply,
                     effect,
+                    titled: !placing || !requested.is_empty() || edits(obs, plan, scratch.picture),
                 },
                 None => Decision::Unavailable,
             }

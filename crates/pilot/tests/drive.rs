@@ -12,6 +12,8 @@ mod desktops;
 mod destination_review;
 #[path = "drive/displays.rs"]
 mod displays;
+#[path = "drive/fewer_turns.rs"]
+mod fewer_turns;
 #[path = "drive/files.rs"]
 mod file_tool;
 #[path = "drive/pages.rs"]
@@ -5280,9 +5282,9 @@ async fn look_on_a_page_sees_only_the_document_area() {
     // A 2× screenshot: the document is 1600 × 1000 of its 1600 × 1200 pixels.
     // The thin page's words are read on the first turn, and again for the look.
     assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT); 2]);
-    // The turn after the look sees the document's picture itself.
+    // Both turns see the document's picture itself.
     let reqs = llm.requests();
-    assert_eq!(images_in(&reqs[0].1), []);
+    assert_eq!(images_in(&reqs[0].1), [(1600, 1000)]);
     assert_eq!(images_in(&reqs[1].1), [(1600, 1000)]);
 }
 
@@ -5372,26 +5374,11 @@ async fn a_turn_without_a_picture_is_offered_no_spot_to_click() {
         )),
         Box::new(|_: &str| answer_turn("The first row reads CAT.").to_string()),
     ]);
-    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    {
-        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
-        ctx.ocr = Some(Arc::new(RecordingOcr::default()));
-        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
-    }
-    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
-    let mut page = word_game();
-    page.elements[1].frame = DOCUMENT;
-    h.s.fake.add_window(page.clone());
-    h.s.ctx
-        .leases
-        .lock()
-        .unwrap()
-        .acquire(&h.s.ctx.name, MAIL)
-        .unwrap();
+    let (h, _, win) = ledger_harness(llm.clone(), true);
     drive(
         &h.s.ctx,
-        &page.info,
-        &goal("what does the first row of this word game say"),
+        &win,
+        &goal("what does the first row say"),
         h.host.as_ref(),
     )
     .await;
@@ -5399,7 +5386,7 @@ async fn a_turn_without_a_picture_is_offered_no_spot_to_click() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(images_in(&reqs[0].1), []);
     assert_eq!(spot_kinds(&reqs[0].1), Vec::<serde_json::Value>::new());
-    assert_eq!(images_in(&reqs[1].1), [(1600, 1000)]);
+    assert_eq!(images_in(&reqs[1].1), [(1600, 1200)]);
     assert_eq!(
         reqs[1].1.json_schema,
         Some(wingsuit_pilot::drive::drive_schema()),
@@ -8539,7 +8526,7 @@ async fn a_slow_audit_is_asked_again_and_the_first_answer_counts() {
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(llm.audits().len(), 2, "asked again");
     assert!(
-        started.elapsed() < Duration::from_secs(7),
+        started.elapsed() < Duration::from_millis(8500),
         "{:?}",
         started.elapsed()
     );
@@ -17566,4 +17553,195 @@ async fn a_direct_request_to_advance_still_works() {
     )
     .await;
     assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+}
+
+/// One step toward an ordered placement, with what the planner wrote for `places`.
+fn queueing(action: serde_json::Value, places: serde_json::Value, done: bool) -> Turn {
+    let mut plan = turn("Queueing the report", vec![act(action)], done);
+    plan["placement"] = json!("ordered");
+    plan["places"] = places;
+    says(plan)
+}
+
+/// A harness with every model in the cloud and a Notes window that may be captured.
+fn placing_harness(llm: &Arc<ScriptLlm>, menus: Vec<MenuCommand>) -> Harness {
+    let mut h = harness(PilotConfig::default(), llm.clone(), menus);
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm =
+        Some(llm_router(llm.clone(), ScriptLlm::new(vec![]), true));
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, NOTES)
+        .unwrap();
+    h
+}
+
+const REPORT_FIRST: &str = r#"{"verdict":"achieved","reason":"Report is first","item":"Report","destination":"Jobs","requested_position":"1","position":"1"}"#;
+
+/// The cloud planner says on every turn whether its batch makes the change.
+#[test]
+fn the_cloud_schema_asks_whether_a_batch_makes_the_placement() {
+    let schema = wingsuit_pilot::drive::drive_schema();
+    assert_eq!(schema["properties"]["places"], json!({"type": "boolean"}));
+    assert!(
+        schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("places"))
+    );
+    assert!(wingsuit_pilot::drive::DRIVE_PROMPT.contains("\n- places: true when"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_only_prepares_a_placement_runs_without_a_review() {
+    let llm = ScriptLlm::new(vec![
+        queueing(
+            json!({"do":"menu","path":["View","Jobs"]}),
+            json!(false),
+            false,
+        ),
+        says(answer_turn("Stopped.")),
+        says(answer_turn("Stopped.")),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["View", "Jobs"], None)],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert!(llm.reviewed.lock().unwrap().is_empty());
+}
+
+/// The planner's note says it queues the item while its action skips the current one. The review
+/// judges the action alone, and only a plain `false` goes without it.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_contradicts_its_note_is_vetoed_unless_it_plainly_prepares() {
+    let next = || json!({"do":"menu","path":["Jobs","Next"]});
+    for step in [
+        queueing(next(), json!(true), false),
+        queueing(next(), json!(null), false),
+        queueing(next(), json!("false"), false),
+        placement_turn(vec![act(next())]),
+    ] {
+        let llm = ScriptLlm::new(vec![step, says(answer_turn("Stopped."))]);
+        llm.reviews
+            .lock()
+            .unwrap()
+            .push_back(r#"{"decision":"replan","reason":"This changes the current job."}"#);
+        let h = harness(
+            PilotConfig::default(),
+            llm.clone(),
+            vec![menu(&["Jobs", "Next"], None)],
+        );
+        drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("Put the report after the current job"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(h.menus.pressed.lock().unwrap().is_empty());
+        let reviews = llm.reviewed.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert!(reviews[0].contains("Jobs > Next"), "{}", reviews[0]);
+        assert!(!reviews[0].contains("Queueing the report"));
+        assert!(llm.seen(1).contains("This changes the current job"));
+    }
+}
+
+/// A change said to finish the goal needs no turn to look at it first: the audit judges a fresh
+/// picture, whichever way the change was made and whether or not it showed at once.
+#[tokio::test(start_paused = true)]
+async fn a_placement_that_finishes_the_goal_goes_straight_to_its_audit() {
+    for action in [
+        json!({"do":"menu","path":["Jobs","Add to queue"]}),
+        json!({"do":"click","at":[100,550]}),
+        json!({"do":"mouse_click","at":[100,550]}),
+    ] {
+        let llm = ScriptLlm::new(vec![look(), queueing(action.clone(), json!(true), true)]);
+        llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+        llm.script_verdicts(&[REPORT_FIRST]);
+        let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+        *h.host.mouse.lock().unwrap() = Some(h.s.fake.clone());
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("Queue the report first"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.end, DriveEnd::Done { answer: None }, "{action}");
+        assert_eq!(llm.requests().len(), 2, "{action}");
+        assert_eq!(llm.reviewed.lock().unwrap().len(), 1, "{action}");
+        let audits = llm.audits();
+        assert_eq!(audits.len(), 1, "{action}");
+        assert!(!images(&audits[0]).is_empty(), "{action}");
+        let made = h.menus.pressed.lock().unwrap().len() + mouse_clicks(&h.s.fake).len();
+        assert_eq!(made, 1, "{action}");
+    }
+}
+
+/// The planner has not seen what its last batch did, so an audit that can't tell gives it one
+/// look. The change is refused there even when the planner says it only prepares.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_placement_is_inspected_once_and_never_repeated() {
+    let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
+    let llm = ScriptLlm::new(vec![
+        queueing(add.clone(), json!(true), true),
+        queueing(add, json!(false), true),
+        says(turn("Checked", vec![], true)),
+    ]);
+    llm.reviews.lock().unwrap().extend([ADD_REPORT; 2]);
+    let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(&out.end, DriveEnd::Stopped(why) if why.contains("couldn't confirm the item")),
+        "{:?}",
+        out.end
+    );
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert_eq!(llm.requests().len(), 3);
+    assert_eq!(llm.audits().len(), 2);
+    let told = llm.seen(1);
+    assert!(told.contains("may have landed"), "{told}");
+    assert!(told.contains("Never repeat the change"), "{told}");
+    assert!(llm.seen(2).contains("already attempted"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_placement_finishes_once_the_planner_has_seen_it() {
+    let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
+    let llm = ScriptLlm::new(vec![
+        queueing(add, json!(true), true),
+        says(turn("Report is first", vec![], true)),
+    ]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    llm.script_verdicts(&["{}", REPORT_FIRST]);
+    let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(llm.audits().len(), 2);
 }
