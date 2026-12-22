@@ -530,14 +530,70 @@ func pillTests() {
 
     test("longer words make a wider pill, up to the label's cap") {
         MainActor.assumeIsolated {
-            let short = PillMetrics.width(for: BarState(kind: .thinking, text: "Finding"))
-            let long = PillMetrics.width(for: BarState(kind: .thinking, text: "Finding the Q4 totals in Numbers"))
+            @MainActor func width(_ text: String) -> CGFloat {
+                PillMetrics.width(for: BarState(kind: .paused, text: text, button: .stop))
+            }
+            let short = width("Paused"), long = width("Agent A paused in Numbers")
             expect(long > short, "\(long) > \(short)")
-            let huge = PillMetrics.width(for: BarState(kind: .thinking, text: String(repeating: "word ", count: 80)))
-            // The words' cap, the spinner's glyph box, two gaps, the Stop and the padding around them.
+            let huge = width(String(repeating: "word ", count: 80))
+            // The words' cap, the glyph box, two gaps, the Stop and the padding around them.
             let cap = 380 + BarContent.glyph + 2 * BarContent.spacing + 26 + Theme.barPadding + BarContent.buttonInset
             expect(huge <= cap + 1, "capped: \(huge)")
         }
+    }
+
+    test("a pill at work keeps one width, and Stop stays in place whatever the step says") {
+        MainActor.assumeIsolated {
+            let long = String(repeating: "word ", count: 80)
+            for kind in [BarKind.thinking, .acting] {
+                for text in ["Clicking", "Checking the page controls in Numbers", long] {
+                    let state = BarState(kind: kind, text: text, button: .stop)
+                    expectEqual(PillMetrics.width(for: state), PillMetrics.workWidth)
+                    expectEqual(renderedSize(BarContent(state: state, workStartedNs: 1)),
+                                CGSize(width: PillMetrics.workWidth, height: DockLayout.height), text)
+                }
+            }
+            @MainActor func draw(_ text: String) -> NSBitmapImageRep? {
+                let state = BarState(kind: .acting, text: text, button: .stop)
+                return ImageRenderer(content: BarContent(state: state).environment(\.motion, false)).cgImage
+                    .map { NSBitmapImageRep(cgImage: $0) }
+            }
+            guard let a = draw("Clicking"), let b = draw(long) else { return expect(false, "drew the pill") }
+            func alpha(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
+                image.colorAt(x: x, y: y)?.alphaComponent ?? 0
+            }
+            let stop = Int(PillMetrics.workWidth - BarContent.buttonInset) - 26
+            let rows = 0..<Int(DockLayout.height)
+            expect(rows.contains { alpha(a, stop + 13, $0) > 0 }, "Stop is there")
+            expect(rows.allSatisfy { y in (stop..<stop + 26).allSatisfy { alpha(a, $0, y) == alpha(b, $0, y) } },
+                   "the same Stop")
+            expect(rows.allSatisfy { y in (stop - 28..<stop).allSatisfy { alpha(b, $0, y) == 0 } },
+                   "long words end before the seconds and Stop")
+        }
+    }
+
+    test("the seconds appear after three seconds of work") {
+        MainActor.assumeIsolated {
+            let start: UInt64 = 5_000_000_000
+            expectEqual(WorkClock.text(since: nil, now: start), nil)
+            expectEqual(WorkClock.text(since: start, now: start - 1), nil)
+            expectEqual(WorkClock.text(since: start, now: start + 2_999_999_999), nil)
+            expectEqual(WorkClock.text(since: start, now: start + 3_000_000_000), "0:03")
+        }
+    }
+
+    test("VoiceOver hears each phase once, then how the request ended") {
+        var voice = PhaseVoice()
+        let clicking = BarState(kind: .acting, text: "Clicking", button: .stop)
+        expectEqual(voice.next(BarState(kind: .thinking, text: "Planning the next step")), "Planning the next step")
+        expectEqual(voice.next(clicking), "Clicking")
+        expectEqual(voice.next(BarState(kind: .acting, text: "Clicking", detail: "2 / 3", button: .stop)), nil,
+                    "the same phase")
+        expectEqual(voice.next(BarState(kind: .idle, text: PillNote.done)), "Done")
+        expectEqual(voice.next(BarState(kind: .idle, text: "")), nil)
+        expectEqual(voice.next(clicking), "Clicking", "the next request")
+        expectEqual(voice.next(BarState(kind: .listening, text: "my words")), nil, "never the person's speech")
+        expectEqual(voice.next(BarState(kind: .listening, text: "", detail: PillNote.done)), "Done")
     }
 
     test("there is no separate idle-circle window: the pill is the one always-present window") {

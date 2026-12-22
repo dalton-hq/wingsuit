@@ -89,6 +89,9 @@ struct PanelMotion: Equatable {
 /// The pill's state changes (the morph): a cross-fade, and the width follows with a spring (under
 /// Reduce Motion it fades and the width changes at once).
 struct BarMotion: Equatable {
+    /// The step words' cross-fade while one agent works.
+    static let wordsFade = 0.12
+
     var fade: Double
     var widthSpring: Double?
 

@@ -226,13 +226,14 @@ struct CursorFlightScene: View {
         let space = MarkSpace(screenFrame: CGRect(origin: .zero, size: size), primaryHeight: size.height)
         let ms: UInt64 = 1_000_000
         let flying = Glide(from: CGPoint(x: 30, y: 110), to: CGPoint(x: 250, y: 70), startNs: 0, durationMs: 180)
-        let landed = Glide(from: CGPoint(x: 260, y: 120), to: CGPoint(x: 400, y: 60), startNs: 0, durationMs: 180)
+        let landed = Glide(from: CGPoint(x: 260, y: 120), to: CGPoint(x: 400, y: 60), startNs: 0, durationMs: 180,
+                           press: true)
         return ZStack(alignment: .topLeading) {
             Theme.appSurface
             SceneBackdrop(scene: "mark-ghost-cursors")
             GhostCursorMark(agent: "A", label: "Clicking Layer mask", state: .working, glide: flying, space: space,
                             frozenNs: 70 * ms)
-            GhostCursorMark(agent: "B", label: "Typing", state: .working, glide: landed, space: space,
+            GhostCursorMark(agent: "B", label: "Clicking Save", state: .working, glide: landed, space: space,
                             frozenNs: 180 * ms + 110 * ms)
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)

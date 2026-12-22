@@ -213,9 +213,10 @@ func reduce(_ s: inout UIState, _ m: CoreMsg, nowNs: UInt64) {
         }
         s.note.barChanged(from: s.bar, to: bar, nowNs: nowNs, quietMarks: !s.waitingOnUser,
                           failedAgents: PillTone.failedAgents(s.panel))
-        // Only a subsequent panel update can confirm completion. The current board may
+        // Without the core's Done, only a subsequent panel update can confirm completion. The current board may
         // still describe a previous task with the same agent name.
-        s.bar = bar
+        // The note shows Done beside the microphone for its moment; the bar itself is at rest.
+        s.bar = bar.kind == .listening && PillNote.saysDone(bar) ? BarState(kind: .listening, text: "") : bar
     case let .overlayDraw(id, mark, ttlMs):
         // Each action can have a fresh id, but an agent has only one visible pointer.
         // A late clear for its old id must leave the new one in place.

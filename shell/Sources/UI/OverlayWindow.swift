@@ -183,16 +183,18 @@ func easeOut(_ t: Double) -> Double {
 }
 
 /// One glide of a ghost cursor from `from` to `to`, over `durationMs`, with an ease-out curve. It flies
-/// a gentle arc, like a glide, not a ruler line; a short trail follows it, and a pulse marks where it
-/// lands, where the action happens.
+/// a gentle arc, like a glide, not a ruler line; a short trail follows it, and a pulse marks a click
+/// where it lands.
 struct Glide: Equatable {
     var from: CGPoint
     var to: CGPoint
     var startNs: UInt64
     var durationMs: Double
+    /// The agent clicks at `to`: a pulse shows there on arrival.
+    var press = false
 
     /// How long the landing pulse lasts after arrival.
-    static let landingMs: Double = 420
+    static let landingMs: Double = 240
     /// The arc's rise, as a share of the trip, and its cap in points.
     static let bow: CGFloat = 0.16
     static let maxBow: CGFloat = 56
@@ -200,13 +202,13 @@ struct Glide: Equatable {
     static let trailLag: Double = 0.32
 
     var settledNs: UInt64 { startNs &+ UInt64(max(durationMs, 0) * 1_000_000) }
-    /// Whether it travels at all: a jump or a stay has no arc, trail or pulse.
+    /// Whether it travels at all: a jump or a stay has no arc or trail.
     var travels: Bool { durationMs > 0 && from != to }
     /// When the last of its motion (the landing pulse) ends.
-    var endNs: UInt64 { travels ? settledNs &+ UInt64(Glide.landingMs * 1_000_000) : settledNs }
+    var endNs: UInt64 { press ? settledNs &+ UInt64(Glide.landingMs * 1_000_000) : settledNs }
 
     func animates(at nowNs: UInt64, motion: Bool, reduceMotion: Bool) -> Bool {
-        motion && !reduceMotion && from != to && nowNs < endNs
+        motion && !reduceMotion && (from != to || press) && nowNs < endNs
     }
 
     /// The arc's control point: off the middle of the trip, up for a sideways trip, sideways for a
@@ -251,7 +253,7 @@ struct Glide: Equatable {
 
     /// The landing pulse's progress (0…1) after arrival, or nil outside it.
     func landing(at nowNs: UInt64) -> Double? {
-        guard travels, nowNs >= settledNs, nowNs < endNs else { return nil }
+        guard press, nowNs >= settledNs, nowNs < endNs else { return nil }
         return Double(nowNs - settledNs) / (Glide.landingMs * 1_000_000)
     }
 
@@ -263,10 +265,16 @@ struct Glide: Equatable {
     }
 
     /// A new glide from wherever the cursor is now. The same target keeps the current glide.
-    func retargeted(to target: CGPoint, nowNs: UInt64, durationMs: Double) -> Glide {
+    func retargeted(to target: CGPoint, nowNs: UInt64, durationMs: Double, press: Bool = false) -> Glide {
         // Fractional frame rounding on a fresh AX read is still the same target.
         if hypot(target.x - to.x, target.y - to.y) < 1 { return self }
-        return Glide(from: position(at: nowNs), to: target, startNs: nowNs, durationMs: durationMs)
+        return Glide(from: position(at: nowNs), to: target, startNs: nowNs, durationMs: durationMs, press: press)
+    }
+
+    /// Another click at the same target: it pulses now, or on arrival while the cursor still travels.
+    func pressedAgain(nowNs: UInt64) -> Glide {
+        nowNs < settledNs ? Glide(from: from, to: to, startNs: startNs, durationMs: durationMs, press: true)
+            : Glide(from: to, to: to, startNs: nowNs, durationMs: 0, press: true)
     }
 }
 
@@ -292,6 +300,12 @@ enum OverlayMotion {
     static func fadesIn(_ mark: Mark) -> Bool {
         if case .ghostCursor = mark { return false }
         return true
+    }
+
+    /// A cursor about to click, by the core's fixed words for it ("A · Clicking Save").
+    static func isClick(_ mark: Mark) -> Bool {
+        guard case let .ghostCursor(agent, _, _, label, .working) = mark else { return false }
+        return label.hasPrefix("\(agent) · Clicking")
     }
 
     static func transition(for mark: Mark) -> AnyTransition {
@@ -343,18 +357,31 @@ final class OverlayModel: ObservableObject {
     @Published var settleTick = 0
     /// Where cards with no target open from: the pill and its attached cards, global top-left.
     @Published var pill: CGRect?
+    /// Each agent's last pointer mark and its target. Kept between the steps of one request, so the
+    /// next cursor travels from there.
+    private var aimed: [String: (mark: UInt64, at: CGPoint)] = [:]
 
     /// A TTL refresh changes expiry in UIState without restarting travel or rebuilding the tag.
-    func update(_ marks: [UInt64: LiveMark], nowNs: UInt64, durationMs: Double) -> Double? {
+    /// `working`: a request is running.
+    func update(_ marks: [UInt64: LiveMark], nowNs: UInt64, durationMs: Double, working: Bool = false) -> Double? {
         let next = marks.sorted { $0.key < $1.key }.map { id, live -> Drawing in
             guard case let .ghostCursor(agent, x, y, _, _) = live.mark else {
                 return Drawing(id: .mark(id), mark: live.mark, shownAtNs: live.shownAtNs)
             }
             let target = CGPoint(x: x, y: y)
+            let press = OverlayMotion.isClick(live.mark)
+            let last = aimed[agent]
             let old = drawings.first { $0.id == .cursor(agent) }?.glide
-            let glide = old?.retargeted(to: target, nowNs: nowNs, durationMs: durationMs)
-                ?? Glide(from: target, to: target, startNs: nowNs, durationMs: 0)
+                ?? last.map { Glide(from: $0.at, to: $0.at, startNs: nowNs, durationMs: 0) }
+            var glide = old?.retargeted(to: target, nowNs: nowNs, durationMs: durationMs, press: press)
+                ?? Glide(from: target, to: target, startNs: nowNs, durationMs: 0, press: press)
+            // A redraw under the same id is the same click.
+            if press, glide == old, last?.mark != id { glide = glide.pressedAgain(nowNs: nowNs) }
+            aimed[agent] = (id, target)
             return Drawing(id: .cursor(agent), mark: live.mark, glide: glide)
+        }
+        if !working {
+            aimed = aimed.filter { agent, _ in next.contains { $0.id == .cursor(agent) } }
         }
         guard drawings != next else { return nil }
         let glides = next.compactMap(\.glide)
@@ -590,7 +617,8 @@ final class OverlayController {
 
     func update(_ state: UIState, nowNs: UInt64 = nowNs()) {
         lastState = state
-        if let delay = model.update(state.marks, nowNs: nowNs, durationMs: cursorSpeedMs) {
+        if let delay = model.update(state.marks, nowNs: nowNs, durationMs: cursorSpeedMs,
+                                    working: state.workStartedNs != nil) {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay) + 20)) { [weak self] in
                 self?.model.settleTick += 1
             }

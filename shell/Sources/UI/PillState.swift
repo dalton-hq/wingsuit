@@ -170,6 +170,13 @@ struct PillNote: Equatable {
         return min(12_000_000_000, max(showNs, length * 1_000_000_000 / 18))
     }
 
+    /// The core's word that the final check confirmed the request: an idle bar's text, or beside
+    /// the microphone in hands-free mode.
+    static func saysDone(_ bar: BarState) -> Bool {
+        bar.kind == .idle && bar.text == done
+            || bar.kind == .listening && bar.text.isEmpty && bar.detail == done
+    }
+
     private var text: String?
     private var untilNs: UInt64 = 0
     private var sources: Set<String> = []
@@ -195,6 +202,14 @@ struct PillNote: Equatable {
             return
         }
         if feedbackDot != nil, next.isEmptyRest, quietMarks { return }
+        if Self.saysDone(next) {
+            self = PillNote()
+            guard !previous.agents.contains(where: { failedAgents.contains($0.agent) }) else { return }
+            text = Self.done
+            sources = Set(previous.agents.map(\.agent))
+            untilNs = nowNs &+ Self.showNs
+            return
+        }
         guard next.kind == .idle || next.isEmptyRest else {
             self = PillNote()
             return
