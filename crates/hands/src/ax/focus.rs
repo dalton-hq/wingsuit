@@ -83,6 +83,53 @@ fn read(win: WindowRef, deadline: Instant) -> Option<(String, Rect)> {
     (frame.w > 0. && frame.h > 0. && Instant::now() <= deadline).then_some((role, frame))
 }
 
+/// Whether the app of `win` has the keyboard focus in a password field. Reads the focused
+/// element's role and subrole only, never its contents or name.
+pub(crate) fn secure(win: WindowRef, deadline: Instant) -> Option<bool> {
+    let read = viewport::Read(deadline);
+    let app = AxMenus::new(win.pid, viewport::BUDGET).ok()?;
+    let field = read.get(&app.app, "AXFocusedUIElement")?;
+    if owner(&read, &field)? != win.pid {
+        return None;
+    }
+    let role = read.text(&field, "AXRole")?;
+    read.prepare(&field)?;
+    let subrole = match attr(&field, "AXSubrole").ok()? {
+        Some(subrole) => Some(borrowed_string(subrole.0)?),
+        None => None,
+    };
+    let secure = settled(&role, subrole.as_deref())?;
+    // A password field counts in any window of the app, a sheet too: the keys go there.
+    if !secure {
+        let window = read.get(&field, "AXWindow")?;
+        if owner(&read, &window)? != win.pid || window_id(&window)? != win.window_id {
+            return None;
+        }
+    }
+    Some(secure)
+}
+
+/// What the role and subrole of the focused element settle: a password field, or a control that
+/// takes no text. A plain text field may be a PIN box by its name, and a page or a group may
+/// only hold the field with the focus: neither is settled.
+fn settled(role: &str, subrole: Option<&str>) -> Option<bool> {
+    const NO_TEXT: [&str; 9] = [
+        "AXButton",
+        "AXCheckBox",
+        "AXLink",
+        "AXList",
+        "AXOutline",
+        "AXPopUpButton",
+        "AXRadioButton",
+        "AXSlider",
+        "AXTable",
+    ];
+    if role == "AXSecureTextField" || subrole == Some("AXSecureTextField") {
+        return Some(true);
+    }
+    NO_TEXT.contains(&role).then_some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +156,40 @@ mod tests {
                  "frame":{"x":-442, "y":301, "w":230, "h":88}}
             ]
         })).unwrap()
+    }
+
+    /// The focused element's answer and the snapshot's `secure` flag never disagree.
+    #[test]
+    fn a_settled_focus_agrees_with_the_snapshot() {
+        for (role, subrole, name, settles) in [
+            ("AXTextField", Some("AXSecureTextField"), "", Some(true)),
+            ("AXTextField", None, "Card CVC", None),
+            ("AXTextArea", None, "Body", None),
+            ("AXComboBox", None, "PIN code", None),
+            ("AXButton", None, "Show password", Some(false)),
+            ("AXOutline", Some("AXSourceList"), "Mailboxes", Some(false)),
+        ] {
+            let mut read = json!({
+                "pid": WINDOW.pid, "window_id": WINDOW.window_id,
+                "elements": [{"element_index": 0, "role": role, "label": name}]
+            });
+            if let Some(subrole) = subrole {
+                read["elements"][0]["subrole"] = json!(subrole);
+            }
+            let snap = crate::cua::parse_window_state(&read).unwrap();
+            let answer = settled(role, subrole);
+            assert_eq!(answer, settles, "{role} {name}");
+            assert!(answer.is_none_or(|secure| secure == snap.elements[0].secure));
+        }
+    }
+
+    /// An app that does not tell its focused field names what holds it.
+    #[test]
+    fn focus_on_a_holder_of_fields_settles_nothing() {
+        for role in ["AXWebArea", "AXGroup", "AXWindow", "AXScrollArea", ""] {
+            assert_eq!(settled(role, None), None, "{role}");
+        }
+        assert_eq!(settled("AXSecureTextField", None), Some(true));
     }
 
     #[test]

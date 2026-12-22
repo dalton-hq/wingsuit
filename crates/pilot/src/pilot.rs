@@ -2416,6 +2416,9 @@ impl Turn {
         else {
             return false;
         };
+        if let Some(secure) = self.shared.driver.secure_focus(win.win).await {
+            return secure;
+        }
         snapshot(&self.shared, &self.ctx, win.win, self.utterance)
             .await
             .is_ok_and(|snap| {
@@ -4080,13 +4083,10 @@ impl drive::DriveHost for PanelHost<'_> {
                 if !self.turn.input_allowed(win) {
                     return Err("stopped".to_string());
                 }
-                let result = match key.as_bytes() {
-                    [letter] if typing && letter.is_ascii_lowercase() => {
-                        driver
-                            .type_front_letter(session, win, char::from(*letter))
-                            .await
-                    }
-                    _ => driver.press_keys(session, win, key).await,
+                let result = if typing {
+                    driver.type_front_text(session, win, key).await
+                } else {
+                    driver.press_keys(session, win, key).await
                 };
                 match result {
                     Ok(out) => done = Ok(out),

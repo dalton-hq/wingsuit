@@ -43,6 +43,11 @@ pub enum DriverCall {
         target: ElementRef,
         text: String,
     },
+    TypeFrontText {
+        session: String,
+        win: WindowRef,
+        text: String,
+    },
     PressKeys {
         session: String,
         win: WindowRef,
@@ -121,6 +126,7 @@ impl DriverCall {
             Self::ClickPoint { .. } => "click_point",
             Self::TypeText { .. } => "type_text",
             Self::TypeSlowly { .. } => "type_slowly",
+            Self::TypeFrontText { .. } => "type_front_text",
             Self::PressKeys { .. } => "press_keys",
             Self::Scroll { .. } => "scroll",
             Self::SetValue { .. } => "set_value",
@@ -152,6 +158,7 @@ impl DriverCall {
             | Self::ClickPoint { session, .. }
             | Self::TypeText { session, .. }
             | Self::TypeSlowly { session, .. }
+            | Self::TypeFrontText { session, .. }
             | Self::PressKeys { session, .. }
             | Self::Scroll { session, .. }
             | Self::SetValue { session, .. }
@@ -214,6 +221,8 @@ struct State {
     page_text: HashMap<WindowRef, (String, String)>,
     /// Where the caret is in a window's text fields ([`FakeDriver::set_text_caret`]).
     text_caret: HashMap<WindowRef, (usize, usize)>,
+    /// What [`Driver::secure_focus`] answers ([`FakeDriver::set_secure_focus`]).
+    secure_focus: Option<bool>,
     /// Where [`Driver::caret_at`] put the caret, in UTF-16 units: typing then goes in there, as
     /// it does in a real text area, and the caret moves on past it.
     typing_at: HashMap<WindowRef, usize>,
@@ -658,6 +667,12 @@ impl FakeDriver {
         };
     }
 
+    /// Whether the keyboard focus is in a password field, as the driver tells it from now on;
+    /// None: it does not know.
+    pub fn set_secure_focus(&self, secure: Option<bool>) {
+        self.lock().secure_focus = secure;
+    }
+
     pub fn calls(&self) -> Vec<DriverCall> {
         self.lock().calls.clone()
     }
@@ -959,6 +974,10 @@ impl Driver for FakeDriver {
         (at == url).then(|| text.clone())
     }
 
+    async fn secure_focus(&self, _win: WindowRef) -> Option<bool> {
+        self.lock().secure_focus
+    }
+
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         if el.secure {
             return None;
@@ -1223,6 +1242,29 @@ impl Driver for FakeDriver {
             s.text_caret.insert(target.win, (units, 0));
         }
         Ok(outcome(Effect::Confirmed, "typed"))
+    }
+
+    async fn type_front_text(
+        &self,
+        session: &str,
+        win: WindowRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::TypeFrontText {
+                session: session.into(),
+                win,
+                text: text.into(),
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        if !self.foreground_allowed(session) {
+            return Err(DriverError::BackgroundUnsupported("text in front".into()));
+        }
+        self.require_window(win)?;
+        Ok(outcome(Effect::Unverifiable, "typed in front"))
     }
 
     async fn press_keys(

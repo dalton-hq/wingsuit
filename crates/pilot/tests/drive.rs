@@ -757,13 +757,18 @@ impl DriveHost for RecHost {
         session: &str,
         win: WindowRef,
         keys: &[String],
-        _typing: bool,
+        typing: bool,
     ) -> Option<Result<ActionOutcome, String>> {
         let fake = self.mouse.lock().unwrap().clone()?;
         fake.set_foreground_allowed(session, true).await.ok()?;
         let mut done = None;
         for key in keys {
-            match fake.press_keys(session, win, key).await {
+            let sent = if typing {
+                fake.type_front_text(session, win, key).await
+            } else {
+                fake.press_keys(session, win, key).await
+            };
+            match sent {
                 Ok(out) => done = Some(Ok(out)),
                 Err(e) => {
                     done = Some(Err(e.to_string()));
@@ -16428,7 +16433,8 @@ async fn after_typing_that_shows_nothing_the_next_turn_sees_the_window() {
     assert!(pictured, "the next turn has a picture");
 }
 
-/// The keys the loop pressed, and whether each went with the foreground allowed.
+/// The keys the loop pressed and the text it typed in front, one item a call, and whether each
+/// went with the foreground allowed.
 fn keys_pressed(fake: &FakeDriver) -> Vec<(String, bool)> {
     let mut front = false;
     fake.calls()
@@ -16439,6 +16445,7 @@ fn keys_pressed(fake: &FakeDriver) -> Vec<(String, bool)> {
                 None
             }
             DriverCall::PressKeys { keys, .. } => Some((keys, front)),
+            DriverCall::TypeFrontText { text, .. } => Some((text, front)),
             _ => None,
         })
         .collect()
@@ -16458,7 +16465,7 @@ fn spot_then(next: serde_json::Value) -> Turn {
 /// Live 2026-12-19: with the person's mouse lent, a page's time field was clicked with it, and
 /// the digits pressed after it went in the background and were lost: the field takes only real
 /// keys. Text typed with no number right after a click with the person's mouse goes to the
-/// window in front, key by key, under the same lend.
+/// window in front, in one call, under the same lend.
 #[tokio::test(start_paused = true)]
 async fn text_typed_after_a_click_with_the_persons_mouse_goes_in_front() {
     let llm = ScriptLlm::new(vec![
@@ -16475,11 +16482,7 @@ async fn text_typed_after_a_click_with_the_persons_mouse_goes_in_front() {
     )
     .await;
     assert_eq!(mouse_asks(&h), 1);
-    let front: Vec<(String, bool)> = ["0", "7", "3", "0", "p"]
-        .iter()
-        .map(|k| (k.to_string(), true))
-        .collect();
-    assert_eq!(keys_pressed(&h.s.fake), front);
+    assert_eq!(keys_pressed(&h.s.fake), [("0730p".to_string(), true)]);
     assert!(
         typed_texts(&h.s.fake).is_empty(),
         "{:?}",
@@ -16536,11 +16539,7 @@ async fn text_for_a_control_clicked_by_number_with_the_mouse_goes_in_front() {
         h.host.as_ref(),
     )
     .await;
-    let front: Vec<(String, bool)> = ["1", "9", "3", "0"]
-        .iter()
-        .map(|k| (k.to_string(), true))
-        .collect();
-    assert_eq!(keys_pressed(&h.s.fake), front);
+    assert_eq!(keys_pressed(&h.s.fake), [("1930".to_string(), true)]);
 }
 
 /// A text field clicked with the person's mouse still takes typing the usual way: it works in
@@ -16618,35 +16617,85 @@ async fn text_on_the_turn_after_a_click_with_the_mouse_goes_in_front() {
         h.host.as_ref(),
     )
     .await;
-    let front: Vec<(String, bool)> = ["1", "9", "3", "0"]
-        .iter()
-        .map(|k| (k.to_string(), true))
-        .collect();
-    assert_eq!(keys_pressed(&h.s.fake), front);
+    assert_eq!(keys_pressed(&h.s.fake), [("1930".to_string(), true)]);
 }
 
-/// Text the keys can't name exactly (capitals, punctuation) is never changed to fit: it goes
-/// the usual way.
+/// Capitals, punctuation and other scripts go in front exactly as written.
 #[tokio::test(start_paused = true)]
-async fn text_with_capitals_after_a_click_with_the_mouse_goes_the_usual_way() {
+async fn text_with_capitals_after_a_click_with_the_mouse_goes_in_front_as_written() {
+    for text in ["Dana Ruiz", "Café #3?", "שלום"] {
+        let llm = ScriptLlm::new(vec![
+            look(),
+            spot_then(json!({"do": "type", "text": text})),
+            says(turn("Set", vec![], true)),
+        ]);
+        let h = mouse_harness(llm.clone());
+        drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("write the name"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(keys_pressed(&h.s.fake), [(text.to_string(), true)]);
+    }
+}
+
+/// A line break would press Return and U+F702 is the left arrow, which text never presses in
+/// front, and long text would hold the person's screen: all go the usual way.
+#[tokio::test(start_paused = true)]
+async fn text_with_keys_or_long_text_after_a_click_with_the_mouse_goes_the_usual_way() {
+    let long = "a".repeat(41);
+    for text in ["Dana\nRuiz", "Dana\u{f702}", long.as_str()] {
+        let llm = ScriptLlm::new(vec![
+            look(),
+            spot_then(json!({"do": "type", "text": text})),
+            says(turn("Set", vec![], true)),
+        ]);
+        let h = mouse_harness(llm.clone());
+        drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("write the name"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            keys_pressed(&h.s.fake).iter().all(|(_, front)| !front),
+            "{:?}",
+            keys_pressed(&h.s.fake)
+        );
+    }
+}
+
+/// A call that failed may have typed a part of the text: it is not sent again, the next turn
+/// hears of it, and a "done" on top of it does not stand.
+#[tokio::test(start_paused = true)]
+async fn text_that_failed_in_front_is_never_sent_again() {
+    let mut done = turn("Set", vec![], true);
+    done["answer"] = json!("It is set.");
     let llm = ScriptLlm::new(vec![
         look(),
-        spot_then(json!({"do": "type", "text": "Dana Ruiz"})),
-        says(turn("Set", vec![], true)),
+        spot_then(json!({"do": "type", "text": "0730p"})),
+        says(done),
     ]);
     let h = mouse_harness(llm.clone());
-    drive(
+    h.s.fake.fail_on(
+        "type_front_text",
+        DriverError::Protocol("the focus moved".into()),
+    );
+    let out = drive(
         &h.s.ctx,
         &mail_win(),
-        &goal("write the name"),
+        &goal("set the time"),
         h.host.as_ref(),
     )
     .await;
-    assert!(
-        keys_pressed(&h.s.fake).iter().all(|(_, front)| !front),
-        "{:?}",
-        keys_pressed(&h.s.fake)
-    );
+    assert_eq!(keys_pressed(&h.s.fake), [("0730p".to_string(), true)]);
+    assert!(typed_texts(&h.s.fake).is_empty());
+    let next = llm.seen(2);
+    assert!(next.contains("the focus moved"), "{next}");
+    assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
 }
 
 /// Return, Escape and chords never go in front: they keep the commit rules of the background.

@@ -373,7 +373,8 @@ pub trait DriveHost: Send + Sync {
     }
     /// Keys for what has focus in `win`, one after another, after a click there with the
     /// person's mouse: each goes to the window in front, under the same lend as the click, and
-    /// the screen is given back after them. `None` when it was never lent.
+    /// the screen is given back after them. With `typing`, each is a stretch of text instead.
+    /// `None` when it was never lent.
     async fn keys_in_front(
         &self,
         _session: &str,
@@ -6814,23 +6815,24 @@ fn mouse_kept(scratch: &Scratch) -> bool {
 /// A spot clicked with the person's mouse.
 const MOUSE_SPOT: &str = "done with the person's mouse: the next picture shows what it did. Text or keys with no number now go to what it focused, in front";
 /// Keys that went to the window in front after a click with the person's mouse.
-const KEYS_IN_FRONT: &str = "typed in front, key by key, into what the mouse click focused: the next picture shows what it took";
+const KEYS_IN_FRONT: &str = "typed in front, as written, into what the mouse click focused: the next picture shows what it took";
 
-/// The keys that type `text` in front, one each: only lowercase letters, digits and spaces,
-/// which the keys name exactly ("0730p" into a time field). Other text is never changed to fit:
-/// it goes the usual way.
+/// `text` as the stretches typed in front, exactly as written ("0730p" into a time field). A
+/// Stop is heard between two stretches. Long text, and text with a line break or another key
+/// that is not a character, goes the usual way.
 fn front_text_keys(text: &str) -> Option<Vec<String>> {
     const MAX_FRONT_TEXT: usize = 40;
-    if text.chars().count() > MAX_FRONT_TEXT {
-        return None;
-    }
-    text.chars()
-        .map(|c| match c {
-            ' ' => Some("space".to_owned()),
-            'a'..='z' | '0'..='9' => Some(c.to_string()),
-            _ => None,
-        })
-        .collect()
+    /// About a second of typing.
+    const STRETCH: usize = 20;
+    let chars: Vec<char> = text.chars().collect();
+    // macOS names its arrow and function keys by the private characters F700 to F8FF.
+    let typed = |c: &char| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c);
+    (chars.len() <= MAX_FRONT_TEXT && chars.iter().all(typed)).then(|| {
+        chars
+            .chunks(STRETCH)
+            .map(|run| run.iter().collect())
+            .collect()
+    })
 }
 
 /// A key that may go in front: one key with no modifier that moves or edits within a field.
@@ -6883,21 +6885,28 @@ async fn keys_in_front(
     scratch.refused = false;
     scratch.wrote = true;
     scratch.break_after = None;
+    // A failure may leave a part of it typed: it counts as sent, and the next turn looks.
+    scratch.tried = true;
+    scratch.pictures = true;
     let done = host
         .keys_in_front(&ctx.session, win.win, &keys, typing)
         .await;
+    let sent = if typing {
+        keys.concat().chars().count()
+    } else {
+        keys.len()
+    };
     ctx.tracer.mark(
         names::DRIVE_POINTER,
         Some(goal.utterance),
         Some(&ctx.name),
-        json!({"front": true, "keys": keys.len(), "ok": matches!(done, Some(Ok(_)))}),
+        json!({"front": true, "keys": sent, "ok": matches!(done, Some(Ok(_)))}),
     );
     match done {
         None => Did::end(false, "stopped", DriveEnd::Cancelled),
         Some(Err(why)) => Did::failed(why),
         Some(Ok(_)) => {
             scratch.front_keys = Some((win.win, at));
-            scratch.pictures = true;
             scratch.delivered = Some(StepOutcome::Done {
                 action: ActionKind::Type,
                 label: spot.map_or("a spot", |e| e.label.as_str()).to_owned(),

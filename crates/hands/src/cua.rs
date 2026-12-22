@@ -259,6 +259,10 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
 /// the first.
 const SLOW_KEY_MS: u64 = 60;
 
+/// The pause between keys typed in front: the shortest that was measured to land every key. With
+/// none, the driver sends several letters as one key press.
+const FRONT_KEY_MS: u64 = 40;
+
 /// cua-driver's code for a call that threw: its text is the only account of why.
 const GENERIC_FAILURE: &str = "tool_invocation_failed";
 
@@ -2130,6 +2134,17 @@ impl Driver for CuaMcpDriver {
         read.await.unwrap_or_default()
     }
 
+    #[cfg(target_os = "macos")]
+    async fn secure_focus(&self, win: WindowRef) -> Option<bool> {
+        if !self.desktop {
+            return None;
+        }
+        let budget = crate::ax::viewport::BUDGET;
+        let deadline = Instant::now() + budget;
+        let read = tokio::task::spawn_blocking(move || crate::ax::focus::secure(win, deadline));
+        tokio::time::timeout(budget, read).await.ok()?.ok()?
+    }
+
     async fn browser_address(&self, win: &WindowInfo) -> Option<String> {
         // list_windows must have just identified this browser. A forged
         // description or stale PID must not initiate an accessibility read.
@@ -2482,19 +2497,29 @@ impl Driver for CuaMcpDriver {
         self.act(session, target.win, "type_text", args).await
     }
 
-    async fn type_front_letter(
+    async fn type_front_text(
         &self,
         session: &str,
         win: WindowRef,
-        letter: char,
+        text: &str,
     ) -> Result<ActionOutcome, DriverError> {
         let channel = self.session(session);
         let mut slot = channel.lock().await;
-        if !letter.is_ascii_lowercase() || !slot.as_ref().is_some_and(|t| t.foreground) {
-            return Err(DriverError::BackgroundUnsupported("literal letter".into()));
+        // The driver presses the real key for a control character (Return).
+        if text.contains(char::is_control) || !slot.as_ref().is_some_and(|t| t.foreground) {
+            return Err(DriverError::BackgroundUnsupported("text in front".into()));
         }
-        let args = json!({"text": letter, "literal": true});
-        self.act_on(&mut slot, win, "type_text", args).await
+        let args = json!({"text": text, "literal": true, "delay_ms": FRONT_KEY_MS});
+        match self.act_on(&mut slot, win, "type_text", args).await {
+            // Every key went out: only the driver's read of the field came up short.
+            Err(DriverError::Protocol(code)) if code == "type_text_incomplete" => Ok(ActionOutcome {
+                ok: true,
+                background: false,
+                effect: Effect::Unconfirmed,
+                detail: String::new(),
+            }),
+            done => done,
+        }
     }
 
     async fn press_keys(

@@ -1552,23 +1552,58 @@ async fn unsupported_driver_version_is_refused() {
 }
 
 #[tokio::test]
-async fn typed_letters_use_literal_text_only_in_the_lent_window() {
+async fn text_in_front_goes_whole_in_one_call_only_in_the_lent_window() {
     let fake = FakeCua::new(&[]);
     let d = fake.driver();
-    assert!(d.type_front_letter("A", TEXTEDIT, 'm').await.is_err());
+    assert!(d.type_front_text("A", TEXTEDIT, "m").await.is_err());
     d.set_foreground_allowed("A", true).await.unwrap();
-    d.type_front_letter("A", TEXTEDIT, 'm').await.unwrap();
+    d.type_front_text("A", TEXTEDIT, "Café 7:30").await.unwrap();
     let args = fake.last_args("type_text");
     assert_eq!(args["delivery_mode"], "foreground");
     assert_eq!(args["window_id"], TEXTEDIT.window_id);
     assert_eq!(args["pid"], TEXTEDIT.pid);
-    assert_eq!(args["text"], "m");
+    assert_eq!(args["text"], "Café 7:30");
     assert_eq!(args["literal"], true);
+    assert_eq!(args["delay_ms"], 40);
+    // A line break would press Return.
+    assert!(d.type_front_text("A", TEXTEDIT, "yes\n").await.is_err());
     d.press_keys("A", TEXTEDIT, "k").await.unwrap();
     assert_eq!(fake.last_args("press_key")["key"], "k");
     d.set_foreground_allowed("A", false).await.unwrap();
-    assert!(d.type_front_letter("A", TEXTEDIT, 'k').await.is_err());
+    assert!(d.type_front_text("A", TEXTEDIT, "k").await.is_err());
     assert_eq!(fake.count("type_text"), 1);
+}
+
+/// The driver reads the field after it typed everything: a short read is not a failure, and a
+/// real failure is told. Neither is sent again.
+#[tokio::test]
+async fn text_in_front_is_never_sent_twice() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.set_foreground_allowed("A", true).await.unwrap();
+    fake.reply_once(
+        "type_text",
+        json!({
+            "isError": true,
+            "structuredContent": {
+                "code": "type_text_incomplete", "effect": "partial",
+                "requested_chars": 5, "delivered_chars": 2
+            }
+        }),
+    );
+    let out = d.type_front_text("A", TEXTEDIT, "0730p").await.unwrap();
+    assert_eq!(out.effect, Effect::Unconfirmed);
+    assert_eq!(fake.count("type_text"), 1);
+    fake.reply_once(
+        "type_text",
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "the focus moved"}],
+            "structuredContent": {"code": "tool_invocation_failed"}
+        }),
+    );
+    assert!(d.type_front_text("A", TEXTEDIT, "0730p").await.is_err());
+    assert_eq!(fake.count("type_text"), 2);
 }
 
 #[tokio::test]
