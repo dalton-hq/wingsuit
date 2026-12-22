@@ -127,8 +127,6 @@ impl StepOutcome {
     }
 }
 
-/// The fastest cursor setting: a brief flash instead of a glide.
-const FLASH_MS: u64 = 50;
 /// A scroll moves this many lines, unless it says how many.
 const SCROLL_LINES: i32 = 5;
 // A wheel event is cheap, but the driver's generic RPC deadline is several seconds.
@@ -311,14 +309,6 @@ impl Landed<'_> {
             Ok(Standing::Moved) => action != ActionKind::Open,
             Ok(Standing::Held) | Err(_) => true,
         })
-    }
-}
-
-/// How long the ghost cursor glides before the action: the cursor speed, or a brief flash.
-pub(crate) fn glide_ms(cursor_speed_ms: u32) -> u64 {
-    match cursor_speed_ms {
-        0 => FLASH_MS,
-        ms => u64::from(ms),
     }
 }
 

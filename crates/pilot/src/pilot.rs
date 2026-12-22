@@ -2514,12 +2514,13 @@ impl Turn {
                 self.shared.agent_state(self.name(), AgentState::Done);
                 // A risky step that may or may not have landed: the bar keeps saying so.
                 let held = lock(&self.cant_tell).take();
-                let ended = held.is_none() && matches!(last, Some(StepOutcome::Done { .. }));
+                let confirmed = held.is_none()
+                    && matches!(last, Some(StepOutcome::Done { .. }))
+                    && self.confirmed();
                 let rest = held.unwrap_or_else(|| rest_bar(&self.cfg));
-                if ended {
-                    let bar = end_bar(&rest, end_words(self.confirmed()));
-                    self.ui.send(CoreMsg::Bar(bar));
-                    // The words show once: no later request brings them back.
+                if confirmed {
+                    self.ui.send(CoreMsg::Bar(done_bar(&rest)));
+                    // The word shows once: no later request brings it back.
                     *lock(&self.shared.last_bar) = Some(rest);
                 } else {
                     self.ui.send(CoreMsg::Bar(rest));
@@ -3304,22 +3305,15 @@ impl Turn {
         if ends.iter().all(|e| e.cancel.is_cancelled()) {
             return;
         }
-        // An agent that never started leaves its part undone.
-        let words = (ends.len() == names.len())
-            .then(|| AgentEnd::words(&ends))
-            .flatten();
-        let notice = AgentEnd::notice(ends, &self.shared.status.borrow());
-        let words = words.filter(|_| notice.is_none());
-        let GroupNotice { bar, reply } =
-            notice.unwrap_or_else(|| GroupNotice::new(rest_bar(&self.cfg)));
+        let confirmed = AgentEnd::all_confirmed(&ends, names.len());
+        let GroupNotice { bar, reply } = AgentEnd::notice(ends, &self.shared.status.borrow())
+            .unwrap_or_else(|| GroupNotice::new(rest_bar(&self.cfg)));
         if self.task.is_none() {
             *lock(&self.shared.last_bar) = Some(bar.clone());
             *lock(&self.shared.drive_ask) = reply;
         }
-        self.shared.bar(match words {
-            Some(words) => end_bar(&bar, words),
-            None => bar,
-        });
+        self.shared
+            .bar(if confirmed { done_bar(&bar) } else { bar });
     }
 
     /// One agent's shares, in order. A share that names an app starts there, launching the app
@@ -3375,7 +3369,7 @@ impl Turn {
         AgentEnd {
             cancel: self.cancel().clone(),
             notice,
-            confirmed: matches!(last, Some(StepOutcome::Done { .. })).then_some(confirmed),
+            confirmed: confirmed && matches!(last, Some(StepOutcome::Done { .. })),
         }
     }
 
@@ -4268,16 +4262,18 @@ struct AgentEnd {
     /// A finished agent can still be stopped while its peers are running.
     cancel: CancellationToken,
     notice: Option<GroupNotice>,
-    /// Its work is done: whether the final check confirmed all of it. `None` for any other end.
-    confirmed: Option<bool>,
+    /// Its work is done, and the final check confirmed all of it.
+    confirmed: bool,
 }
 
 impl AgentEnd {
-    /// The words the group's request ends on. `None` when an agent did not finish its part.
-    fn words(ends: &[Self]) -> Option<&'static str> {
-        let done = |end: &Self| end.confirmed.filter(|_| !end.cancel.is_cancelled());
-        let all: Option<Vec<bool>> = ends.iter().map(done).collect();
-        all.map(|all| end_words(all.into_iter().all(|confirmed| confirmed)))
+    /// Every one of the request's `agents` did its part, confirmed, with nothing left to say.
+    /// An agent that never started has no end here.
+    fn all_confirmed(ends: &[Self], agents: usize) -> bool {
+        ends.len() == agents
+            && ends
+                .iter()
+                .all(|end| end.confirmed && end.notice.is_none() && !end.cancel.is_cancelled())
     }
 
     fn notice(ends: Vec<Self>, status: &PilotStatus) -> Option<GroupNotice> {
@@ -4505,21 +4501,13 @@ fn rest_bar(cfg: &PilotConfig) -> BarState {
     }
 }
 
-fn end_words(confirmed: bool) -> &'static str {
-    if confirmed {
-        copy::DONE
-    } else {
-        copy::UNCONFIRMED
-    }
-}
-
-/// The rest bar with the words a finished request ends on. The shell shows them for a moment.
-fn end_bar(rest: &BarState, words: &str) -> BarState {
+/// The rest bar with the word a confirmed request ends on. The shell shows it for a moment.
+fn done_bar(rest: &BarState) -> BarState {
     let mut bar = rest.clone();
     match bar.kind {
         // The text of a listening bar is the person's speech.
-        BarKind::Listening => bar.detail = Some(words.into()),
-        _ => bar.text = words.into(),
+        BarKind::Listening => bar.detail = Some(copy::DONE.into()),
+        _ => bar.text = copy::DONE.into(),
     }
     bar
 }
@@ -4597,7 +4585,7 @@ mod tests {
             AgentEnd {
                 cancel: CancellationToken::new(),
                 notice: Some(notice),
-                confirmed: None,
+                confirmed: false,
             }
         };
         let mut status = PilotStatus::default();
@@ -4631,7 +4619,7 @@ mod tests {
         assert_eq!(choose(vec![detached], &status), None);
     }
 
-    /// "Done" needs every agent's own confirmed end. A stopped or failed one leaves no words.
+    /// "Done" needs every agent's own confirmed end.
     #[test]
     fn a_group_says_done_only_when_every_agent_confirmed_its_part() {
         let end = |confirmed| AgentEnd {
@@ -4639,24 +4627,23 @@ mod tests {
             notice: None,
             confirmed,
         };
-        for (first, second, words) in [
-            (Some(true), Some(true), Some("Done")),
-            (Some(true), Some(false), Some("Couldn’t confirm")),
-            (Some(true), None, None),
-        ] {
-            assert_eq!(AgentEnd::words(&[end(first), end(second)]), words);
-        }
-        let stopped = end(Some(true));
+        assert!(AgentEnd::all_confirmed(&[end(true), end(true)], 2));
+        assert!(!AgentEnd::all_confirmed(&[end(true), end(false)], 2));
+        assert!(!AgentEnd::all_confirmed(&[end(true)], 2), "one never ran");
+        let stopped = end(true);
         stopped.cancel.cancel();
-        assert_eq!(AgentEnd::words(&[end(Some(true)), stopped]), None);
+        assert!(!AgentEnd::all_confirmed(&[end(true), stopped], 2));
+        let mut unsure = end(true);
+        unsure.notice = Some(GroupNotice::new(bar_idle()));
+        assert!(!AgentEnd::all_confirmed(&[end(true), unsure], 2));
     }
 
-    /// The words never take the place of the person's speech on a listening bar.
+    /// The word never takes the place of the person's speech on a listening bar.
     #[test]
-    fn the_end_words_go_beside_the_microphone_in_always_mode() {
-        let idle = end_bar(&bar_idle(), copy::DONE);
+    fn done_goes_beside_the_microphone_in_always_mode() {
+        let idle = done_bar(&bar_idle());
         assert_eq!((idle.text.as_str(), idle.detail), ("Done", None));
-        let listening = end_bar(&bar_listening(""), copy::DONE);
+        let listening = done_bar(&bar_listening(""));
         assert_eq!(listening.text, "");
         assert_eq!(listening.detail.as_deref(), Some("Done"));
     }

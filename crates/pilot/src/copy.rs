@@ -6,10 +6,8 @@ use crate::web::Browser;
 
 pub const CONFIRM_SUBTITLE: &str = "Say stop to cancel";
 pub const STOPPED: &str = "Stopped";
-/// How a finished request ends on the pill: the final check confirmed it.
+/// How a request ends on the pill when the final check confirmed it.
 pub const DONE: &str = "Done";
-/// The same end when no check confirmed the result.
-pub const UNCONFIRMED: &str = "Couldn’t confirm";
 pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
 /// A macOS prompt (a permission alert, a password sheet) is the user's to answer: never acted in.

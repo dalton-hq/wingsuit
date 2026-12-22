@@ -557,13 +557,13 @@ async fn a_polite_app_request_cannot_become_text_in_the_current_editor() {
 
 const ACHIEVED: &str = r#"{"verdict":"achieved","reason":"it shows"}"#;
 
-/// "Done" needs the final check's own yes. A check with no answer says that instead. In Always
-/// mode the words sit beside the microphone, never in place of the person's speech.
+/// "Done" needs the final check's own yes. A check with no answer leaves the pill at rest. In
+/// Always mode the word sits beside the microphone, never in place of the person's speech.
 #[tokio::test(start_paused = true)]
-async fn the_pill_ends_on_what_the_final_check_said() {
-    for (script, words) in [
-        (&[GLOW, DONE, ACHIEVED][..], copy::DONE),
-        (&[GLOW, DONE][..], copy::UNCONFIRMED),
+async fn the_pill_says_done_only_when_the_final_check_confirmed_it() {
+    for (script, word) in [
+        (&[GLOW, DONE, ACHIEVED][..], Some(copy::DONE)),
+        (&[GLOW, DONE][..], None),
     ] {
         for listen_mode in [ListenMode::Hold, ListenMode::Always] {
             let cfg = PilotConfig {
@@ -574,11 +574,12 @@ async fn the_pill_ends_on_what_the_final_check_said() {
             panel(&p, "Illuminate the illustration").await;
             assert_eq!(board_clicks(&p.fake), ["m:0"], "{:?}", status(&p));
             let bar = p.ui.rec.bars().pop().unwrap();
-            let shown = match listen_mode {
-                ListenMode::Always => bar.detail.as_deref(),
-                _ => Some(bar.text.as_str()),
+            let (text, detail) = match listen_mode {
+                ListenMode::Always => ("", word),
+                _ => (word.unwrap_or_default(), None),
             };
-            assert_eq!(shown, Some(words), "{listen_mode:?}: {bar:?}");
+            assert_eq!(bar.text, text, "{listen_mode:?}: {bar:?}");
+            assert_eq!(bar.detail.as_deref(), detail, "{listen_mode:?}: {bar:?}");
         }
     }
 }
