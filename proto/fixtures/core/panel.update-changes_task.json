@@ -10,6 +10,7 @@
         "window_id": 30
       },
       "title": "Font size",
+      "goal": "Adjust the font",
       "state": "working",
       "steps": [
         {

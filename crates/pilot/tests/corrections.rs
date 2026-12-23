@@ -239,6 +239,26 @@ fn script_after_a_step() -> Arc<ScriptLlm> {
 
 // ---------------------------------------------------------------- corrections
 
+#[tokio::test(start_paused = true)]
+async fn only_an_accepted_correction_changes_the_panel_goal() {
+    let delay = Duration::from_secs(5);
+    let llm = ScriptLlm::slow(vec![
+        (delay, resize()),
+        (delay, resize()),
+        (Duration::ZERO, finished()),
+    ]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    say(&p, 1, "Update my note").await;
+    until(|| llm.seen().len() == 1).await;
+    let goal = || status(&p).progress_panel().agents[0].goal.clone();
+    assert_eq!(goal().as_deref(), Some("Update a note"));
+    panel_text(&p, "Actually, format the text").await;
+    until(|| llm.seen().len() == 2).await;
+    assert_eq!(goal().as_deref(), Some("Format text"));
+    idle(&p).await;
+    assert_eq!(goal(), None);
+}
+
 /// Breaks if a correction spoken over a running loop waits in the queue as a new request
 /// instead of reaching the loop's goal.
 #[tokio::test(start_paused = true)]
@@ -480,7 +500,7 @@ async fn a_reply_to_the_loops_question_keeps_the_correction() {
             Box::new(move |_| ask.clone())
         }),
         (Duration::ZERO, Box::new(move |_| ask.clone())),
-        (Duration::ZERO, resize()),
+        (ms(100), resize()),
         (Duration::ZERO, finished()),
     ]);
     let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
@@ -489,6 +509,9 @@ async fn a_reply_to_the_loops_question_keeps_the_correction() {
     until(|| llm.seen().len() == 3).await;
     idle(&p).await;
     type_in(&p, "two sizes").await;
+    until(|| llm.seen().len() == 4).await;
+    let panel = status(&p).progress_panel();
+    assert_eq!(panel.agents[0].goal.as_deref(), Some("Reduce the size"));
     idle(&p).await;
 
     let seen = llm.seen();
