@@ -12,6 +12,8 @@ const SIDE: f64 = 200.;
 const ROWS: usize = 12;
 /// How far a light turn of the wheel goes: no multiple of a row, as on a real page.
 const NOTCH: f64 = 100.;
+/// The rows that are not like the others, where a list has some.
+const ODD: [usize; 2] = [3, 8];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -21,6 +23,10 @@ enum Kind {
     Told,
     /// Boxes that tell their state, in a window that lists only the rows near its view.
     Near,
+    /// Boxes that tell their state, two of them in rows of a strong colour.
+    Tinted,
+    /// Boxes that tell their state, one of them wider than the others.
+    Wider,
     /// Boxes that get another name once ticked, in rows that fold, listed only near the view.
     Renamed,
     /// Buttons that read the same on or off: only their look tells.
@@ -63,10 +69,10 @@ impl List {
     fn view(&self) -> (WindowSnapshot, Vec<u8>) {
         let side = SIDE as usize;
         let mut pixels = vec![255u8; side * side * 4];
-        let mut dark = |x: f64, y: f64, w: f64, h: f64| {
+        let mut fill = |x: f64, y: f64, w: f64, h: f64, shade: u8| {
             for py in y.max(0.) as usize..(y + h).clamp(0., SIDE) as usize {
                 for px in x as usize..(x + w) as usize {
-                    pixels[(py * side + px) * 4..][..3].fill(20);
+                    pixels[(py * side + px) * 4..][..3].fill(shade);
                 }
             }
         };
@@ -76,7 +82,9 @@ impl List {
         let mut y = -self.scrolled;
         for &(row, on) in &self.rows {
             let (role, label) = match self.kind {
-                Kind::Drawn | Kind::Told | Kind::Near | Kind::Asks => ("AXCheckBox", "Viewed"),
+                Kind::Drawn | Kind::Told | Kind::Near | Kind::Tinted | Kind::Wider | Kind::Asks => {
+                    ("AXCheckBox", "Viewed")
+                }
                 Kind::Renamed if !on => ("AXCheckBox", "Not Viewed"),
                 Kind::Renamed => ("AXCheckBox", "Viewed"),
                 Kind::Lit => ("AXButton", "Like"),
@@ -86,11 +94,18 @@ impl List {
             let frame = Rect {
                 x: 20.,
                 y: y + 5.,
-                w: 14.,
+                w: if self.kind == Kind::Wider && row == ODD[0] {
+                    30.
+                } else {
+                    14.
+                },
                 h: 14.,
             };
             let mut control = el(row as u32 + 1, role, label, frame);
-            if matches!(self.kind, Kind::Told | Kind::Near | Kind::Asks) {
+            if matches!(
+                self.kind,
+                Kind::Told | Kind::Near | Kind::Tinted | Kind::Wider | Kind::Asks
+            ) {
                 control.value = Some(if on { "1" } else { "0" }.into());
             }
             // One row past each edge is listed too.
@@ -98,12 +113,15 @@ impl List {
             {
                 elements.push(control);
             }
-            dark(20., y + 5., 14., 2.);
+            if self.kind == Kind::Tinted && ODD.contains(&row) {
+                fill(0., y, SIDE, 40., 150);
+            }
+            fill(20., y + 5., 14., 2., 20);
             if on || (self.kind == Kind::Hovers && self.pressed.last() == Some(&row)) {
-                dark(20., y + 5., 14., 14.);
+                fill(20., y + 5., 14., 14., 20);
             }
             // Every row looks its own.
-            dark(40., y + 5., 5. + 3. * row as f64, 10.);
+            fill(40., y + 5., 5. + 3. * row as f64, 10., 20);
             y += self.height(on);
         }
         if self.kind == Kind::Asks && !self.pressed.is_empty() {
@@ -155,7 +173,13 @@ fn list(
                 Kind::Leaves => list.rows.retain(|(id, _)| *id != row),
                 Kind::Adds | Kind::Hovers | Kind::Asks => {}
                 // A second press takes the first one back.
-                Kind::Drawn | Kind::Told | Kind::Near | Kind::Renamed | Kind::Lit => {
+                Kind::Drawn
+                | Kind::Told
+                | Kind::Near
+                | Kind::Tinted
+                | Kind::Wider
+                | Kind::Renamed
+                | Kind::Lit => {
                     for (id, on) in &mut list.rows {
                         *on ^= *id == row;
                     }
@@ -311,6 +335,24 @@ async fn a_row_listed_as_another_folds_does_not_stop_it() {
         assert_eq!(pressed(&list), wanted, "from {scrolled}: {said}");
         assert!(said.contains("none like it is left"), "{said}");
         assert_eq!(llm.requests().len(), 2, "{said}");
+    }
+}
+
+/// One that reads as the others did, in a row of another colour or of another size, is left alone:
+/// the model hears it and looks, where it heard before that none was left.
+#[tokio::test(start_paused = true)]
+async fn one_that_only_looks_different_is_not_said_to_be_done() {
+    for (kind, left) in [(Kind::Tinted, &ODD[..]), (Kind::Wider, &ODD[..1])] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, kind, &[], 0.);
+        h.s.fake.pointer_only(LIST);
+        h.s.fake.points_land(LIST);
+        let said = press_them(&h, &list).await;
+        let wanted: Vec<usize> = (0..ROWS).filter(|row| !left.contains(row)).collect();
+        assert_eq!(pressed(&list), wanted, "{said}");
+        assert!(!said.contains("none like it is left"), "{said}");
+        assert!(said.contains("look different"), "{said}");
+        assert!(llm.requests().len() > 2, "the model looks: {said}");
     }
 }
 
