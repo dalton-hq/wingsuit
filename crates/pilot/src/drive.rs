@@ -6341,6 +6341,17 @@ async fn act_one(
                 Err(did) => return did,
             }
         }
+        // A window seen as a picture draws what its tree leaves out: the next picture tells.
+        let document = obs.page.then(|| embedded::page(&obs.snap, &obs.hidden).0);
+        let visible = document.as_ref().unwrap_or(&obs.snap);
+        if scratch.picture.is_some() && is_thin(ctx, win, &obs.snap, visible, obs.page) {
+            scratch.delivered = Some(acted.stepped.out);
+            scratch.pictures = true;
+            return Did {
+                flow: Flow::Look,
+                ..Did::ok(SENT_ONCE)
+            };
+        }
         scratch.cant_tell = Some(t.clone());
         return Did::end(false, "stopped: uncertain delivery", DriveEnd::Stopped(t));
     }
@@ -7227,6 +7238,9 @@ async fn keys_in_front(
     // A failure may leave a part of it typed: it counts as sent, and the next turn looks.
     scratch.tried = true;
     scratch.pictures = true;
+    if typing {
+        step::show_press(ctx, win, at, ActionKind::Type);
+    }
     let done = host
         .keys_in_front(&ctx.session, win.win, &keys, typing)
         .await;
@@ -7624,6 +7638,9 @@ impl<'a> Earlier<'a> {
 
 /// A press or a click that changed only how its control looks.
 const LOOKS_DIFFERENT: &str = "done: it looks different now, though no text says how. Never press it again unless a picture shows it did not take";
+
+/// A press that may send something, in a window whose text can't tell what it did.
+const SENT_ONCE: &str = "pressed once: only the next picture shows what it did. Never press it again unless that picture shows it did not take";
 
 /// How a control is clicked at its centre.
 #[derive(Debug, Clone, Copy)]

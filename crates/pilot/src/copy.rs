@@ -85,6 +85,7 @@ pub const THINKING: &str = "Thinking";
 pub fn step_text(action: ActionKind, label: &str) -> String {
     match action {
         ActionKind::Click => format!("Clicking {label}"),
+        ActionKind::Type if label.is_empty() => "Typing".into(),
         ActionKind::Type => format!("Typing in {label}"),
         ActionKind::Scroll => format!("Scrolling {label}"),
         ActionKind::Open => format!("Opening {label}"),

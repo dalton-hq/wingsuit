@@ -90,6 +90,35 @@ async fn a_box_seen_only_in_the_picture_is_filled_in_one_turn() {
     assert_eq!(images(&reqs[1].1), [(1600, 1200)]);
 }
 
+/// A Return the window's text says nothing of is told by the next picture: the run goes on, and
+/// the key is pressed once.
+#[tokio::test(start_paused = true)]
+async fn a_return_in_a_drawn_window_is_checked_in_the_next_picture() {
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Searching",
+            vec![act(json!({"do": "key", "keys": "return"}))],
+            false,
+        )),
+        says(answer_turn("The first row reads CAT.")),
+    ]);
+    let (h, _) = seeing(&llm, drawn(), true);
+    let out = drive(
+        &h.s.ctx,
+        &drawn().info,
+        &goal("search and read the first row"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(out.cant_tell.is_none(), "{out:?}");
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2, "{out:?}");
+    assert_eq!(images(&reqs[1].1).len(), 1);
+    let seen = llm.seen(1);
+    assert!(seen.contains("only the next picture shows"), "{seen}");
+}
+
 /// The prompt teaches that batch for any app.
 #[test]
 fn the_prompt_fills_a_box_with_no_number_in_one_batch() {
@@ -261,7 +290,8 @@ async fn a_menu_s_item_is_chosen_by_its_words_in_the_turn_that_opens_the_menu() 
     assert_eq!(llm.requests().len(), 1);
     let reviewed = llm.reviewed.lock().unwrap();
     assert!(
-        reviewed[0].contains(r#""gesture":"right""#) && reviewed[0].contains("Add to jobs"),
+        reviewed[0].contains(r#""gesture":"right""#)
+            && reviewed[0].contains(r#""menu_item":"Add to jobs""#),
         "{}",
         reviewed[0]
     );
