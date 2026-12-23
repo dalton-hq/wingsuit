@@ -61,6 +61,7 @@ use crate::vision::{PressMark, press_mark};
 use crate::web::{self, WebRequest};
 use observation::Standing;
 
+mod aftermath;
 mod compact;
 mod destination;
 pub(crate) mod edit;
@@ -4067,6 +4068,8 @@ struct Scratch {
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
     /// picture, so it never spends a turn only to look again.
     pictures: bool,
+    /// What the last batch did to the screen, for the next turn's picture.
+    aftermath: aftermath::Aftermath,
     /// Show this window once after a failed command or missing target.
     recover: Option<WindowRef>,
     /// Window, view digest and command label for the last unsuccessful attempt.
@@ -8994,6 +8997,7 @@ async fn run(
             && !hidden
             && (deep
                 || scratch.pictures
+                || (sees && scratch.aftermath.changed)
                 || came_in_front
                 || recover
                 || (sees && obs.screen_read.is_some()));
@@ -9081,6 +9085,9 @@ async fn run(
                 }
             }
         }
+        // What this turn saw, for the audit of a "done" judged from it, without the ring.
+        let seen = image.as_ref().map(|(png, _)| png.clone());
+        let image = scratch.aftermath.ringed(win, image, &mut obs.text);
         let text = turn_text(
             goal,
             checklist.as_deref(),
@@ -9090,8 +9097,6 @@ async fn run(
             turn,
             limits.max_turns,
         );
-        // What this turn saw, for the audit of a "done" judged from it.
-        let seen = image.as_ref().map(|(png, _)| png.clone());
         let mut span = span.attr("image", json!(image.is_some()));
         if here.is_some() {
             span = span.attr(
@@ -9939,6 +9944,8 @@ async fn run(
         };
         // A recovery picture applies to one accepted turn.
         scratch.recover = None;
+        // The turn that planned this batch saw what the one before it did.
+        scratch.aftermath = aftermath::Aftermath::default();
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
@@ -10279,6 +10286,16 @@ async fn run(
                 )
             {
                 quiet_press = Some(hist.clone());
+            }
+            if did.ok {
+                scratch.aftermath.note(
+                    act,
+                    &obs,
+                    scratch.picture,
+                    scratch.delivered.as_ref(),
+                    was,
+                    win,
+                );
             }
             actions.observe(
                 act,
