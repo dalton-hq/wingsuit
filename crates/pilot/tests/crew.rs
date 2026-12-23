@@ -341,7 +341,10 @@ async fn the_panel_follows_each_share_and_the_next_queued_request() {
     until(|| brain.goals().len() == 4).await;
     let panel = status(&p).progress_panel();
     assert_eq!(panel.agents.len(), 1);
-    assert_eq!(panel.agents[0].goal.as_deref(), Some("Summarize a document"));
+    assert_eq!(
+        panel.agents[0].goal.as_deref(),
+        Some("Summarize a document")
+    );
     assert!(panel.agents[0].app.is_empty());
     assert!(!format!("{panel:?}").contains("private"));
     idle(&p).await;
