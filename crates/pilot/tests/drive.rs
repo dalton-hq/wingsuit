@@ -17774,6 +17774,44 @@ async fn an_unconfirmed_placement_is_inspected_once_and_never_repeated() {
     assert!(llm.seen(2).contains("already attempted"));
 }
 
+/// An app that only adds at the end takes two changes: the review knows the first one does not
+/// finish the goal, and moving the item it added is no repeat of it.
+#[tokio::test(start_paused = true)]
+async fn an_item_added_at_the_end_is_then_moved_to_its_position() {
+    let (add, up) = (["Jobs", "Add to queue"], ["Jobs", "Move up"]);
+    let llm = ScriptLlm::new(vec![
+        queueing(json!({"do":"menu","path":add}), json!(true), false),
+        queueing(json!({"do":"menu","path":up}), json!(true), true),
+    ]);
+    const MOVE_REPORT: &str = r#"{"requested":"","evidence":"Report is last","reason":"Moves the report","expects_reply":false,"decision":"proceed","item":"Report","destination":"Jobs","moves":true}"#;
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([ADD_REPORT, MOVE_REPORT]);
+    llm.script_verdicts(&[REPORT_FIRST]);
+    let h = placing_harness(&llm, vec![menu(&add, None), menu(&up, None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 2);
+    let reviews = llm.reviewed.lock().unwrap();
+    assert!(
+        reviews[0].contains(r#""finishes_goal":false"#),
+        "{}",
+        reviews[0]
+    );
+    assert!(
+        reviews[1].contains(r#""finishes_goal":true"#),
+        "{}",
+        reviews[1]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unconfirmed_placement_finishes_once_the_planner_has_seen_it() {
     let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
