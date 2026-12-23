@@ -303,6 +303,8 @@ final class AppController: NSObject {
     private let mic = MicCapture()
     private var inputMonitor: MicInputMonitor?
     private var microphoneUID = ""
+    /// `Speaker.enabled`: only then is there an own voice to take out of the mic.
+    private var readsAloud = false
     private let transcriber = Transcriber()
     /// Which engine transcribes (the core's `stt.engine`). Apple's runs only while it says apple.
     private var stt = SttSwitch()
@@ -653,6 +655,8 @@ final class AppController: NSObject {
         switch msg {
         case let .speak(text):
             speaker.speak(text, settings: state.settings)
+        case let .bar(bar):
+            if Speaker.interrupted(by: bar, echoCancelled: mic.cancelsEcho) { speaker.stop() }
         case let .ocrRequest(request, pngPath, origin):
             OCR.recognize(request: request, pngPath: pngPath, origin: origin) { [weak self] reply in
                 self?.send(reply)
@@ -681,12 +685,14 @@ final class AppController: NSObject {
                 pill.orientationChanged(PillOrientation(setting: state.settings["bar.orientation"]))
             }
             let previousUID = microphoneUID
+            let readAloud = readsAloud
+            readsAloud = Speaker.enabled(state.settings)
             microphoneUID = state.settings[settingsKey(for: .microphone)]?.stringValue ?? ""
             let mode = ListenMode(setting: state.settings["general.listen_mode"])
             // Always on from a snapshot opens the mic only if it is already granted: no prompt here.
             let wasOpen = session.micOpen
             if mode != session.mode { apply(session.setMode(mode), tNs: now, userInitiated: false) }
-            if previousUID != microphoneUID, wasOpen { refreshInputs(force: true) }
+            if previousUID != microphoneUID || readAloud != readsAloud, wasOpen { refreshInputs(force: true) }
         default:
             break
         }
@@ -735,7 +741,7 @@ final class AppController: NSObject {
         case .open:
             let route = settingsModel.inputs.route(microphoneUID)
             do {
-                try mic.start(route: route)
+                try mic.start(route: route, cancelEcho: readsAloud)
                 let fellBack = route.preferredID != nil && mic.deviceID != route.preferredID
                 settingsModel.failedInputUID = fellBack ? microphoneUID : nil
             } catch {

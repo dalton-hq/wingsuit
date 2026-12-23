@@ -14,6 +14,12 @@ final class Speaker {
     private let synth = AVSpeechSynthesizer()
     private let voice = AVSpeechSynthesisVoice(language: "en-US")
 
+    /// Whether `bar` says the user is talking over the voice. Only with echo cancellation: without
+    /// it the words can be the voice's own.
+    static func interrupted(by bar: BarState, echoCancelled: Bool) -> Bool {
+        echoCancelled && bar.kind == .listening && !bar.text.isEmpty
+    }
+
     /// Says `text` if the setting is on, cutting off anything still being said.
     func speak(_ text: String, settings: [String: JSONValue]) {
         guard Self.enabled(settings), !text.isEmpty else { return }
