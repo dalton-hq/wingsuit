@@ -102,8 +102,8 @@ struct Sample {
     control: Element,
     /// How it looked. `None` when the window can't be captured.
     look: Option<Look>,
-    /// It is a box or switch whose state the read doesn't carry: only its look tells it.
-    blind: bool,
+    /// Its value tells its state. For any other control only the look does.
+    told: bool,
     window: Rect,
     /// The part of the window that shows the page, or the whole window.
     area: Rect,
@@ -127,15 +127,16 @@ impl Sample {
             && e.selected == self.control.selected
     }
 
-    /// Those still to press: they read as the sample did, and where a press goes by its place or
-    /// only the look tells a state, the whole control shows and looks as the sample did.
+    /// Those in view still to press: they read as the sample did, and where a press goes by its
+    /// place or only the look tells a state, they look as it did too.
     fn left<'a>(&'a self, view: &'a View, route: Route) -> Vec<&'a Element> {
         let all = view.controls.iter();
-        let mut left: Vec<&Element> = all.filter(|e| self.reads_left(e)).collect();
-        if route == Route::Press && !self.blind {
+        let mut left: Vec<&Element> = all
+            .filter(|e| self.reads_left(e) && self.shows_whole(&e.frame))
+            .collect();
+        if route == Route::Press && self.told {
             return left;
         }
-        left.retain(|e| self.shows_whole(&e.frame));
         let Some(look) = &self.look else {
             return left;
         };
@@ -163,17 +164,20 @@ impl Sample {
             && f.y + f.h <= area.y + area.h + NEAR
     }
 
-    /// Whether more that may still need the press are listed beyond the view on that side.
-    fn beyond(&self, view: &View, up: bool) -> bool {
-        let (top, bottom) = (self.area.y, self.area.y + self.area.h);
-        let mut left = view.controls.iter().filter(|e| self.reads_left(e));
-        left.any(|e| {
-            if up {
-                e.frame.y < top + EDGE
-            } else {
-                e.frame.y + e.frame.h > bottom - EDGE
-            }
-        })
+    /// Whether `e` lies past the view on that side.
+    fn beyond(&self, e: &Element, up: bool) -> bool {
+        if up {
+            e.frame.y < self.area.y + EDGE
+        } else {
+            e.frame.y + e.frame.h > self.area.y + self.area.h - EDGE
+        }
+    }
+
+    /// Whether there may be more to press on that side: one is listed there, or the view still
+    /// shows the kind, done or not. A long list may list only the rows near its view.
+    fn more(&self, view: &View, up: bool) -> bool {
+        self.kin(view)
+            .any(|e| self.shows_whole(&e.frame) || (self.reads_left(e) && self.beyond(e, up)))
     }
 
     /// The column the controls are in: the wheel turns over what holds them.
@@ -186,22 +190,14 @@ impl Sample {
     }
 }
 
-/// What one press did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Effect {
-    /// The control is no longer as the sample was, or is gone.
-    Done,
-    /// Something changed, and the control still is as it was.
-    Elsewhere,
-    Nothing,
-}
-
 /// Why the run ended.
 enum Ended {
     /// None is left, from one end of the view to the other.
     All,
-    /// The controls stay as they were after a press: only those in view were pressed, once each.
+    /// Nothing would tell the pressed ones from the others in another view.
     Stay,
+    /// One press changed how all the others look, or took them all away.
+    Covered,
     /// A press did nothing.
     NoEffect(Option<String>),
     /// The background did not reach them and the person kept their mouse.
@@ -215,8 +211,9 @@ enum Ended {
 impl Ended {
     fn why(&self) -> String {
         match self {
-            Self::All => "none like it is left, from one end to the other".into(),
-            Self::Stay => "they look and read the same after a press, so only those in view were pressed, once each. Check the image, and scroll on yourself if there are more".into(),
+            Self::All => "none like it is left, up or down. Any with another name was left alone".into(),
+            Self::Stay => "they may look and read the same after a press, so only those in view were pressed, once each. Check the image, and scroll on yourself if there are more".into(),
+            Self::Covered => "the last press changed how all the others look, as when something opens over them. Look before going on: there may be more".into(),
             Self::NoEffect(None) => "the last press changed nothing. Check the image before pressing that one again".into(),
             Self::NoEffect(Some(error)) => format!("the last press did not go through ({error})"),
             Self::MouseKept => MOUSE_KEPT.into(),
@@ -330,12 +327,22 @@ pub(super) async fn press_all(
             .shot
             .as_deref()
             .and_then(|shot| Look::of(shot, window, control.frame)),
-        blind: stateless_toggle(&control),
+        told: control
+            .value
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
         window,
         area: page_area.unwrap_or(window),
         control,
     };
-    if sample.blind && sample.look.is_none() {
+    // What is cut off or out of view has no look or size to hold the others against.
+    if !sample.shows_whole(&sample.control.frame) {
+        return Did::guided(
+            "that one is not all in view, so nothing was pressed. Point at one that is, or scroll to it first",
+        )
+        .looking();
+    }
+    if sample.look.is_none() && stateless_toggle(&sample.control) {
         return Did::guided(
             "this window doesn't say which of these are on, and it can't be seen, so none was pressed. Press only those you know are off, one by one",
         );
@@ -350,10 +357,11 @@ pub(super) async fn press_all(
     // Whether this route changed anything yet: one that never did is given up for the next.
     let mut lands = false;
     let mut pressed = 0usize;
-    // Where the controls are that stay as they were after their press.
-    let mut spent: Vec<[i64; 4]> = Vec::new();
+    // Where those are that were pressed and still read as before. One can look different only
+    // while the pointer is on it.
+    let mut tapped: Vec<[i64; 4]> = Vec::new();
     let mut up = false;
-    let mut above = sample.beyond(&view, true);
+    let mut above = sample.kin(&view).any(|e| sample.beyond(e, true));
     let mut empty = 0;
     let ended = loop {
         if ctx.cancel.is_cancelled() {
@@ -362,14 +370,19 @@ pub(super) async fn press_all(
         if deadline.passed() {
             break Ended::Time;
         }
+        let left = sample.left(&view, route);
+        // A pressed one looks as before again, or the only one pressed may be about to.
+        let stay = left.iter().any(|e| tapped.contains(&whole(&e.frame)))
+            || (pressed == 1 && !tapped.is_empty());
         match ticket.standing(ctx) {
             Ok(Standing::Current) => {}
             Ok(Standing::Held) => break Ended::Held,
             // Every press is planned on a fresh read, so a view that moved is only read again.
             Ok(Standing::Moved) => {
-                if !spent.is_empty() {
+                if stay {
                     break Ended::Stay;
                 }
+                tapped.clear();
                 if let Err(end) = ticket.rebase(ctx) {
                     return Did::end(false, "stopped", end);
                 }
@@ -381,18 +394,18 @@ pub(super) async fn press_all(
             }
             Err(end) => return Did::end(false, "stopped", end),
         }
-        let next = sample
-            .left(&view, route)
+        let others = left.len() > 1;
+        let next = left
             .into_iter()
-            .find(|e| !spent.contains(&whole(&e.frame)))
+            .find(|e| !tapped.contains(&whole(&e.frame)))
             .cloned();
         let Some(target) = next else {
-            if !spent.is_empty() {
+            if stay {
                 break Ended::Stay;
             }
-            let more = sample.beyond(&view, up);
-            empty += usize::from(!more);
-            let mut end = !more && empty > EMPTY_SCREENS;
+            tapped.clear();
+            empty = if sample.more(&view, up) { 0 } else { empty + 1 };
+            let mut end = empty > EMPTY_SCREENS;
             if !end {
                 let wheel = Act {
                     verb: Verb::Scroll,
@@ -433,10 +446,7 @@ pub(super) async fn press_all(
         let at = target.frame.center();
         (scratch.refused, scratch.tried) = (false, true);
         let sent = if route == Route::Press {
-            // An offscreen row's coordinates can point into another app.
-            if target.frame.shows_in(&sample.area) && sample.area.contains(at.0, at.1) {
-                step::show_press(ctx, win, at, ActionKind::Click);
-            }
+            step::show_press(ctx, win, at, ActionKind::Click);
             let target = ElementRef::from_element(win.win, &target);
             ctx.driver
                 .click(&ctx.session, &target)
@@ -455,6 +465,9 @@ pub(super) async fn press_all(
         } else {
             SETTLE
         };
+        let places = |v: &View| sample.kin(v).map(|e| whole(&e.frame)).collect::<Vec<_>>();
+        let (place, were) = (whole(&target.frame), places(&view));
+        let turn = were.iter().position(|p| *p == place);
         let started = Instant::now();
         let mut last: Option<View> = None;
         let seen = loop {
@@ -467,26 +480,27 @@ pub(super) async fn press_all(
                 Ok(now) => now,
                 Err(why) => break Err(why),
             };
-            let place = whole(&target.frame);
-            let still = sample
-                .left(&now, route)
-                .iter()
-                .any(|e| whole(&e.frame) == place);
-            let effect = if !still || sample.kin(&now).count() < sample.kin(&view).count() {
-                Effect::Done
-            } else if now.differs(&view) || shows(&view, &now, window, at) {
-                Effect::Elsewhere
+            let are = places(&now);
+            // It is where it was, or in its turn among them when the press moved the list.
+            let same = if are.contains(&place) {
+                Some(place)
             } else {
-                Effect::Nothing
+                turn.and_then(|turn| are.get(turn).copied())
             };
+            let still = are.len() >= were.len()
+                && sample
+                    .left(&now, route)
+                    .iter()
+                    .any(|e| Some(whole(&e.frame)) == same);
+            let landed = !still || now.differs(&view) || shows(&view, &now, window, at);
             // The next press is placed on this view, so the list must have come to rest in it.
             let rests = !last.as_ref().unwrap_or(&view).differs(&now);
-            if (effect == Effect::Done && rests) || started.elapsed() >= settle {
-                break Ok((effect, now));
+            if (!still && rests) || started.elapsed() >= settle {
+                break Ok((still, landed, now));
             }
             last = Some(now);
         };
-        let (effect, now) = match seen {
+        let (still, landed, now) = match seen {
             Ok(seen) => seen,
             // The press led away from the page, or closed the window.
             Err(why) => {
@@ -494,43 +508,52 @@ pub(super) async fn press_all(
                 break Ended::Gone(why);
             }
         };
-        let before = std::mem::replace(&mut view, now);
-        match effect {
-            Effect::Done => {
-                pressed += 1;
-                lands = true;
+        view = now;
+        if landed {
+            pressed += 1;
+            lands = true;
+            let moved = places(&view) != were;
+            // Something opened over them: what is behind it is not to be pressed.
+            if others
+                && sample.left(&view, route).is_empty()
+                && (!moved || sample.kin(&view).next().is_none())
+            {
+                break Ended::Covered;
             }
-            Effect::Elsewhere => {
-                pressed += 1;
-                lands = true;
-                spent.push(whole(&target.frame));
-                // Moved as well: nothing tells which of them was pressed.
-                let places = |v: &View| sample.kin(v).map(|e| whole(&e.frame)).collect::<Vec<_>>();
-                if places(&before) != places(&view) {
+            if moved {
+                // Nothing tells which of them was pressed.
+                if still {
                     break Ended::Stay;
                 }
+                tapped.clear();
+            } else if sample
+                .kin(&view)
+                .any(|e| whole(&e.frame) == place && sample.reads_left(e))
+            {
+                tapped.push(place);
             }
-            // Sent again another way only while nothing ever landed this way, the window can be
-            // seen, and a second one could do no harm.
-            Effect::Nothing if lands || risk.is_some() || view.shot.is_none() => {
-                break Ended::NoEffect(sent.err());
-            }
-            Effect::Nothing => match route {
-                Route::Press => route = Route::Point,
-                Route::Point => {
-                    match borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Spots).await {
-                        Ok(true) => route = Route::Mouse,
-                        Ok(false) => break Ended::MouseKept,
-                        Err(did) => return did,
-                    }
-                    // The person may have used the window while they were asked.
-                    view = match reads.view(ctx, win).await {
-                        Ok(view) => view,
-                        Err(why) => break Ended::Gone(why),
-                    };
+            continue;
+        }
+        // Sent again another way only while nothing ever landed this way, the window can be
+        // seen, and a second one could do no harm.
+        if lands || risk.is_some() || view.shot.is_none() {
+            break Ended::NoEffect(sent.err());
+        }
+        match route {
+            Route::Press => route = Route::Point,
+            Route::Point => {
+                match borrow_mouse(ctx, win, host, scratch, goal, MouseCause::Spots).await {
+                    Ok(true) => route = Route::Mouse,
+                    Ok(false) => break Ended::MouseKept,
+                    Err(did) => return did,
                 }
-                Route::Mouse => break Ended::NoEffect(sent.err()),
-            },
+                // The person may have used the window while they were asked.
+                view = match reads.view(ctx, win).await {
+                    Ok(view) => view,
+                    Err(why) => break Ended::Gone(why),
+                };
+            }
+            Route::Mouse => break Ended::NoEffect(sent.err()),
         }
     };
     // Whatever it did, the next turn sees the window, and where the caret went is unknown.

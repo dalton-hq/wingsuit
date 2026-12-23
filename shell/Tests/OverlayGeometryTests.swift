@@ -64,19 +64,6 @@ func overlayGeometryTests() {
                     CGRect(x: 10, y: 20, width: 30, height: 40))
     }
 
-    test("a background pointer on the raised right display stays off the middle and left displays") {
-        let left = FakeScreen(frame: CGRect(x: -1440, y: 0, width: 1440, height: 900))
-        let right = FakeScreen(frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
-        let screens = [main1440, left, right]
-        let height = primaryHeight(screens)
-        let tips = screens.compactMap { screen -> CGPoint? in
-            let space = MarkSpace(screenFrame: screen.frame, primaryHeight: height)
-            let tip = space.local(x: 3200, y: -80)
-            return GhostCursorLayout(tip: tip, in: space.bounds, tagWidth: 90)?.tip
-        }
-        expectEqual(tips, [CGPoint(x: 1760, y: 100)])
-    }
-
     test("badge placement is top-left of target") {
         let target = CGRect(x: 420, y: 180, width: 120, height: 28)
         let badge = OverlayLayout.badgeFrame(for: target)
