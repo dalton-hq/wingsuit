@@ -818,7 +818,10 @@ async fn a_spot_is_clicked_by_the_window_s_size_as_it_is_now() {
     let press = || {
         says(turn(
             "Opening",
-            vec![act(json!({"do": "mouse_click", "at": [800, 100]}))],
+            vec![
+                act(json!({"do": "mouse_click", "at": [800, 100]})),
+                act(json!({"do": "wait"})),
+            ],
             false,
         ))
     };
@@ -835,7 +838,7 @@ async fn a_spot_is_clicked_by_the_window_s_size_as_it_is_now() {
         large.info.frame.h *= 2.;
         h.s.fake.add_window(large);
     };
-    tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), grows);
+    let (_, ()) = tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), grows);
     let at: Vec<_> = mouse_clicks(&h.s.fake)
         .iter()
         .map(|(x, y, _)| (*x, *y))

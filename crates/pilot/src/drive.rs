@@ -1764,6 +1764,17 @@ async fn observe(
             "I can no longer verify the requested window.".into(),
         ));
     }
+    // The pixels are taken now, so their spots belong to the size the window has now.
+    let sized;
+    let win = if snap.info.frame.w > 0. && snap.info.frame.h > 0. {
+        sized = WindowInfo {
+            frame: snap.info.frame,
+            ..win.clone()
+        };
+        &sized
+    } else {
+        win
+    };
     let typed = ctx.typed_secrets();
     let cloud = ctx
         .llm
