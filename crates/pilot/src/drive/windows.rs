@@ -8,7 +8,7 @@ use location::{Place, focused, label, location, number, screen, wanted_screen};
 
 /// Literal text to enter is never an app hint. Apostrophes inside words are
 /// ordinary letters, including in a dictated “it’s in Dia”.
-fn request_words(text: &str) -> String {
+pub(crate) fn request_words(text: &str) -> String {
     let mut visible = String::new();
     let mut close = None;
     for ch in text.chars() {

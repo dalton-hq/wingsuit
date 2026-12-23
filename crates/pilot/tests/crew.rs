@@ -270,8 +270,7 @@ fn harness(brain: Brain) -> (P, Arc<Brain>) {
     )
 }
 
-/// Asks in the panel's Ask field and waits for every agent to finish.
-async fn ask(p: &P, text: &str) {
+async fn submit(p: &P, text: &str) {
     send(
         p,
         wingsuit_pilot::events::PilotEvent::UserTask {
@@ -280,6 +279,11 @@ async fn ask(p: &P, text: &str) {
         },
     )
     .await;
+}
+
+/// Asks in the panel's Ask field and waits for every agent to finish.
+async fn ask(p: &P, text: &str) {
+    submit(p, text).await;
     idle(p).await;
 }
 
@@ -311,6 +315,39 @@ const GROCERIES: &str = "write a grocery list in Notes";
 const FLIGHTS: &str = "look up flights to Denver in Safari";
 
 // ---------------------------------------------------------------- separate tasks, separate agents
+
+#[tokio::test(start_paused = true)]
+async fn the_panel_follows_each_share_and_the_next_queued_request() {
+    let (p, brain) = harness(
+        Brain::new()
+            .shares(&[(Some("Notes"), GROCERIES), (Some("Safari"), FLIGHTS)])
+            .word(GROCERIES, "milk")
+            .word(FLIGHTS, "Denver flights")
+            .word("Summarize the private document", "summary"),
+    );
+    submit(&p, "Organize the trip").await;
+    until(|| brain.of("loop").len() >= 3).await;
+    type_task(&p, "next", "Summarize the private document", None).await;
+    until(|| !status(&p).progress_panel().footer.is_empty()).await;
+    let panel = status(&p).progress_panel();
+    assert_eq!(panel.agents[0].agent, "A");
+    assert_eq!(panel.agents[0].goal.as_deref(), Some("Write a list"));
+    assert_eq!(panel.agents[1].agent, "B");
+    assert_eq!(panel.agents[1].goal.as_deref(), Some("Find information"));
+    for text in ["trip", "grocery", "Denver", "private"] {
+        assert!(!format!("{panel:?}").contains(text));
+    }
+
+    until(|| brain.goals().len() == 4).await;
+    let panel = status(&p).progress_panel();
+    assert_eq!(panel.agents.len(), 1);
+    assert_eq!(panel.agents[0].goal.as_deref(), Some("Summarize a document"));
+    assert!(panel.agents[0].app.is_empty());
+    assert!(!format!("{panel:?}").contains("private"));
+    idle(&p).await;
+    let finished = status(&p).progress_panel();
+    assert!(finished.agents.iter().all(|a| a.goal.is_none()));
+}
 
 #[tokio::test(start_paused = true)]
 async fn two_separate_tasks_in_two_apps_run_as_two_agents_at_once() {
@@ -545,7 +582,14 @@ async fn shares_in_the_same_app_go_to_one_agent_in_order() {
             .word(EGGS, "eggs"),
     );
     let said = "write a grocery list in Notes and also add eggs to the list in notes";
-    ask(&p, said).await;
+    submit(&p, said).await;
+    until(|| brain.goals().len() == 2).await;
+    let first = status(&p).progress_panel();
+    assert_eq!(first.agents[0].goal.as_deref(), Some("Write a list"));
+    until(|| brain.goals().len() == 3).await;
+    let second = status(&p).progress_panel();
+    assert_eq!(second.agents[0].goal.as_deref(), Some("Add an item"));
+    idle(&p).await;
     assert_eq!(
         typed_in(&p.fake),
         vec![(NOTES, "milk".to_string()), (NOTES, "eggs".to_string())]
@@ -641,6 +685,7 @@ async fn stop_all_stops_every_agent_of_the_request() {
     .await;
     // The request was shared, and both loops are thinking about their first turn.
     until(|| brain.of("loop").len() >= 3).await;
+    assert_eq!(status(&p).progress_panel().agents.len(), 2);
     send(
         &p,
         wingsuit_pilot::events::PilotEvent::Hotkey {
@@ -651,6 +696,7 @@ async fn stop_all_stops_every_agent_of_the_request() {
     .await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     idle(&p).await;
+    assert!(status(&p).progress_panel().agents.is_empty());
     assert!(typed_in(&p.fake).is_empty(), "{:?}", typed_in(&p.fake));
     assert!(
         cards(&p).iter().all(|(_, _, s)| *s != AgentState::Done),

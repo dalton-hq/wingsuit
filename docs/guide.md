@@ -114,6 +114,8 @@ If one step depends on another, ask for them in order. For example, “Find the 
 
 Each agent keeps its letter and color on the pointer, label, pill and progress panel. A is sky blue, B is purple, C is mint and D is pink. Settings supports up to eight agents. Click an agent's window button to see its work, or Stop on its row to cancel that agent.
 
+Open the panel to see each active agent’s goal above its current step. For example, **Summarize a page** stays visible while the step changes from **Planning the next step** to **Reading the window**. Hiding steps keeps the goals visible. Wingsuit uses short, general labels to keep names, typed values and other private details out of the goal.
+
 `./install.sh --pull-models` downloads the local models (about 13 GB, with [Ollama](https://ollama.com/download) installed and running).
 
 ### How it decides

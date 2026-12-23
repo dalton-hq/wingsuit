@@ -136,9 +136,11 @@ func protoTests() {
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/panel.update-changes_task.json")))
         guard case let .panel(on) = changing else { return expect(false, "not a panel: \(changing)") }
         expectEqual(on.changesTask, true)
+        expectEqual(on.agents.first?.goal, "Adjust the font")
         let plain = try ProtoCoding.decode(
             CoreMsg.self, from: Data(contentsOf: fixturesDir.appendingPathComponent("core/panel.update.json")))
         guard case let .panel(off) = plain else { return expect(false, "not a panel: \(plain)") }
+        expectEqual(off.agents.first?.goal, nil)
         expectEqual(off.changesTask, false)
         let encoded = jsonDict(try ProtoCoding.encode(plain))
         expect(encoded?["changes_task"] == nil, "changes_task on the wire: \(String(describing: encoded))")
