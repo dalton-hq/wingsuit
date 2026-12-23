@@ -9051,9 +9051,8 @@ async fn run(
             || came_in_front
             || recover
             || (sees && obs.screen_read.is_some());
-        let seeing = !checking_batch
-            && !hidden
-            && (needs_picture || (sees && scratch.aftermath.changed));
+        let seeing =
+            !checking_batch && !hidden && (needs_picture || (sees && scratch.aftermath.changed));
         let image = if seeing {
             turn_image(ctx, win, &obs, here.is_some()).await
         } else {
