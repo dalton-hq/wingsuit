@@ -201,6 +201,7 @@ impl Env {
         std::fs::read_to_string(self.voxtral_dir().join("pid"))
             .ok()
             .map(|s| s.trim().to_string())
+            .filter(|pid| !pid.is_empty())
     }
 }
 
