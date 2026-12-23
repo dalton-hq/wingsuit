@@ -198,13 +198,12 @@ async fn a_thin_windows_picture_does_not_wait_for_the_other_reads() {
         h.host.as_ref(),
     )
     .await;
-    let calls: Vec<_> = h
-        .s
-        .fake
-        .calls()
-        .into_iter()
-        .zip(h.s.fake.call_times())
-        .collect();
+    let calls: Vec<_> =
+        h.s.fake
+            .calls()
+            .into_iter()
+            .zip(h.s.fake.call_times())
+            .collect();
     let at = |wanted: fn(&DriverCall) -> bool| -> Vec<_> {
         calls
             .iter()
