@@ -15,7 +15,7 @@ impl Placement {
         match self {
             Self::None => "",
             Self::Destination => {
-                "\nRequire visible evidence of every requested item in its destination. Report the item and destination in the evidence fields. A proposed action or shortcut is insufficient."
+                "\nRequire visible evidence of every requested item in its destination. Report the item and destination in the evidence fields. A proposed action or shortcut is insufficient. When the list goes on past what the window shows, so the item may sit out of view, the app's own message on screen that it was added is evidence too, if the agent's last action was made on that very item. Where the place it would be in is in view, it has to show there."
             }
             Self::Ordered => {
                 "\nVerify every item and its exact requested position in the destination. In requested_position and position use the same normalized rank or relative location for the goal and the observed result respectively. Include visible evidence of the rank or neighboring items in reason. Leave position blank when unconfirmed. A generic confirmation cannot prove order. If order is unclear, request inspection without repeating the action."
