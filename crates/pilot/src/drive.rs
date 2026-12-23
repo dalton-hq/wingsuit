@@ -8612,6 +8612,11 @@ async fn run(
         // Use this observation's visibility for both input and capture.
         win.on_screen = obs.snap.info.on_screen;
         win.other_desktop = obs.snap.info.other_desktop;
+        // A picture's spots are mapped onto the window's size as it is now.
+        let frame = obs.snap.info.frame;
+        if frame.w > 0. && frame.h > 0. {
+            win.frame = frame;
+        }
         if win.other_desktop
             && !hidden
             && host.can_present(win.win)

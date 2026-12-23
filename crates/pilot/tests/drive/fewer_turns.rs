@@ -811,3 +811,34 @@ async fn a_drag_that_finishes_the_goal_goes_straight_to_the_audit() {
     assert_eq!(llm.requests().len(), 2);
     assert_eq!(llm.audits().len(), 1);
 }
+
+/// A window that changed its size during the run is clicked where its picture shows the spot now.
+#[tokio::test(start_paused = true)]
+async fn a_spot_is_clicked_by_the_window_s_size_as_it_is_now() {
+    let press = || {
+        says(turn(
+            "Opening",
+            vec![act(json!({"do": "mouse_click", "at": [800, 100]}))],
+            false,
+        ))
+    };
+    let llm = ScriptLlm::new(vec![press(), press(), says(turn("Opened", vec![], true))]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let (h, _) = seeing(&llm, drawn(), true);
+    let (target, asked) = (drawn().info, goal("open the large view"));
+    let grows = async {
+        while mouse_clicks(&h.s.fake).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut large = drawn();
+        large.info.frame.w *= 2.;
+        large.info.frame.h *= 2.;
+        h.s.fake.add_window(large);
+    };
+    tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), grows);
+    let at: Vec<_> = mouse_clicks(&h.s.fake)
+        .iter()
+        .map(|(x, y, _)| (*x, *y))
+        .collect();
+    assert_eq!(at, [(400., 50.), (800., 100.)]);
+}
