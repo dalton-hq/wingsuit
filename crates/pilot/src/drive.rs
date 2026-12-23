@@ -974,7 +974,7 @@ fn with_more(mut schema: Value) -> Value {
 const NO_CONTROLS: &str = "This window lists nothing to press: it is likely a view that hides its controls, such as a player or a full-screen video. A menu command that does the whole job still works here. Only for a control it does not show, such as a search box, press escape alone first to leave the view.\n";
 
 /// What [`with_spot_drags`] tells the model.
-const SPOT_DRAGS: &str = "\nTo move something with no number, drag between two spots in this turn's image: {\"do\": \"drag\", \"at\": [312, 400], \"to_at\": [312, 260]}. To put a row of a list before another one, let go on the top edge of that one. It is often the only way to change an order the app draws itself.";
+const SPOT_DRAGS: &str = "\nTo move something with no number, drag between two spots in this turn's image: {\"do\": \"drag\", \"at\": [312, 400], \"to_at\": [312, 260]}. To put a row of a list before another one, let go on the top edge of that one. It is often the only way to change an order the app draws itself. When placement is \"ordered\" and the image shows both the item and others already waiting in the list, make this drag your placement: from the item, wherever it is in the window, straight to its position in the list. That adds and orders it in one change, where a menu that adds it at the end needs a second one. When the list is empty or out of view, or the app did not take the drag, place it the usual way.";
 
 /// The schema with a drag between two spots, for a provider whose grammar has room for it.
 fn with_spot_drags(mut schema: Value) -> Value {
