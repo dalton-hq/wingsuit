@@ -19,8 +19,8 @@ const SETTLE: Duration = Duration::from_millis(800);
 const NEAR: f64 = 1.5;
 /// A control this close to the edge of the view may go on beyond it.
 const EDGE: f64 = 2.0;
-/// Screens in a row without one before the end is taken as reached, when none is listed beyond.
-const EMPTY_SCREENS: usize = 1;
+/// Screens in a row without one before the model decides whether to go on.
+const EMPTY_SCREENS: usize = 8;
 
 /// Whether `act` presses every control like its target.
 pub(super) fn wanted(act: &Act) -> bool {
@@ -57,6 +57,17 @@ impl View {
                     != (&b.role, &b.label, &b.value, b.selected, b.enabled)
                     || whole(&a.frame) != whole(&b.frame)
             })
+    }
+
+    /// Whether anything is at another place than in `other`.
+    fn shifted(&self, other: &View) -> bool {
+        let places = |v: &View| {
+            v.controls
+                .iter()
+                .map(|e| whole(&e.frame))
+                .collect::<Vec<_>>()
+        };
+        places(self) != places(other)
     }
 }
 
@@ -117,6 +128,14 @@ impl Sample {
 
     fn kin<'a>(&'a self, view: &'a View) -> impl Iterator<Item = &'a Element> {
         view.controls.iter().filter(|e| self.is_kin(e))
+    }
+
+    /// What every control of its role reads, in order: one that gets another name keeps its turn.
+    fn reads<'a>(&self, view: &'a View) -> Vec<(&'a str, Option<&'a str>, bool)> {
+        let peers = view.controls.iter().filter(|e| e.role == self.control.role);
+        peers
+            .map(|e| (e.label.as_str(), e.value.as_deref(), e.selected))
+            .collect()
     }
 
     /// One of its kind that reads as the sample did.
@@ -194,6 +213,8 @@ impl Sample {
 enum Ended {
     /// None is left, from one end of the view to the other.
     All,
+    /// None in a row of screens, and the view goes on.
+    Far,
     /// Nothing would tell the pressed ones from the others in another view.
     Stay,
     /// One press changed how all the others look, or took them all away.
@@ -212,6 +233,7 @@ impl Ended {
     fn why(&self) -> String {
         match self {
             Self::All => "none like it is left, up or down. Any with another name was left alone".into(),
+            Self::Far => "none like it in the last screens, and the view goes on. Scroll on if there may be more".into(),
             Self::Stay => "they may look and read the same after a press, so only those in view were pressed, once each. Check the image, and scroll on yourself if there are more".into(),
             Self::Covered => "the last press changed how all the others look, as when something opens over them. Look before going on: there may be more".into(),
             Self::NoEffect(None) => "the last press changed nothing. Check the image before pressing that one again".into(),
@@ -362,8 +384,11 @@ pub(super) async fn press_all(
     // while the pointer is on it.
     let mut tapped: Vec<[i64; 4]> = Vec::new();
     let mut up = false;
-    let mut above = sample.kin(&view).any(|e| sample.beyond(e, true));
-    let mut empty = 0;
+    // Any control up there will do: a browser lists only those near its view. A link of one point,
+    // at the top of many pages, is hidden there and not scrolled past.
+    let mut controls = view.controls.iter();
+    let above = controls.any(|e| e.frame.w > EDGE && sample.beyond(e, true));
+    let (mut empty, mut far) = (0, false);
     let ended = loop {
         if ctx.cancel.is_cancelled() {
             return stopped();
@@ -406,6 +431,7 @@ pub(super) async fn press_all(
             tapped.clear();
             empty = if sample.more(&view, up) { 0 } else { empty + 1 };
             let mut end = empty > EMPTY_SCREENS;
+            far |= end;
             if !end {
                 let wheel = Act {
                     verb: Verb::Scroll,
@@ -429,15 +455,15 @@ pub(super) async fn press_all(
                 };
                 // Rows that look alike can hide in the picture that the view moved, and without
                 // a picture only the controls tell.
-                end = places(&now) == places(&view)
-                    && (!did.ok || (now.shot.is_none() && !now.differs(&view)));
+                end =
+                    !now.shifted(&view) && (!did.ok || (now.shot.is_none() && !now.differs(&view)));
                 view = now;
             }
             if end {
                 // ponytail: what was above the start is reached by going back up past what is
                 // done. Jump there by the page's own scroll position if that gets slow.
-                if up || !std::mem::take(&mut above) {
-                    break Ended::All;
+                if up || !above {
+                    break if far { Ended::Far } else { Ended::All };
                 }
                 up = true;
                 empty = 0;
@@ -471,6 +497,9 @@ pub(super) async fn press_all(
         };
         let (place, were) = (whole(&target.frame), places(&view));
         let turn = were.iter().position(|p| *p == place);
+        let read = sample.reads(&view);
+        let peers = view.controls.iter().filter(|e| e.role == target.role);
+        let nth = peers.map(|e| whole(&e.frame)).position(|p| p == place);
         let started = Instant::now();
         let mut last: Option<View> = None;
         let seen = loop {
@@ -490,7 +519,14 @@ pub(super) async fn press_all(
             } else {
                 turn.and_then(|turn| are.get(turn).copied())
             };
-            let still = are.len() >= were.len()
+            // It reads otherwise in its turn, after the same ones: others that came into the list
+            // since don't hide that it changed.
+            let reads = sample.reads(&now);
+            let changed = nth.is_some_and(|n| {
+                reads.get(..n) == read.get(..n) && reads.get(n).is_some_and(|r| *r != read[n])
+            });
+            let still = !changed
+                && are.len() >= were.len()
                 && sample
                     .left(&now, route)
                     .iter()
