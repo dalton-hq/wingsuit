@@ -7091,8 +7091,8 @@ async fn click_point(
     host: &dyn DriveHost,
     goal: &Goal,
 ) -> Result<Option<Result<(), String>>, Did> {
+    step::show_press(ctx, win, (x, y), ActionKind::Click);
     let clicked = if front {
-        step::show_press(ctx, win, (x, y), ActionKind::Click);
         host.click_in_front(&ctx.session, win.win, x, y, press)
             .await
             .map(|done| done.map(drop))
@@ -7394,6 +7394,7 @@ async fn scroll_at(
         scratch.refused = false;
         // The next turn sees where the view is.
         scratch.pictures = true;
+        step::show_press(ctx, win, at, ActionKind::Scroll);
         let sent = ctx
             .driver
             .scroll_point(&ctx.session, win.win, at, direction, lines)
@@ -8189,10 +8190,8 @@ async fn by_pointer(
         Ok(false) => return Err(changed()),
         Err(end) => return Err(Did::end(false, "stopped", end)),
     }
-    // The pointer shows where the person's mouse is about to click.
-    if front {
-        step::show_press(ctx, win, (x, y), ActionKind::Click);
-    }
+    // Show the rechecked target even when the page takes a background click.
+    step::show_press(ctx, win, (x, y), ActionKind::Click);
     let clicked = if opens_menu {
         match host.menu_in_front(&ctx.session, win.win, x, y).await {
             Some(Ok(titles)) if !titles.is_empty() => {

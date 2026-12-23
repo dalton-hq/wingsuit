@@ -233,6 +233,8 @@ async fn boxes_whose_state_only_shows_are_all_ticked_in_one_turn_and_none_is_unt
         // The look, the one plan, and nothing for the clicks or the scrolls between them.
         assert_eq!(llm.requests().len(), 2, "{said}");
         assert_eq!(mouse_asks(&h), 0, "the background was enough");
+        assert_eq!(mouse_clicks(&h.s.fake).len(), off.len());
+        assert_background_cursors(&h);
     }
 }
 
@@ -246,6 +248,10 @@ async fn controls_that_change_or_leave_are_each_pressed_once() {
         let said = press_them(&h, &list).await;
         let wanted: Vec<usize> = (0..ROWS).filter(|row| !on.contains(row)).collect();
         assert_eq!(pressed(&list), wanted, "{said}");
+        let area = h.s.fake.snapshot_of(LIST).unwrap().info.frame;
+        let path = pointer_path(&h);
+        assert_eq!(path.first(), Some(&(27., 12.)));
+        assert!(path.iter().all(|&(x, y)| area.contains(x, y)), "{path:?}");
         assert_eq!(llm.requests().len(), 2, "{said}");
     }
 }

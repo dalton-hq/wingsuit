@@ -433,7 +433,10 @@ pub(super) async fn press_all(
         let at = target.frame.center();
         (scratch.refused, scratch.tried) = (false, true);
         let sent = if route == Route::Press {
-            step::show_press(ctx, win, at, ActionKind::Click);
+            // An offscreen row's coordinates can point into another app.
+            if target.frame.shows_in(&sample.area) && sample.area.contains(at.0, at.1) {
+                step::show_press(ctx, win, at, ActionKind::Click);
+            }
             let target = ElementRef::from_element(win.win, &target);
             ctx.driver
                 .click(&ctx.session, &target)
