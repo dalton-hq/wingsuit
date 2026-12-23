@@ -90,6 +90,22 @@ The same requests work from Terminal with the app open. Follow the agents in the
 wingsuit do "Read the current Safari page and put its three main points in a new TextEdit document."
 ```
 
+### From Claude Code
+
+Let Claude Code hand the steps in your other Mac apps to Wingsuit. Add it once in Terminal:
+
+```sh
+claude mcp add --scope user wingsuit -- /Applications/Wingsuit.app/Contents/MacOS/wingsuit-core mcp
+```
+
+Keep Wingsuit open, start a new Claude Code session and ask for it by name:
+
+> Use wingsuit to turn the bullets in my open TextEdit document into release notes.
+
+By default, Claude Code asks before it first uses the tool. After you allow it, Wingsuit [acts immediately](docs/guide.md#automatic-approval-on-this-branch), including sends and deletes. You can follow the agents in the panel, and **Esc twice** still stops them. Splitting one request between several agents needs a [cloud model](#models-and-privacy).
+
+To remove it, run `claude mcp remove --scope user wingsuit`. Other MCP clients can start the same server with that full path followed by `mcp`.
+
 ## Controls
 
 <table>
