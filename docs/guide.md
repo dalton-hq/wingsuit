@@ -31,6 +31,7 @@ Say it or type it. Once Wingsuit knows which window you mean, the agent reads yo
 | "open Safari in the background" | opens Safari without changing focus |
 | "open example.com in Safari and click Learn more" | checks the page and link, clicks once and checks the resulting address |
 | "scroll down in TextEdit" | scrolls once and checks whether the document moved |
+| "go to the next page on my iPhone" (with iPhone Mirroring open) | swipes once in the background and checks that the page turned |
 | "play" | presses Playback › Play in Spotify's menu bar |
 | "skip this song" | presses Playback › Next |
 | "zoom in" | presses View › Zoom In |

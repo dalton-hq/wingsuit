@@ -455,6 +455,23 @@ pub trait Driver: Send + Sync {
         dy: i32,
     ) -> Result<ActionOutcome, DriverError>;
 
+    /// Turns the wheel over the point `at` (global screen points) of window `win`, in the background.
+    /// `direction` is "up", "down", "left" or "right": the side whose content comes into view.
+    /// `lines` is how far.
+    /// The user's pointer never moves, and the driver never verifies what moved.
+    /// A driver without a background route refuses.
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        at: (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        let _ = (session, win, at, direction, lines);
+        Err(DriverError::BackgroundUnsupported("scroll".into()))
+    }
+
     /// Replace the element's value. Used for rollback, because ⌘Z cannot undo
     /// text typed through Accessibility.
     async fn set_value(

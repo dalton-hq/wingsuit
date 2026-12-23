@@ -544,6 +544,18 @@ impl Driver for Menus {
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.drag(session, win, from, to).await
     }
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        at: (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake
+            .scroll_point(session, win, at, direction, lines)
+            .await
+    }
     async fn screen_locked(&self) -> bool {
         self.fake.screen_locked().await
     }
@@ -6682,6 +6694,45 @@ async fn a_dry_run_plans_one_batch_and_acts_on_nothing() {
     assert!(clicks(&h.s.fake).is_empty());
 }
 
+/// A sideways scroll in an app's window turns the wheel over the window's middle, and only once when no picture tells whether it moved.
+/// A dry run turns nothing.
+#[tokio::test(start_paused = true)]
+async fn a_sideways_scroll_without_a_picture_goes_once_and_never_in_a_dry_run() {
+    // Each case: whether it is a dry run, and how often the wheel turns.
+    for (dry_run, turns) in [(false, 1), (true, 0)] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Going right",
+                vec![act(json!({"do": "scroll_right"}))],
+                false,
+            )),
+            says(turn("There", vec![], true)),
+        ]);
+        let cfg = PilotConfig {
+            dry_run,
+            ..PilotConfig::default()
+        };
+        let h = harness(cfg, llm, vec![]);
+        drive(&h.s.ctx, &mail_win(), &goal("go right"), h.host.as_ref()).await;
+        // Where the wheel turned, and to which side.
+        let wheels: Vec<_> =
+            h.s.fake
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    DriverCall::ScrollPoint { at, direction, .. } => Some((at, direction)),
+                    _ => None,
+                })
+                .collect();
+        let middle = mail_win().frame.center();
+        assert_eq!(
+            wheels,
+            vec![(middle, "right".to_string()); turns],
+            "{dry_run}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- live: the real local model
 
 fn correct_invoice_total(answer: &str) -> bool {
@@ -12223,6 +12274,8 @@ fn each_kind_of_action_carries_only_its_fields() {
             "open",
             "right_click",
             "scroll_down",
+            "scroll_left",
+            "scroll_right",
             "scroll_up",
             "select",
             "set",
@@ -12238,7 +12291,16 @@ fn each_kind_of_action_carries_only_its_fields() {
         .unwrap();
     assert_eq!(
         spot["properties"]["do"]["enum"],
-        json!(["click", "double_click", "right_click", "mouse_click"])
+        json!([
+            "click",
+            "double_click",
+            "right_click",
+            "mouse_click",
+            "scroll_up",
+            "scroll_down",
+            "scroll_left",
+            "scroll_right"
+        ])
     );
     assert_eq!(spot["required"], json!(["do", "at"]), "{spot}");
     // Inside Anthropic's limits: 24 optional and 16 union-typed parameters per request.
@@ -12300,6 +12362,11 @@ fn plain_verbs_read_as_their_action_and_option() {
         (
             r#"{"do":"scroll_down","n":2}"#,
             r#"{"do":"scroll","n":2,"dir":"down"}"#,
+        ),
+        (r#"{"do":"scroll_left"}"#, r#"{"do":"scroll","dir":"left"}"#),
+        (
+            r#"{"do":"scroll_right","n":2}"#,
+            r#"{"do":"scroll","n":2,"dir":"right"}"#,
         ),
     ] {
         assert_eq!(one(plain), one(older), "{plain}");
@@ -14390,7 +14457,16 @@ async fn the_local_schema_takes_a_click_at_a_spot() {
         .iter()
         .find(|k| {
             k["properties"]["do"]["enum"]
-                == json!(["click", "double_click", "right_click", "mouse_click"])
+                == json!([
+                    "click",
+                    "double_click",
+                    "right_click",
+                    "mouse_click",
+                    "scroll_up",
+                    "scroll_down",
+                    "scroll_left",
+                    "scroll_right"
+                ])
         })
         .unwrap_or_else(|| panic!("{spots:?}"));
     assert_eq!(at["required"], json!(["at", "do"]));
@@ -15270,13 +15346,25 @@ fn both_planners_can_double_right_and_mouse_click() {
                 })
         };
         // A gesture keeps its meaning for both kinds of target.
-        for verb in ["double_click", "right_click", "mouse_click"] {
+        for verb in [
+            "double_click",
+            "right_click",
+            "mouse_click",
+            "scroll_left",
+            "scroll_right",
+        ] {
             assert!(taking("n", verb), "{verb}: {schema}");
             assert!(taking("at", verb), "{verb}: {schema}");
         }
     }
     for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
-        for verb in ["double_click", "right_click", "mouse_click"] {
+        for verb in [
+            "double_click",
+            "right_click",
+            "mouse_click",
+            "scroll_left",
+            "scroll_right",
+        ] {
             assert!(prompt.contains(verb), "{verb}: {prompt}");
         }
         assert!(!prompt.contains("cmd adds"), "{prompt}");

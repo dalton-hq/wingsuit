@@ -796,7 +796,7 @@ fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
 /// What a verb means beside the action it is read as: `(verb, read as, field, value)`. The
 /// model writes one plain verb ("double_click", "scroll_down") instead of an action and an
 /// option: fewer words a turn, and a schema small enough for the provider's grammar.
-const PLAIN_VERBS: [(&str, &str, &str, &str); 7] = [
+const PLAIN_VERBS: [(&str, &str, &str, &str); 9] = [
     ("double_click", "click", "how", "double"),
     ("right_click", "click", "how", "right"),
     ("mouse_click", "click", "how", "mouse"),
@@ -804,6 +804,8 @@ const PLAIN_VERBS: [(&str, &str, &str, &str); 7] = [
     ("caret_after", "select", "caret", "after"),
     ("scroll_up", "scroll", "dir", "up"),
     ("scroll_down", "scroll", "dir", "down"),
+    ("scroll_left", "scroll", "dir", "left"),
+    ("scroll_right", "scroll", "dir", "right"),
 ];
 
 /// Reads the plain verbs. "caret_before" and "caret_after" put the caret beside the words,
@@ -874,12 +876,15 @@ pub fn drive_schema() -> Value {
                     // "mouse_click" clicks with the person's own mouse, on their yes. cmd and shift
                     // are not offered while a background press refuses them.
                     kind(
-                        &["click", "double_click", "right_click", "mouse_click", "select", "scroll_up", "scroll_down"],
+                        &["click", "double_click", "right_click", "mouse_click", "select", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
                         json!({"n": n}),
                     ),
                     kind(&["type", "set", "select", "caret_before", "caret_after"], json!({"n": n, "text": string})),
                     // Picture coordinates support the same gestures as listed elements.
-                    kind(&["click", "double_click", "right_click", "mouse_click"], json!({"at": spot})),
+                    kind(
+                        &["click", "double_click", "right_click", "mouse_click", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
+                        json!({"at": spot}),
+                    ),
                     // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
                     // a grammar the Claude models refuse as too large (tests/schema_live.rs).
                     // Local models still have it.
@@ -890,7 +895,7 @@ pub fn drive_schema() -> Value {
                     kind(&["go"], json!({"url": string, "app": string, "front": boolean})),
                     // Kinds with the same fields share one: the grammar has room for few.
                     kind(&["click", "type", "leave", "wait", "wait_gone", "find"], json!({"text": string})),
-                    kind(&["scroll_up", "scroll_down", "wait", "look", "think"], json!({})),
+                    kind(&["scroll_up", "scroll_down", "scroll_left", "scroll_right", "wait", "look", "think"], json!({})),
                     // Fields no other kind has: a flat object keeps the first type it meets.
                     kind(&["file"], json!({
                         "op": {"type": "string", "enum": ["list", "read", "write", "copy", "convert"]},
@@ -5465,7 +5470,8 @@ async fn act_one(
     // verified document. Pixels, scroll positions and keyboard focus can
     // be stale on another Space. Never redirect them to the current Space.
     if win.other_desktop && !obs.unread {
-        if wants_mouse(act) || act.at.is_some() || act.verb == Verb::Drag {
+        if wants_mouse(act) || act.at.is_some() || act.verb == Verb::Drag || scrolls_at_a_point(act)
+        {
             return present(scratch, Some(copy::MOUSE_ON_ANOTHER_DESKTOP)).await;
         }
         if act.verb == Verb::Key && page.is_none() && host.can_present(win.win) {
@@ -6210,6 +6216,18 @@ async fn act_one(
                 intent(copy::menu_label(&m.path)),
             )
         }
+        // A hand does these with the wheel over a point: no control takes them by number.
+        Verb::Scroll if scrolls_at_a_point(act) => {
+            // The numbered part of the window to scroll, or none for the window itself.
+            let part = match act.n {
+                Some(_) => match by_n(act.n) {
+                    Ok(el) => Some(el.frame),
+                    Err(did) => return did,
+                },
+                None => None,
+            };
+            return scroll_at(ctx, win, obs, act, part, scratch, ticket).await;
+        }
         Verb::Scroll => {
             let el = match act.n {
                 Some(_) => match by_n(act.n) {
@@ -6235,12 +6253,8 @@ async fn act_one(
                     None => return Did::failed("nothing here scrolls"),
                 },
             };
-            let up = act
-                .dir
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case("up"));
             let i = Intent {
-                up,
+                up: scroll_direction(act) == "up",
                 lines: Some(screenful(win.frame, el.frame)),
                 ..intent(String::new())
             };
@@ -7252,6 +7266,195 @@ fn screenful(window: Rect, area: Rect) -> i32 {
     let top = area.y.max(window.y);
     let shows = (area.y + area.h).min(window.y + window.h) - top;
     (shows * 0.8 / LINE).round().clamp(5., 12.) as i32
+}
+
+/// The side a scroll brings into view, in the driver's own word: "down" unless the step says otherwise.
+fn scroll_direction(act: &Act) -> &'static str {
+    let said = act.dir.as_deref().unwrap_or_default();
+    ["up", "left", "right"]
+        .into_iter()
+        .find(|side| said.eq_ignore_ascii_case(side))
+        .unwrap_or("down")
+}
+
+/// Whether a scroll goes by a point of the window: at a spot in the picture, or sideways.
+fn scrolls_at_a_point(act: &Act) -> bool {
+    act.verb == Verb::Scroll
+        && (act.at.is_some() || matches!(scroll_direction(act), "left" | "right"))
+}
+
+/// The lines of a hard push, for a view that springs back from a light one.
+/// A phone's Home Screen turned one page with it, and never two.
+const HARD_PUSH: u32 = 250;
+/// How long a scrolled view gets to come to rest.
+const REST: Duration = Duration::from_secs(2);
+/// How far apart two pictures of a scrolled view are taken: a view that springs back is moving fast by then.
+const REST_POLL: Duration = Duration::from_millis(300);
+
+/// The wheel turned over a point of the window, in the background, as a hand scrolls or swipes there.
+/// The point is a spot in this turn's picture, else the middle of `part`, else the middle of the window.
+/// A view that springs back from a light push, such as a phone's pages, gets one hard push.
+async fn scroll_at(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    act: &Act,
+    part: Option<Rect>,
+    scratch: &mut Scratch,
+    ticket: &observation::Ticket,
+) -> Did {
+    // Until the wheel turns, a refusal changes nothing in the app.
+    scratch.refused = true;
+    let direction = scroll_direction(act);
+    let window = obs.snap.info.frame;
+    let part = part.unwrap_or(window);
+    let at = match (act.at, scratch.picture) {
+        (Some(_), None) => {
+            return Did::failed("there is no picture this turn to scroll in. Look first");
+        }
+        // Never send coordinates outside the image that supplied them.
+        (Some(spot), Some(picture)) => match picture.point(spot) {
+            Some(at) => at,
+            None => {
+                return Did::failed(format!(
+                    "that spot is outside the picture, which is {}×{} pixels",
+                    picture.size.0, picture.size.1
+                ));
+            }
+        },
+        // The middle of what shows of it: a page can be far longer than its window.
+        (None, _) => {
+            // One side's middle, from where the part and the window start and how long each is.
+            let middle = |part: f64, long: f64, window: f64, wide: f64| {
+                (part.max(window) + (part + long).min(window + wide)) / 2.
+            };
+            (
+                middle(part.x, part.w, window.x, window.w),
+                middle(part.y, part.h, window.y, window.h),
+            )
+        }
+    };
+    // A part that is out of view has its middle outside the window.
+    if !window.contains(at.0, at.1) {
+        return Did::failed("that is not in view, so it can't be scrolled");
+    }
+    if ctx.cfg.dry_run {
+        scratch.delivered = Some(StepOutcome::WouldDo {
+            action: ActionKind::Scroll,
+            label: direction.into(),
+            n: 0,
+        });
+        return Did::ok("done (dry run: nothing was really done)");
+    }
+    // What is around the point, clear of a title bar that comes and goes.
+    let around = Rect {
+        x: at.0 - window.w / 4.,
+        y: at.1 - window.h / 4.,
+        w: window.w / 2.,
+        h: window.h / 2.,
+    };
+    // Without a picture from before, what moved can't be told.
+    let before = verify::capture(ctx, win).await;
+    // Whether the view is somewhere else now that it is at rest, when that can be told.
+    let mut moved = None;
+    for (lines, hard) in [
+        (screenful(window, part).unsigned_abs(), false),
+        (HARD_PUSH, true),
+    ] {
+        match ticket.standing(ctx) {
+            Ok(Standing::Current) => {}
+            // The light push itself may count as the view moving.
+            Ok(Standing::Moved) if hard => {}
+            Ok(_) => {
+                return Did::failed(
+                    "the window moved or scrolled since the picture. Read it again",
+                )
+                .looking();
+            }
+            Err(end) => return Did::end(false, "stopped", end),
+        }
+        scratch.refused = false;
+        // The next turn sees where the view is.
+        scratch.pictures = true;
+        let sent = ctx
+            .driver
+            .scroll_point(&ctx.session, win.win, at, direction, lines)
+            .await;
+        // Told apart from a refusal: nothing reaches any app until the person is back.
+        if matches!(sent, Err(wingsuit_hands::DriverError::ScreenLocked)) {
+            return Did::end(
+                false,
+                "stopped: the screen is locked",
+                blocked_end(ctx, copy::SCREEN_LOCKED),
+            );
+        }
+        if let Err(why) = sent {
+            return Did::failed(why.to_string());
+        }
+        if let Some(before) = &before {
+            moved = match came_to_rest(ctx, win, before, window, around).await {
+                Ok(moved) => moved,
+                Err(did) => return did,
+            };
+        }
+        // Only a view known to be where it was is pushed again.
+        if moved != Some(false) {
+            break;
+        }
+    }
+    if moved == Some(false) {
+        // The view is as it was: nothing is left to put right.
+        scratch.refused = true;
+        return Did::failed(format!(
+            "scrolled {direction} twice, the second time hard, and the view is where it was. It may be at its end on that side, or this spot does not scroll that way"
+        ));
+    }
+    scratch.looped = false;
+    scratch.delivered = Some(StepOutcome::Done {
+        action: ActionKind::Scroll,
+        label: direction.into(),
+        n: 0,
+        changed: true,
+    });
+    Did::ok(match moved {
+        Some(_) => format!("scrolled {direction}: the view moved, and the next turn shows it"),
+        None => format!(
+            "scrolled {direction} once. Check in the next turn whether the view moved before scrolling again"
+        ),
+    })
+    .looking()
+}
+
+/// Whether `area` of the window looks different from `before` once the view is at rest: two pictures in a row show the same.
+/// `None` when the pictures can't be compared.
+async fn came_to_rest(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    before: &[u8],
+    window: Rect,
+    area: Rect,
+) -> Result<Option<bool>, Did> {
+    let started = Instant::now();
+    // The picture taken before this one.
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
+            () = sleep(REST_POLL) => {}
+        }
+        let Some(now) = verify::capture(ctx, win).await else {
+            return Ok(None);
+        };
+        let rests = last
+            .as_deref()
+            .is_some_and(|last| crate::vision::redrawn(last, &now, window, area) == Some(false));
+        // A view that never rests, such as a video, is compared as it is.
+        if rests || started.elapsed() >= REST {
+            return Ok(crate::vision::redrawn(before, &now, window, area));
+        }
+        last = Some(now);
+    }
 }
 
 /// The role of a page's drop-down, and of a button of its own that opens a menu in the page.

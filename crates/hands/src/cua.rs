@@ -2604,6 +2604,50 @@ impl Driver for CuaMcpDriver {
         .await
     }
 
+    /// cua's `scroll` takes window-capture pixels, as its `drag` does, and maps them the same way.
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        (x, y): (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        // cua turns the wheel at most 50 times a call, by one line or by a page of five.
+        let (by, amount) = if lines > 50 {
+            ("page", (lines / 5).min(50))
+        } else {
+            ("line", lines)
+        };
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        let capture = self.point_capture(&mut slot, win).await?;
+        // The call for the point as the capture `c` shows it.
+        let args = |c: &Capture| {
+            json!({
+                "pid": win.pid,
+                "window_id": win.window_id,
+                "x": (x - c.bounds.x) * c.scale,
+                "y": (y - c.bounds.y) * c.scale,
+                "direction": direction,
+                "by": by,
+                "amount": amount,
+            })
+        };
+        let done = self.act_on(&mut slot, win, "scroll", args(&capture)).await;
+        // A refusal for want of a screenshot sent nothing: capture the window again and scroll once more.
+        if matches!(&done, Err(DriverError::Protocol(code)) if PIXELS_REFUSED.contains(&code.as_str()))
+        {
+            let fresh = self.click_capture(&mut slot, win).await?;
+            // A window that moved since would put the point on something else.
+            if fresh.bounds != capture.bounds {
+                return Err(DriverError::StaleElement("capture_bounds".into()));
+            }
+            return self.act_on(&mut slot, win, "scroll", args(&fresh)).await;
+        }
+        done
+    }
+
     async fn set_value(
         &self,
         session: &str,

@@ -62,6 +62,19 @@ pub enum DriverCall {
         target: ElementRef,
         dy: i32,
     },
+    /// The wheel turned over a point.
+    ScrollPoint {
+        /// The session it ran in.
+        session: String,
+        /// The window under the point.
+        win: WindowRef,
+        /// The point, in global screen points.
+        at: (f64, f64),
+        /// The side whose content comes into view.
+        direction: String,
+        /// How far.
+        lines: u32,
+    },
     SetValue {
         session: String,
         target: ElementRef,
@@ -133,6 +146,7 @@ impl DriverCall {
             Self::TypeFrontText { .. } => "type_front_text",
             Self::PressKeys { .. } => "press_keys",
             Self::Scroll { .. } => "scroll",
+            Self::ScrollPoint { .. } => "scroll_point",
             Self::SetValue { .. } => "set_value",
             Self::PressAs { .. } => "press_as",
             Self::Drag { .. } => "drag",
@@ -165,6 +179,7 @@ impl DriverCall {
             | Self::TypeFrontText { session, .. }
             | Self::PressKeys { session, .. }
             | Self::Scroll { session, .. }
+            | Self::ScrollPoint { session, .. }
             | Self::SetValue { session, .. }
             | Self::PressAs { session, .. }
             | Self::Drag { session, .. }
@@ -179,6 +194,8 @@ impl DriverCall {
 
 type ClickEffect = Arc<dyn Fn(&mut WindowSnapshot) + Send + Sync>;
 type ScrollEffect = Arc<dyn Fn(&mut WindowSnapshot, i32) + Send + Sync>;
+/// What turning the wheel over a point does, given how many lines it turned.
+type WheelEffect = Arc<dyn Fn(u32) + Send + Sync>;
 /// What pressing a menu item does: to the app's menus, and to the window it was pressed for.
 type MenuEffect = Arc<dyn Fn(&mut Vec<MenuCommand>, Option<&mut WindowSnapshot>) + Send + Sync>;
 
@@ -214,6 +231,8 @@ struct State {
     on_drag: HashMap<WindowRef, ClickEffect>,
     on_keys: HashMap<(WindowRef, String), ClickEffect>,
     on_scroll: HashMap<WindowRef, ScrollEffect>,
+    /// What the wheel over a point of the window does ([`FakeDriver::on_scroll_point`]).
+    on_scroll_point: HashMap<WindowRef, WheelEffect>,
     key_effects: HashMap<(WindowRef, String), Effect>,
     /// The text selected in a field, by window: the field's token and the text.
     selections: HashMap<WindowRef, (String, String)>,
@@ -460,6 +479,12 @@ impl FakeDriver {
         effect: impl Fn(&mut WindowSnapshot, i32) + Send + Sync + 'static,
     ) {
         self.lock().on_scroll.insert(win, Arc::new(effect));
+    }
+
+    /// Run `effect` with the lines turned whenever the wheel turns over a point of `win`.
+    /// It runs outside the fake's lock, so it may give the window another picture.
+    pub fn on_scroll_point(&self, win: WindowRef, effect: impl Fn(u32) + Send + Sync + 'static) {
+        self.lock().on_scroll_point.insert(win, Arc::new(effect));
     }
 
     /// Shows or hides every window of `app` (by name, any case), as if the user closed or
@@ -1366,6 +1391,36 @@ impl Driver for FakeDriver {
                 moves(snap, dy);
             }
         })?;
+        Ok(outcome(Effect::Unverifiable, "scrolled"))
+    }
+
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        at: (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        // The call is recorded whether it lands or is refused.
+        if !self
+            .enter(DriverCall::ScrollPoint {
+                session: session.into(),
+                win,
+                at,
+                direction: direction.into(),
+                lines,
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        self.require_window(win)?;
+        let effect = self.lock().on_scroll_point.get(&win).cloned();
+        // Only a window with an effect shows anything of it.
+        if let Some(effect) = effect {
+            effect(lines);
+        }
         Ok(outcome(Effect::Unverifiable, "scrolled"))
     }
 

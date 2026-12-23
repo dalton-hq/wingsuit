@@ -2358,6 +2358,46 @@ async fn a_drag_refused_in_the_background_stays_refused() {
     assert_eq!(fake.count("drag"), 1);
 }
 
+/// The wheel over a point goes in the window's own capture pixels, in the background.
+/// A far scroll goes by pages, since cua turns the wheel at most 50 times a call.
+/// cua refuses one it has no screenshot of the window for, sending nothing: the window is captured again and the same scroll sent once more.
+#[tokio::test(start_paused = true)]
+async fn a_scroll_at_a_point_goes_in_window_pixels_in_the_background() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+    // Each case: the lines asked for, and how cua is told them.
+    for (lines, by, amount) in [(6, "line", 6), (50, "line", 50), (250, "page", 50)] {
+        d.scroll_point("A", TEXTEDIT, (205.0, 134.0), "right", lines)
+            .await
+            .unwrap();
+        let args = fake.last_args("scroll");
+        assert_background_no_wait(&args, "scroll");
+        assert_eq!(args["pid"], 58107, "{args}");
+        assert_eq!(args["window_id"], 94013, "{args}");
+        assert_close(&args["x"], 20.0);
+        assert_close(&args["y"], 84.0);
+        assert_eq!(args["direction"], "right", "{args}");
+        assert_eq!(args["by"], by, "{args}");
+        assert_eq!(args["amount"], amount, "{args}");
+        assert!(args.get("element_token").is_none(), "{args}");
+    }
+
+    let sent = fake.count("scroll");
+    fake.reply_once(
+        "scroll",
+        json!({"isError": true, "content": [{"type": "text", "text": "no screenshot"}],
+               "structuredContent": {"code": "screenshot_context_missing"}}),
+    );
+    d.scroll_point("A", TEXTEDIT, (205.0, 134.0), "left", 6)
+        .await
+        .unwrap();
+    assert_eq!(fake.count("scroll"), sent + 2);
+}
+
 /// cua refuses a drag it has no screenshot of the window for, sending nothing: the window is
 /// captured again and the same drag sent once more, in the new capture's pixels.
 #[tokio::test(start_paused = true)]

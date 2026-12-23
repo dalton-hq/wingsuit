@@ -15,7 +15,9 @@
                   "mouse_click",
                   "select",
                   "scroll_up",
-                  "scroll_down"
+                  "scroll_down",
+                  "scroll_left",
+                  "scroll_right"
                 ],
                 "type": "string"
               },
@@ -70,7 +72,11 @@
                   "click",
                   "double_click",
                   "right_click",
-                  "mouse_click"
+                  "mouse_click",
+                  "scroll_up",
+                  "scroll_down",
+                  "scroll_left",
+                  "scroll_right"
                 ],
                 "type": "string"
               }
@@ -247,6 +253,8 @@
                 "enum": [
                   "scroll_up",
                   "scroll_down",
+                  "scroll_left",
+                  "scroll_right",
                   "wait",
                   "look"
                 ],
