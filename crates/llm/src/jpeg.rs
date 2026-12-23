@@ -1,4 +1,5 @@
 //! JPEG encoding with the ImageIO that macOS ships, through raw `extern "C"`.
+//! It works in memory, because `sips` would write every screenshot to disk.
 
 #![allow(unsafe_code)]
 
