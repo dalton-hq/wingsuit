@@ -3670,9 +3670,9 @@ async fn decide(
         match ticket.standing(ctx) {
             Ok(Standing::Current) => {}
             Ok(Standing::Moved)
-                if parsed
-                    .as_ref()
-                    .is_ok_and(|turn| turn.needs_no_window() || observation::targeted(turn)) => {}
+                if parsed.as_ref().is_ok_and(|turn| {
+                    turn.needs_no_window() || observation::targeted(turn) || track::spots(turn)
+                }) => {}
             Ok(_) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         }
