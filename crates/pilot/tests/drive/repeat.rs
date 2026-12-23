@@ -19,10 +19,18 @@ enum Kind {
     Drawn,
     /// Boxes that tell their state.
     Told,
+    /// Boxes that tell their state, in a window that lists only the rows near its view.
+    Near,
+    /// Buttons that read the same on or off: only their look tells.
+    Lit,
     /// Buttons that take their row off the list.
     Leaves,
     /// Buttons that add to a total and stay as they are.
     Adds,
+    /// The same, and the one under the pointer lights up.
+    Hovers,
+    /// Buttons that open a question over the dimmed list.
+    Asks,
 }
 
 /// A scrolling list with one control a row, as a window that shows five rows at a time.
@@ -66,9 +74,10 @@ impl List {
         let mut y = -self.scrolled;
         for &(row, on) in &self.rows {
             let (role, label) = match self.kind {
-                Kind::Drawn | Kind::Told => ("AXCheckBox", "Viewed"),
-                Kind::Leaves => ("AXButton", "Archive"),
-                Kind::Adds => ("AXButton", "Add one"),
+                Kind::Drawn | Kind::Told | Kind::Near => ("AXCheckBox", "Viewed"),
+                Kind::Lit => ("AXButton", "Like"),
+                Kind::Leaves | Kind::Asks => ("AXButton", "Archive"),
+                Kind::Adds | Kind::Hovers => ("AXButton", "Add one"),
             };
             let frame = Rect {
                 x: 20.,
@@ -77,17 +86,24 @@ impl List {
                 h: 14.,
             };
             let mut control = el(row as u32 + 1, role, label, frame);
-            if self.kind == Kind::Told {
+            if matches!(self.kind, Kind::Told | Kind::Near) {
                 control.value = Some(if on { "1" } else { "0" }.into());
             }
-            elements.push(control);
+            // One row past each edge is listed too.
+            if self.kind != Kind::Near || (-40. ..SIDE + 40.).contains(&y) {
+                elements.push(control);
+            }
             dark(20., y + 5., 14., 2.);
-            if on {
+            if on || (self.kind == Kind::Hovers && self.pressed.last() == Some(&row)) {
                 dark(20., y + 5., 14., 14.);
             }
             // Every row looks its own.
             dark(40., y + 5., 5. + 3. * row as f64, 10.);
             y += self.height(on);
+        }
+        if self.kind == Kind::Asks && !self.pressed.is_empty() {
+            elements.push(el(99, "AXButton", "Archive it for good", r(60., 90.)));
+            pixels.iter_mut().for_each(|p| *p /= 2);
         }
         let mut info = info(LIST, "Files", "test.files", "Changed files", true);
         (info.frame.w, info.frame.h) = (SIDE, SIDE);
@@ -132,9 +148,9 @@ fn list(
             list.pressed.push(row);
             match list.kind {
                 Kind::Leaves => list.rows.retain(|(id, _)| *id != row),
-                Kind::Adds => {}
+                Kind::Adds | Kind::Hovers | Kind::Asks => {}
                 // A second press takes the first one back.
-                Kind::Drawn | Kind::Told => {
+                Kind::Drawn | Kind::Told | Kind::Near | Kind::Lit => {
                     for (id, on) in &mut list.rows {
                         *on ^= *id == row;
                     }
@@ -238,11 +254,15 @@ async fn boxes_whose_state_only_shows_are_all_ticked_in_one_turn_and_none_is_unt
     }
 }
 
-/// Boxes that tell their state, and buttons whose press takes their row away: by the element,
-/// each once, those out of view too.
+/// Boxes that tell their state, buttons whose state only shows, and buttons whose press takes
+/// their row away: by the element, each once, with the agent's pointer on it.
 #[tokio::test(start_paused = true)]
 async fn controls_that_change_or_leave_are_each_pressed_once() {
-    for (kind, on) in [(Kind::Told, vec![2, 8]), (Kind::Leaves, vec![])] {
+    for (kind, on) in [
+        (Kind::Told, vec![2, 8]),
+        (Kind::Lit, vec![1, 6]),
+        (Kind::Leaves, vec![]),
+    ] {
         let llm = looks_then_presses_all([27., 12.]);
         let (h, list) = list(&llm, kind, &on, 0.);
         let said = press_them(&h, &list).await;
@@ -252,18 +272,51 @@ async fn controls_that_change_or_leave_are_each_pressed_once() {
         let path = pointer_path(&h);
         assert_eq!(path.first(), Some(&(27., 12.)));
         assert!(path.iter().all(|&(x, y)| area.contains(x, y)), "{path:?}");
+        assert!(path.len() >= wanted.len(), "each press shows: {path:?}");
         assert_eq!(llm.requests().len(), 2, "{said}");
     }
 }
 
-/// A button that stays as it was after its press is never pressed twice.
+/// A long list that lists only the rows near its view, with screens of done ones between those
+/// left: from its top, and from its middle with one left on both sides.
+#[tokio::test(start_paused = true)]
+async fn done_rows_and_rows_not_listed_yet_do_not_end_it() {
+    let (from_top, from_middle) = ((2..=9).collect(), vec![1, 2, 3, 5, 6, 7, 8, 9, 10]);
+    for (scrolled, on) in [(0., from_top), (160., from_middle)] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, Kind::Near, &on, scrolled);
+        let said = press_them(&h, &list).await;
+        let wanted: Vec<usize> = (0..ROWS).filter(|row| !on.contains(row)).collect();
+        assert_eq!(pressed(&list), wanted, "from {scrolled}: {said}");
+    }
+}
+
+/// A button that stays as it was after its press is never pressed twice, also when it looks
+/// different while the pointer is on it, and when it is the only one in view.
 #[tokio::test(start_paused = true)]
 async fn a_control_that_stays_the_same_is_pressed_once_and_the_model_hears_it() {
+    for (kind, on, wanted) in [
+        (Kind::Adds, vec![], vec![0, 1, 2, 3, 4]),
+        (Kind::Hovers, vec![], vec![0, 1, 2, 3, 4]),
+        (Kind::Hovers, vec![1, 2, 3, 4], vec![0]),
+    ] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, kind, &on, 0.);
+        let said = press_them(&h, &list).await;
+        assert_eq!(pressed(&list), wanted, "{said}");
+        assert!(said.contains("only those in view were pressed"), "{said}");
+    }
+}
+
+/// A press that opens a question over the list ends it there: nothing behind it is pressed or
+/// said to be done.
+#[tokio::test(start_paused = true)]
+async fn a_press_that_opens_something_over_the_list_ends_it() {
     let llm = looks_then_presses_all([27., 12.]);
-    let (h, list) = list(&llm, Kind::Adds, &[], 0.);
+    let (h, list) = list(&llm, Kind::Asks, &[], 0.);
     let said = press_them(&h, &list).await;
-    assert_eq!(pressed(&list), (0..ROWS).collect::<Vec<_>>(), "{said}");
-    assert!(said.contains("look and read the same"), "{said}");
+    assert_eq!(pressed(&list), vec![0], "{said}");
+    assert!(!said.contains("none like it is left"), "{said}");
 }
 
 /// A window that takes no press in the background: the mouse is asked for once, and a no ends
