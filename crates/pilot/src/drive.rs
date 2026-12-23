@@ -61,7 +61,9 @@ use crate::vision::{PressMark, press_mark};
 use crate::web::{self, WebRequest};
 use observation::Standing;
 
+mod aftermath;
 mod compact;
+mod cover;
 mod destination;
 pub(crate) mod edit;
 mod embedded;
@@ -79,6 +81,7 @@ mod repeat;
 pub mod risky;
 pub mod show;
 mod tab;
+mod track;
 pub(crate) mod windows;
 pub use windows::WindowQuestion;
 
@@ -1912,8 +1915,33 @@ async fn observe(
             (menus, unlisted, others, Some(seen_elsewhere))
         }
     };
-    let ((styles, fields), (menus, unlisted, others, seen_elsewhere)) =
-        tokio::join!(read_styles, read_rest);
+    // A thin tree, or an escalated turn on this Mac: the pixels join it, as a picture where the planner sees one, else as their words, read on this Mac.
+    // On a page, only the document's own area is taken, and nothing when it cannot be told apart from the browser's.
+    let thin = is_thin(ctx, win, &snap, visible, page);
+    let wanted = if pictured {
+        thin
+    } else {
+        (thin || read_screen) && look.is_none()
+    };
+    let read_pixels = async {
+        if !wanted || hidden {
+            return None;
+        }
+        match page.then(|| web::document_area(&snap)) {
+            None => screen_read(ctx, win, &snap, None, !pictured).await,
+            Some(Some(area)) => {
+                let cut = Cut {
+                    window: snap.info.frame,
+                    area,
+                };
+                screen_read(ctx, win, &snap, Some(cut), !pictured).await
+            }
+            Some(None) => None,
+        }
+    };
+    // None of these needs another, so the turn waits only for the slowest.
+    let ((styles, fields), (menus, unlisted, others, seen_elsewhere), screen_read) =
+        tokio::join!(read_styles, read_rest, read_pixels);
 
     let info = &snap.info;
     let app = window_label(&info.app_name, MAX_LINE_CHARS, &typed);
@@ -2020,29 +2048,6 @@ async fn observe(
             others.lines.join("\n")
         ));
     }
-    // A thin tree, or an escalated turn on this Mac: the pixels join it, as a picture where the planner sees one, else as their words, read on this Mac.
-    // On a page, only the document's own area is taken, and nothing when it cannot be told apart from the browser's.
-    let thin = is_thin(ctx, win, &snap, visible, page);
-    let wanted = if pictured {
-        thin
-    } else {
-        (thin || read_screen) && look.is_none()
-    };
-    let screen_read = if wanted && !hidden {
-        match page.then(|| web::document_area(&snap)) {
-            None => screen_read(ctx, win, None, !pictured).await,
-            Some(Some(area)) => {
-                let cut = Cut {
-                    window: snap.info.frame,
-                    area,
-                };
-                screen_read(ctx, win, Some(cut), !pictured).await
-            }
-            Some(None) => None,
-        }
-    } else {
-        None
-    };
     if let Some(words) = screen_read
         .as_ref()
         .and_then(|read| screen_words(ctx, read.boxes.as_deref()?))
@@ -2369,11 +2374,12 @@ struct ScreenRead {
 async fn screen_read(
     ctx: &AgentCtx,
     win: &WindowInfo,
+    snap: &WindowSnapshot, // tells where the password fields are
     cut: Option<Cut>,
     words: bool,
 ) -> Option<ScreenRead> {
     let engine = ctx.ocr.as_ref()?;
-    let (png, area) = pixels(ctx, win, cut).await?;
+    let (png, area) = pixels(ctx, win, snap, cut).await?;
     // A turn that sees the picture never waits for its words.
     let boxes = if words {
         Some(engine.recognize(&png, area).await.unwrap_or_default())
@@ -2439,20 +2445,26 @@ async fn turn_image(
         }
         &read.png
     } else {
-        fresh = pixels(ctx, win, cut).await?.0;
+        fresh = pixels(ctx, win, &obs.snap, cut).await?.0;
         &fresh
     };
     crate::vision::fit_for_turn(png, area).map(|(png, size)| (png, Picture { area, size }))
 }
 
-/// The window's pixels (with a cut, only that part of them) and the screen area they show.
-/// `None` when the window may not be captured, or the shot no longer fits the cut.
-async fn pixels(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<(Vec<u8>, Rect)> {
+/// The window's pixels (with a cut, only that part of them) and the screen area they show, with the password fields of `snap` covered.
+/// `None` when the window may not be captured, the shot no longer fits the cut, or a password field could show.
+async fn pixels(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    snap: &WindowSnapshot,
+    cut: Option<Cut>,
+) -> Option<(Vec<u8>, Rect)> {
     let shot = verify::capture(ctx, win).await?;
-    match cut {
-        None => Some((shot, win.frame)),
-        Some(cut) => Some((crate::vision::crop(&shot, cut.window, cut.area)?, cut.area)),
-    }
+    let (png, area) = match cut {
+        None => (shot, win.frame),
+        Some(cut) => (crate::vision::crop(&shot, cut.window, cut.area)?, cut.area),
+    };
+    Some((cover::covered(ctx, win, snap, png, area).await?, area))
 }
 
 /// What a tree is measured for: the app, and on a page its site too, since a browser shows many.
@@ -2526,7 +2538,7 @@ async fn drawn_text(
     } else {
         None
     };
-    let (png, area) = pixels(ctx, &snap.info, cut).await?;
+    let (png, area) = pixels(ctx, &snap.info, snap, cut).await?;
     engine.recognize(&png, area).await.ok()
 }
 
@@ -2644,6 +2656,7 @@ async fn look(
     ctx: &AgentCtx,
     llm: &LlmRouter,
     win: &WindowInfo,
+    snap: &WindowSnapshot, // tells where the password fields are
     goal: &Goal,
     sight: Sight,
     describe: bool,
@@ -2681,6 +2694,13 @@ async fn look(
                 }
             }
         }
+    };
+    // Neither the text reader nor a model gets a password field.
+    let read = match read {
+        Some((png, area)) => cover::covered(ctx, win, snap, png, area)
+            .await
+            .map(|png| (png, area)),
+        None => None,
     };
     if let Some((png, origin)) = &read
         && let Some(words) = ocr_lines(ctx, png, *origin).await
@@ -3672,9 +3692,9 @@ async fn decide(
         match ticket.standing(ctx) {
             Ok(Standing::Current) => {}
             Ok(Standing::Moved)
-                if parsed
-                    .as_ref()
-                    .is_ok_and(|turn| turn.needs_no_window() || observation::targeted(turn)) => {}
+                if parsed.as_ref().is_ok_and(|turn| {
+                    turn.needs_no_window() || observation::targeted(turn) || track::spots(turn)
+                }) => {}
             Ok(_) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
         }
@@ -4070,6 +4090,8 @@ struct Scratch {
     /// The model looked at this window's pixels: from then on every turn shows it a fresh
     /// picture, so it never spends a turn only to look again.
     pictures: bool,
+    /// What the last batch did to the screen, for the next turn's picture.
+    aftermath: aftermath::Aftermath,
     /// Show this window once after a failed command or missing target.
     recover: Option<WindowRef>,
     /// Window, view digest and command label for the last unsuccessful attempt.
@@ -5053,7 +5075,7 @@ async fn find_item(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, words: &str
         }
         // A menu the app draws itself shows only in the pixels.
         if let (Some(read), Some(engine)) = (&obs.screen_read, &ctx.ocr)
-            && let Some((png, area)) = pixels(ctx, win, cut(read.area)).await
+            && let Some((png, area)) = pixels(ctx, win, &obs.snap, cut(read.area)).await
             && area == read.area
             && let Ok(boxes) = engine.recognize(&png, area).await
         {
@@ -5110,9 +5132,11 @@ async fn click_drawn(
             window: obs.snap.info.frame,
             area,
         });
-        let still = pixels(ctx, win, cut).await.is_some_and(|(now, seen)| {
-            seen == area && crate::vision::redrawn(&shot, &now, area, frame) == Some(false)
-        });
+        let still = pixels(ctx, win, &obs.snap, cut)
+            .await
+            .is_some_and(|(now, seen)| {
+                seen == area && crate::vision::redrawn(&shot, &now, area, frame) == Some(false)
+            });
         // It moved or closed, so it is looked for once more.
         if !still {
             match find_item(ctx, win, obs, words).await {
@@ -5652,7 +5676,7 @@ async fn act_one(
                 () = ctx.cancel.cancelled() => {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
-                s = look(ctx, llm, win, goal, sight, !pictured) => s,
+                s = look(ctx, llm, win, &obs.snap, goal, sight, !pictured) => s,
             };
             scratch.looked = Some(seen);
             scratch.pictures |= pictured;
@@ -7147,9 +7171,11 @@ async fn spot_changed(
         w: 40.,
         h: 12.,
     };
-    pixels(ctx, win, cut).await.is_some_and(|(now, area)| {
-        area == read.area && crate::vision::redrawn(&read.png, &now, area, spot) == Some(true)
-    })
+    pixels(ctx, win, &obs.snap, cut)
+        .await
+        .is_some_and(|(now, area)| {
+            area == read.area && crate::vision::redrawn(&read.png, &now, area, spot) == Some(true)
+        })
 }
 
 /// How long a spot gets to show a click in the window's pixels.
@@ -9018,6 +9044,7 @@ async fn run(
             && !hidden
             && (deep
                 || scratch.pictures
+                || (sees && scratch.aftermath.changed)
                 || came_in_front
                 || recover
                 || (sees && obs.screen_read.is_some()));
@@ -9105,6 +9132,9 @@ async fn run(
                 }
             }
         }
+        // What this turn saw, for the audit of a "done" judged from it, without the ring.
+        let seen = image.as_ref().map(|(png, _)| png.clone());
+        let image = scratch.aftermath.ringed(win, image, &mut obs.text);
         let text = turn_text(
             goal,
             checklist.as_deref(),
@@ -9114,8 +9144,6 @@ async fn run(
             turn,
             limits.max_turns,
         );
-        // What this turn saw, for the audit of a "done" judged from it.
-        let seen = image.as_ref().map(|(png, _)| png.clone());
         let mut span = span.attr("image", json!(image.is_some()));
         if here.is_some() {
             span = span.attr(
@@ -9279,6 +9307,8 @@ async fn run(
                 }
             }
         };
+        // A tracked plan replaces the picture its checks get.
+        let mut seen = seen;
         // Reuse a plan after movement only if its targets still match.
         let span = match ticket.standing(ctx) {
             Ok(Standing::Current) => span,
@@ -9290,8 +9320,10 @@ async fn run(
                 }
                 span
             }
-            // Numbered targets can be read again and compared before anything is sent.
-            Ok(Standing::Moved) if !hidden && observation::targeted(&plan) => {
+            // Numbered targets and clicks at spots can be found again before anything is sent.
+            Ok(Standing::Moved)
+                if !hidden && (observation::targeted(&plan) || track::spots(&plan)) =>
+            {
                 let read = observe(
                     ctx,
                     win,
@@ -9303,9 +9335,13 @@ async fn run(
                     sees,
                     checked_target.as_ref(),
                 );
+                // How far the clicked spots moved in the picture.
+                let mut shift = None;
                 let holds = |now: &Result<Observed, _>| {
-                    now.as_ref()
-                        .is_ok_and(|now| observation::same_targets(&plan, &obs, now))
+                    now.as_ref().is_ok_and(|now| {
+                        shift = track::shift(&plan, &obs, now, scratch.picture);
+                        shift.is_some() || observation::same_targets(&plan, &obs, now)
+                    })
                 };
                 // Discard the result if another change occurred during the read.
                 match ticket.recheck(ctx, read, holds).await {
@@ -9313,7 +9349,16 @@ async fn run(
                     Ok(Some(Ok(now))) => {
                         obs.snap = now.snap;
                         obs.list = now.list;
+                        if let Some(by) = shift {
+                            track::follow(&mut plan, by);
+                            obs.screen_read = now.screen_read;
+                            // Checks of this plan see the spots where they are now.
+                            seen = turn_image(ctx, win, &obs, obs.page)
+                                .await
+                                .map(|(png, _)| png);
+                        }
                         span.attr("targets_rechecked", json!(true))
+                            .attr("targets_tracked", json!(shift.is_some()))
                     }
                     // Keep the expected window when a changed target forces a fresh plan.
                     Ok(_) => {
@@ -9963,6 +10008,8 @@ async fn run(
         };
         // A recovery picture applies to one accepted turn.
         scratch.recover = None;
+        // The turn that planned this batch saw what the one before it did.
+        scratch.aftermath = aftermath::Aftermath::default();
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
@@ -10308,6 +10355,16 @@ async fn run(
                 )
             {
                 quiet_press = Some(hist.clone());
+            }
+            if did.ok {
+                scratch.aftermath.note(
+                    act,
+                    &obs,
+                    scratch.picture,
+                    scratch.delivered.as_ref(),
+                    was,
+                    win,
+                );
             }
             actions.observe(
                 act,

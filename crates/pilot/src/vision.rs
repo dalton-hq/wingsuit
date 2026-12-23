@@ -185,6 +185,29 @@ pub(crate) fn encode_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The ring's inner and outer radius in pixels: wide enough to leave a small control inside it in view.
+const RING: (f64, f64) = (16.0, 20.0);
+/// A pink that few windows use.
+const RING_COLOR: [u8; 4] = [255, 0, 170, 255];
+
+/// `png` with a ring around the pixel `at`, cut at the picture's edges.
+/// `None` for an unreadable PNG.
+pub(crate) fn ring(png: &[u8], at: [u32; 2]) -> Option<Vec<u8>> {
+    let (w, h) = png_size(png)?;
+    let mut rgba = decode_rgba(png)?;
+    let reach = RING.1 as u32;
+    for y in at[1].saturating_sub(reach)..(at[1] + reach + 1).min(h) {
+        for x in at[0].saturating_sub(reach)..(at[0] + reach + 1).min(w) {
+            let from = f64::from(x.abs_diff(at[0])).hypot(f64::from(y.abs_diff(at[1])));
+            if (RING.0..=RING.1).contains(&from) {
+                let i = (y as usize * w as usize + x as usize) * 4;
+                rgba[i..i + 4].copy_from_slice(&RING_COLOR);
+            }
+        }
+    }
+    encode_rgba(&rgba, w, h)
+}
+
 /// How far from a click its result most often shows, in points.
 const NEAR: f64 = 24.0;
 
@@ -475,6 +498,25 @@ mod tests {
         let other = encode_rgba(&[0; 4 * 4 * 4], 4, 4).unwrap();
         assert_eq!(shows(&other), None, "another size can't be compared");
         assert_eq!(shows(b"not a picture"), None);
+    }
+
+    #[test]
+    fn a_ring_leaves_what_was_clicked_in_view_and_stops_at_the_edge() {
+        let plain = shot(&[]);
+        let pixel = |png: &[u8], x: usize, y: usize| {
+            let rgba = decode_rgba(png).unwrap();
+            <[u8; 4]>::try_from(&rgba[(y * W + x) * 4..][..4]).unwrap()
+        };
+        let ringed = ring(&plain, [100, 80]).unwrap();
+        assert_eq!(pixel(&ringed, 118, 80), RING_COLOR);
+        assert_eq!(pixel(&ringed, 100, 98), RING_COLOR);
+        for (x, y) in [(100, 80), (110, 80), (125, 80)] {
+            assert_eq!(pixel(&ringed, x, y), pixel(&plain, x, y));
+        }
+        let corner = ring(&plain, [W as u32 - 1, 0]).unwrap();
+        assert_eq!(png_size(&corner), Some((W as u32, H as u32)));
+        assert_eq!(pixel(&corner, W - 19, 0), RING_COLOR);
+        assert!(ring(b"not a picture", [1, 1]).is_none());
     }
 
     #[test]

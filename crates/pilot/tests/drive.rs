@@ -3,6 +3,8 @@
 //! Hermetic: a scripted LLM whose turns read the observation they are sent, a `FakeDriver`
 //! wrapped with menu commands, a scripted picker that is never asked, and paused time.
 
+#[path = "drive/action_result.rs"]
+mod action_result;
 #[path = "drive/apps.rs"]
 mod apps;
 mod common;
@@ -589,6 +591,9 @@ impl Driver for Menus {
     }
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         self.fake.text_caret(win, el).await
+    }
+    async fn field_stands(&self, win: &WindowInfo, el: &Element) -> bool {
+        self.fake.field_stands(win, el).await
     }
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
         self.fake.open_app(session, app).await
@@ -5824,8 +5829,8 @@ fn fail_then_settle(item: &'static str) -> Vec<Turn> {
 
 /// After a setback the next turn escalates: in the cloud the reasoning model
 /// takes the rest of the goal, and the turn right after the setback has the
-/// window's pixels attached, when this agent may take them. A turn after a
-/// success has no picture.
+/// window's pixels attached, when this agent may take them. So has the turn
+/// after a step that changed the window.
 #[tokio::test(start_paused = true)]
 async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window() {
     for leased in [true, false] {
@@ -5857,7 +5862,7 @@ async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window
         );
         let pictures: Vec<_> = reqs.iter().map(|(_, r)| images(r)).collect();
         let shot = if leased { vec![(1600, 1200)] } else { vec![] };
-        assert_eq!(pictures, [vec![], shot, vec![]], "leased {leased}");
+        assert_eq!(pictures, [vec![], shot.clone(), shot], "leased {leased}");
     }
 }
 
@@ -5904,7 +5909,7 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
 }
 
 /// A thinking model that can't see the screen never gets a picture: the turn that carries one
-/// goes to the model that sees, and the next turn is back with the thinking model.
+/// goes to the model that sees.
 #[tokio::test(start_paused = true)]
 async fn a_picture_goes_to_the_seeing_model_when_the_thinking_model_is_text_only() {
     let llm = ScriptLlm::new(fail_then_settle("Item 150"));
@@ -5923,9 +5928,9 @@ async fn a_picture_goes_to_the_seeing_model_when_the_thinking_model_is_text_only
     drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
     let reqs = llm.requests();
     let models: Vec<&str> = reqs.iter().map(|(m, _)| m.as_str()).collect();
-    assert_eq!(models, [PLAN_MODEL, SEE_MODEL, REASON_MODEL]);
+    assert_eq!(models, [PLAN_MODEL, SEE_MODEL, SEE_MODEL]);
     assert_eq!(images(&reqs[1].1), [(1600, 1200)]);
-    assert!(images(&reqs[2].1).is_empty());
+    assert_eq!(images(&reqs[2].1), [(1600, 1200)]);
 }
 
 /// Escalation's picture is bounded: at most three turns of a goal get one.
@@ -5957,7 +5962,13 @@ async fn at_most_three_turns_of_a_goal_get_a_picture() {
 #[tokio::test(start_paused = true)]
 async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
     for (missing, read) in [(true, true), (false, false)] {
-        let llm = ScriptLlm::new(fail_then_settle("Item 1"));
+        let mut turns = fail_then_settle("Item 1");
+        // The turn after a change always sees it, so only the one after a wait tells the two apart.
+        turns.insert(
+            2,
+            says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        );
+        let llm = ScriptLlm::new(turns);
         let (mut h, _, win) = ledger_harness(llm.clone(), true);
         let words = (0..40).map(|i| wingsuit_proto::messages::TextBox {
             text: if missing {
@@ -5979,7 +5990,7 @@ async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
             .iter()
             .map(|(_, r)| !images(r).is_empty())
             .collect();
-        assert_eq!(pictured[..3], [false, true, read]);
+        assert_eq!(pictured[..4], [false, true, true, read]);
     }
 }
 
