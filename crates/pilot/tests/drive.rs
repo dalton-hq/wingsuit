@@ -588,6 +588,9 @@ impl Driver for Menus {
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         self.fake.text_caret(win, el).await
     }
+    async fn field_stands(&self, win: &WindowInfo, el: &Element) -> bool {
+        self.fake.field_stands(win, el).await
+    }
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
         self.fake.open_app(session, app).await
     }
