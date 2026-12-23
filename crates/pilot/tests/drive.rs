@@ -17820,6 +17820,36 @@ async fn an_unconfirmed_placement_is_inspected_once_and_never_repeated() {
     assert!(llm.seen(2).contains("already attempted"));
 }
 
+/// A change the screen shows did not take is made again: the review sees all of the destination
+/// without the item.
+#[tokio::test(start_paused = true)]
+async fn a_change_the_screen_shows_is_missing_is_made_again() {
+    let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
+    let llm = ScriptLlm::new(vec![
+        queueing(add.clone(), json!(true), true),
+        queueing(add, json!(true), true),
+    ]);
+    const ADD_MISSING: &str = r#"{"requested":"","evidence":"Jobs is empty","reason":"Adds the report","expects_reply":false,"decision":"proceed","item":"Report","destination":"Jobs","moves":false,"missing":true}"#;
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([ADD_REPORT, ADD_MISSING]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"Report is not in Jobs","item":"Report","destination":"Jobs"}"#,
+        REPORT_FIRST,
+    ]);
+    let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 2);
+}
+
 /// An app that only adds at the end takes two changes: the review knows the first one does not
 /// finish the goal, and moving the item it added is no repeat of it.
 #[tokio::test(start_paused = true)]
