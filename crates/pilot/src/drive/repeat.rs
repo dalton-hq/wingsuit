@@ -354,6 +354,7 @@ pub(super) async fn press_all(
     } else {
         Route::Press
     };
+    let places = |v: &View| sample.kin(v).map(|e| whole(&e.frame)).collect::<Vec<_>>();
     // Whether this route changed anything yet: one that never did is given up for the next.
     let mut lands = false;
     let mut pressed = 0usize;
@@ -426,8 +427,10 @@ pub(super) async fn press_all(
                     Ok(now) => now,
                     Err(why) => break Ended::Gone(why),
                 };
-                // Without pixels only the controls tell whether the view moved.
-                end = !did.ok || (now.shot.is_none() && !now.differs(&view));
+                // Rows that look alike can hide in the picture that the view moved, and without
+                // a picture only the controls tell.
+                end = places(&now) == places(&view)
+                    && (!did.ok || (now.shot.is_none() && !now.differs(&view)));
                 view = now;
             }
             if end {
@@ -466,7 +469,6 @@ pub(super) async fn press_all(
         } else {
             SETTLE
         };
-        let places = |v: &View| sample.kin(v).map(|e| whole(&e.frame)).collect::<Vec<_>>();
         let (place, were) = (whole(&target.frame), places(&view));
         let turn = were.iter().position(|p| *p == place);
         let started = Instant::now();
