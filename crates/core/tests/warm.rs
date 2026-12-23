@@ -1,5 +1,6 @@
 //! The picker warm-up on intent: at most one in flight, none within 20 s of any decide or
-//! warm-up, never waited on, and a failure is only a `picker.warm` mark.
+//! warm-up, never waited on, and a failure is only a `picker.warm` mark. A planner on this Mac
+//! loads after the picker, and a cloud one is never contacted.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,8 +8,10 @@ use std::time::Duration;
 use serde_json::json;
 use wingsuit_core::config::Config;
 use wingsuit_core::sidecars::warm_up_request;
-use wingsuit_core::warm::{PICKER_WARM, WARM_QUIET, Warmer, warm_allowed};
+use wingsuit_core::warm::{MODEL_WARM, PICKER_WARM, WARM_QUIET, Warmer, warm_allowed};
 use wingsuit_decide::{DecideError, Decider, FakeDecider, SystemOneResponse};
+use wingsuit_llm::fake::FakeLlm;
+use wingsuit_llm::router::{LlmConfig, LlmRouter};
 use wingsuit_trace::{MemorySink, Tracer};
 
 fn ok_decider(delay: Duration) -> Arc<FakeDecider> {
@@ -29,14 +32,30 @@ struct Rig {
     warmer: Arc<Warmer>,
     quick: Arc<dyn Decider>,
     pick: Arc<dyn Decider>,
+    cloud: Arc<FakeLlm>,
+    ollama: Arc<FakeLlm>,
 }
 
+/// The planner is in the cloud, so only the picker is warmed.
 fn rig(picker: Arc<FakeDecider>) -> Rig {
+    rig_with(picker, true)
+}
+
+fn rig_with(picker: Arc<FakeDecider>, use_cloud: bool) -> Rig {
+    let cloud = Arc::new(FakeLlm::new(Vec::new()));
+    let ollama = Arc::new(FakeLlm::new(Vec::new()));
+    let llm = Arc::new(LlmRouter::new(
+        LlmConfig::default(),
+        Some(cloud.clone()),
+        ollama.clone(),
+        use_cloud,
+    ));
     let sink = Arc::new(MemorySink::new());
     let tracer = Tracer::new("test", sink.clone());
     let (warmer, quick, pick) = Warmer::wrap(
         picker.clone() as Arc<dyn Decider>,
         picker.clone() as Arc<dyn Decider>,
+        tokio::sync::watch::channel(llm).1,
         tracer,
     );
     Rig {
@@ -45,13 +64,19 @@ fn rig(picker: Arc<FakeDecider>) -> Rig {
         warmer,
         quick,
         pick,
+        cloud,
+        ollama,
     }
 }
 
 fn warm_marks(sink: &MemorySink) -> Vec<serde_json::Value> {
+    marks(sink, PICKER_WARM)
+}
+
+fn marks(sink: &MemorySink, name: &str) -> Vec<serde_json::Value> {
     sink.spans()
         .into_iter()
-        .filter(|s| s.name == PICKER_WARM)
+        .filter(|s| s.name == name)
         .map(|s| s.attrs)
         .collect()
 }
@@ -177,6 +202,60 @@ fn one_decider_stays_one_after_wrapping() {
     assert!(Arc::ptr_eq(&r.quick, &r.pick));
     let other = ok_decider(Duration::ZERO) as Arc<dyn Decider>;
     let tracer = Tracer::new("test", Arc::new(MemorySink::new()));
-    let (_, quick, pick) = Warmer::wrap(other, r.picker.clone() as Arc<dyn Decider>, tracer);
+    let llm = LlmRouter::new(LlmConfig::default(), None, r.ollama.clone(), false);
+    let (_, quick, pick) = Warmer::wrap(
+        other,
+        r.picker.clone() as Arc<dyn Decider>,
+        tokio::sync::watch::channel(Arc::new(llm)).1,
+        tracer,
+    );
     assert!(!Arc::ptr_eq(&quick, &pick));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_planner_on_this_mac_loads_after_the_picker() {
+    let r = rig_with(ok_decider(Duration::from_millis(300)), false);
+    assert!(r.warmer.warm("speech"));
+    settle().await;
+    assert!(r.ollama.preloads().is_empty(), "one warm-up at a time");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(r.ollama.preloads(), ["qwen3.5:9b"]);
+    let loads = marks(&r.sink, MODEL_WARM);
+    assert_eq!(loads.len(), 1, "{loads:?}");
+    assert_eq!(loads[0]["ok"], json!(true));
+    assert_eq!(loads[0]["loaded"], json!(true));
+    assert_eq!(loads[0]["model"], json!("qwen3.5:9b"));
+    assert_eq!(loads[0]["cause"], json!("speech"));
+    assert!(loads[0]["ms"].is_u64());
+
+    assert!(!r.warmer.warm("hotkey"), "both are warm");
+    tokio::time::sleep(WARM_QUIET).await;
+    assert!(r.warmer.warm("hotkey"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(r.ollama.preloads().len(), 2);
+    // Loading asks for nothing and writes nothing.
+    assert!(r.ollama.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_picker_does_not_hold_the_planner_back() {
+    let r = rig_with(ok_decider(Duration::from_millis(200)), false);
+    r.pick.ask(&warm_up_request()).await.unwrap();
+    assert!(r.warmer.warm("hotkey"));
+    settle().await;
+    assert_eq!(r.picker.requests().len(), 1, "the picker is warm already");
+    assert_eq!(r.ollama.preloads().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cloud_planner_is_never_contacted() {
+    let r = rig(ok_decider(Duration::ZERO));
+    assert!(r.warmer.warm("hotkey"));
+    settle().await;
+    assert_eq!(warm_marks(&r.sink).len(), 1);
+    assert!(marks(&r.sink, MODEL_WARM).is_empty());
+    for llm in [&r.cloud, &r.ollama] {
+        assert!(llm.preloads().is_empty());
+        assert!(llm.requests().is_empty());
+    }
 }

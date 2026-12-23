@@ -222,6 +222,13 @@ impl LlmRouter {
         self.use_cloud && self.cloud_for(role).is_some()
     }
 
+    /// The client and model on this Mac that take the usual turn, or `None` when it goes to the
+    /// cloud.
+    pub fn local_plan(&self) -> Option<(Arc<dyn LlmClient>, String)> {
+        (!self.uses_cloud_for(LlmRole::Plan))
+            .then(|| (Arc::clone(&self.ollama), self.cfg.plan.1.model.clone()))
+    }
+
     /// Whether a picture may go to the reason role's model (see [`LlmConfig::reason_sees`]).
     pub fn reason_sees(&self) -> bool {
         // Only the cloud catalog supplies the saved vision flag.

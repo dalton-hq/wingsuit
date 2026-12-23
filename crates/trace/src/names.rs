@@ -29,6 +29,8 @@ pub const DECIDE_VISION: &str = "decide.vision";
 pub const DECIDE_GUESS: &str = "decide.guess";
 /// A warm-up bundle sent to the picker on intent ended; `ok`, `ms` and `cause` say how.
 pub const PICKER_WARM: &str = "picker.warm";
+/// Loading the local planner early ended; `ok`, `loaded`, `ms`, `model` and `cause` say how.
+pub const MODEL_WARM: &str = "model.warm";
 pub const CANDIDATES: &str = "candidates.built";
 pub const DRIVER_SNAPSHOT: &str = "driver.snapshot";
 pub const OVERLAY_SHOWN: &str = "overlay.shown";

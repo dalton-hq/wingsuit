@@ -1,17 +1,22 @@
-//! Warms the picker up when the user shows they are about to ask.
+//! Warms the picker and the local planner up when the user shows they are about to ask.
 //!
 //! Kev's first request after idling is slow: its weights page back in (7 s was measured on a
 //! Mac deep in swap), and the step's 1.5 s decide timeout runs out first. So the moment the
 //! user signals intent (the talk hotkey goes down, speech starts, the panel opens, the first
 //! key lands in the panel's field) the core sends the `models up` warm-up bundle
-//! ([`warm_up_request`]) to the picker.
+//! ([`warm_up_request`]) to the picker. Then, when the planner runs on this Mac, it asks Ollama to
+//! load that model: a cold 9B takes about 9 s. A cloud planner is never contacted. The model that
+//! sees the screen is not loaded early: the first turn is text, and only one local model stays in
+//! memory.
 //!
-//! - At most one warm-up is in flight.
-//! - None while a decide is running, or within [`WARM_QUIET`] of the end of any decide or
-//!   warm-up: the picker is warm already. A decide that was dropped (a timeout, a stop)
-//!   counts as ended.
+//! - At most one warm-up is in flight, the picker first.
+//! - None to the picker while a decide is running, or within [`WARM_QUIET`] of the end of any
+//!   decide or warm-up: the picker is warm already. A decide that was dropped (a timeout, a
+//!   stop) counts as ended.
 //! - Nothing waits on it: [`Warmer::warm`] spawns it and returns.
-//! - Its result is only a `picker.warm` mark (`ok`, `ms`, `cause`).
+//! - The planner is asked to load at most once per [`WARM_QUIET`]. Ollama's client leaves it alone
+//!   on a small Mac, while a request runs and when another model is in memory.
+//! - The results are only a `picker.warm` and a `model.warm` mark (`ok`, `ms`, `cause`).
 //! - Never to a non-loopback picker in local-only mode ([`warm_allowed`]).
 
 use std::sync::{Arc, Mutex};
@@ -19,8 +24,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use wingsuit_decide::{DecideError, Decider, SystemOneRequest, SystemOneResponse};
+use wingsuit_llm::router::LlmRouter;
 use wingsuit_trace::{Tracer, names};
 
 use crate::config::Config;
@@ -31,21 +38,31 @@ use crate::sidecars::warm_up_request;
 pub const WARM_QUIET: Duration = Duration::from_secs(20);
 /// The trace mark a warm-up leaves when it ends.
 pub const PICKER_WARM: &str = names::PICKER_WARM;
+/// The trace mark an early load of the local planner leaves when it ends.
+pub const MODEL_WARM: &str = names::MODEL_WARM;
 
 #[derive(Default)]
 struct State {
     warming: bool,
     deciding: usize,
     last_done: Option<Instant>,
+    /// When the planner was last asked to load.
+    last_load: Option<Instant>,
 }
 
 fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Sends the warm-up bundle to the picker on intent. See the module docs for the rules.
+fn millis(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Warms the local models on intent. See the module docs for the rules.
 pub struct Warmer {
     picker: Arc<dyn Decider>,
+    /// The router current now: a settings change replaces it.
+    llm: watch::Receiver<Arc<LlmRouter>>,
     state: Arc<Mutex<State>>,
     tracer: Tracer,
 }
@@ -56,6 +73,7 @@ impl Warmer {
     pub fn wrap(
         quick: Arc<dyn Decider>,
         pick: Arc<dyn Decider>,
+        llm: watch::Receiver<Arc<LlmRouter>>,
         tracer: Tracer,
     ) -> (Arc<Warmer>, Arc<dyn Decider>, Arc<dyn Decider>) {
         let state = Arc::new(Mutex::new(State::default()));
@@ -67,6 +85,7 @@ impl Warmer {
         };
         let warmer = Arc::new(Warmer {
             picker: pick.clone(),
+            llm,
             state: state.clone(),
             tracer,
         });
@@ -77,34 +96,51 @@ impl Warmer {
         (warmer, quick, pick)
     }
 
-    /// Sends one warm-up in the background unless the rules say the picker is warm or busy.
+    /// Sends one warm-up in the background unless the rules say the models are warm or busy.
     /// Returns whether one was sent. Never waits. Must be called inside a Tokio runtime.
     pub fn warm(&self, cause: &'static str) -> bool {
-        {
+        let main = self.llm.borrow().local_plan();
+        let (picker, main) = {
             let mut s = lock(&self.state);
-            let recent = s.last_done.is_some_and(|t| t.elapsed() < WARM_QUIET);
-            if s.warming || s.deciding > 0 || recent {
+            let quiet = |last: Option<Instant>| last.is_none_or(|t| t.elapsed() >= WARM_QUIET);
+            let picker = (s.deciding == 0 && quiet(s.last_done)).then(|| self.picker.clone());
+            let main = main.filter(|_| quiet(s.last_load));
+            if s.warming || (picker.is_none() && main.is_none()) {
                 return false;
             }
             s.warming = true;
-        }
-        let picker = self.picker.clone();
+            (picker, main)
+        };
         let state = self.state.clone();
         let tracer = self.tracer.clone();
         tokio::spawn(async move {
-            let start = Instant::now();
-            let res = picker.ask(&warm_up_request()).await;
-            let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            {
-                let mut s = lock(&state);
-                s.warming = false;
-                s.last_done = Some(Instant::now());
+            if let Some(picker) = picker {
+                let start = Instant::now();
+                let res = picker.ask(&warm_up_request()).await;
+                lock(&state).last_done = Some(Instant::now());
+                let mut attrs = json!({"ok": res.is_ok(), "ms": millis(start), "cause": cause});
+                if let Err(e) = &res {
+                    attrs["error"] = json!(e.to_string());
+                }
+                tracer.mark(PICKER_WARM, None, None, attrs);
             }
-            let mut attrs = json!({"ok": res.is_ok(), "ms": ms, "cause": cause});
-            if let Err(e) = &res {
-                attrs["error"] = json!(e.to_string());
+            if let Some((client, model)) = main {
+                let start = Instant::now();
+                let res = client.preload(&model).await;
+                lock(&state).last_load = Some(Instant::now());
+                let mut attrs = json!({
+                    "ok": res.is_ok(),
+                    "loaded": matches!(res, Ok(true)),
+                    "ms": millis(start),
+                    "model": model,
+                    "cause": cause,
+                });
+                if let Err(e) = &res {
+                    attrs["error"] = json!(e.to_string());
+                }
+                tracer.mark(MODEL_WARM, None, None, attrs);
             }
-            tracer.mark(PICKER_WARM, None, None, attrs);
+            lock(&state).warming = false;
         });
         true
     }

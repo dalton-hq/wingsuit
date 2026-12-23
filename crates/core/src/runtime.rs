@@ -473,11 +473,11 @@ impl Runtime {
         } else {
             None
         };
-        // Every decide is noted, so a warm-up on intent goes only to a picker gone quiet.
-        let (warmer, quick, pick) = Warmer::wrap(quick, pick, tracer.clone());
-        let router = Arc::new(Router::new(quick, pick, tracer.clone()));
         // Published again on every rebuild: each step takes the router current when it starts.
         let (llm, llm_rx) = watch::channel(llm);
+        // Every decide is noted, so a warm-up on intent goes only to a picker gone quiet.
+        let (warmer, quick, pick) = Warmer::wrap(quick, pick, llm_rx.clone(), tracer.clone());
+        let router = Arc::new(Router::new(quick, pick, tracer.clone()));
         // OCR goes through the shell, so only a core that serves one has it.
         let ocr = opts
             .socket
@@ -1130,7 +1130,7 @@ fn system_bar(text: &str) -> CoreMsg {
 
 struct Core {
     cfg: Config,
-    /// Warms the picker when the user is about to ask (see `warm`).
+    /// Warms the local models when the user is about to ask (see `warm`).
     warmer: Arc<Warmer>,
     config_path: PathBuf,
     link: ShellLink,
@@ -1599,7 +1599,7 @@ impl Core {
         }
     }
 
-    /// Warms the picker up in the background, when the rules allow (see `warm`).
+    /// Warms the local models up in the background, when the rules allow (see `warm`).
     fn warm(&self, cause: &'static str) {
         if warm::warm_allowed(&self.cfg) {
             self.warmer.warm(cause);

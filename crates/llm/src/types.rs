@@ -95,6 +95,12 @@ pub trait LlmClient: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Gets a model on this Mac into memory before the first request, and returns whether it is
+    /// there. Only a local client does anything: a cloud request would cost money.
+    async fn preload(&self, _model: &str) -> Result<bool, LlmError> {
+        Ok(false)
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError>;
 
     /// Sends each text delta on `tx` as it arrives, then returns the assembled response. A

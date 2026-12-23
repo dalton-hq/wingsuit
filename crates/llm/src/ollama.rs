@@ -17,6 +17,8 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
+mod preload;
+
 /// The opt-in small download.
 pub const COMPACT_MODEL: &str = "qwen3.5:2b-q4_K_M";
 /// The standard writer and planner on smaller Macs.
@@ -210,10 +212,15 @@ impl OllamaClient {
     async fn unload_within(&self, model: &str, timeout: Duration) -> Result<(), LlmError> {
         policy::check_url(&self.endpoint, true)?;
         let body = json!({"model": model, "messages": [], "keep_alive": 0});
+        self.post_empty(&body, timeout).await
+    }
+
+    /// Sends a request with no messages: it loads or unloads a model and writes nothing.
+    async fn post_empty(&self, body: &Value, timeout: Duration) -> Result<(), LlmError> {
         let resp = self
             .http
             .post(self.endpoint.clone())
-            .json(&body)
+            .json(body)
             .timeout(timeout)
             .send()
             .await
@@ -252,6 +259,8 @@ impl OllamaClient {
             s.queue.push_back((id, model.to_string()));
             Ticket { leases, id }
         };
+        // A preload gives way as soon as someone waits.
+        leases.changed.notify_waiters();
 
         loop {
             // Register for wake-ups before looking at the state, so a change between the check
@@ -336,6 +345,10 @@ impl OllamaClient {
 
 #[async_trait]
 impl LlmClient for OllamaClient {
+    async fn preload(&self, model: &str) -> Result<bool, LlmError> {
+        self.preload_idle(model).await
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         let rb = self
             .request(model, req, false)?

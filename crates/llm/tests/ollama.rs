@@ -931,3 +931,104 @@ fn model_memory_fits() {
     assert!(model_fits("llama3.1", 8 * GIB), "unknown size is allowed");
     assert!(model_fits(QWEN, 0), "unknown memory is allowed");
 }
+
+// ---- loading early -------------------------------------------------------------------------
+
+/// What Ollama says it has in memory.
+async fn loaded(server: &MockServer, name: &str) {
+    let list = ResponseTemplate::new(200).set_body_raw(fixture(name), "application/json");
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(list)
+        .mount(server)
+        .await;
+}
+
+fn load(model: &str) -> Value {
+    json!({"model": model, "stream": false})
+}
+
+#[tokio::test]
+async fn a_preload_loads_the_model_and_asks_nothing() {
+    let server = MockServer::start().await;
+    loaded(&server, "ps-empty.json").await;
+    mount(
+        &server,
+        200,
+        fixture("chat-preload-load.json"),
+        "application/json",
+    )
+    .await;
+    assert_eq!(client(&server).preload(QWEN).await, Ok(true));
+    assert_eq!(
+        sent(&server).await,
+        json!({
+            "model": QWEN,
+            "messages": [],
+            "stream": false,
+            "keep_alive": "5m",
+            "options": {"num_ctx": 8192},
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_preload_never_pushes_another_model_out() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, Duration::ZERO).await;
+    loaded(&server, "ps-loaded.json").await;
+    let c = client(&server);
+    // qwen is in memory, whoever loaded it.
+    assert_eq!(c.preload(HOLO).await, Ok(false));
+    assert!(labels(&log).is_empty(), "{:?}", labels(&log));
+}
+
+#[tokio::test]
+async fn a_preload_sends_nothing_on_a_small_mac_or_for_a_model_too_big() {
+    let server = MockServer::start().await;
+    for (gib, model) in [(0, QWEN), (16, QWEN), (24, QWEN), (32, "qwen3.5:70b")] {
+        let c = client(&server).with_memory(gib << 30);
+        assert_eq!(c.preload(model).await, Ok(false), "{gib} GiB, {model}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_preload_stays_out_of_a_running_request() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, SLOW).await;
+    loaded(&server, "ps-empty.json").await;
+    let c = Arc::new(client(&server));
+    let running = run_stream(&c, QWEN);
+    seen(&log, "qwen chat").await;
+    assert_eq!(c.preload(HOLO).await, Ok(false));
+    finish(running).await;
+    assert_eq!(labels(&log), ["qwen chat"]);
+}
+
+#[tokio::test]
+async fn a_preload_gives_way_to_a_request_for_another_model() {
+    let server = MockServer::start().await;
+    let log = two_models(&server, Duration::ZERO).await;
+    loaded(&server, "ps-empty.json").await;
+    route(
+        &server,
+        &log,
+        "qwen load",
+        load(QWEN),
+        200,
+        fixture("chat-preload-load.json"),
+        Duration::from_secs(30),
+    )
+    .await;
+    let c = Arc::new(client(&server));
+    let early = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.preload(QWEN).await })
+    };
+    seen(&log, "qwen load").await;
+    // `finish` allows 10 s, so this request did not wait for the 30 s load.
+    finish(run_stream(&c, HOLO)).await;
+    assert_eq!(early.await.unwrap(), Ok(false));
+    assert_eq!(labels(&log), ["qwen load", "qwen unload", "holo chat"]);
+}

@@ -13,6 +13,7 @@ use tokio::sync::mpsc::Sender;
 pub struct FakeLlm {
     responses: Mutex<VecDeque<Result<LlmResponse, LlmError>>>,
     requests: Mutex<Vec<(String, LlmRequest)>>,
+    preloads: Mutex<Vec<String>>,
 }
 
 const DELTA_CHARS: usize = 4;
@@ -22,11 +23,17 @@ impl FakeLlm {
         Self {
             responses: Mutex::new(responses.into()),
             requests: Mutex::new(Vec::new()),
+            preloads: Mutex::new(Vec::new()),
         }
     }
 
     pub fn requests(&self) -> Vec<(String, LlmRequest)> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// The models asked to load early, in order.
+    pub fn preloads(&self) -> Vec<String> {
+        self.preloads.lock().unwrap().clone()
     }
 
     fn next(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -44,6 +51,11 @@ impl FakeLlm {
 
 #[async_trait]
 impl LlmClient for FakeLlm {
+    async fn preload(&self, model: &str) -> Result<bool, LlmError> {
+        self.preloads.lock().unwrap().push(model.to_string());
+        Ok(true)
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         refusal_to_error(self.next(model, req)?)
     }

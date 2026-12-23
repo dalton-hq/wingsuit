@@ -120,3 +120,5 @@ Every timestamp, in both processes, is `CLOCK_UPTIME_RAW` in nanoseconds: `wings
 ## Models and sidecars
 
 `wingsuit models up|down|status|fetch` starts and checks the sidecars: Kev through `models/kev.sh` (native, MLX, started with `uv`), Laya through `docker compose -f models/compose.yaml` (opt-in; under Docker on Apple silicon it runs emulated and is slower than the 500 ms budget, so it must earn its place on `make eval`), and the speech models through `scripts/fetch-models.sh`. Ollama runs separately and is only checked. `wingsuit doctor` verifies the whole stack and prints a fix for each failure.
+
+When you are about to ask (the talk hotkey, the start of speech, the opened panel or the first key in it), the core warms up Kev and then asks Ollama to load the planning model, if that model runs on this Mac. Nothing waits for it. It is skipped on a Mac with less than 32 GB, while another request runs and when Ollama already holds a different model. The `picker.warm` and `model.warm` trace marks record how long each took.

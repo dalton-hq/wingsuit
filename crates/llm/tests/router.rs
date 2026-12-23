@@ -426,3 +426,20 @@ fn an_empty_or_invalid_cloud_slot_never_goes_to_claude() {
         Provider::Anthropic
     );
 }
+
+#[test]
+fn only_a_planner_on_this_mac_can_load_early() {
+    let (cloud, local) = (fake(), fake());
+    let router = |use_cloud| {
+        LlmRouter::new(
+            LlmConfig::default(),
+            Some(cloud.clone()),
+            local.clone(),
+            use_cloud,
+        )
+    };
+    let (client, model) = router(false).local_plan().expect("the local planner");
+    assert!(same(&client, &local));
+    assert_eq!(model, "qwen3.5:9b");
+    assert!(router(true).local_plan().is_none());
+}

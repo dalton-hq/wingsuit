@@ -2171,6 +2171,33 @@ async fn the_panel_opening_and_typing_within_20_s_warm_once() {
     rt.shutdown().await;
 }
 
+/// The settings' local planner loads on the same intent, and nothing is asked of it.
+#[tokio::test]
+async fn the_talk_hotkey_going_down_loads_the_local_planner() {
+    let _env = env().await;
+    let (mut r, _) = counted_rig();
+    let ollama = Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new()));
+    r.opts.llm_clients = Some(LlmClients {
+        anthropic: Arc::new(wingsuit_llm::fake::FakeLlm::new(Vec::new())),
+        ollama: ollama.clone(),
+    });
+    let cfg = Config::default();
+    let planner = cfg.models.local_plan.clone();
+    let rt = Runtime::start(cfg, r.opts).await.unwrap();
+    push(
+        &rt,
+        ShellMsg::Hotkey {
+            action: HotkeyAction::PttDown,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    assert!(until(|| !ollama.preloads().is_empty()).await);
+    assert_eq!(ollama.preloads(), [planner]);
+    assert!(ollama.requests().is_empty());
+    rt.shutdown().await;
+}
+
 /// Through the real HTTP decider, at a loopback port nothing listens on.
 #[tokio::test]
 async fn a_refused_warm_up_only_marks() {
