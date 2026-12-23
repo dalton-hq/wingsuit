@@ -353,7 +353,7 @@ async fn the_same_button_in_another_document_is_never_clicked() {
     assert_eq!(w.calls(), 2);
 }
 
-/// A changed target, or a click by a spot in the old picture, is never sent from a moved view.
+/// A changed target, or a click by a spot with no pixels to find it by, is never sent from a moved view.
 #[tokio::test(start_paused = true)]
 async fn a_moved_target_or_a_spot_click_is_planned_again() {
     const SPOT: &str = r#"{"actions":[{"do":"click","at":[40,80]}]}"#;
@@ -372,6 +372,38 @@ async fn a_moved_target_or_a_spot_click_is_planned_again() {
         assert!(w.clicks().is_empty());
         assert_eq!(w.calls(), 2);
         assert_eq!(w.model.0.requests()[1].1.messages.len(), 1);
+    }
+}
+
+/// A click at a drawn spot follows it when the person scrolls, and only when it is still there.
+#[tokio::test(start_paused = true)]
+async fn a_spot_click_follows_what_a_scroll_moved() {
+    const SPOT: &str = r#"{"actions":[{"do":"click","at":[300,240]}]}"#;
+    // Each case: how far the content went up, and where the click then lands.
+    for (up, lands) in [(40, Some((300., 200.))), (400, None)] {
+        let mut w = Window::new(&[SPOT, ANSWER, ANSWER, ANSWER]);
+        // Pictures go only to a model that sees.
+        w.ctx.llm = Some(Arc::new(LlmRouter::new(
+            Default::default(),
+            Some(w.model.clone()),
+            w.model.clone(),
+            true,
+        )));
+        // One button is too little to tell what the window draws.
+        w.update(|s| s.elements.truncate(1));
+        w.driver
+            .set_capture(WIN, track::capture(710, 480, |x, y| (x, y)));
+        tokio::join!(w.run("What is visible?"), async {
+            until(|| w.calls() == 1).await;
+            w.driver
+                .set_capture(WIN, track::capture(710, 480, |x, y| (x, y + up)));
+            w.wheel();
+        });
+        let clicked = w.driver.calls().into_iter().find_map(|c| match c {
+            DriverCall::ClickPoint { x, y, .. } => Some((x, y)),
+            _ => None,
+        });
+        assert_eq!(clicked, lands, "{up}");
     }
 }
 

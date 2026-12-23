@@ -78,6 +78,7 @@ mod reading;
 pub mod risky;
 pub mod show;
 mod tab;
+mod track;
 pub(crate) mod windows;
 pub use windows::WindowQuestion;
 
@@ -9255,6 +9256,8 @@ async fn run(
                 }
             }
         };
+        // A tracked plan replaces the picture its checks get.
+        let mut seen = seen;
         // Reuse a plan after movement only if its targets still match.
         let span = match ticket.standing(ctx) {
             Ok(Standing::Current) => span,
@@ -9266,8 +9269,10 @@ async fn run(
                 }
                 span
             }
-            // Numbered targets can be read again and compared before anything is sent.
-            Ok(Standing::Moved) if !hidden && observation::targeted(&plan) => {
+            // Numbered targets and clicks at spots can be found again before anything is sent.
+            Ok(Standing::Moved)
+                if !hidden && (observation::targeted(&plan) || track::spots(&plan)) =>
+            {
                 let read = observe(
                     ctx,
                     win,
@@ -9279,9 +9284,13 @@ async fn run(
                     sees,
                     checked_target.as_ref(),
                 );
+                // How far the clicked spots moved in the picture.
+                let mut shift = None;
                 let holds = |now: &Result<Observed, _>| {
-                    now.as_ref()
-                        .is_ok_and(|now| observation::same_targets(&plan, &obs, now))
+                    now.as_ref().is_ok_and(|now| {
+                        shift = track::shift(&plan, &obs, now, scratch.picture);
+                        shift.is_some() || observation::same_targets(&plan, &obs, now)
+                    })
                 };
                 // Discard the result if another change occurred during the read.
                 match ticket.recheck(ctx, read, holds).await {
@@ -9289,7 +9298,16 @@ async fn run(
                     Ok(Some(Ok(now))) => {
                         obs.snap = now.snap;
                         obs.list = now.list;
+                        if let Some(by) = shift {
+                            track::follow(&mut plan, by);
+                            obs.screen_read = now.screen_read;
+                            // Checks of this plan see the spots where they are now.
+                            seen = turn_image(ctx, win, &obs, obs.page)
+                                .await
+                                .map(|(png, _)| png);
+                        }
                         span.attr("targets_rechecked", json!(true))
+                            .attr("targets_tracked", json!(shift.is_some()))
                     }
                     // Keep the expected window when a changed target forces a fresh plan.
                     Ok(_) => {
