@@ -7451,8 +7451,9 @@ async fn drag_in_front(
     // A failure may leave it dropped somewhere: it counts as sent, and the next turn looks.
     scratch.tried = true;
     scratch.pictures = true;
-    step::show_press(ctx, win, from, ActionKind::Drag);
-    match host.drag_in_front(&ctx.session, win.win, from, to).await {
+    let cursor = step::show_press(ctx, win, from, ActionKind::Drag);
+    let drag = host.drag_in_front(&ctx.session, win.win, from, to);
+    match step::follow_drag(ctx, cursor, win, from, to, drag).await {
         None => Did::end(false, "stopped", DriveEnd::Cancelled),
         Some(Err(why)) => Did::failed(why),
         Some(Ok(_)) => {

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until};
 use wingsuit_hands::driver::Press;
 use wingsuit_hands::{DriverError, Effect, ElementRef, ScrollPosition};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -693,6 +693,7 @@ async fn attempt(
         }
         match act(
             ctx,
+            cursor,
             win,
             intent,
             action,
@@ -1349,9 +1350,16 @@ fn draw_cursor(
 
 /// Shows the agent's own pointer at `at`, the point an action made with the person's mouse is about to use.
 /// The action never waits for it.
-pub(crate) fn show_press(ctx: &AgentCtx, win: &WindowInfo, at: (f64, f64), action: ActionKind) {
+/// Returns the mark's id.
+pub(crate) fn show_press(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    at: (f64, f64),
+    action: ActionKind,
+) -> u64 {
+    let id = ctx.ids.next();
     // Only a mark that was drawn is traced.
-    if send_cursor(ctx, ctx.ids.next(), win, at, action, "") {
+    if send_cursor(ctx, id, win, at, action, "") {
         ctx.tracer.mark(
             names::OVERLAY_SHOWN,
             None,
@@ -1359,6 +1367,46 @@ pub(crate) fn show_press(ctx: &AgentCtx, win: &WindowInfo, at: (f64, f64), actio
             json!({"mark": "ghost_cursor", "action": action}),
         );
     }
+    id
+}
+
+/// How long an item stays where it is after the drag is sent, as measured on screen.
+const DRAG_HOLD: Duration = Duration::from_millis(100);
+/// How often the pointer moves on: short enough for its glides to join into one motion.
+const DRAG_TICK: Duration = Duration::from_millis(50);
+/// How many ticks the item takes to reach the drop, as measured on screen.
+const DRAG_TICKS: u32 = 12;
+
+/// Runs `drag` while the agent's own pointer, mark `id`, goes with the item from `from` to `to`.
+/// The driver reports nothing before the drop, so the pointer keeps the measured pace.
+/// The drag never waits for it.
+pub(crate) async fn follow_drag<T>(
+    ctx: &AgentCtx,
+    id: u64,
+    win: &WindowInfo,
+    from: (f64, f64),
+    to: (f64, f64),
+    drag: impl Future<Output = T>,
+) -> T {
+    let began = Instant::now();
+    tokio::pin!(drag);
+    // One stop of the pointer for each tick.
+    for tick in 1..=DRAG_TICKS {
+        tokio::select! {
+            biased;
+            // A drag that ended early, or was refused, moves the pointer no further.
+            done = &mut drag => return done,
+            () = sleep_until(began + DRAG_HOLD + DRAG_TICK * tick) => {}
+        }
+        // The share of the way done.
+        let part = f64::from(tick) / f64::from(DRAG_TICKS);
+        let at = (
+            from.0 + (to.0 - from.0) * part,
+            from.1 + (to.1 - from.1) * part,
+        );
+        send_cursor(ctx, id, win, at, ActionKind::Drag, "");
+    }
+    drag.await
 }
 
 /// Sends the ghost cursor at `(x, y)`, with a fresh TTL.
@@ -1444,8 +1492,11 @@ fn same_review(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
 /// Issues the driver call. `running` (Open only) skips the launch of an app that is already
 /// running: `open_app` never activates anything, so there is nothing left to do. Returns the
 /// window `open_app` gave back, for an app it opened, and what the driver could prove.
+/// `cursor` is the mark of the agent's own pointer, which goes with a dragged item.
+#[allow(clippy::too_many_arguments)]
 async fn act(
     ctx: &AgentCtx,
+    cursor: u64,
     win: &WindowInfo,
     intent: &Intent,
     action: ActionKind,
@@ -1504,7 +1555,12 @@ async fn act(
                 (None, point) => point,
             };
             match from {
-                Some(from) => d.drag(s, win.win, from, *to).await.map(Some),
+                Some(from) => {
+                    let drag = d.drag(s, win.win, from, *to);
+                    follow_drag(ctx, cursor, win, from, *to, drag)
+                        .await
+                        .map(Some)
+                }
                 None => Err(DriverError::NotFound("nothing to drag".into())),
             }
         }

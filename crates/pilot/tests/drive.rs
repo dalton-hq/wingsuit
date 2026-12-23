@@ -49,7 +49,7 @@ use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::web::WebRequest;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{BarFeedback, BarKind, CoreMsg};
+use wingsuit_proto::messages::{BarFeedback, BarKind, CoreMsg, Mark};
 use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 // ---------------------------------------------------------------- a scripted LLM
@@ -15314,6 +15314,31 @@ fn drags(fake: &FakeDriver) -> Vec<((f64, f64), (f64, f64))> {
         .collect()
 }
 
+/// Every place the agent's own pointer was sent to, in order.
+fn pointer_path(h: &Harness) -> Vec<(f64, f64)> {
+    cursors(&h.s.ui)
+        .into_iter()
+        .filter_map(|m| match m {
+            Mark::GhostCursor { x, y, .. } => Some((x, y)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks that the agent's own pointer went with a drag from `from` to `to`, a step at a time.
+fn assert_pointer_followed(h: &Harness, from: (f64, f64), to: (f64, f64)) {
+    let path = pointer_path(h);
+    assert_eq!(path.first(), Some(&from), "{path:?}");
+    assert_eq!(path.last(), Some(&to), "{path:?}");
+    // How far each stop is from the drop.
+    let left: Vec<f64> = path
+        .iter()
+        .map(|(x, y)| (to.0 - x).hypot(to.1 - y))
+        .collect();
+    assert!(left.len() > 3, "{path:?}");
+    assert!(left.windows(2).all(|w| w[1] < w[0]), "{path:?}");
+}
+
 /// A turn that drags the element labelled `from` onto the one labelled `to`, then, in the same
 /// batch, presses each of `then` keys.
 fn drag_turn(from: &'static str, to: &'static str, then: &'static [&'static str]) -> Turn {
@@ -15342,6 +15367,8 @@ async fn a_drag_goes_from_one_element_to_another_and_ends_the_batch() {
     h.s.fake.on_drag(FILES, |snap| {
         snap.elements.retain(|e| e.label != "Report.pdf");
     });
+    // As long as a real drag takes.
+    h.s.fake.set_latency_for("drag", Duration::from_secs(1));
     let out = drive(
         &h.s.ctx,
         &desk().info,
@@ -15351,6 +15378,7 @@ async fn a_drag_goes_from_one_element_to_another_and_ends_the_batch() {
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
     assert_eq!(drags(&h.s.fake), vec![((60.0, 32.0), (60.0, 92.0))]);
+    assert_pointer_followed(&h, (60.0, 32.0), (60.0, 92.0));
     assert!(
         !h.s.fake
             .calls()
@@ -15440,6 +15468,8 @@ async fn a_drag_refused_in_the_background_fails_without_foreground() {
     )
     .await;
     assert_eq!(drags(&h.s.fake).len(), 1, "{:?}", h.s.fake.calls());
+    // Nothing moved, so the pointer never left the report.
+    assert_eq!(pointer_path(&h), [(60.0, 32.0)]);
     assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
     assert!(
         !h.s.fake.calls().iter().any(|c| matches!(
@@ -15539,8 +15569,11 @@ async fn a_drag_by_spots_goes_with_the_persons_mouse_once_it_is_lent() {
     h.host
         .lent_before
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // As long as a real drag takes.
+    h.s.fake.set_latency_for("drag", Duration::from_secs(1));
     let asked = goal("put it first");
     drive(&h.s.ctx, &mail_win(), &asked, h.host.as_ref()).await;
+    assert_pointer_followed(&h, (60.0, 92.0), (60.0, 32.0));
     let calls = h.s.fake.calls();
     let front: Vec<_> = calls
         .iter()
