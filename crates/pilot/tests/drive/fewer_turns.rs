@@ -183,6 +183,44 @@ async fn a_thin_window_is_seen_on_the_first_turn_from_one_capture() {
     until(|| ocr.seen.lock().unwrap().len() == 1).await;
 }
 
+/// A thin window's picture is taken while its other reads run, never after them, and its time is traced.
+#[tokio::test(start_paused = true)]
+async fn a_thin_windows_picture_does_not_wait_for_the_other_reads() {
+    let llm = ScriptLlm::new(vec![says(answer_turn("The first row reads CAT."))]);
+    let (h, _) = seeing(&llm, drawn(), true);
+    // Without a delay every read would share one instant.
+    h.s.fake
+        .set_latency_for("list_windows", Duration::from_millis(100));
+    drive(
+        &h.s.ctx,
+        &drawn().info,
+        &goal("what does the first row say"),
+        h.host.as_ref(),
+    )
+    .await;
+    let calls: Vec<_> = h
+        .s
+        .fake
+        .calls()
+        .into_iter()
+        .zip(h.s.fake.call_times())
+        .collect();
+    let at = |wanted: fn(&DriverCall) -> bool| -> Vec<_> {
+        calls
+            .iter()
+            .filter(|(call, _)| wanted(call))
+            .map(|(_, at)| *at)
+            .collect()
+    };
+    let shots = at(|call| matches!(call, DriverCall::CapturePng { .. }));
+    assert_eq!(shots.len(), 1);
+    let lists = at(|call| matches!(call, DriverCall::ListWindows));
+    assert!(lists.contains(&shots[0]), "{calls:?}");
+    let spans = marks_named(&h.s.sink, wingsuit_trace::names::DRIVER_CAPTURE);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].attrs["ok"], json!(true));
+}
+
 /// Every turn in a thin window the run moves to sees it, however quiet the step before.
 #[tokio::test(start_paused = true)]
 async fn a_thin_window_is_seen_on_every_turn_after_the_run_moves_to_it() {

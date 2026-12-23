@@ -31,6 +31,8 @@ pub const DECIDE_GUESS: &str = "decide.guess";
 pub const PICKER_WARM: &str = "picker.warm";
 pub const CANDIDATES: &str = "candidates.built";
 pub const DRIVER_SNAPSHOT: &str = "driver.snapshot";
+/// One capture of a window's pixels. Attr `ok`: whether a picture came back. Never the picture or the title.
+pub const DRIVER_CAPTURE: &str = "driver.capture";
 pub const OVERLAY_SHOWN: &str = "overlay.shown";
 pub const DRIVER_ACTION: &str = "driver.action";
 pub const VERIFY: &str = "verify.done";

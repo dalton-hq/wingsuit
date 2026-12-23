@@ -1909,8 +1909,33 @@ async fn observe(
             (menus, unlisted, others, Some(seen_elsewhere))
         }
     };
-    let ((styles, fields), (menus, unlisted, others, seen_elsewhere)) =
-        tokio::join!(read_styles, read_rest);
+    // A thin tree, or an escalated turn on this Mac: the pixels join it, as a picture where the planner sees one, else as their words, read on this Mac.
+    // On a page, only the document's own area is taken, and nothing when it cannot be told apart from the browser's.
+    let thin = is_thin(ctx, win, &snap, visible, page);
+    let wanted = if pictured {
+        thin
+    } else {
+        (thin || read_screen) && look.is_none()
+    };
+    let read_pixels = async {
+        if !wanted || hidden {
+            return None;
+        }
+        match page.then(|| web::document_area(&snap)) {
+            None => screen_read(ctx, win, None, !pictured).await,
+            Some(Some(area)) => {
+                let cut = Cut {
+                    window: snap.info.frame,
+                    area,
+                };
+                screen_read(ctx, win, Some(cut), !pictured).await
+            }
+            Some(None) => None,
+        }
+    };
+    // None of these needs another, so the turn waits only for the slowest.
+    let ((styles, fields), (menus, unlisted, others, seen_elsewhere), screen_read) =
+        tokio::join!(read_styles, read_rest, read_pixels);
 
     let info = &snap.info;
     let app = window_label(&info.app_name, MAX_LINE_CHARS, &typed);
@@ -2017,29 +2042,6 @@ async fn observe(
             others.lines.join("\n")
         ));
     }
-    // A thin tree, or an escalated turn on this Mac: the pixels join it, as a picture where the planner sees one, else as their words, read on this Mac.
-    // On a page, only the document's own area is taken, and nothing when it cannot be told apart from the browser's.
-    let thin = is_thin(ctx, win, &snap, visible, page);
-    let wanted = if pictured {
-        thin
-    } else {
-        (thin || read_screen) && look.is_none()
-    };
-    let screen_read = if wanted && !hidden {
-        match page.then(|| web::document_area(&snap)) {
-            None => screen_read(ctx, win, None, !pictured).await,
-            Some(Some(area)) => {
-                let cut = Cut {
-                    window: snap.info.frame,
-                    area,
-                };
-                screen_read(ctx, win, Some(cut), !pictured).await
-            }
-            Some(None) => None,
-        }
-    } else {
-        None
-    };
     if let Some(words) = screen_read
         .as_ref()
         .and_then(|read| screen_words(ctx, read.boxes.as_deref()?))
