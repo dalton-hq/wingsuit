@@ -585,20 +585,6 @@ func pillTests() {
         }
     }
 
-    test("VoiceOver hears each phase once, then how the request ended") {
-        var voice = PhaseVoice()
-        let clicking = BarState(kind: .acting, text: "Clicking", button: .stop)
-        expectEqual(voice.next(BarState(kind: .thinking, text: "Planning the next step")), "Planning the next step")
-        expectEqual(voice.next(clicking), "Clicking")
-        expectEqual(voice.next(BarState(kind: .acting, text: "Clicking", detail: "2 / 3", button: .stop)), nil,
-                    "the same phase")
-        expectEqual(voice.next(BarState(kind: .idle, text: PillNote.done)), "Done")
-        expectEqual(voice.next(BarState(kind: .idle, text: "")), nil)
-        expectEqual(voice.next(clicking), "Clicking", "the next request")
-        expectEqual(voice.next(BarState(kind: .listening, text: "my words")), nil, "never the person's speech")
-        expectEqual(voice.next(BarState(kind: .listening, text: "", detail: PillNote.done)), "Done")
-    }
-
     test("there is no separate idle-circle window: the pill is the one always-present window") {
         let ui = repoRoot.appendingPathComponent("shell/Sources/UI")
         let files = (try? FileManager.default.contentsOfDirectory(atPath: ui.path)) ?? []

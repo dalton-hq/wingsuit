@@ -62,7 +62,7 @@ pub enum Progress {
     CheckPageControls,
     Plan,
     RetryPlan,
-    /// Looks at the exact point of a click before the click is sent.
+    /// Reviews where the planned actions would land before they run.
     CheckTarget,
     CheckResult,
     /// The final check confirmed the task. The end of the request reads it, and it keeps the

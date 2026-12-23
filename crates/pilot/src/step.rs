@@ -1350,14 +1350,8 @@ fn draw_cursor(
 
 /// Shows the agent's own pointer at `at`, the point an action made with the person's mouse is
 /// about to use. Sends the mark and returns its id at once.
-pub(crate) fn show_press(
-    ctx: &AgentCtx,
-    win: &WindowInfo,
-    at: (f64, f64),
-    action: ActionKind,
-) -> u64 {
-    let id = ctx.ids.next();
-    if send_cursor(ctx, id, win, at, action, "") {
+pub(crate) fn show_press(ctx: &AgentCtx, win: &WindowInfo, at: (f64, f64), action: ActionKind) {
+    if send_cursor(ctx, ctx.ids.next(), win, at, action, "") {
         ctx.tracer.mark(
             names::OVERLAY_SHOWN,
             None,
@@ -1365,7 +1359,6 @@ pub(crate) fn show_press(
             json!({"mark": "ghost_cursor", "action": action}),
         );
     }
-    id
 }
 
 /// Sends the ghost cursor at `(x, y)`, with a fresh TTL. False when nothing was drawn: nobody
@@ -2320,13 +2313,11 @@ mod tests {
             other_desktop: false,
             focused: true,
         };
-        let first = show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
-        let second = show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
-        assert_ne!(first, second, "each press is a mark of its own");
+        show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
         win.other_desktop = true;
         show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
         let marks = ui.marks();
-        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert_eq!(marks.len(), 1, "{marks:?}");
         assert_eq!(
             marks[0],
             Mark::GhostCursor {

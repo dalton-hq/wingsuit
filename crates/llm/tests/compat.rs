@@ -233,27 +233,6 @@ async fn openai_gets_kinds_of_an_object_as_they_are() {
         .unwrap();
     let body = sent(&server).await;
     assert_eq!(body["response_format"]["json_schema"]["schema"], schema);
-    assert!(body.get("service_tier").is_none());
-}
-
-/// ":fast" asks OpenAI for its faster, dearer tier, as it does for Claude.
-#[tokio::test]
-async fn a_fast_suffix_asks_openai_for_the_faster_tier() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]
-        })))
-        .mount(&server)
-        .await;
-    client(&server, "openai")
-        .complete("gpt-6.2-sol:fast@low", &req(None))
-        .await
-        .unwrap();
-    let body = sent(&server).await;
-    assert_eq!(body["model"], "gpt-6.2-sol");
-    assert_eq!(body["reasoning_effort"], "low");
-    assert_eq!(body["service_tier"], "priority");
 }
 
 #[tokio::test]

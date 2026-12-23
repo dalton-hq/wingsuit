@@ -5,7 +5,6 @@ mod common;
 use common::*;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_llm::{Part, fake::FakeLlm};
 use wingsuit_pilot::{
@@ -582,25 +581,4 @@ async fn the_pill_says_done_only_when_the_final_check_confirmed_it() {
             assert_eq!(bar.detail.as_deref(), detail, "{listen_mode:?}: {bar:?}");
         }
     }
-}
-
-/// The pointer only shows an action: its speed never holds one back.
-#[tokio::test(start_paused = true)]
-async fn an_action_never_waits_for_the_pointer() {
-    let cfg = PilotConfig {
-        cursor_speed_ms: 600_000,
-        ..PilotConfig::default()
-    };
-    let (p, _) = harness_cfg(board_in_front(), &[GLOW, DONE, ACHIEVED], cfg);
-    let start = Instant::now();
-    panel(&p, "Illuminate the illustration").await;
-    assert!(!cursors(&p.ui).is_empty(), "the pointer is shown");
-    let click = p
-        .fake
-        .calls()
-        .iter()
-        .position(|c| matches!(c, DriverCall::Click { .. }))
-        .expect("a click");
-    let after = p.fake.call_times()[click] - start;
-    assert!(after < Duration::from_secs(60), "{after:?}");
 }

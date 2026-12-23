@@ -35,7 +35,6 @@ pub fn pilot_config(cfg: &Config) -> PilotConfig {
     PilotConfig {
         countdown_ms: s.countdown_ms,
         confirm,
-        cursor_speed_ms: cfg.bar.cursor_speed_ms,
         mark_ttl_ms: cfg.bar.mark_ttl_ms,
         decide_timeout_ms: cfg.models.decide_timeout_ms,
         loop_limit: cfg.agents.loop_limit as usize,
@@ -336,7 +335,6 @@ mod tests {
         cfg.safety.countdown_ms = 5000;
         cfg.safety.confirm_pay = false;
         cfg.general.listen_mode = ListenMode::Always;
-        cfg.bar.cursor_speed_ms = 0;
         cfg.agents.loop_limit = 5;
         let p = pilot_config(&cfg);
         assert_eq!(p.countdown_ms, 5000);
@@ -344,7 +342,6 @@ mod tests {
         assert!(p.confirm.contains(&RiskCategory::Send));
         assert!(p.needs_confirm(RiskCategory::Other));
         assert_eq!(p.listen_mode, PilotListenMode::Always);
-        assert_eq!(p.cursor_speed_ms, 0);
         assert_eq!(p.loop_limit, 5);
         assert_eq!(p.max_agents, 4);
         cfg.agents.max_agents = 2;

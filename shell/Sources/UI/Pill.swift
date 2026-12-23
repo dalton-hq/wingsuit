@@ -52,19 +52,6 @@ extension BarState {
     var faceKey: String { isDock ? "dock" : isWork ? "work" : kind.rawValue }
 }
 
-/// What VoiceOver hears of a request: each phase of the work once, then the note it ends on.
-struct PhaseVoice {
-    private var last: String?
-
-    /// The words to announce for `state`; nil when there is nothing to say.
-    mutating func next(_ state: BarState) -> String? {
-        let words: String? = state.isWork || state.kind == .idle ? state.text
-            : state.kind == .listening && state.text.isEmpty ? state.detail : nil
-        defer { last = words }
-        return words == last || words?.isEmpty == true ? nil : words
-    }
-}
-
 extension PillAnchor {
     var alignment: Alignment {
         switch self {
@@ -477,7 +464,6 @@ final class PillWindow: NSPanel {
         }
         return m
     }()
-    private var voice = PhaseVoice()
     /// Bumped by each morph, so a late shrink of the window never undoes a newer one.
     private var morphGeneration = 0
     private var screenObserver: NSObjectProtocol?
@@ -571,11 +557,6 @@ final class PillWindow: NSPanel {
         if model.countdown != countdown { model.countdown = countdown }
         if model.workStartedNs != workStartedNs { model.workStartedNs = workStartedNs }
         guard model.state != state else { return }
-        if let words = voice.next(state) {
-            NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
-                .announcement: words, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
-            ])
-        }
         if dragging {  // the pill lives where the user holds it
             home = PillMorph.home(shown: pillFrame, idle: idleSize, visible: Self.visibleFrame(for: pillFrame))
         }

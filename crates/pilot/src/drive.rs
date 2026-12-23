@@ -1737,7 +1737,7 @@ async fn observe(
     } else {
         read_window(ctx, win, page).await
     };
-    let snap = match read {
+    let mut snap = match read {
         Ok(s) => {
             span.attr("elements", json!(s.elements.len()))
                 .attr("other_desktop", json!(s.info.other_desktop))
@@ -1764,16 +1764,14 @@ async fn observe(
             "I can no longer verify the requested window.".into(),
         ));
     }
-    // The pixels are taken now, so their spots belong to the size the window has now.
-    let sized;
-    let win = if snap.info.frame.w > 0. && snap.info.frame.h > 0. {
-        sized = WindowInfo {
-            frame: snap.info.frame,
-            ..win.clone()
-        };
-        &sized
-    } else {
-        win
+    // A read that tells no size keeps the last one.
+    if snap.info.frame.w <= 0. || snap.info.frame.h <= 0. {
+        snap.info.frame = win.frame;
+    }
+    // The picture taken below shows the window at its present size, so its spots are mapped by that size.
+    let win = &WindowInfo {
+        frame: snap.info.frame,
+        ..win.clone()
     };
     let typed = ctx.typed_secrets();
     let cloud = ctx
@@ -8623,11 +8621,8 @@ async fn run(
         // Use this observation's visibility for both input and capture.
         win.on_screen = obs.snap.info.on_screen;
         win.other_desktop = obs.snap.info.other_desktop;
-        // A picture's spots are mapped onto the window's size as it is now.
-        let frame = obs.snap.info.frame;
-        if frame.w > 0. && frame.h > 0. {
-            win.frame = frame;
-        }
+        // The window may have been resized since the last turn.
+        win.frame = obs.snap.info.frame;
         if win.other_desktop
             && !hidden
             && host.can_present(win.win)
@@ -9901,31 +9896,22 @@ async fn run(
             } else {
                 did
             };
-            // The next turn looks, and only a plain wait is left before it: the app gets it.
-            let did = if did.ok
+            // Only a plain wait is left before the next turn looks, so the app gets that wait.
+            let only_waits = !plan.done
                 && win.win == was
-                && !plan.done
-                && matches!(did.flow, Flow::Look)
                 && matches!(&plan.actions[i + 1..], [rest]
-                    if rest.verb == Verb::Wait && rest.text.is_none() && rest.gone.is_none())
-            {
-                Did {
-                    flow: Flow::Next,
-                    ..did
-                }
-            } else {
-                did
-            };
-            // The drag said to finish the goal took: the audit judges where it landed.
-            let did = if did.ok
-                && plan.done
-                && i + 1 == plan.actions.len()
+                    if rest.verb == Verb::Wait && rest.text.is_none() && rest.gone.is_none());
+            // The drag that finishes the goal took, so the audit judges where it landed.
+            let finishing_drag = plan.done
                 && act.verb == Verb::Drag
-                && matches!(did.flow, Flow::Look)
+                && i + 1 == plan.actions.len()
                 && matches!(
                     scratch.delivered,
                     Some(StepOutcome::Done { changed: true, .. })
-                ) {
+                );
+            // Neither needs a look before the batch goes on.
+            let did = if did.ok && matches!(did.flow, Flow::Look) && (only_waits || finishing_drag)
+            {
                 Did {
                     flow: Flow::Next,
                     ..did

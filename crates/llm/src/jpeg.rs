@@ -70,18 +70,15 @@ struct Cf(CFTypeRef);
 
 impl Drop for Cf {
     fn drop(&mut self) {
-        // `owned` builds and drops a `Cf` for a null too, and CFRelease crashes on one.
-        if !self.0.is_null() {
-            // SAFETY: `Cf` only ever holds a +1 reference it owns.
-            unsafe { CFRelease(self.0) }
-        }
+        // SAFETY: `owned` only builds a `Cf` from a +1 reference that is not null.
+        unsafe { CFRelease(self.0) }
     }
 }
 
 impl Cf {
     /// Takes ownership of a +1 reference (a Create result). `None` when null.
     fn owned(r: CFTypeRef) -> Option<Self> {
-        (!r.is_null()).then_some(Self(r))
+        (!r.is_null()).then(|| Self(r))
     }
 }
 

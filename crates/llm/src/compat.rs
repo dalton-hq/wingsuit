@@ -369,11 +369,6 @@ fn build_body(
         return Err(LlmError::Parse("last message must be a user turn".into()));
     }
     let (model, effort) = effort_suffix(model);
-    // OpenAI's faster tier costs more, so only a model id that asks for it gets it.
-    let (model, fast) = match model.strip_suffix(":fast") {
-        Some(standard) if p.name == "openai" => (standard, true),
-        _ => (model, false),
-    };
     let effort = effort.or_else(|| {
         req.effort
             .filter(|_| takes_effort(p.name, model))
@@ -426,9 +421,6 @@ fn build_body(
     if stream {
         body.insert("stream".into(), json!(true));
         body.insert("stream_options".into(), json!({"include_usage": true}));
-    }
-    if fast {
-        body.insert("service_tier".into(), json!("priority"));
     }
     if let Some(schema) = &req.json_schema {
         let schema = if takes_kinds(p.name) {

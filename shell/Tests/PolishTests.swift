@@ -86,12 +86,6 @@ func polishTests() {
                     expect(r >= 4.5, "\(appearance) over \(name): \(what) \(String(format: "%.2f", r))")
                 }
             }
-            // Reduce Transparency: the same words on the opaque surface.
-            expectEqual(p.appSurface.a, 1)
-            for ink in [p.text, p.secondary, p.amberInk] {
-                let r = Contrast.ratio(Contrast.over(ink, p.appSurface), p.appSurface)
-                expect(r >= 4.5, "\(appearance) opaque: \(ink) \(String(format: "%.2f", r))")
-            }
         }
     }
 

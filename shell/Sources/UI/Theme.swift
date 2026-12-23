@@ -132,8 +132,7 @@ struct Palette: Equatable {
     /// The backdrop snapshots draw behind the glass, standing in for a wallpaper.
     var canvasTop: RGBA
     var canvasBottom: RGBA
-    /// The opaque surface: every glass under Reduce Transparency, and the stand-in app content behind
-    /// overlay marks in snapshots.
+    /// Stand-in app content behind overlay marks in snapshots.
     var appSurface: RGBA
 
     static let dark = Palette(
@@ -414,7 +413,6 @@ enum GlassElevation: Equatable {
 }
 
 /// The glass behind a surface: material, tint, 1 px border, 1 px inner top highlight, shadow.
-/// Reduce Transparency makes it one opaque fill.
 struct Glass<S: InsettableShape>: ViewModifier {
     var shape: S
     /// A tinted border in place of the plain one (acting, confirm).
@@ -423,7 +421,6 @@ struct Glass<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.snapshot) private var snapshot
     @Environment(\.glassShadow) private var drawsShadow
-    @Environment(\.accessibilityReduceTransparency) private var opaque
 
     func body(content: Content) -> some View {
         let p = Palette.of(Appearance(scheme))
@@ -431,13 +428,13 @@ struct Glass<S: InsettableShape>: ViewModifier {
         content
             .background {
                 ZStack {
-                    if !snapshot && !opaque {
+                    if !snapshot {
                         GeometryReader { geo in
                             VisualEffectBackground(cornerRadius: Glass.radius(of: shape, in: geo.size))
                         }
                         .clipShape(shape)
                     }
-                    shape.fill((opaque ? p.appSurface : p.tint).color)
+                    shape.fill(p.tint.color)
                     GeometryReader { geo in
                         // The inner highlight: a 1 px line along the top, fading out down the sides.
                         shape.inset(by: 1).strokeBorder(

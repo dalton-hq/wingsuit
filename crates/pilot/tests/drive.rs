@@ -6791,7 +6791,6 @@ fn live_local_router() -> Arc<wingsuit_llm::router::LlmRouter> {
 
 fn benchmark_config() -> PilotConfig {
     PilotConfig {
-        cursor_speed_ms: 0,
         // A cold model load takes longer than a turn may.
         drive: DriveLimits {
             local_ms: 120_000,
