@@ -359,6 +359,16 @@ pub trait DriveHost: Send + Sync {
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
+    /// [`Self::click_in_front`] for a drag between two global points.
+    async fn drag_in_front(
+        &self,
+        _session: &str,
+        _win: wingsuit_proto::screen::WindowRef,
+        _from: (f64, f64),
+        _to: (f64, f64),
+    ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
+        None
+    }
     /// [`Self::click_in_front`] on a control that may open a menu: the titles in it, read while
     /// it is open. Giving the screen back closes it. Empty when the click opened none.
     async fn menu_in_front(
@@ -957,6 +967,26 @@ fn with_more(mut schema: Value) -> Value {
     }
     let more = json!({"type": "object", "properties": rare, "required": RARE, "additionalProperties": false});
     schema["properties"]["more"] = json!({"anyOf": [{"type": "null"}, more]});
+    schema
+}
+
+/// What [`with_spot_drags`] tells the model.
+const SPOT_DRAGS: &str = "\nTo move something with no number, drag between two spots in this turn's image: {\"do\": \"drag\", \"at\": [312, 400], \"to_at\": [312, 260]}. To put a row of a list before another one, let go on the top edge of that one. It is often the only way to change an order the app draws itself.";
+
+/// The schema with a drag between two spots, for a provider whose grammar has room for it.
+fn with_spot_drags(mut schema: Value) -> Value {
+    let spot = json!({"type": "array", "items": {"type": "number"}});
+    if let Some(kinds) = schema
+        .pointer_mut("/properties/actions/items/anyOf")
+        .and_then(Value::as_array_mut)
+    {
+        kinds.push(json!({
+            "type": "object",
+            "properties": {"do": {"type": "string", "enum": ["drag"]}, "at": spot, "to_at": spot},
+            "required": ["do", "at", "to_at"],
+            "additionalProperties": false
+        }));
+    }
     schema
 }
 
@@ -3355,8 +3385,8 @@ async fn decide(
     let four_b = single_step && model == SMALL_MODEL;
     let (prompt, schema) = if cloud && client.provider() == "openai" {
         (
-            Cow::Owned(format!("{DRIVE_PROMPT}{MORE}")),
-            with_more(drive_schema()),
+            Cow::Owned(format!("{DRIVE_PROMPT}{SPOT_DRAGS}{MORE}")),
+            with_spot_drags(with_more(drive_schema())),
         )
     } else if cloud {
         (Cow::Borrowed(DRIVE_PROMPT), drive_schema())
@@ -5576,6 +5606,13 @@ async fn act_one(
                 Err(did) => return did,
             };
             risk = crate::risk::category(&ends.onto, None);
+            // What an app draws itself moves only under a real pointer, once the person lent it.
+            if let Aim::Point(x, y, _) = ends.from
+                && mouse_lent(scratch, host, win)
+            {
+                let risk = crate::risk::both(marked, risk);
+                return drag_in_front(ctx, win, host, scratch, goal, (x, y), ends.to, risk).await;
+            }
             drop = Some(ends.to);
             (ActionKind::Drag, ends.from, intent(ends.label))
         }
@@ -7295,6 +7332,43 @@ async fn keys_in_front(
                 changed: true,
             });
             Did::ok(KEYS_IN_FRONT)
+        }
+    }
+}
+
+/// One drag between two points of `win` with the person's mouse, which they already lent.
+#[allow(clippy::too_many_arguments)]
+async fn drag_in_front(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+    goal: &Goal,
+    from: (f64, f64),
+    to: (f64, f64),
+    risk: Option<RiskCategory>,
+) -> Did {
+    if let Err(did) = approve_direct(ctx, goal, risk).await {
+        return did;
+    }
+    // A failure may leave it dropped somewhere: it counts as sent, and the next turn looks.
+    scratch.tried = true;
+    scratch.pictures = true;
+    step::show_press(ctx, win, from, ActionKind::Drag);
+    match host.drag_in_front(&ctx.session, win.win, from, to).await {
+        None => Did::end(false, "stopped", DriveEnd::Cancelled),
+        Some(Err(why)) => Did::failed(why),
+        Some(Ok(_)) => {
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Drag,
+                label: "a spot".into(),
+                n: 0,
+                changed: true,
+            });
+            Did {
+                flow: Flow::Look,
+                ..Did::ok("dragged with the person's mouse: the next picture shows where it landed")
+            }
         }
     }
 }
@@ -10015,6 +10089,10 @@ mod more_tests {
         let more = &schema["properties"]["more"]["anyOf"];
         assert_eq!(more[0], json!({"type": "null"}));
         assert_eq!(more[1]["properties"].as_object().unwrap().len(), RARE.len());
+
+        let kinds = &with_spot_drags(schema)["properties"]["actions"]["items"]["anyOf"];
+        let last = kinds.as_array().unwrap().last().unwrap();
+        assert_eq!(last["required"], json!(["do", "at", "to_at"]));
 
         let told = r#"{"note":"","actions":[],"done":true,"risky":[],"placement":"none","places":false,"more":{"question":true,"answer":"Two.","ask":null,"checklist":null,"agents":null,"show":null}}"#;
         let turn = parse_turn(told).unwrap();

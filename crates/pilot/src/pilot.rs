@@ -4052,6 +4052,22 @@ impl drive::DriveHost for PanelHost<'_> {
         }
     }
 
+    async fn drag_in_front(
+        &self,
+        session: &str,
+        win: wingsuit_proto::screen::WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
+        let driver = self.turn.shared.driver.clone();
+        let drag = driver.drag(session, win, from, to);
+        match self.turn.in_front(win, copy::DRIVE_POINTER, drag).await? {
+            Ok(Ok(done)) => Some(Ok(done)),
+            Ok(Err(e)) => Some(Err(e.to_string())),
+            Err(why) => Some(Err(why)),
+        }
+    }
+
     async fn menu_in_front(
         &self,
         session: &str,

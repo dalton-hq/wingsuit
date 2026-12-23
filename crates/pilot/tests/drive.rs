@@ -740,6 +740,22 @@ impl DriveHost for RecHost {
         let _ = fake.set_foreground_allowed(session, false).await;
         Some(done)
     }
+    async fn drag_in_front(
+        &self,
+        session: &str,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Option<Result<ActionOutcome, String>> {
+        let fake = self.mouse.lock().unwrap().clone()?;
+        fake.set_foreground_allowed(session, true).await.ok()?;
+        let done = fake
+            .drag(session, win, from, to)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = fake.set_foreground_allowed(session, false).await;
+        Some(done)
+    }
     async fn menu_in_front(
         &self,
         session: &str,
@@ -15510,6 +15526,36 @@ async fn a_drag_by_spots_goes_between_the_points_the_picture_shows() {
         .unwrap();
     assert_eq!(drag.attrs["at"], json!([60.0, 32.0]), "{:?}", drag.attrs);
     assert_eq!(drag.attrs["to_at"], json!([60.0, 92.0]), "{:?}", drag.attrs);
+}
+
+/// What an app draws itself moves only under a real pointer: with the person's mouse lent, a drag
+/// by spots goes in front, once, and the mouse goes back.
+#[tokio::test(start_paused = true)]
+async fn a_drag_by_spots_goes_with_the_persons_mouse_once_it_is_lent() {
+    let drag = json!({"do": "drag", "at": [60, 92], "to_at": [60, 32]});
+    let llm = ScriptLlm::new(vec![
+        look(),
+        says(turn("Moving it", vec![act(drag)], false)),
+        says(turn("Moved", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    h.host
+        .lent_before
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let asked = goal("put it first");
+    drive(&h.s.ctx, &mail_win(), &asked, h.host.as_ref()).await;
+    let calls = h.s.fake.calls();
+    let front: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { allowed, .. } => Some(Some(*allowed)),
+            DriverCall::Drag { .. } => Some(None),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(front, [Some(true), None, Some(false)]);
+    let seen = llm.seen(2);
+    assert!(seen.contains("dragged with the person's mouse"), "{seen}");
 }
 
 /// Both planners are offered a drag by numbers and a drag by spots, each with exactly the fields
