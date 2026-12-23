@@ -117,7 +117,7 @@ func pillTests() {
         expect(!sample(-500), "a gap resets the pending move")
         expect(!sample(-500, pressed: true), "a drag takes precedence")
         expect(!sample(-500, pressed: true), "no transfer during a press")
-        expect(!sample(-500), "first sample after release")
+        for _ in 1..<PillFollow.samples { expect(!sample(-500), "an agent's click leaves the pill alone") }
         expect(sample(-250, left.maxY), "still on that screen, even over its menu bar")
         let moved = pill(at: CGPoint(x: -500, y: 0))
         expect(!follow.shouldMove(pointer: CGPoint(x: -100, y: -345), home: moved, frames: frames,
@@ -138,12 +138,15 @@ func pillTests() {
             follow.shouldMove(pointer: p, home: home, frames: frames, pressed: pressed)
                 && PillFollow.clears(p, pill: target, visible: room, cards: cards)
         }
-        expect(!sample(mic) && !sample(mic), "the dock must not put Talk under a stationary pointer")
+        func stay(_ p: CGPoint, cards: [PillFollow.Card] = []) -> Bool {
+            (0..<PillFollow.samples).map { _ in sample(p, cards: cards) }.last ?? false
+        }
+        expect(!stay(mic), "the dock must not put Talk under a stationary pointer")
         let inPanel = CGPoint(x: target.midX + 100, y: target.maxY + 60)
-        expect(!sample(inPanel, cards: [panel]) && !sample(inPanel, cards: [panel]), "Ask would cover the pointer")
+        expect(!stay(inPanel, cards: [panel]), "Ask would cover the pointer")
         let clear = CGPoint(x: room.minX + 90, y: room.midY)
         expect(!sample(clear, cards: [panel], pressed: true), "a drag still suppresses following")
-        expect(!sample(clear, cards: [panel]) && sample(clear, cards: [panel]), "same two-sample follow")
+        expect(stay(clear, cards: [panel]), "it follows onto clear space")
         expectEqual(store.saved(for: frames), nil, "previewing the destination never changes the saved spot")
     }
 

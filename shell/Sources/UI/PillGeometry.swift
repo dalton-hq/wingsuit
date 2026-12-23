@@ -90,26 +90,26 @@ enum PillSnap {
 /// Use the full display for hit testing, including the menu bar and Dock. AppKit mouse points
 /// include the top and left edges of a screen (the first row and column of pixels).
 struct PillFollow {
-    private var pending: CGRect?
+    /// Samples in a row on another display before the pill goes there: longer than an agent keeps
+    /// the pointer for a click.
+    static let samples = 8
+    private var pending: (frame: CGRect, seen: Int)?
 
     static func screen(at point: CGPoint, frames: [CGRect]) -> Int? {
         frames.firstIndex { NSMouseInRect(point, $0, false) }
     }
 
-    /// Wait for two samples on the same other display. A short trip across a seam or a drag
-    /// leaves the pill alone. Check its home, which stays put while the window morphs.
+    /// Wait for `samples` on the same other display. A short trip across a seam, an agent's click
+    /// or a drag leaves the pill alone. Check its home, which stays put while the window morphs.
     mutating func shouldMove(pointer: CGPoint, home: CGRect, frames: [CGRect], pressed: Bool) -> Bool {
         guard !pressed, let index = Self.screen(at: pointer, frames: frames),
               !frames[index].contains(CGPoint(x: home.midX, y: home.midY)) else {
             pending = nil
             return false
         }
-        guard pending == frames[index] else {
-            pending = frames[index]
-            return false
-        }
-        pending = nil
-        return true
+        let seen = (pending?.frame == frames[index] ? pending?.seen ?? 0 : 0) + 1
+        pending = seen < Self.samples ? (frames[index], seen) : nil
+        return seen >= Self.samples
     }
 }
 
