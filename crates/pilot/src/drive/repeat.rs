@@ -171,6 +171,34 @@ impl Sample {
         left
     }
 
+    /// Whether one in view reads as the sample did and is left alone all the same: it has another
+    /// size, or looks neither as the sample did nor as `done`, one that was pressed.
+    fn odd(&self, view: &View, route: Route, done: Option<&Look>) -> bool {
+        let size = &self.control.frame;
+        let same = view.controls.iter().filter(|e| self.reads_left(e));
+        let (shown, rest): (Vec<&Element>, Vec<&Element>) =
+            same.partition(|e| self.shows_whole(&e.frame));
+        let resized = rest.iter().any(|e| {
+            let f = &e.frame;
+            // One that is cut off is only less high, and shows whole in another view. One of a
+            // point is hidden.
+            let cut = (f.w - size.w).abs() <= NEAR && f.h < size.h;
+            let inside = !self.beyond(e, true) && !self.beyond(e, false);
+            inside && !cut && f.w > EDGE && f.h > EDGE
+        });
+        if resized || self.look.is_none() || (route == Route::Press && self.told) {
+            return resized;
+        }
+        let left = self.left(view, route);
+        let left: Vec<_> = left.iter().map(|e| whole(&e.frame)).collect();
+        let shown = shown.iter().map(|e| e.frame);
+        let others: Vec<Rect> = shown.filter(|f| !left.contains(&whole(f))).collect();
+        let known = done
+            .zip(view.shot.as_deref())
+            .and_then(|(done, shot)| done.among(shot, self.window, &others));
+        !others.is_empty() && known.is_none_or(|known| known.contains(&false))
+    }
+
     /// Whether all of it is in view, at the sample's size: a browser squeezes what is beyond the
     /// view onto its edge.
     fn shows_whole(&self, f: &Rect) -> bool {
@@ -215,6 +243,8 @@ enum Ended {
     All,
     /// None in a row of screens, and the view goes on.
     Far,
+    /// The others are done, and some that read the same but look different were left alone.
+    Odd,
     /// Nothing would tell the pressed ones from the others in another view.
     Stay,
     /// One press changed how all the others look, or took them all away.
@@ -234,6 +264,7 @@ impl Ended {
         match self {
             Self::All => "none like it is left, up or down. Any with another name was left alone".into(),
             Self::Far => "none like it in the last screens, and the view goes on. Scroll on if there may be more".into(),
+            Self::Odd => "all that look like it are done, but some with the same name look different or have another size, and were left alone. Scroll to them and look: if they still need it, use click_all on one of them".into(),
             Self::Stay => "they may look and read the same after a press, so only those in view were pressed, once each. Check the image, and scroll on yourself if there are more".into(),
             Self::Covered => "the last press changed how all the others look, as when something opens over them. Look before going on: there may be more".into(),
             Self::NoEffect(None) => "the last press changed nothing. Check the image before pressing that one again".into(),
@@ -388,7 +419,9 @@ pub(super) async fn press_all(
     // at the top of many pages, is hidden there and not scrolled past.
     let mut controls = view.controls.iter();
     let above = controls.any(|e| e.frame.w > EDGE && sample.beyond(e, true));
-    let (mut empty, mut far) = (0, false);
+    let (mut empty, mut far, mut odd) = (0, false, false);
+    // How one looks once it is pressed, where it still reads as before.
+    let mut done: Option<Look> = None;
     let ended = loop {
         if ctx.cancel.is_cancelled() {
             return stopped();
@@ -429,6 +462,7 @@ pub(super) async fn press_all(
                 break Ended::Stay;
             }
             tapped.clear();
+            odd |= sample.odd(&view, route, done.as_ref());
             empty = if sample.more(&view, up) { 0 } else { empty + 1 };
             let mut end = empty > EMPTY_SCREENS;
             far |= end;
@@ -463,7 +497,11 @@ pub(super) async fn press_all(
                 // ponytail: what was above the start is reached by going back up past what is
                 // done. Jump there by the page's own scroll position if that gets slow.
                 if up || !above {
-                    break if far { Ended::Far } else { Ended::All };
+                    break match (far, odd) {
+                        (true, _) => Ended::Far,
+                        (_, true) => Ended::Odd,
+                        _ => Ended::All,
+                    };
                 }
                 up = true;
                 empty = 0;
@@ -535,11 +573,11 @@ pub(super) async fn press_all(
             // The next press is placed on this view, so the list must have come to rest in it.
             let rests = !last.as_ref().unwrap_or(&view).differs(&now);
             if (!still && rests) || started.elapsed() >= settle {
-                break Ok((still, landed, now));
+                break Ok((still, landed, same, now));
             }
             last = Some(now);
         };
-        let (still, landed, now) = match seen {
+        let (still, landed, same, now) = match seen {
             Ok(seen) => seen,
             // The press led away from the page, or closed the window.
             Err(why) => {
@@ -552,11 +590,18 @@ pub(super) async fn press_all(
             pressed += 1;
             lands = true;
             let moved = places(&view) != were;
-            // Something opened over them: what is behind it is not to be pressed.
-            if others
-                && sample.left(&view, Route::Point).is_empty()
-                && (!moved || sample.kin(&view).next().is_none())
+            let left = sample.left(&view, Route::Point);
+            let left: Vec<_> = left.iter().map(|e| whole(&e.frame)).collect();
+            let it = sample.kin(&view).find(|e| Some(whole(&e.frame)) == same);
+            // Never the look of another one that took its place.
+            if let Some(it) = it.filter(|e| sample.reads_left(e))
+                && !left.contains(&whole(&it.frame))
+                && let Some(shot) = view.shot.as_deref()
             {
+                done = Look::of(shot, window, it.frame);
+            }
+            // Something opened over them: what is behind it is not to be pressed.
+            if others && left.is_empty() && (!moved || sample.kin(&view).next().is_none()) {
                 break Ended::Covered;
             }
             if moved {
