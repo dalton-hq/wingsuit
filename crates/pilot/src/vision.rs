@@ -243,6 +243,23 @@ pub(crate) fn redrawn(before: &[u8], after: &[u8], window: Rect, area: Rect) -> 
     Some(changed * 50 > a.len() / 4)
 }
 
+/// Whether two captures of a window look the same but for a caret, a clock or a progress bar.
+/// False when they can't be compared.
+pub(crate) fn looks_same(before: &[u8], after: &[u8]) -> bool {
+    if before == after {
+        return true;
+    }
+    if png_size(before) != png_size(after) {
+        return false;
+    }
+    decode_rgba(before)
+        .zip(decode_rgba(after))
+        .is_some_and(|(a, b)| {
+            let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+            pixels.filter(|(p, q)| differs(p, q)).count() * 500 <= a.len() / 4
+        })
+}
+
 /// What a press on a control left in the window's pixels, for a press its text says nothing of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PressMark {
@@ -425,6 +442,9 @@ mod tests {
         assert_eq!(redrawn(&plain), Some(false));
         assert_eq!(redrawn(&shot(&[(350, 10, 20, 12)])), Some(false));
         assert_eq!(redrawn(b"not a picture"), None);
+        assert!(looks_same(&plain, &plain));
+        assert!(!looks_same(&plain, &menu));
+        assert!(!looks_same(&plain, b"not a picture"));
     }
 
     /// Live 2026-12-20: a sign-up form's "L" button turned blue and its text said nothing, so it

@@ -143,6 +143,8 @@ const MAX_LINE_CHARS: usize = 120;
 const MAX_TEXT_CHARS: usize = MAX_TEXT_LINES * MAX_LINE_CHARS;
 /// How long a `wait` waits.
 pub const WAIT: Duration = Duration::from_millis(800);
+/// The longest one lasts while a window that only draws what it shows looks the same.
+pub const DRAWN_WAIT: Duration = Duration::from_millis(2_000);
 /// The longest a wait for words to show or go lasts, and how often it reads the window.
 const WORDS_WAIT: Duration = Duration::from_secs(30);
 const WORDS_POLL: Duration = Duration::from_millis(500);
@@ -2413,6 +2415,34 @@ fn is_thin(
     sparse::actionable_count(visible) < 3
         || sparse::is_sparse(visible)
         || ctx.trees.poor(&tree_place(snap, win, page))
+}
+
+/// Whether the turn's window mostly draws what it shows, so only its pixels tell a change.
+fn only_drawn(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed) -> bool {
+    let document = obs.page.then(|| embedded::page(&obs.snap, &obs.hidden).0);
+    let visible = document.as_ref().unwrap_or(&obs.snap);
+    is_thin(ctx, win, &obs.snap, visible, obs.page)
+}
+
+/// A plain wait. With `drawn` it goes on until the window looks different, up to [`DRAWN_WAIT`]:
+/// results can take longer than a moment to come, and nothing but the pixels says they did.
+async fn catch_up(ctx: &AgentCtx, win: &WindowInfo, drawn: bool) {
+    let started = Instant::now();
+    let before = if drawn {
+        verify::capture(ctx, win).await
+    } else {
+        None
+    };
+    sleep(WAIT.saturating_sub(started.elapsed())).await;
+    let Some(before) = before else {
+        return;
+    };
+    while started.elapsed() < DRAWN_WAIT {
+        match verify::capture(ctx, win).await {
+            Some(now) if crate::vision::looks_same(&before, &now) => sleep(SPOT_POLL).await,
+            _ => return,
+        }
+    }
 }
 
 /// The text in the pixels of `snap`'s window as it is now, read on this Mac: on a page, only in
@@ -5498,7 +5528,7 @@ async fn act_one(
                 () = ctx.cancel.cancelled() => {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
-                () = sleep(WAIT) => {}
+                () = catch_up(ctx, win, only_drawn(ctx, win, obs)) => {}
             }
             return Did::ok("done");
         }
@@ -6342,9 +6372,7 @@ async fn act_one(
             }
         }
         // A window seen as a picture draws what its tree leaves out: the next picture tells.
-        let document = obs.page.then(|| embedded::page(&obs.snap, &obs.hidden).0);
-        let visible = document.as_ref().unwrap_or(&obs.snap);
-        if scratch.picture.is_some() && is_thin(ctx, win, &obs.snap, visible, obs.page) {
+        if scratch.picture.is_some() && only_drawn(ctx, win, obs) {
             scratch.delivered = Some(acted.stepped.out);
             scratch.pictures = true;
             return Did {
@@ -9729,6 +9757,21 @@ async fn run(
                         ..did
                     },
                     Err(end) => return end,
+                }
+            } else {
+                did
+            };
+            // The next turn looks, and only a plain wait is left before it: the app gets it.
+            let did = if did.ok
+                && win.win == was
+                && !plan.done
+                && matches!(did.flow, Flow::Look)
+                && matches!(&plan.actions[i + 1..], [rest]
+                    if rest.verb == Verb::Wait && rest.text.is_none() && rest.gone.is_none())
+            {
+                Did {
+                    flow: Flow::Next,
+                    ..did
                 }
             } else {
                 did

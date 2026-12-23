@@ -1,7 +1,7 @@
 //! Turns the loop saves: a box filled in one batch, a menu's item chosen in the batch that opens
 //! it, a thin window seen on every turn, and a wait that also reads what a thin window draws.
 
-use wingsuit_pilot::drive::{DRIVE_PROMPT, WAIT};
+use wingsuit_pilot::drive::{DRAWN_WAIT, DRIVE_PROMPT, WAIT};
 use wingsuit_pilot::vision::{FakeOcr, Ocr};
 use wingsuit_proto::messages::TextBox;
 
@@ -90,14 +90,46 @@ async fn a_box_seen_only_in_the_picture_is_filled_in_one_turn() {
     assert_eq!(images(&reqs[1].1), [(1600, 1200)]);
 }
 
-/// A Return the window's text says nothing of is told by the next picture: the run goes on, and
-/// the key is pressed once.
+/// A plain wait in a window that only draws what it shows ends once it looks different, and never
+/// goes on for long when it does not.
+#[tokio::test(start_paused = true)]
+async fn a_plain_wait_in_a_drawn_window_ends_when_its_results_show() {
+    let took = async |shows: Option<Duration>| {
+        let llm = ScriptLlm::new(vec![
+            says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+            says(answer_turn("The first row reads CAT.")),
+        ]);
+        let (h, _) = seeing(&llm, drawn(), true);
+        let (target, asked) = (drawn().info, goal("read the first row"));
+        let results = async {
+            if let Some(after) = shows {
+                tokio::time::sleep(after).await;
+                *h.menus.screen.lock().unwrap() = Some(shade_png(1600, 1200, 40));
+            }
+        };
+        let start = tokio::time::Instant::now();
+        tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), results);
+        start.elapsed()
+    };
+    let results = Duration::from_millis(1_300);
+    let shown = took(Some(results)).await;
+    assert!(shown >= results && shown < DRAWN_WAIT, "{shown:?}");
+    let still = took(None).await;
+    assert!(still >= DRAWN_WAIT, "{still:?}");
+    assert!(still < DRAWN_WAIT + WAIT, "{still:?}");
+}
+
+/// A Return the window's text says nothing of is told by the next picture: the run goes on, the
+/// key is pressed once, and the wait planned after it still runs.
 #[tokio::test(start_paused = true)]
 async fn a_return_in_a_drawn_window_is_checked_in_the_next_picture() {
     let llm = ScriptLlm::new(vec![
         says(turn(
             "Searching",
-            vec![act(json!({"do": "key", "keys": "return"}))],
+            vec![
+                act(json!({"do": "key", "keys": "return"})),
+                act(json!({"do": "wait"})),
+            ],
             false,
         )),
         says(answer_turn("The first row reads CAT.")),
@@ -112,6 +144,9 @@ async fn a_return_in_a_drawn_window_is_checked_in_the_next_picture() {
     .await;
     assert!(out.cant_tell.is_none(), "{out:?}");
     assert_eq!(pressed(&h.s.fake), ["return"]);
+    let steps = marks_named(&h.s.sink, "drive.action");
+    let verbs: Vec<_> = steps.iter().map(|s| s.attrs["do"].as_str()).collect();
+    assert_eq!(verbs, [Some("key"), Some("wait")]);
     let reqs = llm.requests();
     assert_eq!(reqs.len(), 2, "{out:?}");
     assert_eq!(images(&reqs[1].1).len(), 1);
