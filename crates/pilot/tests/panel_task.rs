@@ -4,7 +4,6 @@ mod common;
 
 use common::*;
 use std::sync::Arc;
-use std::time::Duration;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_llm::{Part, fake::FakeLlm};
 use wingsuit_pilot::{
