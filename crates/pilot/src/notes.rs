@@ -68,8 +68,9 @@ impl SkillStore {
             "DELETE FROM app_notes WHERE learned < unixepoch() - ?1",
             params![KEEP_SECONDS],
         )?;
-        let mut stmt = conn
-            .prepare("SELECT id, place, evidence, worked, note FROM app_notes ORDER BY place, id")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, place, evidence, worked, note FROM app_notes ORDER BY place, id",
+        )?;
         let notes = stmt.query_map([], |r| {
             Ok(Note {
                 id: r.get(0)?,

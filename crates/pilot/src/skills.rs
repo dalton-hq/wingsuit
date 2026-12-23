@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Deserializer, Serialize};
+use tokio::sync::Notify;
 use wingsuit_eyes::candidates::actionable;
 use wingsuit_eyes::text::words;
 use wingsuit_proto::clock::now_ns;
