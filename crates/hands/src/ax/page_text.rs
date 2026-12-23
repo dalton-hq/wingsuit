@@ -9,6 +9,8 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
+use wingsuit_proto::screen::Element;
+
 use super::page_layout::{Holder, Piece, laid_out};
 use super::viewport::Read;
 use super::*;
@@ -78,11 +80,13 @@ impl LaidOut {
     }
 }
 
-/// All the text of the page at `url` in window `win`. None when the window shows no such page,
-/// or another one by the time its text is read. Nothing is activated, focused or moved.
-pub fn read(win: WindowRef, url: &str, laid: &LaidOut) -> Option<String> {
-    let deadline = Instant::now() + BUDGET;
-    let read = Read(deadline);
+/// Whether document `page` is the one at `url`.
+fn shows(read: &Read, page: &Cf, url: &str) -> bool {
+    location::address(read, page).as_deref() == Some(url)
+}
+
+/// The one document at `url` in window `win`.
+fn document(win: WindowRef, url: &str, read: &Read) -> Option<Cf> {
     let app = AxMenus::new(win.pid, BUDGET).ok()?;
     let window = windows_of(|name| read.get(&app.app, name))
         .into_iter()
@@ -96,14 +100,19 @@ pub fn read(win: WindowRef, url: &str, laid: &LaidOut) -> Option<String> {
             .filter_map(|child| Some((read.text(&child, "AXRole")?, child)))
             .collect()
     };
-    let shows = |page: &Cf| location::address(&read, page).as_deref() == Some(url);
     let mut pages = documents(window, children)
         .into_iter()
-        .filter(|page| shows(page));
+        .filter(|page| shows(read, page, url));
     let page = pages.next()?;
-    if pages.next().is_some() {
-        return None;
-    }
+    pages.next().is_none().then_some(page)
+}
+
+/// All the text of the page at `url` in window `win`. None when the window shows no such page,
+/// or another one by the time its text is read. Nothing is activated, focused or moved.
+pub fn read(win: WindowRef, url: &str, laid: &LaidOut) -> Option<String> {
+    let deadline = Instant::now() + BUDGET;
+    let read = Read(deadline);
+    let page = document(win, url, &read)?;
     let markers = Markers {
         page: &page,
         deadline,
@@ -111,18 +120,82 @@ pub fn read(win: WindowRef, url: &str, laid: &LaidOut) -> Option<String> {
     let start = markers.at("AXStartTextMarker")?;
     let plain = markers.text(&start, &markers.at("AXEndTextMarker")?)?;
     if let Some(text) = laid.get(win, url, &plain) {
-        return shows(&page).then_some(text);
+        return shows(&read, &page, url).then_some(text);
     }
     if !markers.run_together(&start) {
-        return shows(&page).then_some(plain);
+        return shows(&read, &page, url).then_some(plain);
     }
     let deadline = Instant::now() + PIECES_BUDGET;
     let text = in_pieces(&page, deadline)?;
-    if location::address(&Read(deadline), &page).as_deref() != Some(url) {
+    if !shows(&Read(deadline), &page, url) {
         return None;
     }
     laid.keep(win, url, plain, &text);
     Some(text)
+}
+
+/// Every control and link of the page at `url` in window `win`, in the page's order, wherever
+/// the page is scrolled to. None as for [`read`]. Nothing is activated, focused or moved.
+pub fn controls(win: WindowRef, url: &str) -> Option<Vec<Element>> {
+    let page = document(win, url, &Read(Instant::now() + BUDGET))?;
+    let deadline = Instant::now() + PIECES_BUDGET;
+    let in_time = |el: &Cf| {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        (left >= Duration::from_millis(1)).then(|| set_timeout(el, left))
+    };
+    let of_control = names(&[
+        "AXRole",
+        "AXTitle",
+        "AXDescription",
+        "AXValue",
+        "AXFrame",
+        "AXEnabled",
+        "AXSelected",
+        "AXSubrole",
+        "AXTitleUIElement",
+    ])?;
+    in_time(&page)?;
+    let search = search_for(&["AXControlSearchKey", "AXLinkSearchKey"])?;
+    let found = asked(&page, "AXUIElementsForSearchPredicate", &search)?;
+    let mut controls = Vec::new();
+    for el in array_items(found.0) {
+        in_time(&el)?;
+        // One that is gone by now, or tells no place, can't be used.
+        let Some(v) = several(&el, &of_control) else {
+            continue;
+        };
+        let (Some(role), Some(frame)) = (v.string(0), v.frame(4)) else {
+            continue;
+        };
+        let named = |i: usize| v.string(i).filter(|s| !s.trim().is_empty());
+        // A box named by a label beside it says so only through that label.
+        let beside = || {
+            let label = v.element(8)?;
+            in_time(&label)?;
+            ["AXTitle", "AXValue", "AXDescription"]
+                .into_iter()
+                .find_map(|name| string_attr(&label, name).filter(|s| !s.trim().is_empty()))
+        };
+        controls.push(Element {
+            idx: u32::try_from(controls.len()).ok()?,
+            token: String::new(),
+            label: named(1)
+                .or_else(|| named(2))
+                .or_else(beside)
+                .unwrap_or_default(),
+            value: v
+                .string(3)
+                .or_else(|| borrowed_i64(v.at(3)).map(|n| n.to_string())),
+            frame,
+            enabled: borrowed_bool(v.at(5)).unwrap_or(true),
+            focused: false,
+            path: format!("AXWindow/AXWebArea/{role}"),
+            secure: v.string(7).as_deref() == Some("AXSecureTextField"),
+            selected: borrowed_bool(v.at(6)).unwrap_or(false),
+            role,
+        });
+    }
+    shows(&Read(Instant::now() + BUDGET), &page, url).then_some(controls)
 }
 
 /// A document's text by its text markers: places between two characters.
@@ -254,7 +327,11 @@ fn in_pieces(page: &Cf, deadline: Instant) -> Option<String> {
     ])?;
     let of_holder = names(&["AXRole", "AXSubrole", "AXColumnIndexRange", "AXParent"])?;
     in_time(page)?;
-    let found = asked(page, "AXUIElementsForSearchPredicate", &everything_said()?)?;
+    let found = asked(
+        page,
+        "AXUIElementsForSearchPredicate",
+        &search_for(&EVERYTHING_SAID)?,
+    )?;
     let pieces = array_items(found.0).into_iter().map(|el| {
         in_time(&el)?;
         // A piece that is gone by now says nothing.
@@ -304,8 +381,11 @@ fn in_pieces(page: &Cf, deadline: Instant) -> Option<String> {
     })
 }
 
-/// The search for all of a document's texts and controls, in order.
-fn everything_said() -> Option<Cf> {
+/// What the page's text is made of: its texts, and its controls by their names.
+const EVERYTHING_SAID: [&str; 2] = ["AXStaticTextSearchKey", "AXControlSearchKey"];
+
+/// The search for all of a document's elements of these kinds, in order.
+fn search_for(kinds: &[&str]) -> Option<Cf> {
     let all: i32 = -1;
     let keys = [
         Cf::string("AXSearchKey"),
@@ -324,12 +404,7 @@ fn everything_said() -> Option<Cf> {
             Cf::retained(kCFBooleanFalse)?,
         )
     };
-    let values = [
-        names(&["AXStaticTextSearchKey", "AXControlSearchKey"])?,
-        Cf::string("AXDirectionNext"),
-        limit,
-        no,
-    ];
+    let values = [names(kinds)?, Cf::string("AXDirectionNext"), limit, no];
     let (keys_, values_) = (keys.each_ref().map(|k| k.0), values.each_ref().map(|v| v.0));
     // SAFETY: keys and values are live and as many as counted; the dictionary retains them.
     Cf::owned(unsafe {

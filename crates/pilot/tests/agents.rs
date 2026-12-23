@@ -276,6 +276,21 @@ async fn a_barge_in_pause_keeps_the_users_holds() {
     m.unregister(a.id);
 }
 
+/// Keys the person types for their own app can land in the agent's window while it is in front
+/// for one click. They reach the pilot a moment later, and are no hand on the agent's window.
+#[tokio::test(start_paused = true)]
+async fn input_made_during_a_lend_is_told_apart_a_moment_after_it() {
+    let m = AgentManager::new(4, CancellationToken::new());
+    let cancel = CancellationToken::new();
+    assert!(!m.has_screen("A"));
+    let lend = m.lend("A", &cancel, |_| {}).await;
+    assert!(m.has_screen("A") && !m.has_screen("B"));
+    drop(lend);
+    assert!(m.has_screen("A"), "still arriving");
+    tokio::time::sleep(ms(200)).await;
+    assert!(!m.has_screen("A"), "the person's own hand counts again");
+}
+
 // ---------------------------------------------------------------- notes 7 and 8
 
 // ---------------------------------------------------------------- review 38: leases

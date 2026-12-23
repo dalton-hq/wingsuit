@@ -16,12 +16,17 @@ struct Installed {
 
 impl Installed {
     fn with(names: &[&str], then: &Arc<ScriptLlm>) -> Arc<Self> {
+        Self::reading(names, true, then)
+    }
+
+    /// `vision`: whether the models read images.
+    fn reading(names: &[&str], vision: bool, then: &Arc<ScriptLlm>) -> Arc<Self> {
         Arc::new(Self {
             models: names
                 .iter()
                 .map(|name| ListedModel {
                     id: (*name).into(),
-                    vision: true,
+                    vision,
                     ..Default::default()
                 })
                 .collect(),
@@ -87,6 +92,26 @@ async fn a_task_goes_on_here_without_repeating_its_steps() {
     let ran = |line: &str| line.contains("New Note") && line.contains('→');
     assert!(seen.lines().any(ran), "{seen}");
     assert!(phase(&host, Progress::PlanLocal));
+}
+
+/// A picture of what the last step changed only helps, so a model that reads text can go on.
+#[tokio::test(start_paused = true)]
+async fn a_text_model_goes_on_after_a_step_that_changed_the_window() {
+    let click: Turn = Box::new(|seen: &str| {
+        let n = n_of(seen, "Item 1");
+        turn("Settling", vec![act(json!({"do": "click", "n": n}))], false).to_string()
+    });
+    let cloud = ScriptLlm::new(vec![click]);
+    let script = ScriptLlm::new(vec![says(turn("Done", vec![], true))]);
+    let (mut h, _, win) = ledger_harness(cloud.clone(), true);
+    let local = Installed::reading(&[LOCAL_MODEL], false, &script);
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm = Some(llm_router(cloud.clone(), local, true));
+    drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
+    assert_eq!(images(&cloud.requests()[1].1), [(1600, 1200)]);
+    let reqs = script.requests();
+    assert!(!reqs.is_empty());
+    assert!(reqs.iter().all(|(_, r)| images(r).is_empty()));
+    assert!(phase(&h.host, Progress::PlanLocal));
 }
 
 /// A long cooldown moves the task at once, and the turn that got no answer is not counted.

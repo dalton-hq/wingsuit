@@ -185,6 +185,29 @@ pub(crate) fn encode_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The ring's inner and outer radius in pixels: wide enough to leave a small control inside it in view.
+const RING: (f64, f64) = (16.0, 20.0);
+/// A pink that few windows use.
+const RING_COLOR: [u8; 4] = [255, 0, 170, 255];
+
+/// `png` with a ring around the pixel `at`, cut at the picture's edges.
+/// `None` for an unreadable PNG.
+pub(crate) fn ring(png: &[u8], at: [u32; 2]) -> Option<Vec<u8>> {
+    let (w, h) = png_size(png)?;
+    let mut rgba = decode_rgba(png)?;
+    let reach = RING.1 as u32;
+    for y in at[1].saturating_sub(reach)..(at[1] + reach + 1).min(h) {
+        for x in at[0].saturating_sub(reach)..(at[0] + reach + 1).min(w) {
+            let from = f64::from(x.abs_diff(at[0])).hypot(f64::from(y.abs_diff(at[1])));
+            if (RING.0..=RING.1).contains(&from) {
+                let i = (y as usize * w as usize + x as usize) * 4;
+                rgba[i..i + 4].copy_from_slice(&RING_COLOR);
+            }
+        }
+    }
+    encode_rgba(&rgba, w, h)
+}
+
 /// How far from a click its result most often shows, in points.
 const NEAR: f64 = 24.0;
 
@@ -325,6 +348,68 @@ pub(crate) fn press_mark(
     })
 }
 
+/// How one control looks in a capture of its window, to find the others that look the same.
+pub(crate) struct Look {
+    rgba: Vec<u8>,
+    w: usize,
+    h: usize,
+}
+
+impl Look {
+    /// The look of `area` in `png`, a capture of `window` (both in screen points).
+    pub(crate) fn of(png: &[u8], window: Rect, area: Rect) -> Option<Self> {
+        let cut = crop(png, window, area)?;
+        let (w, h) = png_size(&cut)?;
+        Some(Self {
+            rgba: decode_rgba(&cut)?,
+            w: w as usize,
+            h: h as usize,
+        })
+    }
+
+    /// Which of `areas` show the same in `png`. `None` when the capture can't be read.
+    pub(crate) fn among(&self, png: &[u8], window: Rect, areas: &[Rect]) -> Option<Vec<bool>> {
+        let (w, h) = png_size(png)?;
+        let rgba = decode_rgba(png)?;
+        let (sx, sy) = (f64::from(w) / window.w, f64::from(h) / window.h);
+        let (w, h) = (w as usize, h as usize);
+        if rgba.len() != w * h * 4 || !(sx.is_finite() && sy.is_finite()) {
+            return None;
+        }
+        // The same control drawn at another place can start a pixel off.
+        const OFF: [i64; 3] = [0, -1, 1];
+        let shows = |area: &Rect| {
+            let x = ((area.x - window.x) * sx).floor() as i64;
+            let y = ((area.y - window.y) * sy).floor() as i64;
+            OFF.iter().any(|dy| {
+                OFF.iter()
+                    .any(|dx| self.is_at(&rgba, (w, h), (x + dx, y + dy)))
+            })
+        };
+        Some(areas.iter().map(shows).collect())
+    }
+
+    /// Whether the picture `rgba` shows it with its top left corner at `x`, `y`.
+    fn is_at(&self, rgba: &[u8], (w, h): (usize, usize), (x, y): (i64, i64)) -> bool {
+        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
+            return false;
+        };
+        if x + self.w > w || y + self.h > h {
+            return false;
+        }
+        let changed: usize = (0..self.h)
+            .map(|row| {
+                let own = &self.rgba[row * self.w * 4..][..self.w * 4];
+                let there = &rgba[((y + row) * w + x) * 4..][..self.w * 4];
+                let pixels = own.as_chunks::<4>().0.iter().zip(there.as_chunks::<4>().0);
+                pixels.filter(|(p, q)| differs(p, q)).count()
+            })
+            .sum();
+        // A thin tick in a control with a label is about one pixel in seventy.
+        changed * 100 <= self.w * self.h
+    }
+}
+
 /// Whether two pixels look different, past what compression and blending do.
 fn differs(p: &[u8; 4], q: &[u8; 4]) -> bool {
     p[..3].iter().zip(&q[..3]).any(|(p, q)| p.abs_diff(*q) > 16)
@@ -416,6 +501,25 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_leaves_what_was_clicked_in_view_and_stops_at_the_edge() {
+        let plain = shot(&[]);
+        let pixel = |png: &[u8], x: usize, y: usize| {
+            let rgba = decode_rgba(png).unwrap();
+            <[u8; 4]>::try_from(&rgba[(y * W + x) * 4..][..4]).unwrap()
+        };
+        let ringed = ring(&plain, [100, 80]).unwrap();
+        assert_eq!(pixel(&ringed, 118, 80), RING_COLOR);
+        assert_eq!(pixel(&ringed, 100, 98), RING_COLOR);
+        for (x, y) in [(100, 80), (110, 80), (125, 80)] {
+            assert_eq!(pixel(&ringed, x, y), pixel(&plain, x, y));
+        }
+        let corner = ring(&plain, [W as u32 - 1, 0]).unwrap();
+        assert_eq!(png_size(&corner), Some((W as u32, H as u32)));
+        assert_eq!(pixel(&corner, W - 19, 0), RING_COLOR);
+        assert!(ring(b"not a picture", [1, 1]).is_none());
+    }
+
+    #[test]
     fn a_turns_picture_keeps_about_a_pixel_per_point_and_is_never_blown_up() {
         let area = |w: f64, h: f64| Rect {
             x: 0.0,
@@ -452,6 +556,26 @@ mod tests {
         assert!(looks_same(&plain, &plain));
         assert!(!looks_same(&plain, &menu));
         assert!(!looks_same(&plain, b"not a picture"));
+    }
+
+    #[test]
+    fn a_look_is_found_where_the_same_control_shows_and_not_where_it_is_ticked() {
+        let box_at = |x: f64| Rect {
+            x,
+            y: 95.0,
+            w: 13.0,
+            h: 13.0,
+        };
+        // Three boxes with a dark edge: the second is a pixel off, and the third has a tick.
+        let edge = |x: usize| (x, 90, 26, 2);
+        let png = shot(&[edge(80), edge(121), edge(160), (168, 98, 10, 4)]);
+        let look = Look::of(&png, WINDOW, box_at(140.0)).unwrap();
+        let areas = [140.0, 160.0, 180.0, 295.0].map(box_at);
+        assert_eq!(
+            look.among(&png, WINDOW, &areas),
+            Some(vec![true, true, false, false])
+        );
+        assert_eq!(look.among(b"not a picture", WINDOW, &areas), None);
     }
 
     /// Live 2026-12-20: a sign-up form's "L" button turned blue and its text said nothing, so it

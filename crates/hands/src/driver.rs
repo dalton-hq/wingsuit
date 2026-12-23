@@ -277,6 +277,12 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// Whether field `el` of `win` is still where the last read showed it.
+    /// A driver that can't tell says no.
+    async fn field_stands(&self, _win: &WindowInfo, _el: &Element) -> bool {
+        false
+    }
+
     /// Local, exact browser window metadata only. Never log this address
     /// or fall back to a screen read, toolbar draft or page snapshot.
     async fn browser_address(&self, _win: &WindowInfo) -> Option<String> {
@@ -353,6 +359,13 @@ pub trait Driver: Send + Sync {
     /// those beyond the window. Read through Accessibility: nothing is focused, scrolled or
     /// moved. None when the window shows no such page, or the browser does not tell.
     async fn page_text(&self, _win: WindowRef, _url: &str) -> Option<String> {
+        None
+    }
+
+    /// Every control and link of the web page at `url` in window `win`, in the page's order, also
+    /// those a snapshot's cap leaves out. Read through Accessibility, for telling where they are:
+    /// they carry no token. None when the window shows no such page, or the browser does not tell.
+    async fn page_controls(&self, _win: WindowRef, _url: &str) -> Option<Vec<Element>> {
         None
     }
 
