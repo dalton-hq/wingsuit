@@ -71,6 +71,7 @@ use crate::verify::CaptureGate;
 use crate::vision::Ocr;
 use crate::web::{self, OpenMode, Opener};
 
+pub(crate) mod ahead;
 mod task_input;
 
 /// The agent every request starts on. A request the agent shares adds B, C, … (`crew`).
@@ -226,6 +227,7 @@ impl Pilot {
             asks: Arc::default(),
             capture: Mutex::default(),
             trees: Arc::default(),
+            ahead: Arc::default(),
             drive_ask: Mutex::new(None),
             worked: Mutex::default(),
             steering: Mutex::default(),
@@ -319,6 +321,8 @@ struct Shared {
     capture: Mutex<(u64, Arc<CaptureGate>)>,
     /// Which apps' trees were measured to leave words out.
     trees: Arc<crate::agent::Trees>,
+    /// The window read while the user still spoke, for the first turn.
+    ahead: Arc<ahead::Ahead>,
     /// The task loop's question, while it waits for the user's reply: the next request answers
     /// it and the loop goes on with the same goal.
     drive_ask: Mutex<Option<DriveAsk>>,
@@ -1342,6 +1346,7 @@ impl Controller {
                 if !self.agents_busy() {
                     self.shared.bar(bar_listening(""));
                 }
+                self.look_ahead();
             }
             PilotEvent::TurnEnd { t_ns, .. } => self.turn_end(t_ns),
             PilotEvent::BargeIn { .. } => self.barge_in(),
@@ -1482,6 +1487,7 @@ impl Controller {
         if !busy || barged {
             self.shared.bar(bar_listening(&text));
         }
+        self.look_ahead();
     }
 
     fn final_text(&mut self, u: u64, text: String) {
@@ -1998,6 +2004,7 @@ impl Controller {
     /// window no agent holds is the user's own business, and so is one an agent has only looked
     /// at: the user goes on working where they asked from, and the agent reads it again.
     fn activity(&mut self, win: WindowRef, kind: ActivityKind) {
+        self.shared.ahead.changed();
         // Wheel and momentum events are observation changes. Keep the lease,
         // refresh the target before input, and leave any manual hold intact.
         if kind == ActivityKind::Scroll {
@@ -2083,6 +2090,12 @@ impl Controller {
             .map_or_else(|| self.cfg.clone(), |t| t.apply(&self.cfg));
         let (mut ctx, ui, seat_id) = seat(&self.shared, AGENT, cfg.clone(), cancel.clone(), true);
         ctx.capture = self.shared.capture_gate(utterance);
+        // A request that was not spoken reads in the same session, so it ends what was read.
+        if source == Source::Voice {
+            ctx.ahead = Some(self.shared.ahead.clone());
+        } else {
+            self.shared.ahead.changed();
+        }
         let shared = self.shared.clone();
         let show_task = task.as_ref().is_some_and(|t| t.overrides.show);
         let id = task.map(|t| t.id);
@@ -2227,6 +2240,7 @@ impl Turn {
         }
         let name = self.ctx.name.clone();
         self.go().await;
+        shared.ahead.clear().await;
         // Every window this request held is free again.
         shared.agents.release_all(&name);
     }
@@ -4436,7 +4450,8 @@ async fn snapshot(
         .start(names::DRIVER_SNAPSHOT)
         .utterance(utterance)
         .agent(&ctx.name);
-    let out = shared.driver.snapshot(&ctx.session, win).await;
+    // In a session of its own: one in the agent's makes the element tokens read ahead stale.
+    let out = shared.driver.snapshot(&session_of("focus"), win).await;
     match &out {
         Ok(s) => span.attr("elements", json!(s.elements.len())).end(),
         Err(e) => span.attr("error", json!(e.to_string())).end(),

@@ -1733,6 +1733,11 @@ async fn observe(
         .start(names::DRIVER_SNAPSHOT)
         .utterance(goal.utterance)
         .agent(&ctx.name);
+    let ahead = match &ctx.ahead {
+        Some(ahead) => ahead.take(win, page).await,
+        None => None,
+    };
+    let span = span.attr("ahead", json!(ahead.is_some()));
     // An app with no window open shows nothing but its menu bar.
     let read = if windowless(win) || scope == Scope::Theirs {
         Ok(WindowSnapshot {
@@ -1740,6 +1745,8 @@ async fn observe(
             elements: Vec::new(),
             t_ns: wingsuit_proto::clock::now_ns(),
         })
+    } else if let Some(snap) = ahead {
+        Ok(snap)
     } else {
         read_window(ctx, win, page).await
     };

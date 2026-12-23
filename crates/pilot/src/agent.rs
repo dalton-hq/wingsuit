@@ -156,6 +156,8 @@ pub struct AgentCtx {
     /// Which apps' trees were measured to leave words out. A controller shares it between its
     /// agents and keeps it from one request to the next.
     pub trees: Arc<Trees>,
+    /// The window read while the user still spoke, for the first look of a spoken request.
+    pub(crate) ahead: Option<Arc<crate::pilot::ahead::Ahead>>,
     /// Whether a shell is attached to show a question and take its answer (`None`: always,
     /// as far as this agent knows). A question open when it turns false ends at once.
     pub shell: Option<watch::Receiver<bool>>,
@@ -212,6 +214,7 @@ impl AgentCtx {
             facts: None,
             capture: Arc::default(),
             trees: Arc::default(),
+            ahead: None,
             shell: None,
             asks: Arc::default(),
             hand_off: false,
