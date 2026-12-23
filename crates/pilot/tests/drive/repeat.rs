@@ -21,6 +21,8 @@ enum Kind {
     Told,
     /// Boxes that tell their state, in a window that lists only the rows near its view.
     Near,
+    /// Boxes that get another name once ticked, in rows that fold, listed only near the view.
+    Renamed,
     /// Buttons that read the same on or off: only their look tells.
     Lit,
     /// Buttons that take their row off the list.
@@ -45,7 +47,7 @@ struct List {
 
 impl List {
     fn height(&self, on: bool) -> f64 {
-        if on && self.kind == Kind::Drawn {
+        if on && matches!(self.kind, Kind::Drawn | Kind::Renamed) {
             24.
         } else {
             40.
@@ -75,6 +77,8 @@ impl List {
         for &(row, on) in &self.rows {
             let (role, label) = match self.kind {
                 Kind::Drawn | Kind::Told | Kind::Near | Kind::Asks => ("AXCheckBox", "Viewed"),
+                Kind::Renamed if !on => ("AXCheckBox", "Not Viewed"),
+                Kind::Renamed => ("AXCheckBox", "Viewed"),
                 Kind::Lit => ("AXButton", "Like"),
                 Kind::Leaves => ("AXButton", "Archive"),
                 Kind::Adds | Kind::Hovers => ("AXButton", "Add one"),
@@ -90,7 +94,8 @@ impl List {
                 control.value = Some(if on { "1" } else { "0" }.into());
             }
             // One row past each edge is listed too.
-            if self.kind != Kind::Near || (-40. ..SIDE + 40.).contains(&y) {
+            if !matches!(self.kind, Kind::Near | Kind::Renamed) || (-40. ..SIDE + 40.).contains(&y)
+            {
                 elements.push(control);
             }
             dark(20., y + 5., 14., 2.);
@@ -150,7 +155,7 @@ fn list(
                 Kind::Leaves => list.rows.retain(|(id, _)| *id != row),
                 Kind::Adds | Kind::Hovers | Kind::Asks => {}
                 // A second press takes the first one back.
-                Kind::Drawn | Kind::Told | Kind::Near | Kind::Lit => {
+                Kind::Drawn | Kind::Told | Kind::Near | Kind::Renamed | Kind::Lit => {
                     for (id, on) in &mut list.rows {
                         *on ^= *id == row;
                     }
@@ -289,6 +294,37 @@ async fn done_rows_and_rows_not_listed_yet_do_not_end_it() {
         let wanted: Vec<usize> = (0..ROWS).filter(|row| !on.contains(row)).collect();
         assert_eq!(pressed(&list), wanted, "from {scrolled}: {said}");
     }
+}
+
+/// Live 2026-12-23: each file that folded brought another one into the browser's list, so the next
+/// box was taken for the pressed one, and the model was asked again after nearly every press.
+#[tokio::test(start_paused = true)]
+async fn a_row_listed_as_another_folds_does_not_stop_it() {
+    // From the top, and from row 5 with only done rows listed above it.
+    for (scrolled, on) in [(0., vec![]), (136., vec![1, 2, 3, 4, 6])] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, Kind::Renamed, &on, scrolled);
+        h.s.fake.pointer_only(LIST);
+        h.s.fake.points_land(LIST);
+        let said = press_them(&h, &list).await;
+        let wanted: Vec<usize> = (0..ROWS).filter(|row| !on.contains(row)).collect();
+        assert_eq!(pressed(&list), wanted, "from {scrolled}: {said}");
+        assert!(said.contains("none like it is left"), "{said}");
+        assert_eq!(llm.requests().len(), 2, "{said}");
+    }
+}
+
+/// Screens of done ones after the last one left, more than are worth going through: the model
+/// hears that the page goes on, not that none is left.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_goes_on_is_not_said_to_be_through() {
+    let llm = looks_then_presses_all([27., 12.]);
+    let (h, list) = list(&llm, Kind::Renamed, &[], 0.);
+    let done = (ROWS..52).map(|row| (row, true));
+    list.lock().unwrap().rows.extend(done);
+    let said = press_them(&h, &list).await;
+    assert_eq!(pressed(&list), (0..ROWS).collect::<Vec<_>>(), "{said}");
+    assert!(said.contains("the view goes on"), "{said}");
 }
 
 /// A button that stays as it was after its press is never pressed twice, also when it looks
