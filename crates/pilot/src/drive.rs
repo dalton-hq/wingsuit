@@ -62,6 +62,7 @@ use crate::web::{self, WebRequest};
 use observation::Standing;
 
 mod compact;
+mod cover;
 mod destination;
 pub(crate) mod edit;
 mod embedded;
@@ -2027,13 +2028,13 @@ async fn observe(
     };
     let screen_read = if wanted && !hidden {
         match page.then(|| web::document_area(&snap)) {
-            None => screen_read(ctx, win, None, !pictured).await,
+            None => screen_read(ctx, win, &snap, None, !pictured).await,
             Some(Some(area)) => {
                 let cut = Cut {
                     window: snap.info.frame,
                     area,
                 };
-                screen_read(ctx, win, Some(cut), !pictured).await
+                screen_read(ctx, win, &snap, Some(cut), !pictured).await
             }
             Some(None) => None,
         }
@@ -2366,11 +2367,12 @@ struct ScreenRead {
 async fn screen_read(
     ctx: &AgentCtx,
     win: &WindowInfo,
+    snap: &WindowSnapshot, // tells where the password fields are
     cut: Option<Cut>,
     words: bool,
 ) -> Option<ScreenRead> {
     let engine = ctx.ocr.as_ref()?;
-    let (png, area) = pixels(ctx, win, cut).await?;
+    let (png, area) = pixels(ctx, win, snap, cut).await?;
     // A turn that sees the picture never waits for its words.
     let boxes = if words {
         Some(engine.recognize(&png, area).await.unwrap_or_default())
@@ -2436,20 +2438,26 @@ async fn turn_image(
         }
         &read.png
     } else {
-        fresh = pixels(ctx, win, cut).await?.0;
+        fresh = pixels(ctx, win, &obs.snap, cut).await?.0;
         &fresh
     };
     crate::vision::fit_for_turn(png, area).map(|(png, size)| (png, Picture { area, size }))
 }
 
-/// The window's pixels (with a cut, only that part of them) and the screen area they show.
-/// `None` when the window may not be captured, or the shot no longer fits the cut.
-async fn pixels(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<(Vec<u8>, Rect)> {
+/// The window's pixels (with a cut, only that part of them) and the screen area they show, with the password fields of `snap` covered.
+/// `None` when the window may not be captured, the shot no longer fits the cut, or a password field could show.
+async fn pixels(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    snap: &WindowSnapshot,
+    cut: Option<Cut>,
+) -> Option<(Vec<u8>, Rect)> {
     let shot = verify::capture(ctx, win).await?;
-    match cut {
-        None => Some((shot, win.frame)),
-        Some(cut) => Some((crate::vision::crop(&shot, cut.window, cut.area)?, cut.area)),
-    }
+    let (png, area) = match cut {
+        None => (shot, win.frame),
+        Some(cut) => (crate::vision::crop(&shot, cut.window, cut.area)?, cut.area),
+    };
+    Some((cover::covered(ctx, win, snap, png, area).await?, area))
 }
 
 /// What a tree is measured for: the app, and on a page its site too, since a browser shows many.
@@ -2523,7 +2531,7 @@ async fn drawn_text(
     } else {
         None
     };
-    let (png, area) = pixels(ctx, &snap.info, cut).await?;
+    let (png, area) = pixels(ctx, &snap.info, snap, cut).await?;
     engine.recognize(&png, area).await.ok()
 }
 
@@ -2641,6 +2649,7 @@ async fn look(
     ctx: &AgentCtx,
     llm: &LlmRouter,
     win: &WindowInfo,
+    snap: &WindowSnapshot, // tells where the password fields are
     goal: &Goal,
     sight: Sight,
     describe: bool,
@@ -2678,6 +2687,13 @@ async fn look(
                 }
             }
         }
+    };
+    // Neither the text reader nor a model gets a password field.
+    let read = match read {
+        Some((png, area)) => cover::covered(ctx, win, snap, png, area)
+            .await
+            .map(|png| (png, area)),
+        None => None,
     };
     if let Some((png, origin)) = &read
         && let Some(words) = ocr_lines(ctx, png, *origin).await
@@ -5043,7 +5059,7 @@ async fn find_item(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, words: &str
         }
         // A menu the app draws itself shows only in the pixels.
         if let (Some(read), Some(engine)) = (&obs.screen_read, &ctx.ocr)
-            && let Some((png, area)) = pixels(ctx, win, cut(read.area)).await
+            && let Some((png, area)) = pixels(ctx, win, &obs.snap, cut(read.area)).await
             && area == read.area
             && let Ok(boxes) = engine.recognize(&png, area).await
         {
@@ -5100,9 +5116,11 @@ async fn click_drawn(
             window: obs.snap.info.frame,
             area,
         });
-        let still = pixels(ctx, win, cut).await.is_some_and(|(now, seen)| {
-            seen == area && crate::vision::redrawn(&shot, &now, area, frame) == Some(false)
-        });
+        let still = pixels(ctx, win, &obs.snap, cut)
+            .await
+            .is_some_and(|(now, seen)| {
+                seen == area && crate::vision::redrawn(&shot, &now, area, frame) == Some(false)
+            });
         // It moved or closed, so it is looked for once more.
         if !still {
             match find_item(ctx, win, obs, words).await {
@@ -5638,7 +5656,7 @@ async fn act_one(
                 () = ctx.cancel.cancelled() => {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
-                s = look(ctx, llm, win, goal, sight, !pictured) => s,
+                s = look(ctx, llm, win, &obs.snap, goal, sight, !pictured) => s,
             };
             scratch.looked = Some(seen);
             scratch.pictures |= pictured;
@@ -7129,9 +7147,11 @@ async fn spot_changed(
         w: 40.,
         h: 12.,
     };
-    pixels(ctx, win, cut).await.is_some_and(|(now, area)| {
-        area == read.area && crate::vision::redrawn(&read.png, &now, area, spot) == Some(true)
-    })
+    pixels(ctx, win, &obs.snap, cut)
+        .await
+        .is_some_and(|(now, area)| {
+            area == read.area && crate::vision::redrawn(&read.png, &now, area, spot) == Some(true)
+        })
 }
 
 /// How long a spot gets to show a click in the window's pixels.
