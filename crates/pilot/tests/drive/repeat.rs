@@ -295,13 +295,19 @@ async fn done_rows_and_rows_not_listed_yet_do_not_end_it() {
 /// different while the pointer is on it, and when it is the only one in view.
 #[tokio::test(start_paused = true)]
 async fn a_control_that_stays_the_same_is_pressed_once_and_the_model_hears_it() {
-    for (kind, on, wanted) in [
-        (Kind::Adds, vec![], vec![0, 1, 2, 3, 4]),
-        (Kind::Hovers, vec![], vec![0, 1, 2, 3, 4]),
-        (Kind::Hovers, vec![1, 2, 3, 4], vec![0]),
+    // By the element, and at its point as on a page that takes no other press.
+    for (kind, on, wanted, points) in [
+        (Kind::Adds, vec![], vec![0, 1, 2, 3, 4], false),
+        (Kind::Hovers, vec![], vec![0, 1, 2, 3, 4], false),
+        (Kind::Hovers, vec![], vec![0, 1, 2, 3, 4], true),
+        (Kind::Hovers, vec![1, 2, 3, 4], vec![0], true),
     ] {
         let llm = looks_then_presses_all([27., 12.]);
         let (h, list) = list(&llm, kind, &on, 0.);
+        if points {
+            h.s.fake.pointer_only(LIST);
+            h.s.fake.points_land(LIST);
+        }
         let said = press_them(&h, &list).await;
         assert_eq!(pressed(&list), wanted, "{said}");
         assert!(said.contains("only those in view were pressed"), "{said}");
