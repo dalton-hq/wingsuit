@@ -319,7 +319,8 @@ async fn words_said_over_a_focused_password_field_the_driver_cannot_tell_are_ref
     say(&p, 1, "open safari").await;
     idle(&p).await;
     refused_for_a_password(&p, &brain);
-    assert_eq!(snapshots_of(&p.fake, NOTES), 1);
+    // One read while the words were said and one to check the field in focus.
+    assert_eq!(snapshots_of(&p.fake, NOTES), 2);
 }
 
 /// The driver is never asked about the focus of an app on the blackout list.

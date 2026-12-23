@@ -32,7 +32,10 @@ pub const PICKER_WARM: &str = "picker.warm";
 /// Loading the local planner early ended; `ok`, `loaded`, `ms`, `model` and `cause` say how.
 pub const MODEL_WARM: &str = "model.warm";
 pub const CANDIDATES: &str = "candidates.built";
+/// One read of a window. `ahead` says the first turn took it from [`SPEECH_LOOK`].
 pub const DRIVER_SNAPSHOT: &str = "driver.snapshot";
+/// The window in front was read while the user spoke. Attrs: `elements`, none when nothing was.
+pub const SPEECH_LOOK: &str = "speech.look";
 pub const OVERLAY_SHOWN: &str = "overlay.shown";
 pub const DRIVER_ACTION: &str = "driver.action";
 pub const VERIFY: &str = "verify.done";
