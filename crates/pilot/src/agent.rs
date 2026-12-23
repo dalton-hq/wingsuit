@@ -146,6 +146,9 @@ pub struct AgentCtx {
     /// The LLM router this agent's step started with (`None`: no LLM paths). A router swapped
     /// in while the step runs applies from the next request on.
     pub llm: Option<Arc<LlmRouter>>,
+    /// The router on this Mac that took over when every cloud model failed. Set at most once, so a
+    /// request never goes back to the cloud.
+    pub local: std::sync::OnceLock<Arc<LlmRouter>>,
     /// Text recognition for windows whose accessibility tree is nearly empty.
     pub ocr: Option<Arc<dyn Ocr>>,
     /// Facts about this Mac, for the task loop's `<this_mac>` block.
@@ -208,6 +211,7 @@ impl AgentCtx {
             leases: Arc::default(),
             loops: std::sync::Mutex::new(LoopDetector::new(loop_limit)),
             llm: None,
+            local: std::sync::OnceLock::new(),
             ocr: None,
             facts: None,
             capture: Arc::default(),
@@ -219,6 +223,11 @@ impl AgentCtx {
             typed: std::sync::Mutex::default(),
         };
         (ctx, tx)
+    }
+
+    /// The router to use now: the one on this Mac once it took over.
+    pub fn llm(&self) -> Option<&Arc<LlmRouter>> {
+        self.local.get().or(self.llm.as_ref())
     }
 
     /// Remembers `words` as a secret typed in this run ([`AgentCtx::typed_secrets`]).

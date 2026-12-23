@@ -72,6 +72,7 @@ mod layout;
 mod lines;
 pub(crate) mod link;
 pub(crate) mod observation;
+mod offline;
 mod placement;
 use placement::Placement;
 mod reading;
@@ -1781,8 +1782,7 @@ async fn observe(
     };
     let typed = ctx.typed_secrets();
     let cloud = ctx
-        .llm
-        .as_ref()
+        .llm()
         .is_some_and(|llm| llm.uses_cloud_for(LlmRole::Plan));
     let (max_elements, max_menus, max_text) = match (wide, cloud) {
         (true, true) => (RECOVERY_ELEMENTS, RECOVERY_MENUS, RECOVERY_TEXT_LINES),
@@ -3386,6 +3386,8 @@ struct PlanInput<'a> {
     untouched: bool,
     /// Short goal to repeat when checking which app to act in.
     check_goal: Option<&'a str>,
+    /// The model may still have to load.
+    loading: bool,
     /// New instructions that have not been seen by the planner yet.
     steered: bool,
     /// A click or an independently verified edit in another field.
@@ -3437,6 +3439,7 @@ async fn decide(
         obs,
         untouched,
         check_goal,
+        loading,
         steered,
         after_form_step,
         menu_after_switch,
@@ -3534,7 +3537,7 @@ async fn decide(
     };
     let mut full_schema = short.and_then(|step| req.json_schema.replace(step));
     // The deadline is for the first words; a turn that keeps writing may go on.
-    let gap = deadline(ctx, llm, first, role);
+    let gap = deadline(ctx, llm, first || loading, role);
     let mut expires = started + gap;
     let cap = started + TURN_CAP.max(gap);
     // A first answer that did not work: a retry that then runs out of time is a planner that
@@ -8538,15 +8541,16 @@ async fn run(
     // The whole goal's time, turns and actions together. Checked between actions, never in
     // the middle of one: an action is never cut off on its way to the app.
     let total = if ctx
-        .llm
-        .as_ref()
+        .llm()
         .is_some_and(|llm| llm.uses_cloud_for(LlmRole::Plan))
     {
         limits.cloud_total_ms
     } else {
         limits.local_total_ms
     };
-    let ends = Deadline::new(&ctx.gate, Duration::from_millis(u64::from(total)));
+    let mut ends = Deadline::new(&ctx.gate, Duration::from_millis(u64::from(total)));
+    // The next call is the first to a local model that took over, which may have to load.
+    let mut loading = false;
     let limit_reached = |reply: bool, message: &str| {
         DriveEnd::Stopped(if reply {
             "I ran out of time before I could verify a reply. Check the conversation before sending again.".into()
@@ -8609,7 +8613,7 @@ async fn run(
         if sysprompt::is_prompt(win) {
             return blocked_end(ctx, copy::MACOS_PROMPT);
         }
-        let Some(llm) = ctx.llm.as_ref() else {
+        let Some(llm) = ctx.llm() else {
             return DriveEnd::Stopped(copy::DRIVE_NO_MODEL.into());
         };
         let setback = std::mem::take(&mut harder);
@@ -8912,10 +8916,7 @@ async fn run(
             && let Some(said) = reading::page_words(ctx, &obs.snap).await
             && let Some(url) = web::page_address(&obs.snap, &obs.snap.info)
         {
-            let cloud = ctx
-                .llm
-                .as_ref()
-                .is_some_and(|llm| llm.uses_cloud_for(LlmRole::Plan));
+            let cloud = llm.uses_cloud_for(LlmRole::Plan);
             let block = scratch.pages.block(url, mind == Mind::Deep, &said, cloud);
             obs.text.push_str(&block);
         }
@@ -8972,7 +8973,11 @@ async fn run(
         let checking_batch = claimed.is_some();
         // A turn that retries or checks keeps those words on the pill.
         if turn == 1 || !(retrying || checking_batch) {
-            host.progress(Progress::Plan);
+            host.progress(if ctx.local.get().is_some() {
+                Progress::PlanLocal
+            } else {
+                Progress::Plan
+            });
         }
         // Something new over the page is seen, not only read.
         let in_front: Vec<Rect> = obs
@@ -9120,6 +9125,7 @@ async fn run(
                     obs: &obs,
                     untouched: !scratch.added_to.contains(&win.win),
                     check_goal: ((follow_up.is_none() || after_form_step || menu_after_switch) && goal.text.len() <= 512).then_some(&goal.text),
+                    loading: std::mem::take(&mut loading),
                     steered: !unheard.words.is_empty(),
                     after_form_step,
                     menu_after_switch,
@@ -9145,6 +9151,32 @@ async fn run(
         } else {
             span.attr("rejections", json!(cost.rejections))
         };
+        // Whether no other cloud model is left to take this turn.
+        let last = match mind {
+            Mind::Deep => planner_slow,
+            Mind::Quick => reason_down || !can_escalate(llm),
+        };
+        // A question already drafted goes to the person, not to another model.
+        if drafted.is_none()
+            && let Err(no) = &plan
+            && offline::take_over(ctx, llm, no, role, seen.is_some(), last).await
+        {
+            span.attr("outcome", json!("local_takeover")).end();
+            if !host.progress(Progress::PlanLocal) {
+                ctx.ui.send(CoreMsg::Bar(bar_driving(
+                    &ctx.name,
+                    Progress::PlanLocal.label(),
+                )));
+            }
+            mind = Mind::Quick;
+            (reason_down, planner_slow) = (false, false);
+            loading = true;
+            let total = Duration::from_millis(u64::from(limits.local_total_ms));
+            ends = Deadline::new(&ctx.gate, total);
+            // The turn that got no answer did nothing. The history keeps every step that ran.
+            *turns -= 1;
+            continue;
+        }
         let mut plan = match plan {
             Ok(p) => p,
             Err(NoPlan::End(end)) => {

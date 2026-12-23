@@ -61,6 +61,8 @@ pub enum Progress {
     ReadWindow,
     CheckPageControls,
     Plan,
+    /// Every cloud model failed, so a model on this Mac plans the rest of the task.
+    PlanLocal,
     RetryPlan,
     /// Reviews where the planned actions would land before they run.
     CheckTarget,
@@ -81,6 +83,7 @@ impl Progress {
             Self::ReadWindow => "Reading the window",
             Self::CheckPageControls => "Checking the page controls",
             Self::Plan => "Planning the next step",
+            Self::PlanLocal => "Cloud models failed. Planning on this Mac.",
             Self::RetryPlan => "Trying another approach",
             Self::CheckTarget => "Checking the target",
             Self::CheckResult | Self::Confirmed => "Checking the result",
@@ -93,7 +96,7 @@ impl Progress {
         match self {
             Self::ReadWindow => "Couldn’t read the window",
             Self::CheckPageControls => "Couldn’t verify the controls needed to continue",
-            Self::Plan | Self::RetryPlan => "Couldn’t plan the next step",
+            Self::Plan | Self::PlanLocal | Self::RetryPlan => "Couldn’t plan the next step",
             Self::CheckTarget => "Couldn’t check the target",
             Self::CheckResult | Self::Confirmed => "Couldn’t verify the result",
             Self::WaitModel => "Couldn’t reach the model",

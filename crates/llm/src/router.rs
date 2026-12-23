@@ -116,6 +116,11 @@ impl Default for LlmConfig {
     }
 }
 
+/// A local model's name without Ollama's default tag, which its list adds to a bare name.
+fn untagged(model: &str) -> &str {
+    model.strip_suffix(":latest").unwrap_or(model)
+}
+
 pub struct LlmRouter {
     cfg: LlmConfig,
     anthropic: Option<Arc<dyn LlmClient>>,
@@ -220,6 +225,41 @@ impl LlmRouter {
     /// planner local even with cloud consent for other roles.
     pub fn uses_cloud_for(&self, role: LlmRole) -> bool {
         self.use_cloud && self.cloud_for(role).is_some()
+    }
+
+    /// The router for the rest of a task whose cloud models all failed on a `role` turn: only the
+    /// local models the user chose, of those installed that fit this Mac. It holds no cloud client,
+    /// so the task never goes back. `None` when `role` already runs here or no such model can take
+    /// the turn: a `pictured` one needs a model that reads images.
+    pub async fn on_this_mac(&self, role: LlmRole, pictured: bool) -> Option<Self> {
+        if !self.uses_cloud_for(role) {
+            return None;
+        }
+        let installed = self.ollama.models().await.ok()?;
+        let first = |roles: [LlmRole; 3], sees: bool| {
+            roles
+                .into_iter()
+                .map(|role| &self.choices(role).1)
+                .find(|choice| {
+                    let name = untagged(&choice.model);
+                    installed
+                        .iter()
+                        .any(|m| untagged(&m.id) == name && (m.vision || !sees))
+                })
+                .cloned()
+        };
+        let writes = first([LlmRole::Plan, LlmRole::Reason, LlmRole::Deep], false)?;
+        let sees = first([LlmRole::Deep, LlmRole::Plan, LlmRole::Reason], true);
+        if pictured && sees.is_none() {
+            return None;
+        }
+        let mut cfg = self.cfg.clone();
+        cfg.deep.1 = sees.unwrap_or_else(|| writes.clone());
+        cfg.reason.1 = writes.clone();
+        cfg.plan.1 = writes;
+        let mut local = Self::new(cfg, None, self.ollama.clone(), false);
+        local.tracer.clone_from(&self.tracer);
+        Some(local)
     }
 
     /// Whether a picture may go to the reason role's model (see [`LlmConfig::reason_sees`]).

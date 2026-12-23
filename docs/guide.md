@@ -314,7 +314,9 @@ In **Settings → Models**, use **Runs on** to choose **On this Mac** or **Cloud
 
 **Retry order.** Wingsuit prefers another provider first, then your Backup and models with faster past responses. It uses model capabilities and release dates to break ties. It can use a second account for the same model when you select that account as Backup.
 
-If all choices are busy, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
+**If every cloud model fails.** The task continues on this Mac when one of your local models is installed in Ollama and fits its memory. If the step needs a picture of the window, that model must read images. The pill says **Cloud models failed. Planning on this Mac.** The steps already done stay done, and the task stays local until it ends. Your next request starts in the cloud again. Wingsuit never downloads a model for this. A refusal from a cloud model still ends the task.
+
+If a cloud model will be free within 10 seconds, or no local model is suitable, the agent waits, checks the window again and continues within the task time limit. **Retry now** can shorten the wait unless a rate limit or provider delay applies.
 
 If you already use Cloud, Wingsuit stays with the accounts selected in your four slots. To include other connected accounts, switch **Runs on** to **On this Mac**, then choose **Cloud** and accept the updated question. Each provider may charge for requests.
 

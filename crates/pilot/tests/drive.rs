@@ -16,6 +16,8 @@ mod displays;
 mod fewer_turns;
 #[path = "drive/files.rs"]
 mod file_tool;
+#[path = "drive/offline.rs"]
+mod offline;
 #[path = "drive/pages.rs"]
 mod pages;
 #[path = "drive/reading.rs"]

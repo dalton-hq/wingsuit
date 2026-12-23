@@ -3474,7 +3474,7 @@ impl Turn {
         if self.task.is_none() {
             self.shared.agents.start_user_turn(seat_id);
         }
-        ctx.llm = self.ctx.llm.clone();
+        ctx.llm = self.ctx.llm().cloned();
         ctx.capture = self.ctx.capture.clone();
         ctx.hand_off = ctx.llm.is_some();
         ctx.written = self.ctx.written;

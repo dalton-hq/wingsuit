@@ -426,3 +426,74 @@ fn an_empty_or_invalid_cloud_slot_never_goes_to_claude() {
         Provider::Anthropic
     );
 }
+
+/// A local model server that lists `models` as `(name, reads images)`.
+struct Listed(Vec<(&'static str, bool)>);
+
+#[async_trait::async_trait]
+impl LlmClient for Listed {
+    async fn models(&self) -> Result<Vec<wingsuit_llm::compat::ListedModel>, LlmError> {
+        let model = |(id, vision): &(&str, bool)| wingsuit_llm::compat::ListedModel {
+            id: (*id).into(),
+            vision: *vision,
+            ..Default::default()
+        };
+        Ok(self.0.iter().map(model).collect())
+    }
+
+    async fn complete(&self, _: &str, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        Err(LlmError::NoCredentials)
+    }
+
+    async fn stream(
+        &self,
+        _: &str,
+        _: &LlmRequest,
+        _: mpsc::Sender<LlmEvent>,
+    ) -> Result<LlmResponse, LlmError> {
+        Err(LlmError::NoCredentials)
+    }
+
+    fn provider(&self) -> &'static str {
+        "ollama"
+    }
+}
+
+/// The models `on_this_mac` gives each of `ROLES` when `installed` is what Ollama lists.
+async fn taken_over(installed: &[(&'static str, bool)], pictured: bool) -> Option<Vec<String>> {
+    let mut cfg = LlmConfig::default();
+    cfg.plan.1.model = "writer:4b".into();
+    cfg.deep.1.model = "eyes".into();
+    cfg.reason.1.model = "thinker:4b".into();
+    let local = Arc::new(Listed(installed.to_vec()));
+    let r = LlmRouter::new(cfg, Some(fake()), local, true);
+    let here = r.on_this_mac(LlmRole::Plan, pictured).await?;
+    assert!(!here.uses_cloud());
+    Some(ROLES.map(|role| here.pick(role).1).to_vec())
+}
+
+#[tokio::test]
+async fn a_takeover_uses_only_chosen_models_that_are_installed() {
+    let both = [("eyes:latest", true), ("writer:4b", false)];
+    let expect = ["writer:4b", "eyes", "writer:4b"].map(String::from);
+    assert_eq!(taken_over(&both, true).await.unwrap(), expect);
+    // One model that is installed takes every job.
+    let one = [("thinker:4b", true)];
+    assert_eq!(taken_over(&one, true).await.unwrap(), ["thinker:4b"; 3]);
+    // A model the user never chose is not used.
+    assert_eq!(taken_over(&[("other:4b", true)], false).await, None);
+}
+
+#[tokio::test]
+async fn a_pictured_turn_needs_a_local_model_that_reads_images() {
+    let blind = [("writer:4b", false)];
+    assert_eq!(taken_over(&blind, true).await, None);
+    assert_eq!(taken_over(&blind, false).await.unwrap(), ["writer:4b"; 3]);
+}
+
+#[tokio::test]
+async fn a_role_already_on_this_mac_has_nothing_to_take_over() {
+    let local = Arc::new(Listed(vec![("qwen3.5:9b", true)]));
+    let r = LlmRouter::new(LlmConfig::default(), Some(fake()), local, false);
+    assert!(r.on_this_mac(LlmRole::Plan, false).await.is_none());
+}

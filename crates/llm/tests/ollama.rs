@@ -931,3 +931,23 @@ fn model_memory_fits() {
     assert!(model_fits("llama3.1", 8 * GIB), "unknown size is allowed");
     assert!(model_fits(QWEN, 0), "unknown memory is allowed");
 }
+
+/// Only what is installed and fits this Mac is listed, from the tags address beside chat.
+#[tokio::test]
+async fn lists_the_installed_models_that_fit() {
+    let server = MockServer::start().await;
+    let tags = json!({"models": [
+        {"name": "qwen3.5:4b", "capabilities": ["completion", "vision"]},
+        {"model": "writer:4b"},
+        {"name": "holo:9b", "capabilities": ["vision"]}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tags))
+        .mount(&server)
+        .await;
+    let models = client(&server).with_memory(16 << 30).models().await;
+    let models = models.unwrap();
+    let listed: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.vision)).collect();
+    assert_eq!(listed, [("qwen3.5:4b", true), ("writer:4b", false)]);
+}

@@ -6,7 +6,7 @@ use crate::http::{
 use crate::types::base64_encode;
 use crate::{
     LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, LlmResponse, Part, Role, StopReason,
-    policy,
+    compat::ListedModel, policy,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -39,6 +39,8 @@ pub const SMALL_MAC_BYTES: u64 = 32 << 30;
 /// Freeing memory is best effort, so the unload that precedes a model switch gets its own short
 /// timeout instead of the (much longer) request timeout.
 pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Listing the installed models only reads a local index, so a slow answer counts as none.
+const LIST_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct OllamaClient {
     http: reqwest::Client,
@@ -336,6 +338,46 @@ impl OllamaClient {
 
 #[async_trait]
 impl LlmClient for OllamaClient {
+    /// The installed models that fit this Mac's memory. Nothing is loaded or downloaded.
+    async fn models(&self) -> Result<Vec<ListedModel>, LlmError> {
+        policy::check_url(&self.endpoint, true)?;
+        let url = self
+            .endpoint
+            .join("tags")
+            .map_err(|e| LlmError::Parse(e.to_string()))?;
+        let resp = self
+            .http
+            .get(url)
+            .timeout(LIST_TIMEOUT)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(map_reqwest)?;
+        if !status.is_success() {
+            return Err(status_error(status.as_u16(), &text));
+        }
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| LlmError::Parse(format!("response is not JSON: {e}")))?;
+        Ok(v["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let id = m["name"].as_str().or_else(|| m["model"].as_str())?;
+                model_fits(id, self.memory).then(|| ListedModel {
+                    id: id.into(),
+                    name: id.into(),
+                    // Older Ollama versions list no capabilities, so their models count as text only.
+                    vision: m["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|c| c == "vision")),
+                    ..Default::default()
+                })
+            })
+            .collect())
+    }
+
     async fn complete(&self, model: &str, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
         let rb = self
             .request(model, req, false)?
