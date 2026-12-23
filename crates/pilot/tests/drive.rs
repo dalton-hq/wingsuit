@@ -20,6 +20,8 @@ mod file_tool;
 mod pages;
 #[path = "drive/reading.rs"]
 mod reading;
+#[path = "drive/repeat.rs"]
+mod repeat;
 #[path = "drive/risky.rs"]
 mod risky;
 #[path = "drive/spatial.rs"]
@@ -6727,6 +6729,7 @@ async fn a_sideways_scroll_without_a_picture_goes_once_and_never_in_a_dry_run() 
                 })
                 .collect();
         let middle = mail_win().frame.center();
+        assert_eq!(pointer_path(&h), vec![middle; turns]);
         assert_eq!(
             wheels,
             vec![(middle, "right".to_string()); turns],
@@ -12263,6 +12266,7 @@ fn each_kind_of_action_carries_only_its_fields() {
             "caret_after",
             "caret_before",
             "click",
+            "click_all",
             "double_click",
             "drag",
             "file",
@@ -12295,6 +12299,7 @@ fn each_kind_of_action_carries_only_its_fields() {
         spot["properties"]["do"]["enum"],
         json!([
             "click",
+            "click_all",
             "double_click",
             "right_click",
             "mouse_click",
@@ -12345,6 +12350,10 @@ fn plain_verbs_read_as_their_action_and_option() {
         (a.verb, a.n, a.how, a.dir)
     };
     for (plain, older) in [
+        (
+            r#"{"do":"click_all","n":4}"#,
+            r#"{"do":"click","n":4,"how":"all"}"#,
+        ),
         (
             r#"{"do":"double_click","n":4}"#,
             r#"{"do":"click","n":4,"how":"double"}"#,
@@ -15415,6 +15424,20 @@ fn pointer_path(h: &Harness) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Each background gesture must have its own cursor at the point sent to the driver.
+fn assert_background_cursors(h: &Harness) {
+    let when = h.s.ui.calls_at_cursor.lock().unwrap();
+    let shown: Vec<_> = when.iter().copied().zip(pointer_path(h)).collect();
+    for (i, call) in h.s.fake.calls().into_iter().enumerate() {
+        let point = match call {
+            DriverCall::ClickPoint { x, y, .. } => (x, y),
+            DriverCall::ScrollPoint { at, .. } => at,
+            _ => continue,
+        };
+        assert!(shown.contains(&(i, point)), "call {i} at {point:?}");
+    }
+}
+
 /// Checks that the agent's own pointer went with a drag from `from` to `to`, a step at a time.
 fn assert_pointer_followed(h: &Harness, from: (f64, f64), to: (f64, f64)) {
     let path = pointer_path(h);
@@ -16436,6 +16459,7 @@ async fn special_picture_clicks_keep_their_gesture_and_end_the_batch() {
         let clicks = mouse_clicks(&h.s.fake);
         assert_eq!(clicks.len(), 1);
         assert_eq!(clicks[0].2, lent);
+        assert_eq!(pointer_path(&h), [(clicks[0].0, clicks[0].1)]);
         assert!(h.s.fake.calls().iter().any(|call| matches!(
             call,
             DriverCall::ClickPoint { press: Some(p), .. } if *p == press

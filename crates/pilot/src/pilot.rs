@@ -2041,7 +2041,9 @@ impl Controller {
         {
             let leases = self.shared.agents.leases();
             let mut leases = lock(&leases);
-            if !leases.worked(win) {
+            // While the agent has its window in front for a moment, keys and clicks meant for the
+            // person's own app land there. They change the view and never take the window back.
+            if !leases.worked(win) || self.shared.agents.has_screen(&holder) {
                 leases.scrolled(win);
                 return;
             }

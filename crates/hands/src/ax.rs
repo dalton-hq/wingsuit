@@ -31,7 +31,7 @@ type CFIndex = isize;
 type CFTypeID = usize;
 type AXError = i32;
 
-pub use page_text::{LaidOut, read as page_text};
+pub use page_text::{LaidOut, controls as page_controls, read as page_text};
 
 const UTF8: u32 = 0x0800_0100;
 const NUMBER_SINT32: CFIndex = 3;

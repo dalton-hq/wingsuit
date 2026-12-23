@@ -113,6 +113,11 @@ async fn a_page_that_changed_under_the_same_address_is_read_again() {
                 .collect();
             let browser = browser.get().unwrap();
             browser.set_page_text(SAFARI, ARTICLE, &gulls.join("\n"));
+            let mut page = article(0);
+            for (line, gull) in page.elements[2..].iter_mut().zip(&gulls) {
+                line.label.clone_from(gull);
+            }
+            browser.add_window(page);
             turn("Waiting", vec![act(json!({"do": "wait"}))], false).to_string()
         }),
         Box::new(|seen: &str| {
