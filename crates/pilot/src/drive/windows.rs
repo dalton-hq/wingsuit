@@ -555,7 +555,7 @@ impl Choices {
                 .find(|t| Some(t.window.win) == best.unique)
                 .ok_or("The app name alone is ambiguous. Use the exact listed window or ask which document.")?
         } else {
-            return listed_window(ctx, Some(self.current), said).await;
+            return Ok(listed_window(ctx, Some(self.current), said).await);
         };
         let windows = ctx.driver.workable_windows().await.map_err(|_| STALE)?;
         let frames = ctx.driver.display_frames();

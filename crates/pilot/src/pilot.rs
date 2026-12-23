@@ -3456,12 +3456,10 @@ impl Turn {
         windows: &[WindowInfo],
     ) -> Result<WindowInfo, StepOutcome> {
         let blackout = self.cfg.blackout_list();
-        if drive::window_parts(app).is_some() {
-            match drive::listed_window(&self.ctx, None, app).await {
-                Ok(Some(window)) => return Ok(window),
-                Ok(None) => {}
-                Err(why) => return Err(StepOutcome::Failed(why.into())),
-            }
+        if drive::window_parts(app).is_some()
+            && let Some(window) = drive::listed_window(&self.ctx, None, app).await
+        {
+            return Ok(window);
         }
         if let Some(win) = front_window(windows, app) {
             if !blackout.allows(&win.bundle_id) {
@@ -3471,8 +3469,14 @@ impl Turn {
                 return Ok(win.clone());
             }
         }
-        if drive::private_app(&self.ctx, app).await {
-            return Err(StepOutcome::Blocked(copy::blackout(app)));
+        match drive::check_launch(&self.ctx, app).await {
+            Err(drive::LaunchBlock::Private) => {
+                return Err(StepOutcome::Blocked(copy::blackout(app)));
+            }
+            Err(drive::LaunchBlock::MissingWindow) => {
+                return Err(StepOutcome::Failed(drive::WINDOW_MISSING.into()));
+            }
+            Ok(()) => {}
         }
         if self.cfg.dry_run {
             return Err(StepOutcome::WouldDo {
@@ -3699,7 +3703,7 @@ impl Turn {
             return;
         };
         let blackout = self.cfg.blackout_list();
-        if drive::private_app(&self.ctx, label).await
+        if drive::check_launch(&self.ctx, label).await.is_err()
             || win.is_some_and(|w| !blackout.allows(&w.bundle_id))
             || !self.checkpoint().await
         {

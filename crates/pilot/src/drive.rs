@@ -2285,8 +2285,6 @@ pub(crate) fn window_parts(said: &str) -> Option<(&str, &str)> {
     said.split_once(" — ").or_else(|| said.split_once(" - "))
 }
 
-const WINDOW_MISSING: &str = "I couldn't verify that window choice. Check the current list and use the exact window or the app name alone to look again.";
-
 /// The one window on screen, other than the current one, that `said` names the way the windows block
 /// lists it: `App — "title"`, or its title alone where that is not just its app's name. Never a
 /// browser's (its tabs are not listed), a prompt, a private browser window or a blacked-out app.
@@ -2294,7 +2292,7 @@ pub(crate) async fn listed_window(
     ctx: &AgentCtx,
     current: Option<WindowRef>,
     said: &str,
-) -> Result<Option<WindowInfo>, &'static str> {
+) -> Option<WindowInfo> {
     let said = said.trim();
     let said = said
         .strip_suffix(copy::ON_ANOTHER_DESKTOP)
@@ -2305,21 +2303,19 @@ pub(crate) async fn listed_window(
         Some((app, title)) => (Some(app.trim().to_lowercase()), bare(title)),
         None => (None, bare(said)),
     };
+    if title.is_empty() {
+        return None;
+    }
     let blackout = ctx.cfg.blackout_list();
-    let windows = match ctx.driver.workable_windows().await {
-        Ok(windows) => windows,
-        Err(_) if app.is_some() => return Err(WINDOW_MISSING),
-        Err(_) => return Ok(None),
-    };
+    let windows = ctx.driver.workable_windows().await.ok()?;
     if windows
         .iter()
         .any(|w| w.app_name.eq_ignore_ascii_case(said))
     {
-        return Ok(None);
+        return None;
     }
     let mut found = windows.into_iter().filter(|w| {
         Some(w.win) != current
-            && !title.is_empty()
             && blackout.allows(&w.bundle_id)
             && sysprompt::usable(w)
             && !web::private_browser_window(w)
@@ -2330,21 +2326,8 @@ pub(crate) async fn listed_window(
                 None => !w.app_name.eq_ignore_ascii_case(w.title.trim()),
             }
     });
-    let first = found.next();
-    if first.is_some() && found.next().is_none() {
-        return Ok(first);
-    }
-    // An installed app can have a dash in its own name.
-    if app.is_some()
-        && !ctx
-            .driver
-            .list_apps()
-            .await
-            .is_ok_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(said)))
-    {
-        return Err(WINDOW_MISSING);
-    }
-    Ok(None)
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 /// Keep untrusted window metadata on one line and inside its observation
@@ -4831,13 +4814,34 @@ async fn apps_called(ctx: &AgentCtx, said: &str) -> Vec<App> {
     apps
 }
 
-/// Whether `app` names an app on the blackout list, running or not.
-pub(crate) async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
+pub(crate) enum LaunchBlock {
+    Private,
+    MissingWindow,
+}
+
+pub(crate) const WINDOW_MISSING: &str = "I couldn't verify that window choice. Check the current list and use the exact window or the app name alone to look again.";
+
+/// A partial name can identify a private app, even when it looks like a window title.
+pub(crate) async fn check_launch(ctx: &AgentCtx, app: &str) -> Result<(), LaunchBlock> {
     let blackout = ctx.cfg.blackout_list();
-    apps_called(ctx, app)
-        .await
-        .iter()
-        .any(|a| !blackout.allows(&a.bundle_id))
+    let matches = apps_called(ctx, app).await;
+    if matches.iter().any(|a| !blackout.allows(&a.bundle_id)) {
+        return Err(LaunchBlock::Private);
+    }
+    let app = app.trim();
+    let name = app.strip_suffix(".app").unwrap_or(app).to_lowercase();
+    // Only an exact app name can override the window separator.
+    if window_parts(&name).is_some()
+        && !matches.iter().any(|a| a.name.to_lowercase() == name)
+        && !ctx
+            .driver
+            .list_apps()
+            .await
+            .is_ok_and(|names| names.iter().any(|n| n.to_lowercase() == name))
+    {
+        return Err(LaunchBlock::MissingWindow);
+    }
+    Ok(())
 }
 
 /// Whether `app` names a sensitive app ([`PilotConfig::sensitive`]).
@@ -6355,12 +6359,16 @@ async fn act_one(
                 ));
             }
             // A private app is never launched on the model's say-so, let alone looked at.
-            if private_app(ctx, &app).await {
-                return Did::end(
-                    false,
-                    "stopped: that app is private",
-                    blocked_end(ctx, copy::drive_blackout(app.trim())),
-                );
+            match check_launch(ctx, &app).await {
+                Err(LaunchBlock::Private) => {
+                    return Did::end(
+                        false,
+                        "stopped: that app is private",
+                        blocked_end(ctx, copy::drive_blackout(app.trim())),
+                    );
+                }
+                Err(LaunchBlock::MissingWindow) => return Did::guided(WINDOW_MISSING),
+                Ok(()) => {}
             }
             let i = intent(app.clone());
             (ActionKind::Open, Aim::App(app), i)
