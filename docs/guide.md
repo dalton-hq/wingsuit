@@ -276,6 +276,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 - **Sites you name.** With every model on your Mac, an agent opens only sites your own words named by address.
 - **Leased windows only.** By default Wingsuit captures only the window an agent has been given, never the whole desktop.
 - **Traces stay on your Mac.** They hold timings and short text, no audio and no screenshots. The training log is off unless you turn it on.
+- **App memory.** After some tasks Wingsuit saves short notes about an app or site, such as a button that does nothing or how you like things done there. They are saved only on your Mac, and a later task there gives them to the model you chose, so with Cloud on your provider receives them. Wingsuit checks each note and does not save what it typed, passwords, codes or long numbers. It keeps no notes from apps on the "Never look at" list or from private browser windows. A note goes when a later task shows it is wrong, or 90 days after it was last learned. Use Settings › Privacy › App memory to forget all of them, or `wingsuit memory list` and `wingsuit memory forget <number>` to read them and delete one.
 
 ## Models
 

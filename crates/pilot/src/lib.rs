@@ -17,6 +17,7 @@ pub mod gate;
 pub mod lease;
 pub mod loopdet;
 pub mod mouse;
+pub mod notes;
 pub mod notice;
 pub mod pilot;
 pub mod risk;

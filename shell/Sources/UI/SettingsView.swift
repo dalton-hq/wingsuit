@@ -1068,6 +1068,8 @@ private struct PrivacyPage: View {
     @ObservedObject var kev = KevModel.shared
     /// Use the same app chooser as Safety.
     var pickApp: (String) -> String?
+    /// Deleting the notes about apps can't be undone, so it asks first.
+    @State private var forgetting = false
 
     /// Keep the affected permission in view even in a small window.
     var body: some View {
@@ -1112,7 +1114,22 @@ private struct PrivacyPage: View {
                 ForEach(SettingsSection.privacyChoices, id: \.title) { row in
                     SettingsRowView(row: row, model: model, pickApp: pickApp)
                 }
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("App memory").font(.system(size: 13, weight: .semibold))
+                        Text("Short notes about how apps and sites work, saved on this Mac.")
+                            .foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(width: SettingsView.titleColumn, alignment: .leading)
+                    PillButton.secondary("Forget all…") { forgetting = true }
+                }
             }.padding(.top, 6)
+        }
+        .alert("Forget all app notes?", isPresented: $forgetting) {
+            Button("Cancel", role: .cancel) {}
+            Button("Forget all", role: .destructive) { model.send(.memoryForget) }
+        } message: {
+            Text("Wingsuit will learn about your apps from the start.")
         }
         .font(.system(size: 12)).foregroundStyle(Theme.text)
     }

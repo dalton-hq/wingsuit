@@ -621,6 +621,8 @@ enum ShellMsg: Codable, Equatable {
     case ocrResult(request: UInt64, boxes: [TextBox])
     /// Asks the core for a `doctor.report`.
     case doctorRequest
+    /// Deletes every note Wingsuit saved about apps and sites.
+    case memoryForget
     /// The user is about to ask through the panel; the core may warm the picker up.
     case uiIntent(kind: UiIntentKind, tNs: UInt64)
     /// The mic closed (the talk key let go, a hands-free session over). Sent after the last audio
@@ -638,7 +640,7 @@ enum ShellMsg: Codable, Equatable {
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
         "hotkey", "user.activity", "ui.answer",
-        "ui.stop", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
+        "ui.stop", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request", "memory.forget",
         "ui.intent", "mic.closed", "models.request", "models.use_local", "keys.rename", "keys.set",
     ]
 
@@ -661,6 +663,7 @@ enum ShellMsg: Codable, Equatable {
         case .settingsSet: return "settings.set"
         case .ocrResult: return "ocr.result"
         case .doctorRequest: return "doctor.request"
+        case .memoryForget: return "memory.forget"
         case .uiIntent: return "ui.intent"
         case .micClosed: return "mic.closed"
         case .modelsRequest: return "models.request"
@@ -727,6 +730,8 @@ enum ShellMsg: Codable, Equatable {
                               boxes: try c.decode([TextBox].self, forKey: "boxes"))
         case "doctor.request":
             self = .doctorRequest
+        case "memory.forget":
+            self = .memoryForget
         case "ui.intent":
             self = .uiIntent(kind: try c.decode(UiIntentKind.self, forKey: "kind"),
                              tNs: try c.decode(UInt64.self, forKey: "t_ns"))
@@ -797,7 +802,7 @@ enum ShellMsg: Codable, Equatable {
         case let .ocrResult(request, boxes):
             try c.encode(request, forKey: "request")
             try c.encode(boxes, forKey: "boxes")
-        case .doctorRequest:
+        case .doctorRequest, .memoryForget:
             break
         case let .uiIntent(kind, tNs):
             try c.encode(kind, forKey: "kind")

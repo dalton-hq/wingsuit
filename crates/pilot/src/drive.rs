@@ -71,6 +71,7 @@ pub use keyboard::{FieldInput, FieldResult};
 mod layout;
 mod lines;
 pub(crate) mod link;
+pub mod memory;
 pub(crate) mod observation;
 mod placement;
 use placement::Placement;
@@ -8328,6 +8329,7 @@ pub(crate) async fn drive_from(
     let mut turns = 0;
     let mut actions = ActionLog::default();
     let mut cant_tell = None;
+    let mut memory = memory::Memory::default();
     let end = run(
         ctx,
         &mut win,
@@ -8340,9 +8342,11 @@ pub(crate) async fn drive_from(
         seed,
         &mut page,
         expected.cloned(),
+        &mut memory,
     )
     .await;
     show_end(ctx, &end);
+    memory.finish(ctx, goal, turns, &end);
     Driven {
         end,
         turns,
@@ -8432,6 +8436,8 @@ async fn run(
     page: &mut Option<WebRequest>,
     // Keep the original selection across a lease wait, until the first real read.
     mut expected: Option<windows::Target>,
+    // The notes about the apps it works in, and what this run can teach.
+    memory: &mut memory::Memory,
 ) -> DriveEnd {
     let local_progress = host.progress(Progress::ReadWindow);
     if !local_progress {
@@ -8947,6 +8953,8 @@ async fn run(
         if expects_reply {
             obs.text.push_str("<reply_required>Bring back the new reply to this run's question. Read it in the intended conversation and report its substance in answer. While it is pending or streaming, wait. Never resend to get a response.</reply_required>\n");
         }
+        let place = (!hidden).then(|| tree_place(&obs.snap, win, obs.page));
+        obs.text.push_str(&memory.turn(ctx, &goal.text, place));
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
         let span = ctx
@@ -10280,15 +10288,16 @@ async fn run(
             {
                 quiet_press = Some(hist.clone());
             }
-            actions.observe(
-                act,
-                did.ok,
-                scratch.delivered.take(),
-                Sent::of(
-                    std::mem::take(&mut scratch.refused),
-                    std::mem::take(&mut scratch.unsent) | !std::mem::take(&mut scratch.tried),
-                ),
+            let receipt = scratch.delivered.take();
+            let sent = Sent::of(
+                std::mem::take(&mut scratch.refused),
+                std::mem::take(&mut scratch.unsent) | !std::mem::take(&mut scratch.tried),
             );
+            // Only what reached the window this turn read says anything about its controls.
+            if sent == Sent::Maybe && was == obs.snap.info.win {
+                memory.step(act, &obs, did.ok, receipt.as_ref());
+            }
+            actions.observe(act, did.ok, receipt, sent);
             scratch.widen |= !did.ok && !did.guided;
             span.attr("outcome", json!(did.said)).end();
             host.line_end(line, did.ok);

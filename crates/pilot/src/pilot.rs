@@ -109,8 +109,8 @@ const FAR: Duration = Duration::from_secs(3600);
 /// What the pilot needs. `llm` is the LLM router the agent loop runs on; the core swaps it
 /// while the pilot runs (consent, local-only mode, model settings), and each request takes the
 /// one current when it starts. `ocr` reads windows with a thin accessibility tree. `skills` is
-/// the skills database: nothing records or replays skills while every request goes to the
-/// agent loop, so it is not read.
+/// the skills database, for the agent's notes about apps (`notes`): nothing records or replays
+/// skills while every request goes to the agent loop.
 pub struct PilotDeps {
     pub driver: Arc<dyn Driver>,
     pub router: Arc<Router>,
@@ -196,7 +196,7 @@ impl Pilot {
             cfg,
             llm,
             ocr,
-            skills: _,
+            skills,
             facts,
         } = deps;
         let (tx, rx) = mpsc::channel(EVENTS);
@@ -226,6 +226,7 @@ impl Pilot {
             asks: Arc::default(),
             capture: Mutex::default(),
             trees: Arc::default(),
+            notes: skills,
             drive_ask: Mutex::new(None),
             worked: Mutex::default(),
             steering: Mutex::default(),
@@ -319,6 +320,8 @@ struct Shared {
     capture: Mutex<(u64, Arc<CaptureGate>)>,
     /// Which apps' trees were measured to leave words out.
     trees: Arc<crate::agent::Trees>,
+    /// Where the agents' notes about apps and sites are kept.
+    notes: Option<Arc<SkillStore>>,
     /// The task loop's question, while it waits for the user's reply: the next request answers
     /// it and the loop goes on with the same goal.
     drive_ask: Mutex<Option<DriveAsk>>,
@@ -1148,6 +1151,7 @@ fn seat(
     ctx.ocr = shared.ocr.clone();
     ctx.facts = shared.facts.clone();
     ctx.trees = shared.trees.clone();
+    ctx.notes = shared.notes.clone();
     ctx.shell = Some(shared.shell.subscribe());
     ctx.asks = shared.asks.clone();
     (ctx, ui, reg.id)

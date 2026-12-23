@@ -91,7 +91,7 @@ The core spawns `cua-driver serve --embedded` from inside Wingsuit.app's process
 
 Each frame is `[u32 big-endian length][u8 kind][payload]`, where the length counts the kind byte and the payload. Kind 1 is a UTF-8 JSON message. Kind 2 is audio: a `u64` big-endian capture time followed by little-endian `i16` samples. A frame is at most 1 MiB, and `PROTOCOL_VERSION` is 1.
 
-- **Shell to core** includes audio frames, `transcript.partial` and `transcript.final`, `user.typed`, `hotkey`, `user.activity`, `ui.answer`, `ui.stop`, `ui.resume`, `ui.allow_foreground`, `ui.consent`, `settings.set`, `models.request` (the settings page asks which models it can offer, with a rising `id`) and `keys.set` (a cloud provider's API key typed in Settings; the core keeps it in `keys.toml` and never sends it back).
+- **Shell to core** includes audio frames, `transcript.partial` and `transcript.final`, `user.typed`, `hotkey`, `user.activity`, `ui.answer`, `ui.stop`, `ui.resume`, `ui.allow_foreground`, `ui.consent`, `settings.set`, `memory.forget` (deletes the notes about apps), `models.request` (the settings page asks which models it can offer, with a rising `id`) and `keys.set` (a cloud provider's API key typed in Settings; the core keeps it in `keys.toml` and never sends it back).
 - **Core to shell:** `bar.state`, `overlay.draw` and `overlay.clear`, `panel.update`, `speak`, `settings.snapshot`, `consent.request`, `models.report` (whether Claude is usable, which models the local Ollama has, and for every other cloud provider whether it has a key and the models it lists; it echoes the request's `id`, so the page drops a late answer).
 
 The UI state on the Swift side is a pure reducer, `(state, message) → state`, so every bar state is testable without drawing a window.
@@ -105,6 +105,7 @@ Every timestamp, in both processes, is `CLOCK_UPTIME_RAW` in nanoseconds: `wings
 - **Local-only** (`privacy.local_only`, on by default): the LLM and decide clients, and the HTTP layer under them, allow loopback hosts only, and the core refuses a non-loopback endpoint at start. The Anthropic client exists only when you have consented and credentials resolve. A test checks that no other request is made.
 - **Blackout and leases:** `eyes` is the one place that captures. It refuses blackout apps, and by default it captures only windows an agent holds a lease on.
 - **Traces:** timings and short text in a local SQLite file. No audio, no screenshots.
+- **App memory:** after a finished task that met a setback, a correction or four turns or more, one background call to the Fast model may write at most two notes (`pilot/src/drive/memory.rs`). It sees the goal, the names of the controls used and how each step ended, never typed words or window text. A note is saved only when it points to a real step or to the person's own words, and holds no typed words, secret names or long numbers. A place (app, and site on a web page) keeps five notes for up to 90 days. A step that ends the other way deletes its note.
 
 ## Where things live
 
@@ -113,7 +114,7 @@ Every timestamp, in both processes, is `CLOCK_UPTIME_RAW` in nanoseconds: `wings
 | Socket | `~/Library/Application Support/Wingsuit/core.sock` |
 | Config | `~/Library/Application Support/Wingsuit/config.toml` |
 | Traces | `~/Library/Application Support/Wingsuit/traces.db` |
-| Skills | `~/Library/Application Support/Wingsuit/skills.db` |
+| Skills and app notes | `~/Library/Application Support/Wingsuit/skills.db` |
 | Speech models | `~/Library/Caches/Wingsuit/models/` |
 | Live-test files | `~/WingsuitTests/` |
 

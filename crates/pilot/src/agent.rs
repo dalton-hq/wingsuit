@@ -17,6 +17,7 @@ use crate::facts::MacFacts;
 use crate::gate::PauseGate;
 use crate::lease::LeaseTable;
 use crate::loopdet::LoopDetector;
+use crate::skills::SkillStore;
 use crate::ui::{MarkIds, UiOut};
 use crate::verify::CaptureGate;
 use crate::vision::Ocr;
@@ -156,6 +157,8 @@ pub struct AgentCtx {
     /// Which apps' trees were measured to leave words out. A controller shares it between its
     /// agents and keeps it from one request to the next.
     pub trees: Arc<Trees>,
+    /// Where the notes about apps and sites are kept (`None`: nothing is remembered).
+    pub notes: Option<Arc<SkillStore>>,
     /// Whether a shell is attached to show a question and take its answer (`None`: always,
     /// as far as this agent knows). A question open when it turns false ends at once.
     pub shell: Option<watch::Receiver<bool>>,
@@ -212,6 +215,7 @@ impl AgentCtx {
             facts: None,
             capture: Arc::default(),
             trees: Arc::default(),
+            notes: None,
             shell: None,
             asks: Arc::default(),
             hand_off: false,
