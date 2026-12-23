@@ -106,6 +106,7 @@ Every timestamp, in both processes, is `CLOCK_UPTIME_RAW` in nanoseconds: `wings
 - **Blackout and leases:** `eyes` is the one place that captures. It refuses blackout apps, and by default it captures only windows an agent holds a lease on.
 - **Traces:** timings and short text in a local SQLite file. No audio, no screenshots.
 - **App memory:** after a finished task that met a setback, a correction or four turns or more, one background call to the Fast model may write at most two notes (`pilot/src/drive/memory.rs`). It sees the goal, the names of the controls used and how each step ended, never typed words or window text. A note is saved only when it points to a real step or to the person's own words, and holds no typed words, secret names or long numbers. A place (app, and site on a web page) keeps five notes for up to 90 days. A step that ends the other way deletes its note.
+- **Task checkpoints:** each request of the user's own has one row in `skills.db` while it runs (`pilot/src/checkpoint.rs`): the request with its corrections, the model's checklist, the app and the name of each control used. A step is written before it runs and again when it ends, so one cut off in the middle is known to be uncertain. Typed words and window text are never written, and a request that holds a password or another private value is not saved. The row goes when the request ends or is stopped. Only a crash, a quit or a restart leaves one, for up to 7 days, and the core asks before it goes on. A resumed run reads the window first. A step that repeats an earlier send, payment, post or delete, or could repeat one that was cut off, ends in a question.
 
 ## Where things live
 
@@ -114,7 +115,7 @@ Every timestamp, in both processes, is `CLOCK_UPTIME_RAW` in nanoseconds: `wings
 | Socket | `~/Library/Application Support/Wingsuit/core.sock` |
 | Config | `~/Library/Application Support/Wingsuit/config.toml` |
 | Traces | `~/Library/Application Support/Wingsuit/traces.db` |
-| Skills and app notes | `~/Library/Application Support/Wingsuit/skills.db` |
+| Skills, app notes and task checkpoints | `~/Library/Application Support/Wingsuit/skills.db` |
 | Speech models | `~/Library/Caches/Wingsuit/models/` |
 | Live-test files | `~/WingsuitTests/` |
 

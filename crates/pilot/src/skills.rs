@@ -221,6 +221,7 @@ impl SkillStore {
         // What is deleted is overwritten too, not only unlinked.
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         conn.execute_batch(crate::notes::SCHEMA)?;
+        conn.execute_batch(crate::checkpoint::SCHEMA)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS skills(
                 id INTEGER PRIMARY KEY,

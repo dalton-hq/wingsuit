@@ -47,6 +47,7 @@ use wingsuit_trace::{Tracer, names};
 use crate::agent::{AgentCtx, AgentInput, Asks};
 use crate::agents::{AgentManager, Leased};
 use crate::answer::{AskReply, parse_answer};
+use crate::checkpoint::{Checkpoint, Saved};
 use crate::config::{ListenMode, PilotConfig};
 use crate::copy;
 use crate::crew;
@@ -71,6 +72,7 @@ use crate::verify::CaptureGate;
 use crate::vision::Ocr;
 use crate::web::{self, OpenMode, Opener};
 
+mod resume;
 mod task_input;
 
 /// The agent every request starts on. A request the agent shares adds B, C, … (`crew`).
@@ -109,8 +111,8 @@ const FAR: Duration = Duration::from_secs(3600);
 /// What the pilot needs. `llm` is the LLM router the agent loop runs on; the core swaps it
 /// while the pilot runs (consent, local-only mode, model settings), and each request takes the
 /// one current when it starts. `ocr` reads windows with a thin accessibility tree. `skills` is
-/// the skills database, for the agent's notes about apps (`notes`): nothing records or replays
-/// skills while every request goes to the agent loop.
+/// the skills database, for the notes about apps (`notes`) and the checkpoints of running tasks
+/// (`checkpoint`): nothing records or replays skills while every request goes to the agent loop.
 pub struct PilotDeps {
     pub driver: Arc<dyn Driver>,
     pub router: Arc<Router>,
@@ -226,7 +228,15 @@ impl Pilot {
             asks: Arc::default(),
             capture: Mutex::default(),
             trees: Arc::default(),
-            notes: skills,
+            unfinished: Mutex::new(
+                skills
+                    .as_ref()
+                    .filter(|_| !cfg.headless)
+                    .and_then(|store| store.checkpoints().ok())
+                    .unwrap_or_default(),
+            ),
+            store: skills,
+            closing: AtomicBool::new(false),
             drive_ask: Mutex::new(None),
             worked: Mutex::default(),
             steering: Mutex::default(),
@@ -235,6 +245,7 @@ impl Pilot {
             always_allow_input: watch::channel(cfg.always_allow_mouse_keyboard).0,
             mouse_ask: tokio::sync::Mutex::new(()),
         });
+        shared.offer();
         let agents = shared.agents.clone();
         let controller = Controller {
             shared,
@@ -251,6 +262,8 @@ impl Pilot {
             barged: false,
             stopping: 0,
             busy: false,
+            offered: false,
+            resuming: None,
         };
         let join = tokio::spawn(controller.run());
         PilotHandle {
@@ -320,8 +333,12 @@ struct Shared {
     capture: Mutex<(u64, Arc<CaptureGate>)>,
     /// Which apps' trees were measured to leave words out.
     trees: Arc<crate::agent::Trees>,
-    /// Where the agents' notes about apps and sites are kept.
-    notes: Option<Arc<SkillStore>>,
+    /// Where the notes about apps and sites, and the user's running tasks, are kept.
+    store: Option<Arc<SkillStore>>,
+    /// The tasks a crash or a restart cut off, the latest last, with their rows.
+    unfinished: Mutex<Vec<(i64, Saved)>>,
+    /// Wingsuit is quitting with a task at work: that task can go on after the next start.
+    closing: AtomicBool,
     /// The task loop's question, while it waits for the user's reply: the next request answers
     /// it and the loop goes on with the same goal.
     drive_ask: Mutex<Option<DriveAsk>>,
@@ -364,6 +381,8 @@ struct DriveAsk {
     asked_at: u64,
     /// After this, a new request is a new request.
     until: Instant,
+    /// What a resumed task had done when it asked.
+    saved: Option<Saved>,
 }
 
 impl DriveAsk {
@@ -1151,7 +1170,7 @@ fn seat(
     ctx.ocr = shared.ocr.clone();
     ctx.facts = shared.facts.clone();
     ctx.trees = shared.trees.clone();
-    ctx.notes = shared.notes.clone();
+    ctx.notes = shared.store.clone();
     ctx.shell = Some(shared.shell.subscribe());
     ctx.asks = shared.asks.clone();
     (ctx, ui, reg.id)
@@ -1265,6 +1284,10 @@ struct Controller {
     /// Stop-alls still waiting for their tasks to return.
     stopping: usize,
     busy: bool,
+    /// The bar's last question was about an unfinished task: the next words may answer it.
+    offered: bool,
+    /// The task the next turn goes on with.
+    resuming: Option<Arc<Checkpoint>>,
 }
 
 impl Controller {
@@ -1298,6 +1321,12 @@ impl Controller {
     }
 
     async fn shutdown(mut self) {
+        // A task the user stopped is over. One the quit cuts off is not.
+        let stopped = self
+            .running
+            .first()
+            .is_some_and(|r| r.cancel.is_cancelled());
+        self.shared.closing.store(!stopped, Ordering::Relaxed);
         self.shared.agents.stop_all();
         for r in &self.running {
             r.finished.cancelled().await;
@@ -1362,6 +1391,9 @@ impl Controller {
             // Push-to-talk drives the mic in the shell and the ears; nothing to do here.
             PilotEvent::Hotkey { .. } => {}
             PilotEvent::Activity { win, kind, .. } => self.activity(win, kind),
+            PilotEvent::Answer {
+                question, choice, ..
+            } if self.answers_offer(question) => self.settle_offer(choice == 1),
             PilotEvent::Answer { agent, choice, .. } => {
                 self.addressed(&agent);
                 self.to_agent(&agent, AgentInput::Answer(choice))
@@ -1425,6 +1457,9 @@ impl Controller {
                 let running = lock(&self.shared.board).status.task.clone();
                 if let (true, false, Some(task)) = (was, attached, running) {
                     self.cancel_task(&task);
+                }
+                if attached && !was {
+                    self.ask_unfinished();
                 }
             }
             PilotEvent::Shutdown => {}
@@ -1721,6 +1756,10 @@ impl Controller {
         if let Some((agent, reply)) = self.ask_reply(&text) {
             self.answer_ask(&agent, reply);
             return false;
+        }
+        if let Some(go_on) = self.offer_reply(&text) {
+            self.settle_offer(go_on);
+            return go_on;
         }
         if is_stop(&text) {
             self.stop(t_ns, utterance);
@@ -2087,6 +2126,11 @@ impl Controller {
             .map_or_else(|| self.cfg.clone(), |t| t.apply(&self.cfg));
         let (mut ctx, ui, seat_id) = seat(&self.shared, AGENT, cfg.clone(), cancel.clone(), true);
         ctx.capture = self.shared.capture_gate(utterance);
+        self.offered = false;
+        ctx.checkpoint = match self.resuming.take() {
+            None if task.is_none() => self.shared.checkpoint(&cfg),
+            resuming => resuming,
+        };
         let shared = self.shared.clone();
         let show_task = task.as_ref().is_some_and(|t| t.overrides.show);
         let id = task.map(|t| t.id);
@@ -2230,7 +2274,12 @@ impl Turn {
             shared.agents.start_user_turn(self.seat);
         }
         let name = self.ctx.name.clone();
+        let checkpoint = self.ctx.checkpoint.clone();
+        let cancel = self.ctx.cancel.clone();
         self.go().await;
+        if let Some(checkpoint) = checkpoint {
+            shared.settle_checkpoint(&checkpoint, cancel.is_cancelled());
+        }
         // Every window this request held is free again.
         shared.agents.release_all(&name);
     }
@@ -2295,6 +2344,9 @@ impl Turn {
                 return;
             }
             *lock(&self.shared.drive_ask) = None;
+            if let (Some(checkpoint), Some(saved)) = (&self.ctx.checkpoint, &ask.saved) {
+                checkpoint.carry(saved.clone());
+            }
             let goal = format!(
                 "{}\nYou asked: {}\nThey answered: {}",
                 ask.goal,
@@ -2362,6 +2414,11 @@ impl Turn {
                 return;
             }
         };
+        let resumed = self.ctx.checkpoint.as_ref().and_then(|c| c.resumed_app());
+        if let Some(app) = resumed {
+            self.go_on(&app, &windows).await;
+            return;
+        }
         self.agent_goal(&windows).await;
     }
 
@@ -3120,6 +3177,12 @@ impl Turn {
                     whole: self.share_of.clone(),
                     others: self.others.clone(),
                 };
+                // The shares of a split request are steps of the one that was asked.
+                if let Some(checkpoint) = &self.ctx.checkpoint
+                    && goal.whole.is_none()
+                {
+                    checkpoint.start(&goal.text);
+                }
                 self.drive_in_on(&goal, &win).await
             }
         };
@@ -3190,6 +3253,7 @@ impl Turn {
                 target,
                 asked_at: wingsuit_proto::clock::now_ns(),
                 until: Instant::now() + DRIVE_ASK_TTL,
+                saved: self.ctx.checkpoint.as_ref().and_then(|c| c.carried()),
             });
         }
     }
@@ -3217,7 +3281,11 @@ impl Turn {
             &target.window,
             goal,
             &host,
-            Vec::new(),
+            self.ctx
+                .checkpoint
+                .as_ref()
+                .map(|c| c.told())
+                .unwrap_or_default(),
             None,
             Some(target),
         )
@@ -3480,6 +3548,7 @@ impl Turn {
         }
         ctx.llm = self.ctx.llm.clone();
         ctx.capture = self.ctx.capture.clone();
+        ctx.checkpoint = self.ctx.checkpoint.clone();
         ctx.hand_off = ctx.llm.is_some();
         ctx.written = self.ctx.written;
         ui.join(group.clone());
@@ -3810,6 +3879,11 @@ impl drive::DriveHost for PanelHost<'_> {
             );
         }
         let words = texts(&said);
+        if let Some(checkpoint) = &self.turn.ctx.checkpoint
+            && !words.is_empty()
+        {
+            checkpoint.correct(&words, |goal| drive::with_added(goal, &words));
+        }
         lock(&self.added).extend(said);
         words
     }
@@ -4600,6 +4674,7 @@ mod tests {
                 target: ReplyTarget::Window(window(name, id, false)),
                 asked_at: 0,
                 until: Instant::now() + DRIVE_ASK_TTL,
+                saved: None,
             };
             let notice = GroupNotice {
                 bar: ask.prompt(),

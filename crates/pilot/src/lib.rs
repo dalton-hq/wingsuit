@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agents;
 pub mod answer;
+pub mod checkpoint;
 pub mod commit;
 pub mod config;
 pub mod confirm;

@@ -413,3 +413,29 @@ pub fn agent_name(index: usize) -> String {
     }
     letters.iter().rev().collect()
 }
+
+/// The panel's choices for a task a restart cut off.
+pub const CONTINUE_TASK: &str = "Continue";
+pub const DROP_TASK: &str = "Drop";
+/// A task that can go on has no window to go on in.
+pub const OPEN_A_WINDOW: &str = "Open a window for this task, then choose Continue again.";
+
+/// Asks whether to go on with a task a restart cut off.
+pub fn unfinished(goal: &str) -> String {
+    format!(
+        "Continue the unfinished task {}? Say continue, or choose in the panel.",
+        quoted(goal)
+    )
+}
+
+/// A send, a payment or a delete was on its way when Wingsuit stopped.
+pub fn may_have_landed(step: &str) -> String {
+    format!(
+        "Should I do this step now: {step}? Wingsuit stopped while a step like it was running, so it may already be done. Please check first."
+    )
+}
+
+/// A send, a payment or a delete was done before Wingsuit stopped.
+pub fn done_before(step: &str) -> String {
+    format!("Should I do this step again: {step}? It was done before Wingsuit stopped.")
+}
