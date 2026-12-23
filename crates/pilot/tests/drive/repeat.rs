@@ -29,7 +29,7 @@ enum Kind {
     Adds,
     /// The same, and the one under the pointer lights up.
     Hovers,
-    /// Buttons that open a question over the dimmed list.
+    /// Boxes that tell their state and open a question over the dimmed list.
     Asks,
 }
 
@@ -74,9 +74,9 @@ impl List {
         let mut y = -self.scrolled;
         for &(row, on) in &self.rows {
             let (role, label) = match self.kind {
-                Kind::Drawn | Kind::Told | Kind::Near => ("AXCheckBox", "Viewed"),
+                Kind::Drawn | Kind::Told | Kind::Near | Kind::Asks => ("AXCheckBox", "Viewed"),
                 Kind::Lit => ("AXButton", "Like"),
-                Kind::Leaves | Kind::Asks => ("AXButton", "Archive"),
+                Kind::Leaves => ("AXButton", "Archive"),
                 Kind::Adds | Kind::Hovers => ("AXButton", "Add one"),
             };
             let frame = Rect {
@@ -86,7 +86,7 @@ impl List {
                 h: 14.,
             };
             let mut control = el(row as u32 + 1, role, label, frame);
-            if matches!(self.kind, Kind::Told | Kind::Near) {
+            if matches!(self.kind, Kind::Told | Kind::Near | Kind::Asks) {
                 control.value = Some(if on { "1" } else { "0" }.into());
             }
             // One row past each edge is listed too.
@@ -102,7 +102,7 @@ impl List {
             y += self.height(on);
         }
         if self.kind == Kind::Asks && !self.pressed.is_empty() {
-            elements.push(el(99, "AXButton", "Archive it for good", r(60., 90.)));
+            elements.push(el(99, "AXButton", "Yes, for good", r(60., 90.)));
             pixels.iter_mut().for_each(|p| *p /= 2);
         }
         let mut info = info(LIST, "Files", "test.files", "Changed files", true);
@@ -318,11 +318,18 @@ async fn a_control_that_stays_the_same_is_pressed_once_and_the_model_hears_it() 
 /// said to be done.
 #[tokio::test(start_paused = true)]
 async fn a_press_that_opens_something_over_the_list_ends_it() {
-    let llm = looks_then_presses_all([27., 12.]);
-    let (h, list) = list(&llm, Kind::Asks, &[], 0.);
-    let said = press_them(&h, &list).await;
-    assert_eq!(pressed(&list), vec![0], "{said}");
-    assert!(!said.contains("none like it is left"), "{said}");
+    // By the element, and at its point.
+    for points in [false, true] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, Kind::Asks, &[], 0.);
+        if points {
+            h.s.fake.pointer_only(LIST);
+            h.s.fake.points_land(LIST);
+        }
+        let said = press_them(&h, &list).await;
+        assert_eq!(pressed(&list), vec![0], "{said}");
+        assert!(!said.contains("none like it is left"), "{said}");
+    }
 }
 
 /// A window that takes no press in the background: the mouse is asked for once, and a no ends

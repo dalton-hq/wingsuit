@@ -394,7 +394,6 @@ pub(super) async fn press_all(
             }
             Err(end) => return Did::end(false, "stopped", end),
         }
-        let others = left.len() > 1;
         let next = left
             .into_iter()
             .find(|e| !tapped.contains(&whole(&e.frame)))
@@ -443,6 +442,8 @@ pub(super) async fn press_all(
             continue;
         };
         empty = 0;
+        // By their look, whatever the route: a value reads the same under a question.
+        let others = sample.left(&view, Route::Point).len() > 1;
         let at = target.frame.center();
         (scratch.refused, scratch.tried) = (false, true);
         let sent = if route == Route::Press {
@@ -515,7 +516,7 @@ pub(super) async fn press_all(
             let moved = places(&view) != were;
             // Something opened over them: what is behind it is not to be pressed.
             if others
-                && sample.left(&view, route).is_empty()
+                && sample.left(&view, Route::Point).is_empty()
                 && (!moved || sample.kin(&view).next().is_none())
             {
                 break Ended::Covered;
