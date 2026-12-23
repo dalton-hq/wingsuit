@@ -105,6 +105,7 @@ Every timestamp, in both processes, is `CLOCK_UPTIME_RAW` in nanoseconds: `wings
 - **Local-only** (`privacy.local_only`, on by default): the LLM and decide clients, and the HTTP layer under them, allow loopback hosts only, and the core refuses a non-loopback endpoint at start. The Anthropic client exists only when you have consented and credentials resolve. A test checks that no other request is made.
 - **Blackout and leases:** `eyes` is the one place that captures. It refuses blackout apps, and by default it captures only windows an agent holds a lease on.
 - **Traces:** timings and short text in a local SQLite file. No audio, no screenshots.
+- **Task checkpoints:** each request of the user's own has one row in `skills.db` while it runs (`pilot/src/checkpoint.rs`): the request with its corrections, the model's checklist, the app and the name of each control used. A step is written before it runs and again when it ends, so one cut off in the middle is known to be uncertain. Typed words and window text are never written, and a request that holds a password or another private value is not saved. The row goes when the request ends or is stopped. Only a crash, a quit or a restart leaves one, for up to 7 days, and the core asks before it goes on. A resumed run reads the window first. A step that repeats an earlier send, payment, post or delete, or could repeat one that was cut off, ends in a question.
 
 ## Where things live
 
@@ -113,7 +114,7 @@ Every timestamp, in both processes, is `CLOCK_UPTIME_RAW` in nanoseconds: `wings
 | Socket | `~/Library/Application Support/Wingsuit/core.sock` |
 | Config | `~/Library/Application Support/Wingsuit/config.toml` |
 | Traces | `~/Library/Application Support/Wingsuit/traces.db` |
-| Skills | `~/Library/Application Support/Wingsuit/skills.db` |
+| Skills and task checkpoints | `~/Library/Application Support/Wingsuit/skills.db` |
 | Speech models | `~/Library/Caches/Wingsuit/models/` |
 | Live-test files | `~/WingsuitTests/` |
 

@@ -12,6 +12,7 @@ use wingsuit_hands::Driver;
 use wingsuit_llm::router::LlmRouter;
 use wingsuit_trace::Tracer;
 
+use crate::checkpoint::Checkpoint;
 use crate::config::PilotConfig;
 use crate::facts::MacFacts;
 use crate::gate::PauseGate;
@@ -156,6 +157,8 @@ pub struct AgentCtx {
     /// Which apps' trees were measured to leave words out. A controller shares it between its
     /// agents and keeps it from one request to the next.
     pub trees: Arc<Trees>,
+    /// Where the steps of the user's request are written down, to go on after a restart.
+    pub checkpoint: Option<Arc<Checkpoint>>,
     /// Whether a shell is attached to show a question and take its answer (`None`: always,
     /// as far as this agent knows). A question open when it turns false ends at once.
     pub shell: Option<watch::Receiver<bool>>,
@@ -212,6 +215,7 @@ impl AgentCtx {
             facts: None,
             capture: Arc::default(),
             trees: Arc::default(),
+            checkpoint: None,
             shell: None,
             asks: Arc::default(),
             hand_off: false,

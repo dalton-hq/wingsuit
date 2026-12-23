@@ -275,6 +275,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 - **Sensitive apps.** Wingsuit must be open for an agent to launch one of these apps or start working in its window. The “Never look at” list always takes priority. The defaults are System Settings, Keychain Access, Passwords, Terminal and Activity Monitor. Change the list in Settings › Safety.
 - **Sites you name.** With every model on your Mac, an agent opens only sites your own words named by address.
 - **Leased windows only.** By default Wingsuit captures only the window an agent has been given, never the whole desktop.
+- **Unfinished tasks.** While Wingsuit works on your request, it saves the request, its checklist and the names of the controls it used, only on your Mac. It does not save what it types or reads. If Wingsuit or your Mac stops in the middle, the panel shows the task after the next start with **Continue** and **Drop**. Nothing runs until you choose, and you can also say "continue" when Wingsuit asks. A task that may already have sent, paid, posted or deleted something asks you before it does that again. What was saved goes when the task ends, when you stop or drop it, or after 7 days.
 - **Traces stay on your Mac.** They hold timings and short text, no audio and no screenshots. The training log is off unless you turn it on.
 
 ## Models

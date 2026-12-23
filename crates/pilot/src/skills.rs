@@ -215,6 +215,9 @@ impl SkillStore {
     pub fn open(path: &Path) -> Result<Self, SkillError> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // What is deleted is overwritten too, not only unlinked.
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        conn.execute_batch(crate::checkpoint::SCHEMA)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS skills(
                 id INTEGER PRIMARY KEY,
@@ -242,7 +245,7 @@ impl SkillStore {
         Ok(())
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 

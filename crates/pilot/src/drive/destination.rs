@@ -175,7 +175,7 @@ pub(super) fn receipt(
     Some(line)
 }
 
-fn focused(obs: &Observed) -> Option<&Element> {
+pub(super) fn focused(obs: &Observed) -> Option<&Element> {
     obs.list
         .items
         .iter()

@@ -75,6 +75,7 @@ pub(crate) mod observation;
 mod placement;
 use placement::Placement;
 mod reading;
+mod resume;
 pub mod risky;
 pub mod show;
 mod tab;
@@ -228,7 +229,7 @@ const ADDITION: &str = "\nThey added: ";
 
 /// `text` with `words` the user added while the loop worked, oldest first, each on a line of
 /// its own.
-fn with_added(text: &str, words: &[String]) -> String {
+pub(crate) fn with_added(text: &str, words: &[String]) -> String {
     let mut text = text.to_string();
     for said in words {
         text.push_str(ADDITION);
@@ -8326,7 +8327,10 @@ pub(crate) async fn drive_from(
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
     let mut turns = 0;
-    let mut actions = ActionLog::default();
+    let mut actions = ActionLog {
+        made: ctx.checkpoint.as_ref().is_some_and(|c| c.worked()),
+        ..ActionLog::default()
+    };
     let mut cant_tell = None;
     let end = run(
         ctx,
@@ -8457,7 +8461,11 @@ async fn run(
         .map(|w| w.win)
         .chain([win.win])
         .collect();
-    let mut submissions: Vec<String> = Vec::new();
+    let mut submissions = ctx
+        .checkpoint
+        .as_ref()
+        .map(|c| c.submissions())
+        .unwrap_or_default();
     // Only an actual submission incurs the obligation, never a draft.
     let mut expects_reply = false;
     let mut objections = 0;
@@ -9339,6 +9347,12 @@ async fn run(
         if let Some(list) = &plan.checklist {
             // Line by line, as the model wrote it: only its length is cut.
             checklist = Some(list.trim().chars().take(MAX_CHECKLIST).collect());
+            // One agent's share is not the whole list.
+            if let Some(checkpoint) = &ctx.checkpoint
+                && goal.whole.is_none()
+            {
+                checkpoint.checklist(&candidates::hide(list.trim(), &ctx.typed_secrets()));
+            }
         }
         // A quick model that lost track of a long job hands it to the reasoning model, which
         // keeps it from the next turn on, with a picture.
@@ -10057,6 +10071,10 @@ async fn run(
             };
             let was = win.win;
             let marked = risky::of_turn(&plan.risky, i, plan.actions.len());
+            let saved = match resume::begin(ctx, win, &obs, act, marked, scratch.picture) {
+                Ok(step) => step,
+                Err(end) => return end,
+            };
             let (marked, entering) = entering(ctx, win, act, marked, &scratch).await;
             // Only the action right after a click can be placed on the read that checked it.
             scratch.before = scratch.after.take();
@@ -10280,15 +10298,13 @@ async fn run(
             {
                 quiet_press = Some(hist.clone());
             }
-            actions.observe(
-                act,
-                did.ok,
-                scratch.delivered.take(),
-                Sent::of(
-                    std::mem::take(&mut scratch.refused),
-                    std::mem::take(&mut scratch.unsent) | !std::mem::take(&mut scratch.tried),
-                ),
+            let receipt = scratch.delivered.take();
+            let sent = Sent::of(
+                std::mem::take(&mut scratch.refused),
+                std::mem::take(&mut scratch.unsent) | !std::mem::take(&mut scratch.tried),
             );
+            resume::end(ctx, saved, did.ok, sent);
+            actions.observe(act, did.ok, receipt, sent);
             scratch.widen |= !did.ok && !did.guided;
             span.attr("outcome", json!(did.said)).end();
             host.line_end(line, did.ok);
