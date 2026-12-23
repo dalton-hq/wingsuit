@@ -6514,6 +6514,7 @@ async fn progress_between_actions_is_local_and_never_inflates_action_history() {
         let state = status(&p);
         assert_eq!(state.agents[0].steps.len(), lines);
         let panel = state.progress_panel();
+        assert_eq!(panel.agents[0].goal.as_deref(), Some("Adjust the font"));
         let steps = &panel.agents[0].steps;
         let active = steps.last().unwrap();
         assert_eq!(active.text, expected);
@@ -6533,6 +6534,7 @@ async fn progress_between_actions_is_local_and_never_inflates_action_history() {
     idle(&p).await;
     let state = status(&p);
     assert_eq!(state.agents[0].steps.len(), 2);
+    assert_eq!(state.progress_panel().agents[0].goal, None);
     assert!(
         state.progress_panel().agents[0]
             .steps

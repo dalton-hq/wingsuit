@@ -31,6 +31,12 @@ enum PanelText {
     static func agentsChip(_ n: Int) -> String { n == 1 ? "1 agent" : "\(n) agents" }
     static func agentName(_ agent: String) -> String { "Agent \(agent)" }
 
+    static func goal(_ card: AgentCard) -> String? {
+        guard card.state.canStop, let goal = card.goal else { return nil }
+        let line = goal.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return line.isEmpty ? nil : line
+    }
+
     /// History may end with a spinner from before the agent paused or asked a question.
     /// Keep completed steps, but only show live indicators for the current activity.
     static func steps(_ card: AgentCard) -> [StepLine] {
@@ -362,6 +368,10 @@ struct PanelView: View {
     private var hasActivity: Bool {
         panel?.agents.isEmpty == false || panel?.youSaid.isEmpty == false
     }
+    private var compactGoals: [AgentCard] {
+        guard !showActivity else { return [] }
+        return panel?.agents.filter { PanelText.goal($0) != nil } ?? []
+    }
     private var visibleReadout: PanelReadout? {
         if showActivity, readout?.duplicates(panel) == true { return nil }
         return readout
@@ -371,7 +381,7 @@ struct PanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 10)
-            if (showActivity && hasActivity) || visibleReadout != nil {
+            if (showActivity && hasActivity) || !compactGoals.isEmpty || visibleReadout != nil {
                 if let maxHeight {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) { activity }
@@ -399,6 +409,15 @@ struct PanelView: View {
     }
 
     @ViewBuilder private var activity: some View {
+        ForEach(compactGoals, id: \.agent) { card in
+            if let goal = PanelText.goal(card) {
+                HStack(spacing: PanelMetrics.glyphGap) {
+                    AgentInitial(dot: AgentDot(agent: card.agent, state: card.state))
+                    GoalLine(text: goal)
+                }
+                .padding(.horizontal, 4).padding(.bottom, 8)
+            }
+        }
         if let readout = visibleReadout {
             let kind = Callout.of(readout)
             VStack(alignment: .leading, spacing: 4) {
@@ -593,6 +612,17 @@ struct SmallButton: View {
     }
 }
 
+private struct GoalLine: View {
+    let text: String
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.system(size: Ramp.body, weight: .semibold)).foregroundStyle(Theme.text)
+            .lineLimit(1).truncationMode(.tail)
+            .accessibilityLabel("Goal, \(text)")
+    }
+}
+
 struct AgentCardView: View {
     var card: AgentCard
     var lines: PanelText.CardLines
@@ -606,7 +636,9 @@ struct AgentCardView: View {
 
     var body: some View {
         let question = card.state == .waiting ? card.question : nil
-        let hasBody = !card.title.isEmpty || !lines.steps.isEmpty || lines.state != nil || jumpFailed || lines.question != nil
+        let goal = PanelText.goal(card)
+        let hasBody = goal != nil || !card.title.isEmpty || !lines.steps.isEmpty
+            || lines.state != nil || jumpFailed || lines.question != nil
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: PanelMetrics.nameGap) {
                 AgentInitial(dot: AgentDot(agent: card.agent, state: card.state))
@@ -646,6 +678,10 @@ struct AgentCardView: View {
                 }
             }
             .padding(.bottom, hasBody ? 8 : 0)
+            if let goal {
+                GoalLine(text: goal)
+                    .padding(.leading, PanelMetrics.textIndent).padding(.bottom, 6)
+            }
             if !card.title.isEmpty {
                 Text(card.title).font(.system(size: Ramp.body, weight: .semibold)).foregroundStyle(Theme.text)
                     .padding(.leading, PanelMetrics.textIndent).padding(.bottom, 6)
@@ -884,9 +920,11 @@ enum PanelSamples {
         let progress = PanelState(youSaid: "", agents: [
             AgentCard(agent: "A", app: "Safari", win: WindowRef(pid: 412, windowId: 9001), title: "",
                       state: .working, steps: [StepLine(text: "Opened", status: .done),
-                                               StepLine(text: "Reading the window", status: .active)], question: nil),
+                                               StepLine(text: "Planning the next step", status: .active)], question: nil,
+                      goal: "Summarize a page"),
             AgentCard(agent: "B", app: "Notes", win: WindowRef(pid: 530, windowId: 9107), title: "",
-                      state: .paused, steps: [StepLine(text: "Typed", status: .done)], question: nil),
+                      state: .paused, steps: [StepLine(text: "Typed", status: .done)], question: nil,
+                      goal: "Update a note"),
         ], footer: "")
         let result = PanelReadout(BarState(kind: .waiting,
             text: "I saved the revised schedule. Both source documents are unchanged."))
