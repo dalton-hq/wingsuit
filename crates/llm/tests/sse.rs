@@ -140,6 +140,7 @@ fn deltas_arrive_incrementally_and_usage_is_reported() {
     let res = res.unwrap();
     // 38 uncached + 612 cache-read prompt tokens; output tokens from the final message_delta.
     assert_eq!(res.input_tokens, 38 + 612);
+    assert_eq!(res.cached_tokens, 612);
     assert_eq!(res.output_tokens, 57);
 }
 
@@ -148,6 +149,7 @@ fn missing_usage_is_zero() {
     let (_, res) = run(&fixture("sse-docs-thinking-verbatim.sse"), 7);
     let res = res.unwrap();
     assert_eq!((res.input_tokens, res.output_tokens), (0, 0));
+    assert_eq!(res.cached_tokens, 0);
 }
 
 #[test]

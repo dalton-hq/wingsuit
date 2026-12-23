@@ -808,7 +808,8 @@ final class AppController: NSObject {
         let bar = link.shown(state.displayBar(nowNs: now), nowNs: now)
         let shown = hotkeyNotice.shown(bar)
         let tone = PillTone.of(shown, failedAgents: PillTone.failedAgents(state.panel))
-        pill.show(shown, countdown: barCountdown(state), micOpen: mic.isRunning, tone: tone)
+        pill.show(shown, countdown: barCountdown(state), micOpen: mic.isRunning, tone: tone,
+                  workStartedNs: state.workStartedNs)
         hotkeyNotice.drew(bar, connected: state.connected, nowNs: now)
         let setupOpen = setupWindow?.isOpen ?? false
         pill.setShown(PillVisibility.shown(setupOpen: setupOpen, bar: shown))

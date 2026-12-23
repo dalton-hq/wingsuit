@@ -20,12 +20,16 @@ enum PillMetrics {
     /// A hair of room around the pill inside its window, so the border is never clipped. The shadow is
     /// the window's.
     static let margin: CGFloat = 1
+    /// The pill's one width while an agent works, so Stop stays in place between steps.
+    static let workWidth: CGFloat = 304
 
-    /// The pill's width for `state`, measured from its content before the pill animates to it: idle is
-    /// exactly the three-button row; every other state is its content's natural width, in whole points.
+    /// The pill's width for `state`, measured from its content before the pill animates to it.
+    /// Idle is exactly the three-button row, and work has one width.
+    /// Every other state is its content's natural width, in whole points.
     @MainActor
     static func width(for state: BarState) -> CGFloat {
         guard !state.isDock else { return DockLayout.size.width }
+        guard !state.isWork else { return workWidth }
         let host = NSHostingView(rootView: BarContent(state: state).environment(\.motion, false))
         return ceil(host.fittingSize.width)
     }
@@ -42,8 +46,10 @@ enum PillMetrics {
 extension BarState {
     /// Idle with nothing to say: the pill is the three buttons. Idle with words is a note.
     var isDock: Bool { kind == .idle && text.isEmpty }
-    /// What the pill cross-fades between: the dock, a note, or a state.
-    var faceKey: String { isDock ? "dock" : kind.rawValue }
+    /// One agent at work, between or during its steps.
+    var isWork: Bool { kind == .thinking || kind == .acting }
+    /// What the pill cross-fades between: the dock, a note, the work, or a state.
+    var faceKey: String { isDock ? "dock" : isWork ? "work" : kind.rawValue }
 }
 
 extension PillAnchor {
@@ -76,6 +82,8 @@ struct PillView: View {
     var countdown: Countdown? = nil
     var micOpen = false
     var tone: PillTone = .normal
+    /// When the running work began, for the seconds beside its words.
+    var workStartedNs: UInt64? = nil
     var orientation: PillOrientation = .horizontal
     var width: CGFloat? = nil
     var height: CGFloat? = nil
@@ -105,8 +113,8 @@ struct PillView: View {
                     .accessibilityValue(Text([state.text, state.detail].compactMap { $0 }.joined(separator: " ")))
                     .help(state.text)
                 } else {
-                    BarContent(state: state, countdown: countdown, tone: tone, onButton: { onBar($0, state) },
-                               onMic: { onDock(.mic) })
+                    BarContent(state: state, countdown: countdown, tone: tone, workStartedNs: workStartedNs,
+                               onButton: { onBar($0, state) }, onMic: { onDock(.mic) })
                         .contentShape(Capsule())
                         .onTapGesture { onTap() }
                         .accessibilityAction(named: Text("Show activity")) { onTap() }
@@ -135,6 +143,8 @@ final class PillModel: ObservableObject {
     @Published var countdown: Countdown?
     @Published var micOpen = false
     @Published var tone: PillTone = .normal
+    /// When the running work began, for the seconds beside its words.
+    @Published var workStartedNs: UInt64?
     @Published var orientation: PillOrientation = .horizontal
     @Published var width: CGFloat = DockLayout.size.width
     @Published var height: CGFloat = DockLayout.size.height
@@ -152,6 +162,7 @@ private struct PillRoot: View {
 
     var body: some View {
         PillView(state: model.state, countdown: model.countdown, micOpen: model.micOpen, tone: model.tone,
+                 workStartedNs: model.workStartedNs,
                  orientation: model.orientation, width: model.width, height: model.height,
                  anchor: model.anchor, vAnchor: model.vAnchor, onDock: onDock, onBar: onBar, onTap: onTap)
             .environment(\.micMeter, model.micMeter)
@@ -541,10 +552,12 @@ final class PillWindow: NSPanel {
     // MARK: Showing a state
 
     /// Shows `state`: the pill morphs to its measured size, growing from its anchors.
-    func show(_ state: BarState, countdown: Countdown?, micOpen: Bool, tone: PillTone = .normal) {
+    func show(_ state: BarState, countdown: Countdown?, micOpen: Bool, tone: PillTone = .normal,
+              workStartedNs: UInt64? = nil) {
         if model.micOpen != micOpen { model.micOpen = micOpen }
         if model.tone != tone { model.tone = tone }
         if model.countdown != countdown { model.countdown = countdown }
+        if model.workStartedNs != workStartedNs { model.workStartedNs = workStartedNs }
         guard model.state != state else { return }
         if dragging {  // the pill lives where the user holds it
             home = PillMorph.home(shown: pillFrame, idle: idleSize, visible: Self.visibleFrame(for: pillFrame))

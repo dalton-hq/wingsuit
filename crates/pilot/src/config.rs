@@ -71,9 +71,6 @@ pub struct PilotConfig {
     pub countdown_ms: u32,
     /// Formerly timed categories, used only to identify automatic approvals in traces.
     pub confirm: BTreeSet<RiskCategory>,
-    /// How long the ghost cursor glides before an action lands. 0 is the fastest setting: a
-    /// 50 ms flash.
-    pub cursor_speed_ms: u32,
     /// How long transient overlay marks stay up.
     pub mark_ttl_ms: u32,
     pub decide_timeout_ms: u32,
@@ -127,7 +124,6 @@ impl Default for PilotConfig {
         Self {
             countdown_ms: 3000,
             confirm: RiskCategory::ALL.into_iter().collect(),
-            cursor_speed_ms: 180,
             mark_ttl_ms: 4000,
             decide_timeout_ms: 1500,
             loop_limit: 3,

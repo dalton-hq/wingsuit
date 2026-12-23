@@ -259,6 +259,10 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
 /// the first.
 const SLOW_KEY_MS: u64 = 60;
 
+/// The pause between keys typed in front.
+/// With none, the driver sends several letters as one key press.
+const FRONT_KEY_MS: u64 = 20;
+
 /// cua-driver's code for a call that threw: its text is the only account of why.
 const GENERIC_FAILURE: &str = "tool_invocation_failed";
 
@@ -2130,6 +2134,20 @@ impl Driver for CuaMcpDriver {
         read.await.unwrap_or_default()
     }
 
+    /// See [`Driver::secure_focus`].
+    #[cfg(target_os = "macos")]
+    async fn secure_focus(&self, win: WindowRef) -> Option<bool> {
+        // A test connection never reads the real desktop's focus.
+        if !self.desktop {
+            return None;
+        }
+        let budget = crate::ax::viewport::BUDGET;
+        // One deadline covers the read and the wait for it.
+        let deadline = Instant::now() + budget;
+        let read = tokio::task::spawn_blocking(move || crate::ax::focus::secure(win, deadline));
+        tokio::time::timeout(budget, read).await.ok()?.ok()?
+    }
+
     async fn browser_address(&self, win: &WindowInfo) -> Option<String> {
         // list_windows must have just identified this browser. A forged
         // description or stale PID must not initiate an accessibility read.
@@ -2482,19 +2500,32 @@ impl Driver for CuaMcpDriver {
         self.act(session, target.win, "type_text", args).await
     }
 
-    async fn type_front_letter(
+    async fn type_front_text(
         &self,
         session: &str,
         win: WindowRef,
-        letter: char,
+        text: &str,
     ) -> Result<ActionOutcome, DriverError> {
         let channel = self.session(session);
         let mut slot = channel.lock().await;
-        if !letter.is_ascii_lowercase() || !slot.as_ref().is_some_and(|t| t.foreground) {
-            return Err(DriverError::BackgroundUnsupported("literal letter".into()));
+        // The driver presses the real key for a control character (Return).
+        if text.contains(char::is_control) || !slot.as_ref().is_some_and(|t| t.foreground) {
+            return Err(DriverError::BackgroundUnsupported("text in front".into()));
         }
-        let args = json!({"text": letter, "literal": true});
-        self.act_on(&mut slot, win, "type_text", args).await
+        // `literal` types the characters themselves, whatever the keyboard layout.
+        let args = json!({"text": text, "literal": true, "delay_ms": FRONT_KEY_MS});
+        match self.act_on(&mut slot, win, "type_text", args).await {
+            // Every key went out: only the driver's read of the field came up short.
+            Err(DriverError::Protocol(code)) if code == "type_text_incomplete" => {
+                Ok(ActionOutcome {
+                    ok: true,
+                    background: false,
+                    effect: Effect::Unconfirmed,
+                    detail: String::new(),
+                })
+            }
+            done => done,
+        }
     }
 
     async fn press_keys(
@@ -2571,6 +2602,50 @@ impl Driver for CuaMcpDriver {
             }),
         )
         .await
+    }
+
+    /// cua's `scroll` takes window-capture pixels, as its `drag` does, and maps them the same way.
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        (x, y): (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        // cua turns the wheel at most 50 times a call, by one line or by a page of five.
+        let (by, amount) = if lines > 50 {
+            ("page", (lines / 5).min(50))
+        } else {
+            ("line", lines)
+        };
+        let channel = self.session(session);
+        let mut slot = channel.lock().await;
+        let capture = self.point_capture(&mut slot, win).await?;
+        // The call for the point as the capture `c` shows it.
+        let args = |c: &Capture| {
+            json!({
+                "pid": win.pid,
+                "window_id": win.window_id,
+                "x": (x - c.bounds.x) * c.scale,
+                "y": (y - c.bounds.y) * c.scale,
+                "direction": direction,
+                "by": by,
+                "amount": amount,
+            })
+        };
+        let done = self.act_on(&mut slot, win, "scroll", args(&capture)).await;
+        // A refusal for want of a screenshot sent nothing: capture the window again and scroll once more.
+        if matches!(&done, Err(DriverError::Protocol(code)) if PIXELS_REFUSED.contains(&code.as_str()))
+        {
+            let fresh = self.click_capture(&mut slot, win).await?;
+            // A window that moved since would put the point on something else.
+            if fresh.bounds != capture.bounds {
+                return Err(DriverError::StaleElement("capture_bounds".into()));
+            }
+            return self.act_on(&mut slot, win, "scroll", args(&fresh)).await;
+        }
+        done
     }
 
     async fn set_value(

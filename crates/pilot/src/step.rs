@@ -8,10 +8,9 @@
 //! Stop. Once dispatched it is never retried automatically. A second stale element means
 //! nothing landed: the loop looks again and plans afresh.
 //!
-//! A pause (barge-in, or the user taking the window back) holds the step before its commit
-//! point, both at the start and after the cursor glide. A paused step redraws its ghost
-//! cursor on resume. A step whose cursor was drawn more than half its TTL ago refreshes
-//! it too, so the cursor is on screen when the action lands.
+//! A pause (barge-in, or the user taking the window back) holds the step before its commit point, both at the start and after the last read.
+//! A paused step redraws its ghost cursor on resume.
+//! A step whose cursor was drawn more than half its TTL ago refreshes it too, so the cursor is on screen when the action lands.
 //!
 //! Every read the action needs (whether an app runs) happens before the commit point, so
 //! nothing new starts after a stop. After a stale element, only a Safe action may follow the
@@ -20,13 +19,13 @@
 //! After the action, the check (`verify`): did the window change the way the action should
 //! change it? What it saw goes back to the loop, whose next turn sees the window as it is.
 //!
-//! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark.
+//! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark, and no action waits for it to arrive.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until};
 use wingsuit_hands::driver::Press;
 use wingsuit_hands::{DriverError, Effect, ElementRef, ScrollPosition};
 use wingsuit_proto::messages::{AgentState, CoreMsg, Mark};
@@ -126,8 +125,6 @@ impl StepOutcome {
     }
 }
 
-/// The fastest cursor setting: a brief flash instead of a glide.
-const FLASH_MS: u64 = 50;
 /// A scroll moves this many lines, unless it says how many.
 const SCROLL_LINES: i32 = 5;
 // A wheel event is cheap, but the driver's generic RPC deadline is several seconds.
@@ -267,8 +264,7 @@ impl Aim {
 struct Landed<'a> {
     /// The verified editor behind a proposed submission by click.
     click_draft: Option<&'a Element>,
-    /// Generic planner actions must retain the same observation through
-    /// the glide and the last pre-dispatch check.
+    /// Generic planner actions must retain the same observation through the reads and the last pre-dispatch check.
     ticket: Option<crate::drive::observation::Ticket>,
     role: Option<String>,
     opened: Option<WindowInfo>,
@@ -313,20 +309,12 @@ impl Landed<'_> {
     }
 }
 
-/// How long the ghost cursor glides before the action: the cursor speed, or a brief flash.
-pub(crate) fn glide_ms(cursor_speed_ms: u32) -> u64 {
-    match cursor_speed_ms {
-        0 => FLASH_MS,
-        ms => u64::from(ms),
-    }
-}
-
-/// A launch has no on-screen element to point at. Give its destination a few
-/// frames on the pill before dispatch. A pause replaces the pill, so show the
-/// preview again on resume. Paths and URLs never belong in the event trace.
+/// A launch has no on-screen element to point at.
+/// The pill names its destination before dispatch.
+/// A pause replaces the pill, so show the preview again on resume.
+/// Paths and URLs never belong in the event trace.
 pub(crate) async fn preview_open(ctx: &AgentCtx, utterance: u64, label: &str) -> bool {
     let text = copy::step_text(ActionKind::Open, label);
-    let lead = Duration::from_millis(glide_ms(ctx.cfg.cursor_speed_ms).clamp(FLASH_MS, 100));
     loop {
         tokio::select! {
             biased;
@@ -341,11 +329,9 @@ pub(crate) async fn preview_open(ctx: &AgentCtx, utterance: u64, label: &str) ->
             Some(&ctx.name),
             json!({"mark": "bar", "action": "open"}),
         );
-        tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return false,
-            () = ctx.gate.wait_paused() => continue,
-            () = tokio::time::sleep(lead) => return !ctx.cancel.is_cancelled(),
+        // Speech can close the gate again while the preview is sent.
+        if !ctx.gate.is_paused() {
+            return !ctx.cancel.is_cancelled();
         }
     }
 }
@@ -511,11 +497,10 @@ async fn attempt(
         }
     }
 
-    // 8. Show it immediately. Take the one read needed for verification during
-    // the glide. Neither the read nor the preview may outlive a stop.
+    // 8. Show it immediately and take the one read needed for verification.
+    // The action never waits for the pointer. The read may not outlive a stop.
     let cursor = show_cursor(ctx, win, intent, &target, action);
     let mut drawn_at = Instant::now();
-    let glide_end = drawn_at + Duration::from_millis(glide_ms(ctx.cfg.cursor_speed_ms));
     let mut viewport = None;
     let scroll_guard = if action == ActionKind::Scroll && !page_link {
         scroll::ReceiptGuard::watch(ctx, win)
@@ -526,7 +511,7 @@ async fn attempt(
         biased;
         () = ctx.cancel.cancelled() => return cancelled(ctx, &[cursor]),
         before = async {
-            let baseline = match action {
+            match action {
                 ActionKind::Open => (Some(app_running(ctx, &target.label).await), None, None),
                 ActionKind::Scroll if !page_link => {
                     viewport = scroll_position(ctx, win, &target).await;
@@ -537,9 +522,7 @@ async fn attempt(
                     if seen.is_some() =>
                     (None, None, verify::capture(ctx, win).await),
                 _ => (None, None, None),
-            };
-            tokio::time::sleep_until(glide_end).await;
-            baseline
+            }
         } => before,
     };
 
@@ -623,8 +606,8 @@ async fn attempt(
         if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
             return review_lost(ctx, &[cursor]);
         }
-        // Recheck the browser origin after the glide or pause. Use the new
-        // element token only while the proof still holds.
+        // Recheck the browser origin after the read or pause.
+        // Use the new element token only while the proof still holds.
         if page_link || reviewed {
             let f = forced;
             let snap = tokio::select! {
@@ -710,6 +693,7 @@ async fn attempt(
         }
         match act(
             ctx,
+            cursor,
             win,
             intent,
             action,
@@ -1353,28 +1337,104 @@ fn draw_cursor(
         (ActionKind::Shortcut, Some(keys)) => copy::keys_label(keys),
         _ => target.label.clone(),
     };
-    // Nobody sees a window on another desktop: a cursor there would point at whatever is on
-    // screen in its place.
-    if win.other_desktop {
-        return;
+    // Only a mark that was drawn is traced.
+    if send_cursor(ctx, id, win, (x, y), action, &shown) {
+        ctx.tracer.mark(
+            names::OVERLAY_SHOWN,
+            Some(intent.utterance),
+            Some(&ctx.name),
+            json!({"mark": "ghost_cursor", "action": action, "label": target.label, "n": intent.n}),
+        );
     }
+}
+
+/// Shows the agent's own pointer at `at`, the point an action made with the person's mouse is about to use.
+/// The action never waits for it.
+/// Returns the mark's id.
+pub(crate) fn show_press(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    at: (f64, f64),
+    action: ActionKind,
+) -> u64 {
+    let id = ctx.ids.next();
+    // Only a mark that was drawn is traced.
+    if send_cursor(ctx, id, win, at, action, "") {
+        ctx.tracer.mark(
+            names::OVERLAY_SHOWN,
+            None,
+            Some(&ctx.name),
+            json!({"mark": "ghost_cursor", "action": action}),
+        );
+    }
+    id
+}
+
+/// How long an item stays where it is after the drag is sent, as measured on screen.
+const DRAG_HOLD: Duration = Duration::from_millis(100);
+/// How often the pointer moves on: short enough for its glides to join into one motion.
+const DRAG_TICK: Duration = Duration::from_millis(50);
+/// How many ticks the item takes to reach the drop, as measured on screen.
+const DRAG_TICKS: u32 = 12;
+
+/// Runs `drag` while the agent's own pointer, mark `id`, goes with the item from `from` to `to`.
+/// The driver reports nothing before the drop, so the pointer keeps the measured pace.
+/// The drag never waits for it.
+pub(crate) async fn follow_drag<T>(
+    ctx: &AgentCtx,
+    id: u64,
+    win: &WindowInfo,
+    from: (f64, f64),
+    to: (f64, f64),
+    drag: impl Future<Output = T>,
+) -> T {
+    let began = Instant::now();
+    tokio::pin!(drag);
+    // One stop of the pointer for each tick.
+    for tick in 1..=DRAG_TICKS {
+        tokio::select! {
+            biased;
+            // A drag that ended early, or was refused, moves the pointer no further.
+            done = &mut drag => return done,
+            () = sleep_until(began + DRAG_HOLD + DRAG_TICK * tick) => {}
+        }
+        // The share of the way done.
+        let part = f64::from(tick) / f64::from(DRAG_TICKS);
+        let at = (
+            from.0 + (to.0 - from.0) * part,
+            from.1 + (to.1 - from.1) * part,
+        );
+        send_cursor(ctx, id, win, at, ActionKind::Drag, "");
+    }
+    drag.await
+}
+
+/// Sends the ghost cursor at `(x, y)`, with a fresh TTL.
+/// False when nothing was drawn, because a cursor for a window on another desktop would point at whatever is on screen instead.
+fn send_cursor(
+    ctx: &AgentCtx,
+    id: u64,
+    win: &WindowInfo,
+    (x, y): (f64, f64),
+    action: ActionKind,
+    label: &str,
+) -> bool {
+    if win.other_desktop {
+        return false;
+    }
+    let doing = copy::step_text(action, label);
     ctx.ui.send(CoreMsg::OverlayDraw {
         id,
         mark: Mark::GhostCursor {
             agent: ctx.name.clone(),
             x,
             y,
-            label: format!("{} · {}", ctx.name, copy::step_text(action, &shown)),
+            label: format!("{} · {}", ctx.name, doing.trim_end()),
             state: AgentState::Working,
         },
         ttl_ms: Some(ctx.cfg.mark_ttl_ms),
     });
-    ctx.tracer.mark(
-        names::OVERLAY_SHOWN,
-        Some(intent.utterance),
-        Some(&ctx.name),
-        json!({"mark": "ghost_cursor", "action": action, "label": target.label, "n": intent.n}),
-    );
+    true
 }
 
 /// The plain verb for an action: "click", "type", …
@@ -1432,8 +1492,11 @@ fn same_review(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
 /// Issues the driver call. `running` (Open only) skips the launch of an app that is already
 /// running: `open_app` never activates anything, so there is nothing left to do. Returns the
 /// window `open_app` gave back, for an app it opened, and what the driver could prove.
+/// `cursor` is the mark of the agent's own pointer, which goes with a dragged item.
+#[allow(clippy::too_many_arguments)]
 async fn act(
     ctx: &AgentCtx,
+    cursor: u64,
     win: &WindowInfo,
     intent: &Intent,
     action: ActionKind,
@@ -1492,7 +1555,12 @@ async fn act(
                 (None, point) => point,
             };
             match from {
-                Some(from) => d.drag(s, win.win, from, *to).await.map(Some),
+                Some(from) => {
+                    let drag = d.drag(s, win.win, from, *to);
+                    follow_drag(ctx, cursor, win, from, *to, drag)
+                        .await
+                        .map(Some)
+                }
                 None => Err(DriverError::NotFound("nothing to drag".into())),
             }
         }
@@ -2255,4 +2323,66 @@ fn cancelled(ctx: &AgentCtx, ids: &[u64]) -> StepOutcome {
     clear(ctx, ids);
     ctx.ui.send(CoreMsg::Bar(bar_idle()));
     StepOutcome::Cancelled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::RecordingUi;
+    use std::sync::Arc;
+    use wingsuit_decide::{FakeDecider, Router};
+    use wingsuit_hands::fake::FakeDriver;
+    use wingsuit_trace::{MemorySink, Tracer};
+
+    /// The pointer of a click made with the person's mouse goes to the exact point, names no target and is only sent.
+    /// A window on another desktop shows none.
+    #[test]
+    fn a_press_shows_the_pointer_at_its_point_and_never_on_another_desktop() {
+        let ui = Arc::new(RecordingUi::default());
+        let tracer = Tracer::new("test", Arc::new(MemorySink::new()));
+        let fake = Arc::new(FakeDecider::new(|_| panic!("unexpected decision")));
+        let driver = Arc::new(FakeDriver::default());
+        let (ctx, _) = AgentCtx::new(
+            "A",
+            driver.clone(),
+            Arc::new(Router::new(fake.clone(), fake, tracer.clone())),
+            ui.clone(),
+            tracer,
+            Arc::new(Default::default()),
+        );
+        let mut win = WindowInfo {
+            win: WindowRef {
+                pid: 1,
+                window_id: 2,
+            },
+            app_name: "Easel".into(),
+            bundle_id: "org.example.canvas".into(),
+            title: "Private title".into(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 700.0,
+                h: 400.0,
+            },
+            on_screen: true,
+            other_desktop: false,
+            focused: true,
+        };
+        show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
+        win.other_desktop = true;
+        show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
+        let marks = ui.marks();
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(
+            marks[0],
+            Mark::GhostCursor {
+                agent: "A".into(),
+                x: 40.0,
+                y: 60.0,
+                label: "A · Clicking".into(),
+                state: AgentState::Working,
+            }
+        );
+        assert!(driver.calls().is_empty(), "the pointer sends no input");
+    }
 }

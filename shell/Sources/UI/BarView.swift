@@ -3,8 +3,8 @@ import SwiftUI
 // The bar's states, drawn inside the pill (Pill.swift): one quiet color and one motion per state (PDF
 // page 2's states, in the glass doc's colors and sizes). Idle is the pill's three buttons, not drawn here.
 //   listening  a quiet mark, the mic level, the last few words, a caret
-//   thinking   a spinning ring, secondary text
-//   acting     the accent mark, the step, "1 / 3", Stop
+//   thinking   a spinning ring, the words, the seconds, Stop
+//   acting     the accent mark, the step, "1 / 3", the seconds, Stop
 //   agents     the accent mark, colored initials, the joint summary, Stop
 //   waiting    a hollow dot, the question in bold, the choices secondary
 //   confirm    the amber countdown ring, the action, an amber Stop button
@@ -115,9 +115,12 @@ struct BarContent: View {
     var countdown: Countdown? = nil
     /// A waiting bar that is a problem (not a question) draws a warm dot in place of the ring.
     var tone: PillTone = .normal
+    /// When the running work began (shell clock), for the seconds beside its words.
+    var workStartedNs: UInt64? = nil
     var onButton: (BarButton) -> Void = { _ in }
     /// The listening pill's mic: the same as the idle pill's (a tap of ⌥Space).
     var onMic: () -> Void = {}
+    @Environment(\.motion) private var motion
 
     /// Around a trailing button: centred in the pill's height.
     static let buttonInset: CGFloat = (DockLayout.height - 26) / 2
@@ -128,7 +131,7 @@ struct BarContent: View {
         content
             .padding(.leading, Theme.barPadding)
             .padding(.trailing, hasTrailingButton ? BarContent.buttonInset : Theme.barPadding)
-            .frame(height: DockLayout.height)
+            .frame(width: state.isWork ? PillMetrics.workWidth : nil, height: DockLayout.height)
             .fixedSize()
     }
 
@@ -150,14 +153,10 @@ struct BarContent: View {
             switch state.kind {
             case .idle:
                 // A note for a moment (`PillNote`): Done, or the core's own words (Stopped).
-                if state.text == PillNote.done {
-                    glyph { DoneCheck().frame(width: 13, height: 13) }
-                } else {
-                    glyph { GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13) }
-                }
+                restGlyph(done: PillNote.saysDone(state))
                 label(state.text)
             case .listening:
-                glyph { GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13) }
+                restGlyph(done: PillNote.saysDone(state))
                 Waveform().frame(width: 17, height: 12)
                 if state.text.isEmpty, let note = state.detail {
                     label(note, color: Theme.secondary)
@@ -168,18 +167,18 @@ struct BarContent: View {
                     }
                 }
                 trailingButton
-            case .thinking:
-                glyph { Spinner().frame(width: 13, height: 13) }
-                // Words in the text ink: grey would read as disabled.
-                label(state.text)
-                trailingButton
-            case .acting:
+            case .thinking, .acting:
                 glyph {
-                    ActingMark(agent: state.agents.count == 1 ? state.agents.first?.agent : nil)
-                        .frame(width: 13, height: 13)
+                    if state.kind == .thinking {
+                        Spinner().frame(width: 13, height: 13)
+                    } else {
+                        ActingMark(agent: state.agents.count == 1 ? state.agents.first?.agent : nil)
+                            .frame(width: 13, height: 13)
+                    }
                 }
-                label(state.text)
+                workWords(state.text)
                 if let detail = state.detail { label(detail, color: Theme.secondary).layoutPriority(1) }
+                WorkClock(startNs: workStartedNs)
                 trailingButton
             case .agents:
                 glyph { ActingMark().frame(width: 13, height: 13) }
@@ -252,6 +251,33 @@ struct BarContent: View {
         content().frame(width: BarContent.glyph, height: BarContent.glyph)
     }
 
+    /// The mark of a pill at rest: a check only when the request is confirmed.
+    private func restGlyph(done: Bool) -> some View {
+        glyph {
+            if done {
+                DoneCheck().frame(width: 13, height: 13)
+            } else {
+                GlideMark(style: .mono(Theme.secondary)).frame(width: 13, height: 13)
+            }
+        }
+    }
+
+    /// The words of the running step, cross-fading in place.
+    /// They truncate inside the pill's one width.
+    /// In the text ink: grey would read as disabled.
+    private func workWords(_ text: String) -> some View {
+        ZStack(alignment: .leading) {
+            Text(text)
+                .font(.system(size: Theme.barFontSize))
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .id(text)
+                .transition(.opacity.animation(motion ? Animation.easeInOut(duration: BarMotion.wordsFade) : nil))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func label(_ text: String, color: Color = Theme.text, weight: Font.Weight = .regular,
                        truncation: Text.TruncationMode = .tail, maxWidth: CGFloat = 380) -> some View {
         Text(text)
@@ -286,6 +312,43 @@ struct BarContent: View {
 }
 
 // MARK: - Pieces
+
+/// How long the request has run, small and quiet. VoiceOver skips it.
+struct WorkClock: View {
+    /// When the work began (shell clock), or nil with no work running.
+    var startNs: UInt64?
+    @Environment(\.motion) private var motion
+
+    /// A shorter wait needs no number.
+    static let afterNs: UInt64 = 3_000_000_000
+
+    /// The time to show, or nil while it is too early for one.
+    static func text(since start: UInt64?, now: UInt64) -> String? {
+        guard let start, now >= start, now - start >= afterNs else { return nil }
+        return PanelText.elapsed(since: start, now: now)
+    }
+
+    var body: some View {
+        // Reduce Motion and snapshots get no ticking clock.
+        if motion, startNs != nil {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in label }
+        } else {
+            label
+        }
+    }
+
+    /// The empty slot keeps the words in place when the seconds appear.
+    private var label: some View {
+        let text = WorkClock.text(since: startNs, now: nowNs())
+        return Text(verbatim: text ?? "0:00")
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .foregroundStyle(Theme.secondary)
+            .fixedSize()
+            .opacity(text == nil ? 0 : 1)
+            .accessibilityHidden(true)
+    }
+}
 
 /// The acting mark's breath: a slow, soft rise and fall of its opacity, so a pill at work looks
 /// alive without moving. nil time (Reduce Motion, snapshots) holds it at full.

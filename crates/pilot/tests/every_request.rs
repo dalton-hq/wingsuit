@@ -271,3 +271,68 @@ async fn words_holding_a_password_never_reach_the_model() {
     assert!(brain.requests().is_empty(), "{:?}", brain.requests());
     assert!(typed(&p.fake).is_empty());
 }
+
+/// The spoken request was refused: no model heard it, and the pill says why.
+fn refused_for_a_password(p: &P, brain: &FakeLlm) {
+    assert!(brain.requests().is_empty(), "{:?}", brain.requests());
+    assert!(opened(&p.fake).is_empty(), "{:?}", p.fake.calls());
+    let bars = bars(&p.ui);
+    assert_eq!(
+        bars.last().map(|b| b.text.as_str()),
+        Some(copy::SECURE_FOCUS),
+        "{bars:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_said_while_the_driver_tells_of_a_focused_password_field_are_refused_unread() {
+    let (p, brain) = harness(&[OPEN_SAFARI, DONE, ACHIEVED]);
+    p.fake.set_secure_focus(Some(true));
+    say(&p, 1, "open safari").await;
+    idle(&p).await;
+    refused_for_a_password(&p, &brain);
+    assert_eq!(snapshots_of(&p.fake, NOTES), 0);
+}
+
+/// When the driver knows the focus, the check reads no window: one read fewer than when it does not.
+#[tokio::test(start_paused = true)]
+async fn words_said_while_the_driver_tells_of_no_password_field_go_on_without_a_read() {
+    let mut reads = Vec::new();
+    for known in [Some(false), None] {
+        let (p, brain) = harness(&[OPEN_SAFARI, DONE, ACHIEVED]);
+        p.fake.set_secure_focus(known);
+        say(&p, 1, "open safari").await;
+        idle(&p).await;
+        first_call_is_the_agent(&brain, "open safari");
+        assert_eq!(opened(&p.fake), ["Safari"]);
+        reads.push(snapshots_of(&p.fake, NOTES));
+    }
+    assert_eq!(reads[0] + 1, reads[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_said_over_a_focused_password_field_the_driver_cannot_tell_are_refused() {
+    let (p, brain) = harness(&[OPEN_SAFARI, DONE, ACHIEVED]);
+    let mut page = note();
+    page.elements[1].secure = true;
+    p.fake.add_window(page);
+    say(&p, 1, "open safari").await;
+    idle(&p).await;
+    refused_for_a_password(&p, &brain);
+    assert_eq!(snapshots_of(&p.fake, NOTES), 1);
+}
+
+/// The driver is never asked about the focus of an app on the blackout list.
+#[tokio::test(start_paused = true)]
+async fn the_focus_of_an_app_on_the_blackout_list_is_never_asked_for() {
+    let (p, brain) = harness(&[OPEN_SAFARI, DONE, ACHIEVED]);
+    let (mut back, mut front) = (note(), vault());
+    back.info.focused = false;
+    front.info.focused = true;
+    p.fake.add_window(back);
+    p.fake.add_window(front);
+    p.fake.set_secure_focus(Some(true));
+    say(&p, 1, "open safari").await;
+    idle(&p).await;
+    first_call_is_the_agent(&brain, "open safari");
+}

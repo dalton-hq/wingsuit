@@ -196,11 +196,7 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
         }
     };
 
-    let mut cfg = Config::load_or_default(&paths::config_path()).context("config")?;
-    // The ghost cursor's glide is part of every click. Pin it to the built-in default so the
-    // user's own setting never moves the bench's numbers.
-    let cursor_speed_ms = Config::default().bar.cursor_speed_ms;
-    cfg.bar.cursor_speed_ms = cursor_speed_ms;
+    let cfg = Config::load_or_default(&paths::config_path()).context("config")?;
     let sink = Arc::new(MemorySink::new());
     let driver = Arc::new(FakeDriver::default());
     driver.add_window(bench_window());
@@ -314,7 +310,6 @@ pub async fn bench_run(opts: BenchOpts) -> Result<String> {
             "realtime": opts.realtime,
             "files": fixtures.len(),
             "max_silence_ms": max_silence_ms(),
-            "cursor_speed_ms": cursor_speed_ms,
         }),
     ));
     spans.extend(marks);
@@ -508,6 +503,7 @@ pub fn bench_report(spans: &[Span]) -> BenchReport {
             p95_ms: percentile(&click, 95.0),
             target_ms: None,
         });
+        // A run that recorded a cursor speed waited for the cursor before each click.
         if let Some(glide) = meta.and_then(|m| m["cursor_speed_ms"].as_u64()) {
             notes.push(format!(
                 "typed_click includes the {glide} ms ghost-cursor glide (bar.cursor_speed_ms, \
@@ -749,6 +745,7 @@ impl LlmClient for InstantAgent {
             text: Self::answer(req),
             stop: StopReason::EndTurn,
             input_tokens: 0,
+            cached_tokens: 0,
             output_tokens: 0,
             answered_by: None,
         })

@@ -23,7 +23,6 @@ fn config_defaults_match_brief() {
             RiskCategory::Other,
         ])
     );
-    assert_eq!(c.cursor_speed_ms, 180);
     assert_eq!(c.mark_ttl_ms, 4000);
     assert_eq!(c.decide_timeout_ms, 1500);
     assert_eq!(c.loop_limit, 3);

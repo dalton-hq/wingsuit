@@ -359,6 +359,7 @@ impl LlmClient for OllamaClient {
                 .to_string(),
             stop: stop_reason(&v),
             input_tokens: count(&v, "prompt_eval_count"),
+            cached_tokens: 0,
             output_tokens: count(&v, "eval_count"),
             answered_by: None,
         })
@@ -656,6 +657,7 @@ impl Accumulator {
             text: self.text,
             stop: stop_reason(&self.last),
             input_tokens: count(&self.last, "prompt_eval_count"),
+            cached_tokens: 0,
             output_tokens: count(&self.last, "eval_count"),
             answered_by: None,
         })

@@ -182,6 +182,27 @@ func polishTests() {
         expectEqual(note.shown(stopped, nowNs: PillNote.showNs), BarState(kind: .idle, text: ""))
     }
 
+    test("a confirmed request ends on Done with its check, also beside the microphone") {
+        let acting = BarState(kind: .acting, text: "Checking the result", agents: [AgentDot(agent: "A", state: .working)])
+        for end in [BarState(kind: .idle, text: PillNote.done),
+                    BarState(kind: .listening, text: "", detail: PillNote.done)] {
+            var s = UIState()
+            reduce(&s, .hello(protocol: 1, coreVersion: "test"), nowNs: 1)
+            reduce(&s, .bar(acting), nowNs: 2)
+            reduce(&s, .bar(end), nowNs: 3)
+            expect(PillNote.saysDone(end), "drawn with the check")
+            expectEqual(s.displayBar(nowNs: 4), end)
+            expectEqual(s.displayBar(nowNs: 3 + PillNote.showNs), BarState(kind: end.kind, text: ""), "then it rests")
+            var failed = crowdedPanel(1)
+            failed.agents[0].state = .failed
+            reduce(&s, .panel(failed), nowNs: 5)
+            expectEqual(s.displayBar(nowNs: 6), BarState(kind: end.kind, text: ""), "a late failure takes it back")
+            var note = PillNote()
+            note.barChanged(from: acting, to: end, nowNs: 0, quietMarks: true, failedAgents: ["A"])
+            expectEqual(note.dueNs(nowNs: 1), nil, "a failed agent is never done")
+        }
+    }
+
     test("a fast parallel action names the work instead of guessing it succeeded") {
         let idle = BarState(kind: .idle, text: "")
         let agents = BarState(kind: .agents, text: "A Opening · B Reading",

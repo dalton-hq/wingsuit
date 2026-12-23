@@ -43,6 +43,15 @@ pub enum DriverCall {
         target: ElementRef,
         text: String,
     },
+    /// Text typed in the window the person lent.
+    TypeFrontText {
+        /// The session that holds the lend.
+        session: String,
+        /// The lent window.
+        win: WindowRef,
+        /// The text as it was sent.
+        text: String,
+    },
     PressKeys {
         session: String,
         win: WindowRef,
@@ -52,6 +61,19 @@ pub enum DriverCall {
         session: String,
         target: ElementRef,
         dy: i32,
+    },
+    /// The wheel turned over a point.
+    ScrollPoint {
+        /// The session it ran in.
+        session: String,
+        /// The window under the point.
+        win: WindowRef,
+        /// The point, in global screen points.
+        at: (f64, f64),
+        /// The side whose content comes into view.
+        direction: String,
+        /// How far.
+        lines: u32,
     },
     SetValue {
         session: String,
@@ -121,8 +143,10 @@ impl DriverCall {
             Self::ClickPoint { .. } => "click_point",
             Self::TypeText { .. } => "type_text",
             Self::TypeSlowly { .. } => "type_slowly",
+            Self::TypeFrontText { .. } => "type_front_text",
             Self::PressKeys { .. } => "press_keys",
             Self::Scroll { .. } => "scroll",
+            Self::ScrollPoint { .. } => "scroll_point",
             Self::SetValue { .. } => "set_value",
             Self::PressAs { .. } => "press_as",
             Self::Drag { .. } => "drag",
@@ -152,8 +176,10 @@ impl DriverCall {
             | Self::ClickPoint { session, .. }
             | Self::TypeText { session, .. }
             | Self::TypeSlowly { session, .. }
+            | Self::TypeFrontText { session, .. }
             | Self::PressKeys { session, .. }
             | Self::Scroll { session, .. }
+            | Self::ScrollPoint { session, .. }
             | Self::SetValue { session, .. }
             | Self::PressAs { session, .. }
             | Self::Drag { session, .. }
@@ -168,6 +194,8 @@ impl DriverCall {
 
 type ClickEffect = Arc<dyn Fn(&mut WindowSnapshot) + Send + Sync>;
 type ScrollEffect = Arc<dyn Fn(&mut WindowSnapshot, i32) + Send + Sync>;
+/// What turning the wheel over a point does, given how many lines it turned.
+type WheelEffect = Arc<dyn Fn(u32) + Send + Sync>;
 /// What pressing a menu item does: to the app's menus, and to the window it was pressed for.
 type MenuEffect = Arc<dyn Fn(&mut Vec<MenuCommand>, Option<&mut WindowSnapshot>) + Send + Sync>;
 
@@ -203,6 +231,8 @@ struct State {
     on_drag: HashMap<WindowRef, ClickEffect>,
     on_keys: HashMap<(WindowRef, String), ClickEffect>,
     on_scroll: HashMap<WindowRef, ScrollEffect>,
+    /// What the wheel over a point of the window does ([`FakeDriver::on_scroll_point`]).
+    on_scroll_point: HashMap<WindowRef, WheelEffect>,
     key_effects: HashMap<(WindowRef, String), Effect>,
     /// The text selected in a field, by window: the field's token and the text.
     selections: HashMap<WindowRef, (String, String)>,
@@ -214,6 +244,8 @@ struct State {
     page_text: HashMap<WindowRef, (String, String)>,
     /// Where the caret is in a window's text fields ([`FakeDriver::set_text_caret`]).
     text_caret: HashMap<WindowRef, (usize, usize)>,
+    /// What [`Driver::secure_focus`] answers ([`FakeDriver::set_secure_focus`]).
+    secure_focus: Option<bool>,
     /// Where [`Driver::caret_at`] put the caret, in UTF-16 units: typing then goes in there, as
     /// it does in a real text area, and the caret moves on past it.
     typing_at: HashMap<WindowRef, usize>,
@@ -449,6 +481,12 @@ impl FakeDriver {
         self.lock().on_scroll.insert(win, Arc::new(effect));
     }
 
+    /// Run `effect` with the lines turned whenever the wheel turns over a point of `win`.
+    /// It runs outside the fake's lock, so it may give the window another picture.
+    pub fn on_scroll_point(&self, win: WindowRef, effect: impl Fn(u32) + Send + Sync + 'static) {
+        self.lock().on_scroll_point.insert(win, Arc::new(effect));
+    }
+
     /// Shows or hides every window of `app` (by name, any case), as if the user closed or
     /// minimised them: `list_windows` reports them with `on_screen` set to `on_screen`.
     pub fn set_on_screen(&self, app: &str, on_screen: bool) {
@@ -656,6 +694,11 @@ impl FakeDriver {
             Some(c) => state.text_caret.insert(win, c),
             None => state.text_caret.remove(&win),
         };
+    }
+
+    /// Whether the keyboard focus is in a password field, as the driver tells it from now on; None: it does not know.
+    pub fn set_secure_focus(&self, secure: Option<bool>) {
+        self.lock().secure_focus = secure;
     }
 
     pub fn calls(&self) -> Vec<DriverCall> {
@@ -959,6 +1002,10 @@ impl Driver for FakeDriver {
         (at == url).then(|| text.clone())
     }
 
+    async fn secure_focus(&self, _win: WindowRef) -> Option<bool> {
+        self.lock().secure_focus
+    }
+
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         if el.secure {
             return None;
@@ -1225,6 +1272,30 @@ impl Driver for FakeDriver {
         Ok(outcome(Effect::Confirmed, "typed"))
     }
 
+    async fn type_front_text(
+        &self,
+        session: &str,
+        win: WindowRef,
+        text: &str,
+    ) -> Result<ActionOutcome, DriverError> {
+        if !self
+            .enter(DriverCall::TypeFrontText {
+                session: session.into(),
+                win,
+                text: text.into(),
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        // The real driver types in front only while the person lends the window.
+        if !self.foreground_allowed(session) {
+            return Err(DriverError::BackgroundUnsupported("text in front".into()));
+        }
+        self.require_window(win)?;
+        Ok(outcome(Effect::Unverifiable, "typed in front"))
+    }
+
     async fn press_keys(
         &self,
         session: &str,
@@ -1320,6 +1391,36 @@ impl Driver for FakeDriver {
                 moves(snap, dy);
             }
         })?;
+        Ok(outcome(Effect::Unverifiable, "scrolled"))
+    }
+
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        at: (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        // The call is recorded whether it lands or is refused.
+        if !self
+            .enter(DriverCall::ScrollPoint {
+                session: session.into(),
+                win,
+                at,
+                direction: direction.into(),
+                lines,
+            })
+            .await?
+        {
+            return Ok(refused());
+        }
+        self.require_window(win)?;
+        let effect = self.lock().on_scroll_point.get(&win).cloned();
+        // Only a window with an effect shows anything of it.
+        if let Some(effect) = effect {
+            effect(lines);
+        }
         Ok(outcome(Effect::Unverifiable, "scrolled"))
     }
 

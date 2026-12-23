@@ -61,7 +61,8 @@ pub const DRIVE_MOUSE_ASK: &str = "drive.mouse_ask";
 /// The agent's browser tab showed no document and was reloaded. Attrs: `attempt`, and whether a
 /// page came `back`.
 pub const DRIVE_PAGE_RECOVER: &str = "drive.page_recover";
-/// Independent check before editing or sending. Only the decision is logged.
+/// Independent check before editing or sending.
+/// Attrs: `decision`, `model`, `input_tokens`, `output_tokens`, and a rejection's `reason`, with the secrets typed in the run hidden.
 pub const DRIVE_REVIEW: &str = "drive.review";
 /// The second look at a loop's "done".
 pub const DRIVE_VERIFY: &str = "drive.verify";

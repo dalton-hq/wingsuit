@@ -483,9 +483,8 @@ async fn bench_run_scripted_produces_end_of_turn_rows() {
     assert_eq!(meta.attrs["decide"], json!(false));
     assert_eq!(meta.attrs["files"], json!(1));
     assert_eq!(meta.attrs["max_silence_ms"], json!(1500));
-    // The glide is pinned to the built-in default whatever the user's config says (this
-    // home's config sets 0), so typed_click is comparable across machines.
-    assert_eq!(meta.attrs["cursor_speed_ms"], json!(180));
+    // No click waits for the pointer, so its speed is not part of typed_click.
+    assert!(meta.attrs.get("cursor_speed_ms").is_none());
 }
 
 #[tokio::test]

@@ -638,6 +638,132 @@ async fn a_missing_reply_waits_only_until_the_goal_deadline_and_never_resends() 
     assert_eq!(llm.requests().len(), 3);
 }
 
+/// The trace explains a rejection without the secrets typed in the run.
+#[tokio::test(start_paused = true)]
+async fn a_rejected_review_traces_its_reason_model_and_tokens() {
+    const REFUSES: &str = r#"{"decision":"replan","reason":"The editor holds hunter2."}"#;
+    let llm = ScriptLlm::new(vec![write("Any news?"), says(answer_turn("Stopped."))]);
+    llm.reviews.lock().unwrap().push_back(REFUSES);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.ctx.typed_secret("hunter2");
+    h.s.fake.add_window(rooms());
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("write in Launch planning"),
+        h.host.as_ref(),
+    )
+    .await;
+    let spans = marks_named(&h.s.sink, "drive.review");
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    let model = llm.review_calls.lock().unwrap()[0].0.clone();
+    assert_eq!(
+        spans[0].attrs,
+        json!({
+            "model": model,
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "decision": "replan",
+            "reason": "The editor holds (hidden).",
+        })
+    );
+}
+
+/// A placement that only prepares skips its own review, never the one a send gets.
+#[tokio::test(start_paused = true)]
+async fn a_send_in_a_placement_is_reviewed_even_when_the_batch_only_prepares() {
+    let mut plan = turn(
+        "Sending",
+        vec![act(json!({"do":"key","keys":"return"}))],
+        false,
+    );
+    plan["placement"] = json!("destination");
+    plan["places"] = json!(false);
+    let llm = ScriptLlm::new(vec![says(plan), says(answer_turn("Stopped."))]);
+    llm.reviews.lock().unwrap().push_back(REPLAN);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(rooms());
+    drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("put the file in Launch planning"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(llm.reviewed.lock().unwrap().len(), 1);
+    assert!(pressed(&h.s.fake).is_empty());
+}
+
+/// Clicks the control `label` to put an item somewhere.
+fn place_with(label: &'static str) -> Turn {
+    Box::new(move |seen: &str| {
+        let click = act(json!({"do":"click","n":n_of(seen, label)}));
+        let mut plan = turn("Adding", vec![click], false);
+        plan["placement"] = json!("destination");
+        plan["places"] = json!(true);
+        plan.to_string()
+    })
+}
+
+/// The window takes another title while a review is under way.
+fn retitled_in_review(h: &Harness, llm: &Arc<ScriptLlm>, win: WindowRef) {
+    let llm = llm.clone();
+    h.s.fake.on_read(win, move |s| {
+        if !llm.reviewed.lock().unwrap().is_empty() {
+            s.info.title = "Now playing".into();
+        }
+    });
+}
+
+const ADDS: &str = r#"{"requested":"","evidence":"The button adds it","reason":"Adds the file","expects_reply":false,"decision":"proceed","item":"file","destination":"Design review"}"#;
+
+/// An app can put what is playing in its title.
+/// Only an approval that named a destination, or one for an editor, rests on that title.
+#[tokio::test(start_paused = true)]
+async fn a_title_change_ends_only_an_approval_that_rests_on_it() {
+    const NAMED: &str = r#"{"requested":"Design review","evidence":"Design review","reason":"Adds the file","expects_reply":false,"decision":"proceed","item":"file","destination":"Design review"}"#;
+    for (step, review, runs) in [
+        (place_with("Launch planning"), ADDS, true),
+        (place_with("Launch planning"), NAMED, false),
+        (write("Any news?"), PROCEED, false),
+    ] {
+        let llm = ScriptLlm::new(vec![step, says(answer_turn("Checked."))]);
+        llm.reviews.lock().unwrap().push_back(review);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        h.s.fake.add_window(rooms());
+        retitled_in_review(&h, &llm, CHAT);
+        drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("put the file in Design review"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(clicks(&h.s.fake).len(), usize::from(runs), "{review}");
+        assert!(typed(&h.s.fake).is_empty(), "{review}");
+        assert_eq!(
+            llm.seen(1).contains("changed after you read it"),
+            !runs,
+            "{review}"
+        );
+    }
+}
+
+/// A press on a page is checked against the page's title as well, so it goes by the one the page has when the review ends.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_takes_another_title_in_a_review_still_gets_the_press() {
+    let llm = ScriptLlm::new(vec![place_with("Later"), says(answer_turn("Checked."))]);
+    llm.reviews.lock().unwrap().push_back(ADDS);
+    let mut page = browser_page("https://example.com/list");
+    page.elements[2].label = "Later".into();
+    let h = pages::on_page(&llm, &page);
+    h.s.fake
+        .on_click("m:2", |s| s.elements[2].label = "Added".into());
+    retitled_in_review(&h, &llm, MAIL);
+    pages::run(&h, &page, "put the file in the list").await;
+    assert_eq!(clicks(&h.s.fake), ["m:2"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn heading_levels_are_not_part_of_the_destination_name() {
     let llm = ScriptLlm::new(vec![write("Any news?"), says(answer_turn("Written."))]);

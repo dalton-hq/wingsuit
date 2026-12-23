@@ -136,14 +136,6 @@ const RULES: &[(&str, &str, f32)] = &[
     ("reload", "Reload", 0.9),
 ];
 
-fn fast() -> PilotConfig {
-    PilotConfig {
-        // The fastest cursor: a 50 ms flash.
-        cursor_speed_ms: 0,
-        ..PilotConfig::default()
-    }
-}
-
 fn clicked_labels(p: &P) -> Vec<String> {
     p.fake
         .calls()
@@ -213,7 +205,7 @@ async fn lease_conflict_queues_second() {
 /// Both agents still deciding when the user touches a window.
 fn slow_decide() -> P {
     let decider = brain(RULES).with_delay(ms(300));
-    pilot_harness(driver(), false, decider, fast(), None)
+    pilot_harness(driver(), false, decider, PilotConfig::default(), None)
 }
 
 // ---------------------------------------------------------------- stop

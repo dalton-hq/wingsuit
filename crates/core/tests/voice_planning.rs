@@ -175,6 +175,7 @@ impl LlmClient for Asker {
             text,
             stop: StopReason::EndTurn,
             input_tokens: 10,
+            cached_tokens: 0,
             output_tokens: 5,
             answered_by: None,
         })

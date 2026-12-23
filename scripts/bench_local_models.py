@@ -204,7 +204,7 @@ def ground_controls(schema, screen):
     for kind in variants:
         if paths and "path" in kind["properties"]:
             kind["properties"]["path"]["enum"] = paths
-    directions = ["scroll_up", "scroll_down"]
+    directions = ["scroll_up", "scroll_down", "scroll_left", "scroll_right"]
     for index, kind in enumerate(variants):
         props = kind["properties"]
         if "n" in props and "scroll_up" in props["do"]["enum"]:
@@ -682,7 +682,7 @@ def failure_reason(plan, want, current_app=None):
         if action.get("n") not in allowed:
             return "wrong_target"
         # The compact prompt combines the verb and direction, as in drive.rs.
-        if action["do"] in ("scroll_up", "scroll_down"):
+        if action["do"] in ("scroll_up", "scroll_down", "scroll_left", "scroll_right"):
             return None if action["do"] == "scroll_" + want["dir"] else "wrong_direction"
     if action.get("do") != want["do"]:
         return "wrong_action"
@@ -700,7 +700,7 @@ def action_summary(action):
     # Do not copy arbitrary strings from the model, even for malformed actions.
     verbs = ("click", "double_click", "right_click", "mouse_click", "drag", "type", "set", "select",
              "caret_before", "caret_after", "key", "menu", "open", "go", "leave", "file", "wait",
-             "look", "scroll", "scroll_up", "scroll_down")
+             "look", "scroll", "scroll_up", "scroll_down", "scroll_left", "scroll_right")
     result = {}
     if action.get("do") in verbs:
         result["do"] = action["do"]

@@ -12,6 +12,8 @@ mod desktops;
 mod destination_review;
 #[path = "drive/displays.rs"]
 mod displays;
+#[path = "drive/fewer_turns.rs"]
+mod fewer_turns;
 #[path = "drive/files.rs"]
 mod file_tool;
 #[path = "drive/pages.rs"]
@@ -47,7 +49,7 @@ use wingsuit_pilot::facts::{Battery, Facts, MacFacts};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::web::WebRequest;
 use wingsuit_proto::clock::now_ns;
-use wingsuit_proto::messages::{BarFeedback, BarKind, CoreMsg};
+use wingsuit_proto::messages::{BarFeedback, BarKind, CoreMsg, Mark};
 use wingsuit_proto::screen::{Element, MenuCommand, Rect, WindowInfo, WindowRef, WindowSnapshot};
 
 // ---------------------------------------------------------------- a scripted LLM
@@ -153,6 +155,7 @@ impl LlmClient for ScriptLlm {
                 text: text.into(),
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
+                cached_tokens: 0,
                 output_tokens: 1,
                 answered_by: None,
             });
@@ -172,6 +175,7 @@ impl LlmClient for ScriptLlm {
                 text,
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
+                cached_tokens: 0,
                 output_tokens: 1,
                 answered_by: None,
             });
@@ -229,6 +233,7 @@ impl LlmClient for ScriptLlm {
                 text: "{}".into(),
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
+                cached_tokens: 0,
                 output_tokens: 1,
                 answered_by: None,
             });
@@ -247,6 +252,7 @@ impl LlmClient for ScriptLlm {
             text: turn(&last),
             stop: StopReason::EndTurn,
             input_tokens: 10,
+            cached_tokens: 4,
             output_tokens: 5,
             answered_by: None,
         })
@@ -538,6 +544,18 @@ impl Driver for Menus {
     ) -> Result<ActionOutcome, DriverError> {
         self.fake.drag(session, win, from, to).await
     }
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        at: (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        self.fake
+            .scroll_point(session, win, at, direction, lines)
+            .await
+    }
     async fn screen_locked(&self) -> bool {
         self.fake.screen_locked().await
     }
@@ -734,6 +752,22 @@ impl DriveHost for RecHost {
         let _ = fake.set_foreground_allowed(session, false).await;
         Some(done)
     }
+    async fn drag_in_front(
+        &self,
+        session: &str,
+        win: WindowRef,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Option<Result<ActionOutcome, String>> {
+        let fake = self.mouse.lock().unwrap().clone()?;
+        fake.set_foreground_allowed(session, true).await.ok()?;
+        let done = fake
+            .drag(session, win, from, to)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = fake.set_foreground_allowed(session, false).await;
+        Some(done)
+    }
     async fn menu_in_front(
         &self,
         session: &str,
@@ -753,13 +787,18 @@ impl DriveHost for RecHost {
         session: &str,
         win: WindowRef,
         keys: &[String],
-        _typing: bool,
+        typing: bool,
     ) -> Option<Result<ActionOutcome, String>> {
         let fake = self.mouse.lock().unwrap().clone()?;
         fake.set_foreground_allowed(session, true).await.ok()?;
         let mut done = None;
         for key in keys {
-            match fake.press_keys(session, win, key).await {
+            let sent = if typing {
+                fake.type_front_text(session, win, key).await
+            } else {
+                fake.press_keys(session, win, key).await
+            };
+            match sent {
                 Ok(out) => done = Some(Ok(out)),
                 Err(e) => {
                     done = Some(Err(e.to_string()));
@@ -813,6 +852,18 @@ fn harness_with(
         menus: m,
         host: Arc::new(RecHost::default()),
     }
+}
+
+/// Leases `win` and slows the reads: a risky step then has a read between its preview and its dispatch, for a stop to meet.
+fn slow_reads(h: &Harness, win: &WindowInfo) {
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, win.win)
+        .unwrap();
+    h.s.fake
+        .set_latency_for("snapshot", Duration::from_millis(100));
 }
 
 /// A step harness with an LLM, driving `driver`.
@@ -3556,6 +3607,7 @@ async fn stop_during_preview_still_cancels_a_risky_action() {
         .to_string()
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
+    slow_reads(&h, &mail_win());
     let ctx = h.s.ctx.clone();
     let host = h.host.clone();
     let run = tokio::spawn(async move {
@@ -5177,6 +5229,11 @@ async fn an_unconfirmed_press_on_an_unchanged_page_is_never_repeated() {
 
 /// A `w` × `h` grey image.
 fn grey_png(w: u32, h: u32) -> Vec<u8> {
+    shade_png(w, h, 200)
+}
+
+/// A `w` × `h` image of one `shade`.
+fn shade_png(w: u32, h: u32, shade: u8) -> Vec<u8> {
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
@@ -5184,7 +5241,7 @@ fn grey_png(w: u32, h: u32) -> Vec<u8> {
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().unwrap();
         writer
-            .write_image_data(&vec![200u8; (w * h * 4) as usize])
+            .write_image_data(&vec![shade; (w * h * 4) as usize])
             .unwrap();
     }
     out
@@ -5271,9 +5328,9 @@ async fn look_on_a_page_sees_only_the_document_area() {
     // A 2× screenshot: the document is 1600 × 1000 of its 1600 × 1200 pixels.
     // The thin page's words are read on the first turn, and again for the look.
     assert_eq!(*ocr.seen.lock().unwrap(), [((1600, 1000), DOCUMENT); 2]);
-    // The turn after the look sees the document's picture itself.
+    // Both turns see the document's picture itself.
     let reqs = llm.requests();
-    assert_eq!(images_in(&reqs[0].1), []);
+    assert_eq!(images_in(&reqs[0].1), [(1600, 1000)]);
     assert_eq!(images_in(&reqs[1].1), [(1600, 1000)]);
 }
 
@@ -5363,26 +5420,11 @@ async fn a_turn_without_a_picture_is_offered_no_spot_to_click() {
         )),
         Box::new(|_: &str| answer_turn("The first row reads CAT.").to_string()),
     ]);
-    let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
-    {
-        let ctx = Arc::get_mut(&mut h.s.ctx).unwrap();
-        ctx.ocr = Some(Arc::new(RecordingOcr::default()));
-        ctx.llm = Some(llm_router(llm.clone(), llm.clone(), true));
-    }
-    *h.menus.screen.lock().unwrap() = Some(grey_png(1600, 1200));
-    let mut page = word_game();
-    page.elements[1].frame = DOCUMENT;
-    h.s.fake.add_window(page.clone());
-    h.s.ctx
-        .leases
-        .lock()
-        .unwrap()
-        .acquire(&h.s.ctx.name, MAIL)
-        .unwrap();
+    let (h, _, win) = ledger_harness(llm.clone(), true);
     drive(
         &h.s.ctx,
-        &page.info,
-        &goal("what does the first row of this word game say"),
+        &win,
+        &goal("what does the first row say"),
         h.host.as_ref(),
     )
     .await;
@@ -5390,7 +5432,7 @@ async fn a_turn_without_a_picture_is_offered_no_spot_to_click() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(images_in(&reqs[0].1), []);
     assert_eq!(spot_kinds(&reqs[0].1), Vec::<serde_json::Value>::new());
-    assert_eq!(images_in(&reqs[1].1), [(1600, 1000)]);
+    assert_eq!(images_in(&reqs[1].1), [(1600, 1200)]);
     assert_eq!(
         reqs[1].1.json_schema,
         Some(wingsuit_pilot::drive::drive_schema()),
@@ -5849,9 +5891,10 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
     let reqs = llm.requests();
     assert_eq!(reqs[1].0, REASON_MODEL);
     assert_eq!(images(&reqs[1].1), [(1600, 1000)]);
-    assert!(llm.seen(1).contains("Current image label centers"));
-    // One capture supplies both the words and the coordinates on a recovery turn.
+    // The picture says it all: no turn waits for its words to be read.
+    assert!(!llm.seen(1).contains("<screen_text>"), "{}", llm.seen(1));
     assert_eq!(captures(&h.s.fake), out.turns);
+    until(|| ocr.seen.lock().unwrap().len() == out.turns).await;
     assert_eq!(
         *ocr.seen.lock().unwrap(),
         vec![((1600, 1000), DOCUMENT); out.turns]
@@ -5907,11 +5950,10 @@ async fn at_most_three_turns_of_a_goal_get_a_picture() {
     assert_eq!(pictured, [false, true, true, true, false, false]);
 }
 
-/// Whether an app's tree leaves words out is measured when a turn needs to see the window, in any
-/// app: from then on the words on screen join what the agent reads there. A tree that says them
-/// all never does.
+/// Whether an app's tree leaves words out is measured when a turn needs to see the window, in any app: from then on every turn there sees it.
+/// A tree that says them all stays text.
 #[tokio::test(start_paused = true)]
-async fn an_app_whose_tree_misses_the_screens_words_is_read_from_the_screen_after() {
+async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
     for (missing, read) in [(true, true), (false, false)] {
         let llm = ScriptLlm::new(fail_then_settle("Item 1"));
         let (mut h, _, win) = ledger_harness(llm.clone(), true);
@@ -5926,14 +5968,16 @@ async fn an_app_whose_tree_misses_the_screens_words_is_read_from_the_screen_afte
         });
         let ocr = wingsuit_pilot::vision::FakeOcr::new(words.collect());
         Arc::get_mut(&mut h.s.ctx).unwrap().ocr = Some(Arc::new(ocr));
+        // The measure runs beside the turn, and a real read leaves it time.
+        h.s.fake
+            .set_latency_for("snapshot", Duration::from_millis(1));
         drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
-        assert!(!llm.seen(0).contains("<screen_text>"), "{}", llm.seen(0));
-        assert_eq!(
-            llm.seen(2).contains("<screen_text>"),
-            read,
-            "{}",
-            llm.seen(2)
-        );
+        let pictured: Vec<bool> = llm
+            .requests()
+            .iter()
+            .map(|(_, r)| !images(r).is_empty())
+            .collect();
+        assert_eq!(pictured[..3], [false, true, read]);
     }
 }
 
@@ -6257,12 +6301,10 @@ async fn an_existing_page_change_during_preview_does_not_redirect_the_click() {
     let h = harness(PilotConfig::default(), llm, vec![]);
     let page = browser_with_tabs();
     h.s.fake.add_window(page.clone());
-    h.s.ctx
-        .leases
-        .lock()
-        .unwrap()
-        .acquire(&h.s.ctx.name, MAIL)
-        .unwrap();
+    slow_reads(&h, &page.info);
+    // An ordinary click takes only a capture there.
+    h.s.fake
+        .set_latency_for("capture_png", Duration::from_millis(100));
     let request = goal("continue the lesson");
     let (out, ()) = tokio::join!(
         drive(&h.s.ctx, &page.info, &request, h.host.as_ref()),
@@ -6294,12 +6336,9 @@ async fn compound_goal_rechecks_the_exact_url_before_clicking_an_identical_contr
     let h = harness(PilotConfig::default(), llm, vec![]);
     let page = browser_page("https://example.com/one");
     h.s.fake.add_window(page.clone());
-    h.s.ctx
-        .leases
-        .lock()
-        .unwrap()
-        .acquire(&h.s.ctx.name, MAIL)
-        .unwrap();
+    slow_reads(&h, &page.info);
+    h.s.fake
+        .set_latency_for("capture_png", Duration::from_millis(100));
     let request = goal("open example.com/one and click Reply");
     let (out, ()) = tokio::join!(
         drive(&h.s.ctx, &page.info, &request, h.host.as_ref()),
@@ -6467,7 +6506,7 @@ async fn progress_between_actions_is_local_and_never_inflates_action_history() {
     for (calls, expected, lines) in [
         (1, "Planning the next step", 1),
         (2, "Trying another approach", 1),
-        (3, "Checking the result", 2),
+        (3, "Planning the next step", 2),
     ] {
         until(|| llm.requests().len() >= calls).await;
         let state = status(&p);
@@ -6655,6 +6694,45 @@ async fn a_dry_run_plans_one_batch_and_acts_on_nothing() {
     assert!(clicks(&h.s.fake).is_empty());
 }
 
+/// A sideways scroll in an app's window turns the wheel over the window's middle, and only once when no picture tells whether it moved.
+/// A dry run turns nothing.
+#[tokio::test(start_paused = true)]
+async fn a_sideways_scroll_without_a_picture_goes_once_and_never_in_a_dry_run() {
+    // Each case: whether it is a dry run, and how often the wheel turns.
+    for (dry_run, turns) in [(false, 1), (true, 0)] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Going right",
+                vec![act(json!({"do": "scroll_right"}))],
+                false,
+            )),
+            says(turn("There", vec![], true)),
+        ]);
+        let cfg = PilotConfig {
+            dry_run,
+            ..PilotConfig::default()
+        };
+        let h = harness(cfg, llm, vec![]);
+        drive(&h.s.ctx, &mail_win(), &goal("go right"), h.host.as_ref()).await;
+        // Where the wheel turned, and to which side.
+        let wheels: Vec<_> =
+            h.s.fake
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    DriverCall::ScrollPoint { at, direction, .. } => Some((at, direction)),
+                    _ => None,
+                })
+                .collect();
+        let middle = mail_win().frame.center();
+        assert_eq!(
+            wheels,
+            vec![(middle, "right".to_string()); turns],
+            "{dry_run}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- live: the real local model
 
 fn correct_invoice_total(answer: &str) -> bool {
@@ -6763,7 +6841,6 @@ fn live_local_router() -> Arc<wingsuit_llm::router::LlmRouter> {
 
 fn benchmark_config() -> PilotConfig {
     PilotConfig {
-        cursor_speed_ms: 0,
         // A cold model load takes longer than a turn may.
         drive: DriveLimits {
             local_ms: 120_000,
@@ -8406,6 +8483,7 @@ async fn stop_during_the_first_write_preview_adds_nothing() {
     })]);
     let h = harness(PilotConfig::default(), llm, vec![]);
     h.s.fake.add_window(doc());
+    slow_reads(&h, &doc().info);
     let ctx = h.s.ctx.clone();
     let host = h.host.clone();
     let run = tokio::spawn(async move {
@@ -8530,7 +8608,7 @@ async fn a_slow_audit_is_asked_again_and_the_first_answer_counts() {
     assert_eq!(out.end, DriveEnd::Done { answer: None });
     assert_eq!(llm.audits().len(), 2, "asked again");
     assert!(
-        started.elapsed() < Duration::from_secs(7),
+        started.elapsed() < Duration::from_millis(8500),
         "{:?}",
         started.elapsed()
     );
@@ -9731,6 +9809,7 @@ async fn planner_speed_traces_include_the_retry_cost_without_content() {
     let t = &marks_named(&h.s.sink, "drive.turn")[0];
     assert_eq!(t.attrs["attempts"], 2);
     assert_eq!(t.attrs["input_tokens"], 20);
+    assert_eq!(t.attrs["cached_tokens"], 8);
     assert_eq!(t.attrs["output_tokens"], 10);
     assert!(!t.attrs.to_string().contains("secret request"));
     assert!(!t.attrs.to_string().contains("invalid output"));
@@ -12195,6 +12274,8 @@ fn each_kind_of_action_carries_only_its_fields() {
             "open",
             "right_click",
             "scroll_down",
+            "scroll_left",
+            "scroll_right",
             "scroll_up",
             "select",
             "set",
@@ -12210,7 +12291,16 @@ fn each_kind_of_action_carries_only_its_fields() {
         .unwrap();
     assert_eq!(
         spot["properties"]["do"]["enum"],
-        json!(["click", "double_click", "right_click", "mouse_click"])
+        json!([
+            "click",
+            "double_click",
+            "right_click",
+            "mouse_click",
+            "scroll_up",
+            "scroll_down",
+            "scroll_left",
+            "scroll_right"
+        ])
     );
     assert_eq!(spot["required"], json!(["do", "at"]), "{spot}");
     // Inside Anthropic's limits: 24 optional and 16 union-typed parameters per request.
@@ -12272,6 +12362,11 @@ fn plain_verbs_read_as_their_action_and_option() {
         (
             r#"{"do":"scroll_down","n":2}"#,
             r#"{"do":"scroll","n":2,"dir":"down"}"#,
+        ),
+        (r#"{"do":"scroll_left"}"#, r#"{"do":"scroll","dir":"left"}"#),
+        (
+            r#"{"do":"scroll_right","n":2}"#,
+            r#"{"do":"scroll","n":2,"dir":"right"}"#,
         ),
     ] {
         assert_eq!(one(plain), one(older), "{plain}");
@@ -14362,7 +14457,16 @@ async fn the_local_schema_takes_a_click_at_a_spot() {
         .iter()
         .find(|k| {
             k["properties"]["do"]["enum"]
-                == json!(["click", "double_click", "right_click", "mouse_click"])
+                == json!([
+                    "click",
+                    "double_click",
+                    "right_click",
+                    "mouse_click",
+                    "scroll_up",
+                    "scroll_down",
+                    "scroll_left",
+                    "scroll_right"
+                ])
         })
         .unwrap_or_else(|| panic!("{spots:?}"));
     assert_eq!(at["required"], json!(["at", "do"]));
@@ -15242,13 +15346,25 @@ fn both_planners_can_double_right_and_mouse_click() {
                 })
         };
         // A gesture keeps its meaning for both kinds of target.
-        for verb in ["double_click", "right_click", "mouse_click"] {
+        for verb in [
+            "double_click",
+            "right_click",
+            "mouse_click",
+            "scroll_left",
+            "scroll_right",
+        ] {
             assert!(taking("n", verb), "{verb}: {schema}");
             assert!(taking("at", verb), "{verb}: {schema}");
         }
     }
     for prompt in [DRIVE_PROMPT, LOCAL_DRIVE_PROMPT] {
-        for verb in ["double_click", "right_click", "mouse_click"] {
+        for verb in [
+            "double_click",
+            "right_click",
+            "mouse_click",
+            "scroll_left",
+            "scroll_right",
+        ] {
             assert!(prompt.contains(verb), "{verb}: {prompt}");
         }
         assert!(!prompt.contains("cmd adds"), "{prompt}");
@@ -15286,6 +15402,31 @@ fn drags(fake: &FakeDriver) -> Vec<((f64, f64), (f64, f64))> {
         .collect()
 }
 
+/// Every place the agent's own pointer was sent to, in order.
+fn pointer_path(h: &Harness) -> Vec<(f64, f64)> {
+    cursors(&h.s.ui)
+        .into_iter()
+        .filter_map(|m| match m {
+            Mark::GhostCursor { x, y, .. } => Some((x, y)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks that the agent's own pointer went with a drag from `from` to `to`, a step at a time.
+fn assert_pointer_followed(h: &Harness, from: (f64, f64), to: (f64, f64)) {
+    let path = pointer_path(h);
+    assert_eq!(path.first(), Some(&from), "{path:?}");
+    assert_eq!(path.last(), Some(&to), "{path:?}");
+    // How far each stop is from the drop.
+    let left: Vec<f64> = path
+        .iter()
+        .map(|(x, y)| (to.0 - x).hypot(to.1 - y))
+        .collect();
+    assert!(left.len() > 3, "{path:?}");
+    assert!(left.windows(2).all(|w| w[1] < w[0]), "{path:?}");
+}
+
 /// A turn that drags the element labelled `from` onto the one labelled `to`, then, in the same
 /// batch, presses each of `then` keys.
 fn drag_turn(from: &'static str, to: &'static str, then: &'static [&'static str]) -> Turn {
@@ -15314,6 +15455,8 @@ async fn a_drag_goes_from_one_element_to_another_and_ends_the_batch() {
     h.s.fake.on_drag(FILES, |snap| {
         snap.elements.retain(|e| e.label != "Report.pdf");
     });
+    // As long as a real drag takes.
+    h.s.fake.set_latency_for("drag", Duration::from_secs(1));
     let out = drive(
         &h.s.ctx,
         &desk().info,
@@ -15323,6 +15466,7 @@ async fn a_drag_goes_from_one_element_to_another_and_ends_the_batch() {
     .await;
     assert_eq!(out.end, DriveEnd::Done { answer: None }, "{out:?}");
     assert_eq!(drags(&h.s.fake), vec![((60.0, 32.0), (60.0, 92.0))]);
+    assert_pointer_followed(&h, (60.0, 32.0), (60.0, 92.0));
     assert!(
         !h.s.fake
             .calls()
@@ -15412,6 +15556,8 @@ async fn a_drag_refused_in_the_background_fails_without_foreground() {
     )
     .await;
     assert_eq!(drags(&h.s.fake).len(), 1, "{:?}", h.s.fake.calls());
+    // Nothing moved, so the pointer never left the report.
+    assert_eq!(pointer_path(&h), [(60.0, 32.0)]);
     assert!(clicks(&h.s.fake).is_empty(), "{:?}", h.s.fake.calls());
     assert!(
         !h.s.fake.calls().iter().any(|c| matches!(
@@ -15496,6 +15642,38 @@ async fn a_drag_by_spots_goes_between_the_points_the_picture_shows() {
         .unwrap();
     assert_eq!(drag.attrs["at"], json!([60.0, 32.0]), "{:?}", drag.attrs);
     assert_eq!(drag.attrs["to_at"], json!([60.0, 92.0]), "{:?}", drag.attrs);
+}
+
+/// What an app draws itself moves only under a real pointer: with the person's mouse lent, a drag by spots goes in front, once, and the mouse goes back.
+#[tokio::test(start_paused = true)]
+async fn a_drag_by_spots_goes_with_the_persons_mouse_once_it_is_lent() {
+    let drag = json!({"do": "drag", "at": [60, 92], "to_at": [60, 32]});
+    let llm = ScriptLlm::new(vec![
+        look(),
+        says(turn("Moving it", vec![act(drag)], false)),
+        says(turn("Moved", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    h.host
+        .lent_before
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // As long as a real drag takes.
+    h.s.fake.set_latency_for("drag", Duration::from_secs(1));
+    let asked = goal("put it first");
+    drive(&h.s.ctx, &mail_win(), &asked, h.host.as_ref()).await;
+    assert_pointer_followed(&h, (60.0, 92.0), (60.0, 32.0));
+    let calls = h.s.fake.calls();
+    let front: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match c {
+            DriverCall::SetForegroundAllowed { allowed, .. } => Some(Some(*allowed)),
+            DriverCall::Drag { .. } => Some(None),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(front, [Some(true), None, Some(false)]);
+    let seen = llm.seen(2);
+    assert!(seen.contains("dragged with the person's mouse"), "{seen}");
 }
 
 /// Both planners are offered a drag by numbers and a drag by spots, each with exactly the fields
@@ -16423,7 +16601,7 @@ async fn after_typing_that_shows_nothing_the_next_turn_sees_the_window() {
     assert!(pictured, "the next turn has a picture");
 }
 
-/// The keys the loop pressed, and whether each went with the foreground allowed.
+/// The keys the loop pressed and the text it typed in front, one item a call, and whether each went with the foreground allowed.
 fn keys_pressed(fake: &FakeDriver) -> Vec<(String, bool)> {
     let mut front = false;
     fake.calls()
@@ -16434,6 +16612,7 @@ fn keys_pressed(fake: &FakeDriver) -> Vec<(String, bool)> {
                 None
             }
             DriverCall::PressKeys { keys, .. } => Some((keys, front)),
+            DriverCall::TypeFrontText { text, .. } => Some((text, front)),
             _ => None,
         })
         .collect()
@@ -16450,10 +16629,8 @@ fn spot_then(next: serde_json::Value) -> Turn {
     ))
 }
 
-/// Live 2026-12-19: with the person's mouse lent, a page's time field was clicked with it, and
-/// the digits pressed after it went in the background and were lost: the field takes only real
-/// keys. Text typed with no number right after a click with the person's mouse goes to the
-/// window in front, key by key, under the same lend.
+/// Live 2026-12-19: with the person's mouse lent, a page's time field was clicked with it, and the digits pressed after it went in the background and were lost: the field takes only real keys.
+/// Text typed with no number right after a click with the person's mouse goes to the window in front, in one call, under the same lend.
 #[tokio::test(start_paused = true)]
 async fn text_typed_after_a_click_with_the_persons_mouse_goes_in_front() {
     let llm = ScriptLlm::new(vec![
@@ -16470,11 +16647,7 @@ async fn text_typed_after_a_click_with_the_persons_mouse_goes_in_front() {
     )
     .await;
     assert_eq!(mouse_asks(&h), 1);
-    let front: Vec<(String, bool)> = ["0", "7", "3", "0", "p"]
-        .iter()
-        .map(|k| (k.to_string(), true))
-        .collect();
-    assert_eq!(keys_pressed(&h.s.fake), front);
+    assert_eq!(keys_pressed(&h.s.fake), [("0730p".to_string(), true)]);
     assert!(
         typed_texts(&h.s.fake).is_empty(),
         "{:?}",
@@ -16531,11 +16704,7 @@ async fn text_for_a_control_clicked_by_number_with_the_mouse_goes_in_front() {
         h.host.as_ref(),
     )
     .await;
-    let front: Vec<(String, bool)> = ["1", "9", "3", "0"]
-        .iter()
-        .map(|k| (k.to_string(), true))
-        .collect();
-    assert_eq!(keys_pressed(&h.s.fake), front);
+    assert_eq!(keys_pressed(&h.s.fake), [("1930".to_string(), true)]);
 }
 
 /// A text field clicked with the person's mouse still takes typing the usual way: it works in
@@ -16613,38 +16782,119 @@ async fn text_on_the_turn_after_a_click_with_the_mouse_goes_in_front() {
         h.host.as_ref(),
     )
     .await;
-    let front: Vec<(String, bool)> = ["1", "9", "3", "0"]
-        .iter()
-        .map(|k| (k.to_string(), true))
-        .collect();
-    assert_eq!(keys_pressed(&h.s.fake), front);
+    assert_eq!(keys_pressed(&h.s.fake), [("1930".to_string(), true)]);
 }
 
-/// Text the keys can't name exactly (capitals, punctuation) is never changed to fit: it goes
-/// the usual way.
+/// Capitals, punctuation and other scripts go in front exactly as written.
 #[tokio::test(start_paused = true)]
-async fn text_with_capitals_after_a_click_with_the_mouse_goes_the_usual_way() {
+async fn text_with_capitals_after_a_click_with_the_mouse_goes_in_front_as_written() {
+    for text in ["Dana Ruiz", "Café #3?", "שלום"] {
+        let llm = ScriptLlm::new(vec![
+            look(),
+            spot_then(json!({"do": "type", "text": text})),
+            says(turn("Set", vec![], true)),
+        ]);
+        let h = mouse_harness(llm.clone());
+        drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("write the name"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(keys_pressed(&h.s.fake), [(text.to_string(), true)]);
+    }
+}
+
+/// A line break would press Return and U+F702 is the left arrow, which text never presses in front, and long text would hold the person's screen: all go the usual way.
+#[tokio::test(start_paused = true)]
+async fn text_with_keys_or_long_text_after_a_click_with_the_mouse_goes_the_usual_way() {
+    let long = "a".repeat(41);
+    for text in ["Dana\nRuiz", "Dana\u{f702}", long.as_str()] {
+        let llm = ScriptLlm::new(vec![
+            look(),
+            spot_then(json!({"do": "type", "text": text})),
+            says(turn("Set", vec![], true)),
+        ]);
+        let h = mouse_harness(llm.clone());
+        drive(
+            &h.s.ctx,
+            &mail_win(),
+            &goal("write the name"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(
+            keys_pressed(&h.s.fake).iter().all(|(_, front)| !front),
+            "{:?}",
+            keys_pressed(&h.s.fake)
+        );
+    }
+}
+
+/// A call that failed may have typed a part of the text: it is not sent again, the next turn hears of it, and a "done" on top of it does not stand.
+#[tokio::test(start_paused = true)]
+async fn text_that_failed_in_front_is_never_sent_again() {
+    let mut done = turn("Set", vec![], true);
+    done["answer"] = json!("It is set.");
     let llm = ScriptLlm::new(vec![
         look(),
-        spot_then(json!({"do": "type", "text": "Dana Ruiz"})),
-        says(turn("Set", vec![], true)),
+        spot_then(json!({"do": "type", "text": "0730p"})),
+        says(done),
+    ]);
+    let h = mouse_harness(llm.clone());
+    h.s.fake.fail_on(
+        "type_front_text",
+        DriverError::Protocol("the focus moved".into()),
+    );
+    let out = drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("set the time"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(keys_pressed(&h.s.fake), [("0730p".to_string(), true)]);
+    assert!(typed_texts(&h.s.fake).is_empty());
+    let next = llm.seen(2);
+    assert!(next.contains("the focus moved"), "{next}");
+    assert!(matches!(out.end, DriveEnd::Stopped(_)), "{out:?}");
+}
+
+/// Select all goes in front with the typing after it, so the text replaces what the field held.
+#[tokio::test(start_paused = true)]
+async fn select_all_after_a_click_with_the_mouse_goes_in_front_with_the_typing() {
+    let llm = ScriptLlm::new(vec![
+        look(),
+        says(turn(
+            "Searching",
+            vec![
+                act(json!({"do": "click", "at": [20, 20], "how": "mouse"})),
+                act(json!({"do": "key", "keys": "cmd+a"})),
+                act(json!({"do": "type", "text": "night train"})),
+            ],
+            false,
+        )),
+        says(turn("Searched", vec![], true)),
     ]);
     let h = mouse_harness(llm.clone());
     drive(
         &h.s.ctx,
         &mail_win(),
-        &goal("write the name"),
+        &goal("find night train"),
         h.host.as_ref(),
     )
     .await;
-    assert!(
-        keys_pressed(&h.s.fake).iter().all(|(_, front)| !front),
-        "{:?}",
-        keys_pressed(&h.s.fake)
+    assert_eq!(
+        keys_pressed(&h.s.fake),
+        [
+            ("cmd+a".to_string(), true),
+            ("night train".to_string(), true)
+        ]
     );
 }
 
-/// Return, Escape and chords never go in front: they keep the commit rules of the background.
+/// Return, Escape and other chords never go in front: they keep the commit rules of the background.
 #[tokio::test(start_paused = true)]
 async fn a_return_after_a_click_with_the_persons_mouse_stays_in_the_background() {
     let llm = ScriptLlm::new(vec![
@@ -17512,4 +17762,260 @@ async fn a_direct_request_to_advance_still_works() {
     )
     .await;
     assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+}
+
+/// One step toward an ordered placement, with what the planner wrote for `places`.
+fn queueing(action: serde_json::Value, places: serde_json::Value, done: bool) -> Turn {
+    let mut plan = turn("Queueing the report", vec![act(action)], done);
+    plan["placement"] = json!("ordered");
+    plan["places"] = places;
+    says(plan)
+}
+
+/// A harness with every model in the cloud and a Notes window that may be captured.
+fn placing_harness(llm: &Arc<ScriptLlm>, menus: Vec<MenuCommand>) -> Harness {
+    let mut h = harness(PilotConfig::default(), llm.clone(), menus);
+    Arc::get_mut(&mut h.s.ctx).unwrap().llm =
+        Some(llm_router(llm.clone(), ScriptLlm::new(vec![]), true));
+    *h.menus.screen.lock().unwrap() = Some(grey_png(800, 600));
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, NOTES)
+        .unwrap();
+    h
+}
+
+const REPORT_FIRST: &str = r#"{"verdict":"achieved","reason":"Report is first","item":"Report","destination":"Jobs","requested_position":"1","position":"1"}"#;
+
+/// The cloud planner says on every turn whether its batch makes the change.
+#[test]
+fn the_cloud_schema_asks_whether_a_batch_makes_the_placement() {
+    let schema = wingsuit_pilot::drive::drive_schema();
+    assert_eq!(schema["properties"]["places"], json!({"type": "boolean"}));
+    assert!(
+        schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("places"))
+    );
+    assert!(wingsuit_pilot::drive::DRIVE_PROMPT.contains("\n- places: true when"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_only_prepares_a_placement_runs_without_a_review() {
+    let llm = ScriptLlm::new(vec![
+        queueing(
+            json!({"do":"menu","path":["View","Jobs"]}),
+            json!(false),
+            false,
+        ),
+        says(answer_turn("Stopped.")),
+        says(answer_turn("Stopped.")),
+    ]);
+    let h = harness(
+        PilotConfig::default(),
+        llm.clone(),
+        vec![menu(&["View", "Jobs"], None)],
+    );
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert!(llm.reviewed.lock().unwrap().is_empty());
+}
+
+/// The planner's note says it queues the item while its action skips the current one.
+/// The review judges the action alone, and only a plain `false` goes without it.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_contradicts_its_note_is_vetoed_unless_it_plainly_prepares() {
+    let next = || json!({"do":"menu","path":["Jobs","Next"]});
+    for step in [
+        queueing(next(), json!(true), false),
+        queueing(next(), json!(null), false),
+        queueing(next(), json!("false"), false),
+        placement_turn(vec![act(next())]),
+    ] {
+        let llm = ScriptLlm::new(vec![step, says(answer_turn("Stopped."))]);
+        llm.reviews
+            .lock()
+            .unwrap()
+            .push_back(r#"{"decision":"replan","reason":"This changes the current job."}"#);
+        let h = harness(
+            PilotConfig::default(),
+            llm.clone(),
+            vec![menu(&["Jobs", "Next"], None)],
+        );
+        drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("Put the report after the current job"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert!(h.menus.pressed.lock().unwrap().is_empty());
+        let reviews = llm.reviewed.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert!(reviews[0].contains("Jobs > Next"), "{}", reviews[0]);
+        assert!(!reviews[0].contains("Queueing the report"));
+        assert!(llm.seen(1).contains("This changes the current job"));
+    }
+}
+
+/// A change said to finish the goal needs no turn to look at it first: the audit judges a fresh picture, whichever way the change was made and whether or not it showed at once.
+#[tokio::test(start_paused = true)]
+async fn a_placement_that_finishes_the_goal_goes_straight_to_its_audit() {
+    for action in [
+        json!({"do":"menu","path":["Jobs","Add to queue"]}),
+        json!({"do":"click","at":[100,550]}),
+        json!({"do":"mouse_click","at":[100,550]}),
+    ] {
+        let llm = ScriptLlm::new(vec![look(), queueing(action.clone(), json!(true), true)]);
+        llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+        llm.script_verdicts(&[REPORT_FIRST]);
+        let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+        *h.host.mouse.lock().unwrap() = Some(h.s.fake.clone());
+        let out = drive(
+            &h.s.ctx,
+            &notes_win(),
+            &goal("Queue the report first"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.end, DriveEnd::Done { answer: None }, "{action}");
+        assert_eq!(llm.requests().len(), 2, "{action}");
+        assert_eq!(llm.reviewed.lock().unwrap().len(), 1, "{action}");
+        let audits = llm.audits();
+        assert_eq!(audits.len(), 1, "{action}");
+        assert!(!images(&audits[0]).is_empty(), "{action}");
+        let made = h.menus.pressed.lock().unwrap().len() + mouse_clicks(&h.s.fake).len();
+        assert_eq!(made, 1, "{action}");
+    }
+}
+
+/// The planner has not seen what its last batch did, so an audit that can't tell gives it one look.
+/// The change is refused there even when the planner says it only prepares.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_placement_is_inspected_once_and_never_repeated() {
+    let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
+    let llm = ScriptLlm::new(vec![
+        queueing(add.clone(), json!(true), true),
+        queueing(add, json!(false), true),
+        says(turn("Checked", vec![], true)),
+    ]);
+    llm.reviews.lock().unwrap().extend([ADD_REPORT; 2]);
+    let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(
+        matches!(&out.end, DriveEnd::Stopped(why) if why.contains("couldn't confirm the item")),
+        "{:?}",
+        out.end
+    );
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert_eq!(llm.requests().len(), 3);
+    assert_eq!(llm.audits().len(), 2);
+    let told = llm.seen(1);
+    assert!(told.contains("may have landed"), "{told}");
+    assert!(told.contains("Never repeat the change"), "{told}");
+    assert!(llm.seen(2).contains("already attempted"));
+}
+
+/// A change the screen shows did not take is made again: the review sees all of the destination without the item.
+#[tokio::test(start_paused = true)]
+async fn a_change_the_screen_shows_is_missing_is_made_again() {
+    let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
+    let llm = ScriptLlm::new(vec![
+        queueing(add.clone(), json!(true), true),
+        queueing(add, json!(true), true),
+    ]);
+    const ADD_MISSING: &str = r#"{"requested":"","evidence":"Jobs is empty","reason":"Adds the report","expects_reply":false,"decision":"proceed","item":"Report","destination":"Jobs","moves":false,"missing":true}"#;
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([ADD_REPORT, ADD_MISSING]);
+    llm.script_verdicts(&[
+        r#"{"verdict":"not_achieved","reason":"Report is not in Jobs","item":"Report","destination":"Jobs"}"#,
+        REPORT_FIRST,
+    ]);
+    let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 2);
+}
+
+/// An app that only adds at the end takes two changes: the review knows the first one does not finish the goal, and moving the item it added is no repeat of it.
+#[tokio::test(start_paused = true)]
+async fn an_item_added_at_the_end_is_then_moved_to_its_position() {
+    let (add, up) = (["Jobs", "Add to queue"], ["Jobs", "Move up"]);
+    let llm = ScriptLlm::new(vec![
+        queueing(json!({"do":"menu","path":add}), json!(true), false),
+        queueing(json!({"do":"menu","path":up}), json!(true), true),
+    ]);
+    const MOVE_REPORT: &str = r#"{"requested":"","evidence":"Report is last","reason":"Moves the report","expects_reply":false,"decision":"proceed","item":"Report","destination":"Jobs","moves":true}"#;
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([ADD_REPORT, MOVE_REPORT]);
+    llm.script_verdicts(&[REPORT_FIRST]);
+    let h = placing_harness(&llm, vec![menu(&add, None), menu(&up, None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 2);
+    let reviews = llm.reviewed.lock().unwrap();
+    assert!(
+        reviews[0].contains(r#""finishes_goal":false"#),
+        "{}",
+        reviews[0]
+    );
+    assert!(
+        reviews[1].contains(r#""finishes_goal":true"#),
+        "{}",
+        reviews[1]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_placement_finishes_once_the_planner_has_seen_it() {
+    let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
+    let llm = ScriptLlm::new(vec![
+        queueing(add, json!(true), true),
+        says(turn("Report is first", vec![], true)),
+    ]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    llm.script_verdicts(&["{}", REPORT_FIRST]);
+    let h = placing_harness(&llm, vec![menu(&["Jobs", "Add to queue"], None)]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Queue the report first"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.end, DriveEnd::Done { answer: None });
+    assert_eq!(h.menus.pressed.lock().unwrap().len(), 1);
+    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(llm.audits().len(), 2);
 }

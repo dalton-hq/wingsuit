@@ -6,10 +6,8 @@
 //! fresh observation, and runs the one to twelve actions it answers, until it says the goal is
 //! reached.
 //!
-//! **Observe.** Structure before pixels: the window's numbered candidates (the step's builder,
-//! with typed secrets hidden), the other text it shows, the app's menu-bar commands
-//! (`Driver::menu_commands`), the other windows on screen (with their titles; a browser by app name), and the OCR's text
-//! when the tree is thin. Pixels go to the Deep role only when the model asks to `look`.
+//! **Observe.** Structure before pixels: the window's numbered candidates (the step's builder, with typed secrets hidden), the other text it shows, the app's menu-bar commands (`Driver::menu_commands`), the other windows on screen (with their titles; a browser by app name), and the OCR's text when the tree is thin.
+//! Pixels go to a model that sees when the planner asks to `look`, after a setback, and on every turn in a window with a thin tree.
 //!
 //! **Act.** Every action goes through the step's own pipeline ([`step::drive_planned_action`]): the
 //! blackout check, the commit rules with their risk floor and shell checks, the ghost cursor,
@@ -26,6 +24,7 @@
 //! Local-only mode reaches only Ollama: the router's `pick` never returns the cloud client
 //! without consent.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -89,7 +88,7 @@ pub const DRIVE_PROMPT: &str = include_str!("prompts/drive.md");
 pub const LOCAL_DRIVE_PROMPT: &str = include_str!("prompts/drive-local.md");
 /// The audit after a "done": a second look at the same screen, asked only whether the goal is
 /// really reached. Never starts with a loop prompt, so every other role's scripts ignore it.
-pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. whole_request, when there, is what the goal is one part of: other agents do the rest, so judge only the goal. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something to be made or done (a text written, a document created, a message sent, a row added) needs a new one from this run: when the agent changed nothing, it is not_achieved, however well what was already there fits. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, page_text, found, read_before or the tools' result lines show (page_text and found hold what the page or window says, on screen or not). When the goal asks an interactive conversation a question to obtain information, the agent must report the new reply. If only the submission or a response in progress is visible, say waiting_for_reply. A delivery-only goal can finish once sent, even when the sent text contains a question. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\" | \"waiting_for_reply\", \"reason\": \"...\"}.";
+pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has finished. You get the user's goal, what the agent did, and what the screen shows now. Lines of the goal that start \"They added:\" are words the user said while the agent worked: where they disagree with earlier words, the newest words win. whole_request, when there, is what the goal is one part of: other agents do the rest, so judge only the goal. Decide only whether the goal is fully reached, judging by the screen and nothing else. A goal worked across other windows or pages can't all show on this one screen: judge the parts done in other windows by the result lines of the tools that did them (a page opened and checked, with its address and browser; text typed and read back), never by the agent's own words alone. file, when there, holds what the file tool found in a file or read back from one it made: judge files by it and by the file tool's result lines, never by the window in front, which need not show them. read_before, when there, holds the words of windows, web pages and files the agent read earlier and left: facts the goal carries from there (a name, a number, a link) must match them: a different name, number or link there is not_achieved, while a letter misread from the screen is not. How the agent got there does not matter: words retyped to read as asked count as much as a command that changed them, and a way the goal did not ask for is never a reason for not_achieved. A goal that asks for a state (a puzzle solved, a setting on, a file saved, a page open) is reached when the screen shows that state, even when it held before the agent began: never say not_achieved only because the agent's own actions did not bring it about. A goal that asks for something to be made or done (a text written, a document created, a message sent, a row added) needs a new one from this run: when the agent changed nothing, it is not_achieved, however well what was already there fits. Selecting text, typing text that was already there, pressing Save or Return, or a click that changed nothing do not change a font, size, colour, position, name or any other property. Say achieved only when the screen shows the change the user asked for, or the screen cannot show it and the actions plainly did it (a menu command or shortcut that does exactly that), or an action's own result line shows a tool that read the value back from the document and it matches the goal. Otherwise say not_achieved and give one short reason naming what is still missing and one control that could do it. A text area's fonts, when the screen has them, are under styles: bold and italic show in the font's name there (Helvetica-Bold, Helvetica-Oblique), so judge those by styles, and a style key (cmd+b, cmd+i, cmd+u) pressed twice on the same text undoes itself. styles_at_start, when there, holds the fonts from before the agent began: text the goal does not ask to change keeps its font from there, and a change to it is not_achieved. fields, when there, shows a text area's words line by line (L1:, L2:, …, an empty line as a bare L3:, ‸ the caret): judge lines, empty lines and line order there. With no picture of the window, when the goal asks for something that shows only in how the window looks (bold or italic text, a colour, a font, alignment, where things sit) and the text here cannot show it, say needs_picture: a picture of the window comes next. With a picture, judge that by the picture. A goal that asks to be told something (a question, a total, what a window says) is reached only when the agent's answer, under answer, tells it and agrees with what the screen, page_text, found, read_before or the tools' result lines show (page_text and found hold what the page or window says, on screen or not). When the goal asks an interactive conversation a question to obtain information, the agent must report the new reply. If only the submission or a response in progress is visible, say waiting_for_reply. A delivery-only goal can finish once sent, even when the sent text contains a question. Answer with JSON: {\"verdict\": \"achieved\" | \"not_achieved\" | \"needs_picture\" | \"waiting_for_reply\", \"reason\": \"...\"}. Keep reason to a few words.";
 /// How many times one goal's "done" may be sent back before it stops and says why.
 const MAX_REJECTIONS: u32 = 2;
 /// How many turns in a row the agent may stay in a browser tab that is hidden from it.
@@ -141,6 +140,8 @@ const MAX_LINE_CHARS: usize = 120;
 const MAX_TEXT_CHARS: usize = MAX_TEXT_LINES * MAX_LINE_CHARS;
 /// How long a `wait` waits.
 pub const WAIT: Duration = Duration::from_millis(800);
+/// The longest one lasts while a window that only draws what it shows looks the same.
+pub const DRAWN_WAIT: Duration = Duration::from_millis(2_000);
 /// The longest a wait for words to show or go lasts, and how often it reads the window.
 const WORDS_WAIT: Duration = Duration::from_secs(30);
 const WORDS_POLL: Duration = Duration::from_millis(500);
@@ -355,6 +356,16 @@ pub trait DriveHost: Send + Sync {
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         None
     }
+    /// [`Self::click_in_front`] for a drag between two global points.
+    async fn drag_in_front(
+        &self,
+        _session: &str,
+        _win: wingsuit_proto::screen::WindowRef,
+        _from: (f64, f64),
+        _to: (f64, f64),
+    ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
+        None
+    }
     /// [`Self::click_in_front`] on a control that may open a menu: the titles in it, read while
     /// it is open. Giving the screen back closes it. Empty when the click opened none.
     async fn menu_in_front(
@@ -371,9 +382,9 @@ pub trait DriveHost: Send + Sync {
     async fn input_in_front(&self, _input: FieldInput<'_>) -> FieldResult {
         FieldResult::Failed(copy::BACKGROUND_TYPING)
     }
-    /// Keys for what has focus in `win`, one after another, after a click there with the
-    /// person's mouse: each goes to the window in front, under the same lend as the click, and
-    /// the screen is given back after them. `None` when it was never lent.
+    /// Keys for what has focus in `win`, one after another, after a click there with the person's mouse: each goes to the window in front, under the same lend as the click, and the screen is given back after them.
+    /// With `typing`, each is a stretch of text instead.
+    /// `None` when it was never lent.
     async fn keys_in_front(
         &self,
         _session: &str,
@@ -632,6 +643,10 @@ pub struct TurnAnswer {
     /// The requested outcome stays the same while the agent navigates.
     #[serde(default)]
     placement: Placement,
+    /// Whether this batch makes the placement.
+    /// Only a plain `false` skips its review: a missing or malformed value counts as true.
+    #[serde(default)]
+    places: Value,
     /// Set by the planner after validating a 4B action. Never taken from model output.
     #[serde(skip)]
     check_after: Option<compact::Check>,
@@ -716,6 +731,12 @@ fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
             "The model returned invalid JSON.",
         )
     })?;
+    // The rare fields come back out of `more`, to where every provider's answer has them.
+    if let Some(more) = v.get_mut("more").map(Value::take)
+        && let (Some(turn), Value::Object(more)) = (v.as_object_mut(), more)
+    {
+        turn.extend(more);
+    }
     plain_verbs(&mut v);
     let mut turn: TurnAnswer = serde_json::from_value(v).map_err(|e| {
         let detail = e.to_string();
@@ -775,7 +796,7 @@ fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
 /// What a verb means beside the action it is read as: `(verb, read as, field, value)`. The
 /// model writes one plain verb ("double_click", "scroll_down") instead of an action and an
 /// option: fewer words a turn, and a schema small enough for the provider's grammar.
-const PLAIN_VERBS: [(&str, &str, &str, &str); 7] = [
+const PLAIN_VERBS: [(&str, &str, &str, &str); 9] = [
     ("double_click", "click", "how", "double"),
     ("right_click", "click", "how", "right"),
     ("mouse_click", "click", "how", "mouse"),
@@ -783,6 +804,8 @@ const PLAIN_VERBS: [(&str, &str, &str, &str); 7] = [
     ("caret_after", "select", "caret", "after"),
     ("scroll_up", "scroll", "dir", "up"),
     ("scroll_down", "scroll", "dir", "down"),
+    ("scroll_left", "scroll", "dir", "left"),
+    ("scroll_right", "scroll", "dir", "right"),
 ];
 
 /// Reads the plain verbs. "caret_before" and "caret_after" put the caret beside the words,
@@ -853,12 +876,15 @@ pub fn drive_schema() -> Value {
                     // "mouse_click" clicks with the person's own mouse, on their yes. cmd and shift
                     // are not offered while a background press refuses them.
                     kind(
-                        &["click", "double_click", "right_click", "mouse_click", "select", "scroll_up", "scroll_down"],
+                        &["click", "double_click", "right_click", "mouse_click", "select", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
                         json!({"n": n}),
                     ),
                     kind(&["type", "set", "select", "caret_before", "caret_after"], json!({"n": n, "text": string})),
                     // Picture coordinates support the same gestures as listed elements.
-                    kind(&["click", "double_click", "right_click", "mouse_click"], json!({"at": spot})),
+                    kind(
+                        &["click", "double_click", "right_click", "mouse_click", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
+                        json!({"at": spot}),
+                    ),
                     // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
                     // a grammar the Claude models refuse as too large (tests/schema_live.rs).
                     // Local models still have it.
@@ -868,8 +894,8 @@ pub fn drive_schema() -> Value {
                     kind(&["open"], json!({"app": string, "front": boolean})),
                     kind(&["go"], json!({"url": string, "app": string, "front": boolean})),
                     // Kinds with the same fields share one: the grammar has room for few.
-                    kind(&["type", "leave", "wait", "wait_gone", "find"], json!({"text": string})),
-                    kind(&["scroll_up", "scroll_down", "wait", "look", "think"], json!({})),
+                    kind(&["click", "type", "leave", "wait", "wait_gone", "find"], json!({"text": string})),
+                    kind(&["scroll_up", "scroll_down", "scroll_left", "scroll_right", "wait", "look", "think"], json!({})),
                     // Fields no other kind has: a flat object keeps the first type it meets.
                     kind(&["file"], json!({
                         "op": {"type": "string", "enum": ["list", "read", "write", "copy", "convert"]},
@@ -880,6 +906,7 @@ pub fn drive_schema() -> Value {
                 ]}
             },
             "placement": LOCAL_SCHEMA["properties"]["placement"],
+            "places": boolean,
             "done": {"type": "boolean"},
             "answer": str_or_null,
             "ask": str_or_null,
@@ -916,9 +943,60 @@ pub fn drive_schema() -> Value {
                 }
             ]}
         },
-        "required": ["note", "question", "actions", "risky", "placement", "done", "answer", "ask", "checklist", "agents", "show"],
+        "required": ["note", "question", "actions", "risky", "placement", "places", "done", "answer", "ask", "checklist", "agents", "show"],
         "additionalProperties": false
     })
+}
+
+/// The fields most turns leave at null, for [`with_more`].
+const RARE: [&str; 6] = ["question", "answer", "ask", "checklist", "agents", "show"];
+
+/// What [`with_more`] tells the model.
+const MORE: &str = "\nquestion, answer, ask, checklist, agents and show go together inside one field, more. Write more as null when the turn needs none of them: then question is false and the others are null.";
+
+/// The schema with the [`RARE`] fields in one object, `more`.
+/// An ordinary turn leaves it null, so a model that is slow to write says them all in one word.
+fn with_more(mut schema: Value) -> Value {
+    let mut rare = serde_json::Map::new();
+    // Each rare field moves out of the turn and into `more`.
+    if let Some(fields) = schema["properties"].as_object_mut() {
+        for name in RARE {
+            rare.extend(fields.remove(name).map(|field| (name.to_owned(), field)));
+        }
+    }
+    // `more` is required in their place.
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.retain(|name| !RARE.iter().any(|rare| name == rare));
+        required.push(json!("more"));
+    }
+    let more = json!({"type": "object", "properties": rare, "required": RARE, "additionalProperties": false});
+    schema["properties"]["more"] = json!({"anyOf": [{"type": "null"}, more]});
+    schema
+}
+
+/// What a picture's turn adds when its window lists nothing to press.
+const NO_CONTROLS: &str = "This window lists nothing to press: it is likely a view that hides its controls, such as a player or a full-screen video. A menu command that does the whole job still works here. Only for a control it does not show, such as a search box, press escape alone first to leave the view.\n";
+
+/// What [`with_spot_drags`] tells the model.
+const SPOT_DRAGS: &str = "\nTo move something with no number, drag between two spots in this turn's image: {\"do\": \"drag\", \"at\": [312, 400], \"to_at\": [312, 260]}. To put a row of a list before another one, let go on the top edge of that one. It is often the only way to change an order the app draws itself. When placement is \"ordered\" and the image shows both the item and others already waiting in the list, make this drag your placement: from the item, wherever it is in the window, straight to its position in the list. That adds and orders it in one change, where a menu that adds it at the end needs a second one. When the list is empty or out of view, or the app did not take the drag, place it the usual way.";
+
+/// The schema with a drag between two spots, for a provider whose grammar has room for it.
+fn with_spot_drags(mut schema: Value) -> Value {
+    // The x and y of a point in the picture.
+    let spot = json!({"type": "array", "items": {"type": "number"}});
+    // The drag joins the other kinds of action.
+    if let Some(kinds) = schema
+        .pointer_mut("/properties/actions/items/anyOf")
+        .and_then(Value::as_array_mut)
+    {
+        kinds.push(json!({
+            "type": "object",
+            "properties": {"do": {"type": "string", "enum": ["drag"]}, "at": spot, "to_at": spot},
+            "required": ["do", "at", "to_at"],
+            "additionalProperties": false
+        }));
+    }
+    schema
 }
 
 /// The schema of a turn with no picture: a spot is clicked or dragged only in this turn's
@@ -941,7 +1019,7 @@ fn without_spots(mut schema: Value) -> Value {
 
 /// What the loop saw this turn.
 struct Observed {
-    /// One capture supplies both screen text and image coordinates.
+    /// A thin window's pixels: one capture supplies the picture, its coordinates and its words.
     screen_read: Option<ScreenRead>,
     /// The offered scope contains a heading or a navigable selection.
     has_context: bool,
@@ -1644,6 +1722,8 @@ async fn observe(
     scope: Scope,
     wide: bool,
     read_screen: bool,
+    // The planner sees a thin window's picture, so the turn never waits for its words.
+    pictured: bool,
     expected: Option<&windows::Target>,
 ) -> Result<Observed, wingsuit_hands::DriverError> {
     let page = scope == Scope::Page;
@@ -1663,7 +1743,7 @@ async fn observe(
     } else {
         read_window(ctx, win, page).await
     };
-    let snap = match read {
+    let mut snap = match read {
         Ok(s) => {
             span.attr("elements", json!(s.elements.len()))
                 .attr("other_desktop", json!(s.info.other_desktop))
@@ -1690,6 +1770,15 @@ async fn observe(
             "I can no longer verify the requested window.".into(),
         ));
     }
+    // A read that tells no size keeps the last one.
+    if snap.info.frame.w <= 0. || snap.info.frame.h <= 0. {
+        snap.info.frame = win.frame;
+    }
+    // The picture shows the window at its present size, so its spots are mapped by that size.
+    let win = &WindowInfo {
+        frame: snap.info.frame,
+        ..win.clone()
+    };
     let typed = ctx.typed_secrets();
     let cloud = ctx
         .llm
@@ -1928,21 +2017,23 @@ async fn observe(
             others.lines.join("\n")
         ));
     }
-    // A thin tree, or an escalated turn on this Mac: the pixels' words join it, read on this
-    // Mac. On a page, only the document's own area is read, and nothing when it cannot be told
-    // apart from the browser's.
-    let thin = sparse::actionable_count(visible) < 3
-        || sparse::is_sparse(visible)
-        || ctx.trees.poor(&tree_place(&snap, win, page));
-    let screen_read = if (thin || read_screen) && look.is_none() && !hidden {
+    // A thin tree, or an escalated turn on this Mac: the pixels join it, as a picture where the planner sees one, else as their words, read on this Mac.
+    // On a page, only the document's own area is taken, and nothing when it cannot be told apart from the browser's.
+    let thin = is_thin(ctx, win, &snap, visible, page);
+    let wanted = if pictured {
+        thin
+    } else {
+        (thin || read_screen) && look.is_none()
+    };
+    let screen_read = if wanted && !hidden {
         match page.then(|| web::document_area(&snap)) {
-            None => screen_read(ctx, win, None).await,
+            None => screen_read(ctx, win, None, !pictured).await,
             Some(Some(area)) => {
                 let cut = Cut {
                     window: snap.info.frame,
                     area,
                 };
-                screen_read(ctx, win, Some(cut)).await
+                screen_read(ctx, win, Some(cut), !pictured).await
             }
             Some(None) => None,
         }
@@ -1951,7 +2042,7 @@ async fn observe(
     };
     if let Some(words) = screen_read
         .as_ref()
-        .and_then(|read| screen_words(ctx, &read.boxes))
+        .and_then(|read| screen_words(ctx, read.boxes.as_deref()?))
     {
         text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
     }
@@ -2024,23 +2115,26 @@ fn fold_words(text: &str) -> String {
         .to_lowercase()
 }
 
-/// Waits until `words` show in the window (`show`), or are gone from it, reading it every
-/// moment, up to `WORDS_WAIT`. Words waited on to go that stay while the window keeps still for
-/// `STILL_WAIT` are part of it, and the wait ends. Secure fields are never read. The next turn
-/// looks either way.
+/// Waits until `words` show in the window (`show`), or are gone from it, reading it every moment, up to `WORDS_WAIT`.
+/// A window whose tree says too little is read from its pixels too.
+/// Words waited on to go that stay while the window keeps still for `STILL_WAIT` are part of it, and the wait ends.
+/// Secure fields are never read.
+/// The next turn looks either way.
 async fn wait_for_words(
     ctx: &AgentCtx,
     win: &WindowInfo,
+    obs: &Observed, // the view the wait was planned on
     words: &str,
     show: bool,
-    page: bool,
 ) -> Did {
     let started = Instant::now();
     let want = fold_words(words);
     let quoted = clip(words, 60);
     let mut still: Option<(u64, Instant)> = None;
+    // Whether the last pixels that could be read showed the words.
+    let mut drawn = false;
     loop {
-        let snap = match read_window(ctx, win, page).await {
+        let snap = match read_window(ctx, win, obs.page).await {
             Ok(snap) => snap,
             Err(e) => return Did::failed(e.to_string()),
         };
@@ -2050,13 +2144,36 @@ async fn wait_for_words(
             _ => Instant::now(),
         };
         still = Some((now, since));
-        let shows = snap.elements.iter().filter(|e| !e.secure).any(|e| {
+        // The tree is asked first, because pixels take longer to read.
+        let told = snap.elements.iter().filter(|e| !e.secure).any(|e| {
             fold_words(&e.label).contains(&want)
                 || e.value
                     .as_deref()
                     .is_some_and(|v| fold_words(v).contains(&want))
         });
-        if shows == show {
+        // On a page only the document counts, not the browser around it.
+        let document = obs.page.then(|| embedded::page(&snap, &obs.hidden).0);
+        let visible = document.as_ref().unwrap_or(&snap);
+        // Pixels are read only when the tree may have left the words out.
+        if told || obs.unread || !is_thin(ctx, win, &snap, visible, obs.page) {
+            drawn = false;
+        } else {
+            // The read may not outlast the wait, and a stop ends it at once.
+            let left = WORDS_WAIT.saturating_sub(started.elapsed());
+            let read = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    return Did::end(false, "stopped", DriveEnd::Cancelled);
+                }
+                read = timeout(left, drawn_text(ctx, &snap, obs.page)) => read.ok().flatten(),
+            };
+            // A read that failed says nothing about words the one before it showed.
+            if let Some(boxes) = read {
+                drawn = boxes.iter().any(|b| fold_words(&b.text).contains(&want));
+            }
+        }
+        // The words are now as the wait wants them.
+        if (told || drawn) == show {
             return Did {
                 ok: true,
                 said: format!(
@@ -2235,16 +2352,31 @@ fn desktop_note(w: &WindowInfo) -> String {
     }
 }
 
+/// One capture of a window, or of the document in it.
 struct ScreenRead {
+    /// The pixels.
     png: Vec<u8>,
+    /// The part of the screen they show.
     area: Rect,
-    boxes: Vec<wingsuit_proto::messages::TextBox>,
+    /// The words in them, or `None` when they were not read.
+    boxes: Option<Vec<wingsuit_proto::messages::TextBox>>,
 }
 
-async fn screen_read(ctx: &AgentCtx, win: &WindowInfo, cut: Option<Cut>) -> Option<ScreenRead> {
+/// Captures the window, or only `cut` of it, and reads its words when `words` is set.
+async fn screen_read(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    cut: Option<Cut>,
+    words: bool,
+) -> Option<ScreenRead> {
     let engine = ctx.ocr.as_ref()?;
     let (png, area) = pixels(ctx, win, cut).await?;
-    let boxes = engine.recognize(&png, area).await.unwrap_or_default();
+    // A turn that sees the picture never waits for its words.
+    let boxes = if words {
+        Some(engine.recognize(&png, area).await.unwrap_or_default())
+    } else {
+        None
+    };
     Some(ScreenRead { png, area, boxes })
 }
 
@@ -2278,8 +2410,7 @@ impl Picture {
     }
 }
 
-/// The window's pixels for an escalated turn, sized for Claude: on a page, only the document,
-/// and nothing when its area cannot be told apart from the browser's.
+/// The window's pixels for a turn that sees it, sized by [`crate::vision::fit_for_turn`]: on a page, only the document, and nothing when its area cannot be told apart from the browser's.
 async fn turn_image(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -2308,7 +2439,7 @@ async fn turn_image(
         fresh = pixels(ctx, win, cut).await?.0;
         &fresh
     };
-    crate::vision::fit_for_claude(png).map(|(png, size)| (png, Picture { area, size }))
+    crate::vision::fit_for_turn(png, area).map(|(png, size)| (png, Picture { area, size }))
 }
 
 /// The window's pixels (with a cut, only that part of them) and the screen area they show.
@@ -2330,31 +2461,111 @@ fn tree_place(snap: &WindowSnapshot, win: &WindowInfo, page: bool) -> String {
     format!("{} {}", win.bundle_id, site.unwrap_or_default())
 }
 
-/// Measures once, beside the turn that took `png` (an image of `area`), how many of the words
-/// on screen the window's tree leaves out ([`AgentCtx::trees`]). Read on this Mac; only the
-/// share is kept, never the words.
-fn measure_tree(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, png: &[u8], area: Rect) {
-    let Some(engine) = ctx.ocr.clone() else {
+/// Whether the tree says too little of what is `visible` in `snap`, so its pixels are read too.
+fn is_thin(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    snap: &WindowSnapshot,
+    visible: &WindowSnapshot, // the part of `snap` the turn works in
+    page: bool,               // whether that part is a web page
+) -> bool {
+    sparse::actionable_count(visible) < 3
+        || sparse::is_sparse(visible)
+        || ctx.trees.poor(&tree_place(snap, win, page))
+}
+
+/// Whether the turn's window mostly draws what it shows, so only its pixels tell a change.
+fn only_drawn(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed) -> bool {
+    // On a page only the document counts, not the browser around it.
+    let document = obs.page.then(|| embedded::page(&obs.snap, &obs.hidden).0);
+    let visible = document.as_ref().unwrap_or(&obs.snap);
+    is_thin(ctx, win, &obs.snap, visible, obs.page)
+}
+
+/// A plain wait.
+/// With `drawn` it goes on until the window looks different, up to [`DRAWN_WAIT`], because only the pixels say that results came.
+async fn catch_up(ctx: &AgentCtx, win: &WindowInfo, drawn: bool) {
+    let started = Instant::now();
+    // How the window looks before the wait, to tell a change.
+    let before = if drawn {
+        verify::capture(ctx, win).await
+    } else {
+        None
+    };
+    sleep(WAIT.saturating_sub(started.elapsed())).await;
+    // With nothing to compare, the plain wait was all.
+    let Some(before) = before else {
         return;
     };
-    let place = tree_place(&obs.snap, win, obs.page);
-    if ctx.trees.measured(&place) {
-        return;
+    // It looks again until the window changes or the time is up.
+    while started.elapsed() < DRAWN_WAIT {
+        match verify::capture(ctx, win).await {
+            Some(now) if crate::vision::looks_same(&before, &now) => sleep(SPOT_POLL).await,
+            _ => return,
+        }
     }
-    if let Some(read) = &obs.screen_read {
-        if let Some(missed) = sparse::tree_misses(&obs.snap, &read.boxes) {
+}
+
+/// The text in the pixels of `snap`'s window as it is now, read on this Mac: on a page, only in the document's own area.
+/// `None` when it may not be captured or could not be read.
+async fn drawn_text(
+    ctx: &AgentCtx,
+    snap: &WindowSnapshot,
+    page: bool,
+) -> Option<Vec<wingsuit_proto::messages::TextBox>> {
+    let engine = ctx.ocr.as_ref()?;
+    // On a page the browser's own words are left out.
+    let cut = if page {
+        Some(Cut {
+            window: snap.info.frame,
+            area: web::document_area(snap)?,
+        })
+    } else {
+        None
+    };
+    let (png, area) = pixels(ctx, &snap.info, cut).await?;
+    engine.recognize(&png, area).await.ok()
+}
+
+/// The words of a turn's picture, read on this Mac beside the turn.
+type Beside = tokio::task::JoinHandle<Vec<wingsuit_proto::messages::TextBox>>;
+
+/// Measures once, beside the turn that took `png` (an image of `area`), how many of the words on screen the window's tree leaves out ([`AgentCtx::trees`]).
+/// Read on this Mac; only the share is kept.
+/// A thin window's words are read on every such turn and returned, for the windows the run goes on to.
+fn read_beside(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    png: &[u8],
+    area: Rect,
+) -> Option<Beside> {
+    let engine = ctx.ocr.clone()?;
+    let place = tree_place(&obs.snap, win, obs.page);
+    // Whether this app or site was measured before.
+    let measured = ctx.trees.measured(&place);
+    // The turn already read the words, so they are only compared.
+    if let Some(boxes) = obs.screen_read.as_ref().and_then(|r| r.boxes.as_ref()) {
+        if !measured && let Some(missed) = sparse::tree_misses(&obs.snap, boxes) {
             ctx.trees.note(place, missed > sparse::MISSED_SHARE);
         }
-        return;
+        return None;
+    }
+    let thin = obs.screen_read.is_some();
+    // A full tree that was measured once needs no read.
+    if measured && !thin {
+        return None;
     }
     let (trees, snap, png) = (ctx.trees.clone(), obs.snap.clone(), png.to_vec());
-    tokio::spawn(async move {
-        if let Ok(boxes) = engine.recognize(&png, area).await
-            && let Some(missed) = sparse::tree_misses(&snap, &boxes)
-        {
+    // The planner never waits for this read.
+    let read = tokio::spawn(async move {
+        let boxes = engine.recognize(&png, area).await.unwrap_or_default();
+        if !measured && let Some(missed) = sparse::tree_misses(&snap, &boxes) {
             trees.note(place, missed > sparse::MISSED_SHARE);
         }
+        boxes
     });
+    thin.then_some(read)
 }
 
 /// The OCR's words in `png`, an image of `origin` on screen, with typed secrets hidden.
@@ -2911,7 +3122,7 @@ async fn audit_claim(
     // may not show what the agent saw (pieces on a board, a colour).
     let mut shown = seen.filter(|_| sees);
     if shown.is_none()
-        && (by_looks || placement != Placement::None)
+        && (by_looks || placement != Placement::None || obs.screen_read.is_some())
         && sees
         && verify::may_capture(ctx, win)
     {
@@ -3144,9 +3355,9 @@ async fn audited(
 
 /// The longest an audit may take.
 const AUDIT_LIMIT: Duration = Duration::from_secs(8);
-/// When an audit that has not answered is asked again alongside. Live, audits answered in 2 s
-/// at the median, but one in ten took over 5.6 s, and some ran out the limit.
-const AUDIT_HEDGE: Duration = Duration::from_millis(2500);
+/// When an audit that has not answered is asked again alongside.
+/// Live, audits answered in 3 s at the median, but a slow tail took over 6 s, and some ran out the limit.
+const AUDIT_HEDGE: Duration = Duration::from_millis(4000);
 /// The longest the reasoning model's second check may take, and when it is asked again
 /// alongside. Live, Opus audited a window in 2.3 to 5.2 s.
 const RECHECK_LIMIT: Duration = Duration::from_secs(12);
@@ -3161,6 +3372,8 @@ struct TurnCost {
     rejections: Vec<&'static str>,
     /// Input tokens across every attempt.
     input_tokens: u64,
+    /// Input tokens read from the provider's prompt cache, across every attempt.
+    cached_tokens: u64,
     /// Output tokens across every attempt.
     output_tokens: u64,
 }
@@ -3205,12 +3418,18 @@ async fn decide(
     // Observe the result before choosing another control or entering more text.
     let single_step = compact && image.is_none();
     let four_b = single_step && model == SMALL_MODEL;
-    let (prompt, schema) = if cloud {
-        (DRIVE_PROMPT, drive_schema())
+    // OpenAI's models take a drag by spots, and write the rare fields in one word.
+    let (prompt, schema) = if cloud && client.provider() == "openai" {
+        (
+            Cow::Owned(format!("{DRIVE_PROMPT}{SPOT_DRAGS}{MORE}")),
+            with_spot_drags(with_more(drive_schema())),
+        )
+    } else if cloud {
+        (Cow::Borrowed(DRIVE_PROMPT), drive_schema())
     } else if compact {
-        (compact::PROMPT, LOCAL_SCHEMA.clone())
+        (Cow::Borrowed(compact::PROMPT), LOCAL_SCHEMA.clone())
     } else {
-        (LOCAL_DRIVE_PROMPT, LOCAL_SCHEMA.clone())
+        (Cow::Borrowed(LOCAL_DRIVE_PROMPT), LOCAL_SCHEMA.clone())
     };
     let PlanInput {
         utterance: _,
@@ -3281,13 +3500,20 @@ async fn decide(
         Mind::Deep if careful => (Effort::Medium, REASON_MAX_TOKENS),
         Mind::Deep => (Effort::Low, REASON_MAX_TOKENS),
     };
-    // After a setback in the cloud, the window as it is now (cut to the page on a page).
+    // In the cloud, the window as it is now (cut to the page on a page).
     let parts = match image {
         Some((png, picture)) => vec![
             Part::ImagePng(png),
             Part::Text(format!(
-                "{text}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. Check the result before acting again.\n",
-                picture.size.0, picture.size.1
+                "{text}{}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. End the batch before any step that needs a view this image does not show, except a menu's item: open the menu and click the item by its words, both now.\n",
+                // With nothing to press, the view may be hiding its controls.
+                if !obs.page && sparse::actionable_count(&obs.snap) == 0 {
+                    NO_CONTROLS
+                } else {
+                    ""
+                },
+                picture.size.0,
+                picture.size.1
             )),
         ],
         None => vec![Part::Text(text)],
@@ -3297,7 +3523,7 @@ async fn decide(
     let short = (mind == Mind::Quick && app_goal.is_some() && app_probe.is_none() && !stay_here)
         .then(|| compact::step_or_answer(schema.clone()));
     let mut req = LlmRequest {
-        system: system_prompt(prompt, &ctx.cfg.instructions),
+        system: system_prompt(&prompt, &ctx.cfg.instructions),
         messages: vec![LlmMessage {
             role: Role::User,
             parts,
@@ -3373,6 +3599,7 @@ async fn decide(
             Ok(Ok(res)) => res,
         };
         cost.input_tokens += u64::from(res.input_tokens);
+        cost.cached_tokens += u64::from(res.cached_tokens);
         cost.output_tokens += u64::from(res.output_tokens);
         // A backup's answer is traced as its own.
         let model = res.answered_by.clone().unwrap_or_else(|| model.clone());
@@ -3660,6 +3887,13 @@ impl Did {
             guided: false,
         }
     }
+    /// The rest of the batch waits for the next look.
+    fn looking(self) -> Self {
+        Self {
+            flow: Flow::Look,
+            ..self
+        }
+    }
     /// A failure that names the way on: the next turn takes it as it is.
     fn guided(why: impl AsRef<str>) -> Self {
         Self {
@@ -3839,6 +4073,8 @@ struct Scratch {
     stalled: Option<(WindowRef, u64, String)>,
     /// This turn's picture, for a click at a spot in it.
     picture: Option<Picture>,
+    /// The last turn in a thin window: where it was, its observation and the picture's words.
+    drawn: Option<(ReadPlace, String, Beside)>,
     /// The documents that lay over the page at the last turn: the turn one appears on sees it.
     in_front: Vec<Rect>,
     /// Where the documents embedded in the page sit that this run acted in: what changes there
@@ -3888,6 +4124,13 @@ struct Scratch {
     spots_land: Option<wingsuit_proto::screen::WindowRef>,
     /// More clicks at spots follow in this batch.
     more_spots: bool,
+    /// The next step of this batch clicks an item by its words, in what this step opens.
+    then_item: bool,
+    /// The last such step was held back, because its spot had changed since the picture.
+    spot_changed: bool,
+    /// That item, looked for while the review of the batch read.
+    /// `None` inside when it did not show.
+    item: Option<Option<Item>>,
     /// A press changed only how its control looks: the text can't tell whether the goal is
     /// reached, so a "done" is audited with a picture.
     by_looks: bool,
@@ -4186,6 +4429,7 @@ fn describe(act: &Act, obs: &Observed, secrets: &[String]) -> (String, String) {
         .map(|s| copy::quoted(&candidates::hide(s, secrets)))
         .unwrap_or_default();
     let what = match act.verb {
+        Verb::Click if item_words(act).is_some() => typed.clone(),
         Verb::Click | Verb::Select => label(act.n).unwrap_or_default(),
         Verb::Type | Verb::Find => typed.clone(),
         Verb::Set => match label(act.n) {
@@ -4259,6 +4503,8 @@ fn describe(act: &Act, obs: &Observed, secrets: &[String]) -> (String, String) {
         Verb::Click | Verb::Select | Verb::Scroll => {
             if let Some(l) = label(act.n) {
                 hist.push_str(&format!(" \"{l}\""));
+            } else if item_words(act).is_some() {
+                hist.push_str(&format!(" {typed}"));
             }
         }
         Verb::Type => {
@@ -4731,6 +4977,173 @@ fn press_of(act: &Act) -> Option<Press> {
     }
 }
 
+/// The words of a click on an item by what it says: one with no number and no spot.
+fn item_words(act: &Act) -> Option<&str> {
+    let words = act.text.as_deref().map(str::trim)?;
+    // A double or right click never goes by words.
+    let plain = act.verb == Verb::Click && act.how.is_none();
+    (plain && act.n.is_none() && act.at.is_none() && !words.is_empty()).then_some(words)
+}
+
+/// Whether the batch only opens a context menu at a spot and clicks an item in it by its words.
+fn opens_menu_first(plan: &TurnAnswer) -> bool {
+    matches!(plan.actions.as_slice(), [menu, item]
+        if menu.at.is_some() && press_of(menu) == Some(Press::Right) && item_words(item).is_some())
+        && risky::of_turn(&plan.risky, 0, plan.actions.len()).is_none()
+}
+
+/// An item that came up after the turn's picture was taken.
+enum Item {
+    /// In the window's tree.
+    Listed(Selector, String),
+    /// Only in its pixels: the item's box on screen, and the capture that showed it.
+    Drawn(Rect, Vec<u8>),
+}
+
+/// How long a menu or a list gets to show the item a batch clicks in it.
+const ITEM_SHOWS: Duration = Duration::from_millis(1500);
+
+/// A click on an item that never showed.
+const ITEM_MISSING: &str = "nothing that opened shows those words exactly once, so nothing was clicked. Choose from this turn's view, by number or by its spot";
+
+/// The one item reading exactly `words` that was not there when the turn looked.
+/// `None` when none or several show in time: the model has not seen what opened, so nothing is chosen for it.
+async fn find_item(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, words: &str) -> Option<Item> {
+    let until = Instant::now() + ITEM_SHOWS;
+    // On a page only the document's part of the window is read.
+    let cut = |area| {
+        obs.page.then_some(Cut {
+            window: obs.snap.info.frame,
+            area,
+        })
+    };
+    // What opens takes a moment to draw, so it looks until an item shows.
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return None,
+            () = sleep(SPOT_POLL) => {}
+        }
+        // An item in the tree is exact, so the tree is asked first.
+        if let Ok(now) = read_window(ctx, win, obs.page).await {
+            let mut listed = now.elements.iter().filter(|e| {
+                same_words(&e.label, words)
+                    && !obs.snap.elements.iter().any(|old| {
+                        (&old.role, &old.label, old.frame) == (&e.role, &e.label, e.frame)
+                    })
+            });
+            if let Some(item) = listed.next() {
+                // An item and the text inside it carry the same words.
+                let one = listed.all(|e| {
+                    let (x, y) = e.frame.center();
+                    item.frame.contains(x, y)
+                });
+                return one.then(|| Item::Listed(Selector::within(&now, item), item.label.clone()));
+            }
+        }
+        // A menu the app draws itself shows only in the pixels.
+        if let (Some(read), Some(engine)) = (&obs.screen_read, &ctx.ocr)
+            && let Some((png, area)) = pixels(ctx, win, cut(read.area)).await
+            && area == read.area
+            && let Ok(boxes) = engine.recognize(&png, area).await
+        {
+            // Only words that came up after the turn's picture count.
+            let mut drawn = boxes.iter().filter(|b| {
+                same_words(&b.text, words)
+                    && crate::vision::redrawn(&read.png, &png, area, b.frame) == Some(true)
+            });
+            // It never guesses between two items that read the same.
+            match (drawn.next(), drawn.next()) {
+                (Some(item), None) => return Some(Item::Drawn(item.frame, png)),
+                (Some(_), Some(_)) => return None,
+                (None, _) => {}
+            }
+        }
+        // Nothing showed in time.
+        if Instant::now() >= until {
+            return None;
+        }
+    }
+}
+
+/// Whether two labels say the same words, whatever their case, icons and punctuation.
+fn same_words(a: &str, b: &str) -> bool {
+    // Only the words, in lower case.
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let a = words(a);
+    !a.is_empty() && a == words(b)
+}
+
+/// A click on an item found in the window's pixels.
+/// One found before the review answered is looked at again first, as it may have closed or moved since.
+#[allow(clippy::too_many_arguments)]
+async fn click_drawn(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    words: &str,
+    (mut frame, shot): (Rect, Vec<u8>),
+    waited: bool, // found before the review answered
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+    ticket: &observation::Ticket,
+    goal: &Goal,
+) -> Did {
+    if waited {
+        let area = obs.screen_read.as_ref().map_or(win.frame, |read| read.area);
+        let cut = obs.page.then_some(Cut {
+            window: obs.snap.info.frame,
+            area,
+        });
+        let still = pixels(ctx, win, cut).await.is_some_and(|(now, seen)| {
+            seen == area && crate::vision::redrawn(&shot, &now, area, frame) == Some(false)
+        });
+        // It moved or closed, so it is looked for once more.
+        if !still {
+            match find_item(ctx, win, obs, words).await {
+                Some(Item::Drawn(at, _)) => frame = at,
+                _ => return Did::guided(ITEM_MISSING).looking(),
+            }
+        }
+    }
+    // The window must still stand as the picture showed it.
+    match ticket.current(ctx) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Did::failed("the window moved or scrolled since the picture. Read it again")
+                .looking();
+        }
+        Err(end) => return Did::end(false, "stopped", end),
+    }
+    scratch.refused = false;
+    let front = mouse_lent(scratch, host, win);
+    match click_point(ctx, win, frame.center(), None, front, host, goal).await {
+        Err(did) => did,
+        Ok(None) => Did::end(false, "stopped", DriveEnd::Cancelled),
+        Ok(Some(Err(why))) => Did::failed(why),
+        Ok(Some(Ok(()))) => {
+            // Only the next picture shows the result.
+            scratch.pictures = true;
+            scratch.field = None;
+            scratch.spot = None;
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Click,
+                label: words.to_owned(),
+                n: 0,
+                changed: true,
+            });
+            Did::ok(
+                "clicked once, in what the step before opened: the next picture shows what it did",
+            )
+        }
+    }
+}
+
 /// A drag with neither pair of ends.
 const DRAG_ENDS: &str =
     "a drag takes n and to: the numbers of what to move and of where to drop it";
@@ -4887,11 +5300,6 @@ async fn select_text(
             },
             ttl_ms: Some(ctx.cfg.mark_ttl_ms),
         });
-    }
-    tokio::select! {
-        biased;
-        () = ctx.cancel.cancelled() => return Did::end(false, "stopped", DriveEnd::Cancelled),
-        () = sleep(Duration::from_millis(step::glide_ms(ctx.cfg.cursor_speed_ms))) => {}
     }
     let done = match caret {
         Some(after) => ctx.driver.caret_at(win, el, text, after).await,
@@ -5062,7 +5470,8 @@ async fn act_one(
     // verified document. Pixels, scroll positions and keyboard focus can
     // be stale on another Space. Never redirect them to the current Space.
     if win.other_desktop && !obs.unread {
-        if wants_mouse(act) || act.at.is_some() || act.verb == Verb::Drag {
+        if wants_mouse(act) || act.at.is_some() || act.verb == Verb::Drag || scrolls_at_a_point(act)
+        {
             return present(scratch, Some(copy::MOUSE_ON_ANOTHER_DESKTOP)).await;
         }
         if act.verb == Verb::Key && page.is_none() && host.can_present(win.win) {
@@ -5197,17 +5606,17 @@ async fn act_one(
             let words =
                 |w: Option<&String>| w.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
             if let Some(w) = words(act.text.as_ref()) {
-                return wait_for_words(ctx, win, &w, true, page.is_some()).await;
+                return wait_for_words(ctx, win, obs, &w, true).await;
             }
             if let Some(w) = words(act.gone.as_ref()) {
-                return wait_for_words(ctx, win, &w, false, page.is_some()).await;
+                return wait_for_words(ctx, win, obs, &w, false).await;
             }
             tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => {
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
-                () = sleep(WAIT) => {}
+                () = catch_up(ctx, win, only_drawn(ctx, win, obs)) => {}
             }
             return Did::ok("done");
         }
@@ -5255,6 +5664,13 @@ async fn act_one(
                 Err(did) => return did,
             };
             risk = crate::risk::category(&ends.onto, None);
+            // What an app draws itself moves only under a real pointer, once the person lent it.
+            if let Aim::Point(x, y, _) = ends.from
+                && mouse_lent(scratch, host, win)
+            {
+                let risk = crate::risk::both(marked, risk);
+                return drag_in_front(ctx, win, host, scratch, goal, (x, y), ends.to, risk).await;
+            }
             drop = Some(ends.to);
             (ActionKind::Drag, ends.from, intent(ends.label))
         }
@@ -5275,6 +5691,53 @@ async fn act_one(
                 }
             }
             return click_at(ctx, win, obs, act, marked, host, scratch, ticket, goal).await;
+        }
+        // In what the step before it opened, which the model names without having seen it.
+        Verb::Click if item_words(act).is_some() => {
+            let words = item_words(act).unwrap_or_default();
+            risk = crate::risk::both(marked, crate::risk::category(words, None));
+            // Until the click is sent, a refusal changes nothing in the app.
+            scratch.refused = true;
+            if let Err(did) = approve_direct(ctx, goal, risk).await {
+                return did;
+            }
+            // The item may have been found while the review read.
+            let waited = scratch.item.take();
+            let early = waited.is_some();
+            let item = match waited {
+                Some(item) => item,
+                None => find_item(ctx, win, obs, words).await,
+            };
+            match item {
+                None if ctx.cancel.is_cancelled() => {
+                    return Did::end(false, "stopped", DriveEnd::Cancelled);
+                }
+                None => {
+                    // The next turn sees what did open.
+                    scratch.pictures = true;
+                    return Did::guided(ITEM_MISSING).looking();
+                }
+                Some(Item::Drawn(frame, shot)) => {
+                    return click_drawn(
+                        ctx,
+                        win,
+                        obs,
+                        words,
+                        (frame, shot),
+                        early,
+                        host,
+                        scratch,
+                        ticket,
+                        goal,
+                    )
+                    .await;
+                }
+                Some(Item::Listed(selector, label)) => {
+                    // From here it is an ordinary click.
+                    scratch.refused = false;
+                    (ActionKind::Click, Aim::Element(selector), intent(label))
+                }
+            }
         }
         // A double-click opens the element and a right-click shows its menu: the driver's own
         // press by the element (below, an `As` aim), never two clicks and never the pointer.
@@ -5753,6 +6216,18 @@ async fn act_one(
                 intent(copy::menu_label(&m.path)),
             )
         }
+        // A hand does these with the wheel over a point: no control takes them by number.
+        Verb::Scroll if scrolls_at_a_point(act) => {
+            // The numbered part of the window to scroll, or none for the window itself.
+            let part = match act.n {
+                Some(_) => match by_n(act.n) {
+                    Ok(el) => Some(el.frame),
+                    Err(did) => return did,
+                },
+                None => None,
+            };
+            return scroll_at(ctx, win, obs, act, part, scratch, ticket).await;
+        }
         Verb::Scroll => {
             let el = match act.n {
                 Some(_) => match by_n(act.n) {
@@ -5778,12 +6253,8 @@ async fn act_one(
                     None => return Did::failed("nothing here scrolls"),
                 },
             };
-            let up = act
-                .dir
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case("up"));
             let i = Intent {
-                up,
+                up: scroll_direction(act) == "up",
                 lines: Some(screenful(win.frame, el.frame)),
                 ..intent(String::new())
             };
@@ -6006,6 +6477,15 @@ async fn act_one(
                 Err(did) => return did,
             }
         }
+        // A window seen as a picture draws what its tree leaves out: the next picture tells.
+        if scratch.picture.is_some() && only_drawn(ctx, win, obs) {
+            scratch.delivered = Some(acted.stepped.out);
+            scratch.pictures = true;
+            return Did {
+                flow: Flow::Look,
+                ..Did::ok(SENT_ONCE)
+            };
+        }
         scratch.cant_tell = Some(t.clone());
         return Did::end(false, "stopped: uncertain delivery", DriveEnd::Stopped(t));
     }
@@ -6134,6 +6614,7 @@ async fn act_one(
             // any click, but never goes again by the pointer, as a plain click.
             if let Some(press) = press_of(act) {
                 return match press {
+                    Press::Right if scratch.then_item => Did::ok("done"),
                     Press::Right => Did {
                         ok: true,
                         said: if changed {
@@ -6470,6 +6951,15 @@ async fn click_at(
         return did;
     }
     let mut front = mouse_lent(scratch, host, win);
+    // The item is chosen without its menu being seen, so the menu must open on what the model saw.
+    // A spot that never keeps still is held back only every other time.
+    if scratch.then_item
+        && !std::mem::take(&mut scratch.spot_changed)
+        && spot_changed(ctx, win, obs, (x, y)).await
+    {
+        scratch.spot_changed = true;
+        return Did::guided(SPOT_CHANGED).looking();
+    }
     // Some pages and apps take no background click at a point, and their text can't tell. The
     // first one in a window is checked in its pixels, before a whole board goes the same way.
     // Menu and open gestures get a fresh turn without repeating the click.
@@ -6544,6 +7034,10 @@ async fn click_at(
             // The menu or opened item changes the targets available to the next step.
             if press.is_some() {
                 scratch.spot = None;
+                // An item named by its words is looked for in what opened.
+                if scratch.then_item {
+                    return Did::ok("clicked once");
+                }
                 return Did {
                     flow: Flow::Look,
                     ..Did::ok("clicked once. Check the new view before choosing the next control")
@@ -6580,6 +7074,7 @@ async fn click_point(
     goal: &Goal,
 ) -> Result<Option<Result<(), String>>, Did> {
     let clicked = if front {
+        step::show_press(ctx, win, (x, y), ActionKind::Click);
         host.click_in_front(&ctx.session, win.win, x, y, press)
             .await
             .map(|done| done.map(drop))
@@ -6607,6 +7102,36 @@ async fn click_point(
         json!({"front": front, "spot": true, "ok": matches!(clicked, Some(Ok(())))}),
     );
     Ok(clicked)
+}
+
+/// A menu that would open on something the model did not choose.
+const SPOT_CHANGED: &str = "what was at that spot changed since the picture, so nothing was clicked. Choose again from this turn's picture";
+
+/// Whether the window's pixels around the point `x`, `y` changed since this turn's picture.
+async fn spot_changed(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    (x, y): (f64, f64),
+) -> bool {
+    // With no earlier pixels there is nothing to compare.
+    let Some(read) = &obs.screen_read else {
+        return false;
+    };
+    let cut = obs.page.then_some(Cut {
+        window: obs.snap.info.frame,
+        area: read.area,
+    });
+    // About the words of one row.
+    let spot = Rect {
+        x: x - 20.,
+        y: y - 6.,
+        w: 40.,
+        h: 12.,
+    };
+    pixels(ctx, win, cut).await.is_some_and(|(now, area)| {
+        area == read.area && crate::vision::redrawn(&read.png, &now, area, spot) == Some(true)
+    })
 }
 
 /// How long a spot gets to show a click in the window's pixels.
@@ -6743,6 +7268,195 @@ fn screenful(window: Rect, area: Rect) -> i32 {
     (shows * 0.8 / LINE).round().clamp(5., 12.) as i32
 }
 
+/// The side a scroll brings into view, in the driver's own word: "down" unless the step says otherwise.
+fn scroll_direction(act: &Act) -> &'static str {
+    let said = act.dir.as_deref().unwrap_or_default();
+    ["up", "left", "right"]
+        .into_iter()
+        .find(|side| said.eq_ignore_ascii_case(side))
+        .unwrap_or("down")
+}
+
+/// Whether a scroll goes by a point of the window: at a spot in the picture, or sideways.
+fn scrolls_at_a_point(act: &Act) -> bool {
+    act.verb == Verb::Scroll
+        && (act.at.is_some() || matches!(scroll_direction(act), "left" | "right"))
+}
+
+/// The lines of a hard push, for a view that springs back from a light one.
+/// A phone's Home Screen turned one page with it, and never two.
+const HARD_PUSH: u32 = 250;
+/// How long a scrolled view gets to come to rest.
+const REST: Duration = Duration::from_secs(2);
+/// How far apart two pictures of a scrolled view are taken: a view that springs back is moving fast by then.
+const REST_POLL: Duration = Duration::from_millis(300);
+
+/// The wheel turned over a point of the window, in the background, as a hand scrolls or swipes there.
+/// The point is a spot in this turn's picture, else the middle of `part`, else the middle of the window.
+/// A view that springs back from a light push, such as a phone's pages, gets one hard push.
+async fn scroll_at(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    act: &Act,
+    part: Option<Rect>,
+    scratch: &mut Scratch,
+    ticket: &observation::Ticket,
+) -> Did {
+    // Until the wheel turns, a refusal changes nothing in the app.
+    scratch.refused = true;
+    let direction = scroll_direction(act);
+    let window = obs.snap.info.frame;
+    let part = part.unwrap_or(window);
+    let at = match (act.at, scratch.picture) {
+        (Some(_), None) => {
+            return Did::failed("there is no picture this turn to scroll in. Look first");
+        }
+        // Never send coordinates outside the image that supplied them.
+        (Some(spot), Some(picture)) => match picture.point(spot) {
+            Some(at) => at,
+            None => {
+                return Did::failed(format!(
+                    "that spot is outside the picture, which is {}×{} pixels",
+                    picture.size.0, picture.size.1
+                ));
+            }
+        },
+        // The middle of what shows of it: a page can be far longer than its window.
+        (None, _) => {
+            // One side's middle, from where the part and the window start and how long each is.
+            let middle = |part: f64, long: f64, window: f64, wide: f64| {
+                (part.max(window) + (part + long).min(window + wide)) / 2.
+            };
+            (
+                middle(part.x, part.w, window.x, window.w),
+                middle(part.y, part.h, window.y, window.h),
+            )
+        }
+    };
+    // A part that is out of view has its middle outside the window.
+    if !window.contains(at.0, at.1) {
+        return Did::failed("that is not in view, so it can't be scrolled");
+    }
+    if ctx.cfg.dry_run {
+        scratch.delivered = Some(StepOutcome::WouldDo {
+            action: ActionKind::Scroll,
+            label: direction.into(),
+            n: 0,
+        });
+        return Did::ok("done (dry run: nothing was really done)");
+    }
+    // What is around the point, clear of a title bar that comes and goes.
+    let around = Rect {
+        x: at.0 - window.w / 4.,
+        y: at.1 - window.h / 4.,
+        w: window.w / 2.,
+        h: window.h / 2.,
+    };
+    // Without a picture from before, what moved can't be told.
+    let before = verify::capture(ctx, win).await;
+    // Whether the view is somewhere else now that it is at rest, when that can be told.
+    let mut moved = None;
+    for (lines, hard) in [
+        (screenful(window, part).unsigned_abs(), false),
+        (HARD_PUSH, true),
+    ] {
+        match ticket.standing(ctx) {
+            Ok(Standing::Current) => {}
+            // The light push itself may count as the view moving.
+            Ok(Standing::Moved) if hard => {}
+            Ok(_) => {
+                return Did::failed(
+                    "the window moved or scrolled since the picture. Read it again",
+                )
+                .looking();
+            }
+            Err(end) => return Did::end(false, "stopped", end),
+        }
+        scratch.refused = false;
+        // The next turn sees where the view is.
+        scratch.pictures = true;
+        let sent = ctx
+            .driver
+            .scroll_point(&ctx.session, win.win, at, direction, lines)
+            .await;
+        // Told apart from a refusal: nothing reaches any app until the person is back.
+        if matches!(sent, Err(wingsuit_hands::DriverError::ScreenLocked)) {
+            return Did::end(
+                false,
+                "stopped: the screen is locked",
+                blocked_end(ctx, copy::SCREEN_LOCKED),
+            );
+        }
+        if let Err(why) = sent {
+            return Did::failed(why.to_string());
+        }
+        if let Some(before) = &before {
+            moved = match came_to_rest(ctx, win, before, window, around).await {
+                Ok(moved) => moved,
+                Err(did) => return did,
+            };
+        }
+        // Only a view known to be where it was is pushed again.
+        if moved != Some(false) {
+            break;
+        }
+    }
+    if moved == Some(false) {
+        // The view is as it was: nothing is left to put right.
+        scratch.refused = true;
+        return Did::failed(format!(
+            "scrolled {direction} twice, the second time hard, and the view is where it was. It may be at its end on that side, or this spot does not scroll that way"
+        ));
+    }
+    scratch.looped = false;
+    scratch.delivered = Some(StepOutcome::Done {
+        action: ActionKind::Scroll,
+        label: direction.into(),
+        n: 0,
+        changed: true,
+    });
+    Did::ok(match moved {
+        Some(_) => format!("scrolled {direction}: the view moved, and the next turn shows it"),
+        None => format!(
+            "scrolled {direction} once. Check in the next turn whether the view moved before scrolling again"
+        ),
+    })
+    .looking()
+}
+
+/// Whether `area` of the window looks different from `before` once the view is at rest: two pictures in a row show the same.
+/// `None` when the pictures can't be compared.
+async fn came_to_rest(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    before: &[u8],
+    window: Rect,
+    area: Rect,
+) -> Result<Option<bool>, Did> {
+    let started = Instant::now();
+    // The picture taken before this one.
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
+            () = sleep(REST_POLL) => {}
+        }
+        let Some(now) = verify::capture(ctx, win).await else {
+            return Ok(None);
+        };
+        let rests = last
+            .as_deref()
+            .is_some_and(|last| crate::vision::redrawn(last, &now, window, area) == Some(false));
+        // A view that never rests, such as a video, is compared as it is.
+        if rests || started.elapsed() >= REST {
+            return Ok(crate::vision::redrawn(before, &now, window, area));
+        }
+        last = Some(now);
+    }
+}
+
 /// The role of a page's drop-down, and of a button of its own that opens a menu in the page.
 const DROP_DOWN: &str = "AXPopUpButton";
 
@@ -6811,27 +7525,28 @@ fn mouse_kept(scratch: &Scratch) -> bool {
 /// A spot clicked with the person's mouse.
 const MOUSE_SPOT: &str = "done with the person's mouse: the next picture shows what it did. Text or keys with no number now go to what it focused, in front";
 /// Keys that went to the window in front after a click with the person's mouse.
-const KEYS_IN_FRONT: &str = "typed in front, key by key, into what the mouse click focused: the next picture shows what it took";
+const KEYS_IN_FRONT: &str = "typed in front, as written, into what the mouse click focused: the next picture shows what it took";
 
-/// The keys that type `text` in front, one each: only lowercase letters, digits and spaces,
-/// which the keys name exactly ("0730p" into a time field). Other text is never changed to fit:
-/// it goes the usual way.
+/// `text` as the stretches typed in front, exactly as written ("0730p" into a time field).
+/// A Stop is heard between two stretches.
+/// Long text, and text with a line break or another key that is not a character, goes the usual way.
 fn front_text_keys(text: &str) -> Option<Vec<String>> {
     const MAX_FRONT_TEXT: usize = 40;
-    if text.chars().count() > MAX_FRONT_TEXT {
-        return None;
-    }
-    text.chars()
-        .map(|c| match c {
-            ' ' => Some("space".to_owned()),
-            'a'..='z' | '0'..='9' => Some(c.to_string()),
-            _ => None,
-        })
-        .collect()
+    /// Under a second of typing.
+    const STRETCH: usize = 30;
+    let chars: Vec<char> = text.chars().collect();
+    // macOS names its arrow and function keys by the private characters F700 to F8FF.
+    let typed = |c: &char| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c);
+    (chars.len() <= MAX_FRONT_TEXT && chars.iter().all(typed)).then(|| {
+        chars
+            .chunks(STRETCH)
+            .map(|run| run.iter().collect())
+            .collect()
+    })
 }
 
-/// A key that may go in front: one key with no modifier that moves or edits within a field.
-/// Return, Escape and chords never do: they keep the commit rules of the background.
+/// A key that may go in front: one key with no modifier that moves or edits within a field, or select all, so the text typed next replaces what the field holds.
+/// Return, Escape and other chords never do: they keep the commit rules of the background.
 fn front_key(keys: &str) -> Option<String> {
     let key = keys.trim().to_ascii_lowercase();
     let single = key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric());
@@ -6839,7 +7554,9 @@ fn front_key(keys: &str) -> Option<String> {
         key.as_str(),
         "space" | "tab" | "delete" | "up" | "down" | "left" | "right" | "home" | "end"
     );
-    (single || moves).then_some(key)
+    // Select all changes nothing until text is typed over it.
+    let selects = matches!(key.as_str(), "cmd+a" | "command+a");
+    (single || moves || selects).then_some(key)
 }
 
 /// What a click with the person's mouse at `at` (screen points) focused, for keys with element
@@ -6880,21 +7597,33 @@ async fn keys_in_front(
     scratch.refused = false;
     scratch.wrote = true;
     scratch.break_after = None;
+    // A failure may leave a part of it typed: it counts as sent, and the next turn looks.
+    scratch.tried = true;
+    scratch.pictures = true;
+    // The pointer shows where the text goes.
+    if typing {
+        step::show_press(ctx, win, at, ActionKind::Type);
+    }
     let done = host
         .keys_in_front(&ctx.session, win.win, &keys, typing)
         .await;
+    // Text counts by the character, keys by the press.
+    let sent = if typing {
+        keys.concat().chars().count()
+    } else {
+        keys.len()
+    };
     ctx.tracer.mark(
         names::DRIVE_POINTER,
         Some(goal.utterance),
         Some(&ctx.name),
-        json!({"front": true, "keys": keys.len(), "ok": matches!(done, Some(Ok(_)))}),
+        json!({"front": true, "keys": sent, "ok": matches!(done, Some(Ok(_)))}),
     );
     match done {
         None => Did::end(false, "stopped", DriveEnd::Cancelled),
         Some(Err(why)) => Did::failed(why),
         Some(Ok(_)) => {
             scratch.front_keys = Some((win.win, at));
-            scratch.pictures = true;
             scratch.delivered = Some(StepOutcome::Done {
                 action: ActionKind::Type,
                 label: spot.map_or("a spot", |e| e.label.as_str()).to_owned(),
@@ -6902,6 +7631,45 @@ async fn keys_in_front(
                 changed: true,
             });
             Did::ok(KEYS_IN_FRONT)
+        }
+    }
+}
+
+/// One drag between two points of `win` with the person's mouse, which they already lent.
+#[allow(clippy::too_many_arguments)]
+async fn drag_in_front(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    host: &dyn DriveHost,
+    scratch: &mut Scratch,
+    goal: &Goal,
+    from: (f64, f64),
+    to: (f64, f64),
+    risk: Option<RiskCategory>,
+) -> Did {
+    // Nothing is sent before the person's rules allow it.
+    if let Err(did) = approve_direct(ctx, goal, risk).await {
+        return did;
+    }
+    // A failure may leave it dropped somewhere: it counts as sent, and the next turn looks.
+    scratch.tried = true;
+    scratch.pictures = true;
+    let cursor = step::show_press(ctx, win, from, ActionKind::Drag);
+    let drag = host.drag_in_front(&ctx.session, win.win, from, to);
+    match step::follow_drag(ctx, cursor, win, from, to, drag).await {
+        None => Did::end(false, "stopped", DriveEnd::Cancelled),
+        Some(Err(why)) => Did::failed(why),
+        Some(Ok(_)) => {
+            scratch.delivered = Some(StepOutcome::Done {
+                action: ActionKind::Drag,
+                label: "a spot".into(),
+                n: 0,
+                changed: true,
+            });
+            Did {
+                flow: Flow::Look,
+                ..Did::ok("dragged with the person's mouse: the next picture shows where it landed")
+            }
         }
     }
 }
@@ -7144,6 +7912,7 @@ async fn in_window_by_mouse(
         Err(end) => return Err(Did::end(false, "stopped", end)),
     }
     // This fallback activates a listed control with one ordinary click.
+    step::show_press(ctx, win, (x, y), ActionKind::Click);
     match host.click_in_front(&ctx.session, win.win, x, y, None).await {
         None => return Err(Did::end(false, "stopped", DriveEnd::Cancelled)),
         Some(Err(why)) => {
@@ -7273,6 +8042,9 @@ impl<'a> Earlier<'a> {
 /// A press or a click that changed only how its control looks.
 const LOOKS_DIFFERENT: &str = "done: it looks different now, though no text says how. Never press it again unless a picture shows it did not take";
 
+/// A press that may send something, in a window whose text can't tell what it did.
+const SENT_ONCE: &str = "pressed once: only the next picture shows what it did. Never press it again unless that picture shows it did not take";
+
 /// How a control is clicked at its centre.
 #[derive(Debug, Clone, Copy)]
 struct Pointing {
@@ -7398,6 +8170,10 @@ async fn by_pointer(
         Ok(true) => {}
         Ok(false) => return Err(changed()),
         Err(end) => return Err(Did::end(false, "stopped", end)),
+    }
+    // The pointer shows where the person's mouse is about to click.
+    if front {
+        step::show_press(ctx, win, (x, y), ActionKind::Click);
     }
     let clicked = if opens_menu {
         match host.menu_in_front(&ctx.session, win.win, x, y).await {
@@ -7750,6 +8526,8 @@ async fn run(
     let mut doubted = false;
     // Whether a "done" after a failed step was already sent back for a check.
     let mut failure_doubted = false;
+    // Whether a placement the audit couldn't confirm was already sent back once to be inspected.
+    let mut inspecting = false;
     // The last look was spoiled before anything came of it.
     let mut spoiled = false;
     // The last turn, planned without the person's window, only waited for it or tried to use it:
@@ -7902,11 +8680,15 @@ async fn run(
         let goal = &steered;
         *turns += 1;
         let turn = *turns;
+        // The last plan, or its "done", was sent back.
+        let retrying = std::mem::take(&mut retry_plan) || rejected.is_some();
         if turn > 1 {
-            host.progress(if std::mem::take(&mut retry_plan) || rejected.is_some() {
+            host.progress(if retrying {
                 Progress::RetryPlan
-            } else {
+            } else if claimed.is_some() {
                 Progress::CheckResult
+            } else {
+                Progress::ReadWindow
             });
         }
         // Locked, every window reads empty and no action lands: no turn can do anything.
@@ -7933,6 +8715,10 @@ async fn run(
         let read_screen =
             (escalate && !deep) || (placement != Placement::None && (deep || scratch.pictures));
         let look = scratch.looked.take();
+        // The planner and the check of its "done" both see the screen.
+        let sees = [mind.role(), LlmRole::Plan, LlmRole::Deep]
+            .into_iter()
+            .all(|role| llm.uses_cloud_for(role));
         let read = observe(
             ctx,
             win,
@@ -7941,6 +8727,7 @@ async fn run(
             scope,
             wide,
             read_screen,
+            sees,
             expected.as_ref(),
         );
         let mut obs = match ticket.read_only(ctx, read).await {
@@ -8012,6 +8799,7 @@ async fn run(
                 look,
                 wide,
                 read_screen,
+                pictured: sees,
                 patient: unread == 0,
             };
             let found = tab::sight(
@@ -8041,7 +8829,17 @@ async fn run(
                     hidden = true;
                     (escalate, deep) = (false, false);
                     scratch.left.clone_from(page);
-                    let read = observe(ctx, win, goal, None, Scope::Hidden, false, false, None);
+                    let read = observe(
+                        ctx,
+                        win,
+                        goal,
+                        None,
+                        Scope::Hidden,
+                        false,
+                        false,
+                        false,
+                        None,
+                    );
                     obs = match ticket.read_only(ctx, read).await {
                         Ok(Some(Ok(o))) => o,
                         Ok(Some(Err(e))) => {
@@ -8068,6 +8866,8 @@ async fn run(
         // Use this observation's visibility for both input and capture.
         win.on_screen = obs.snap.info.on_screen;
         win.other_desktop = obs.snap.info.other_desktop;
+        // The window may have been resized since the last turn.
+        win.frame = obs.snap.info.frame;
         if win.other_desktop
             && !hidden
             && host.can_present(win.win)
@@ -8092,6 +8892,14 @@ async fn run(
         }
         obs.state = obs.screen(&scratch.worked);
         let shown = page.as_ref().filter(|_| !hidden).map(|p| p.url.as_str());
+        // Read by now, beside the last turn, whose picture showed them.
+        if let Some((place, mut text, words)) = scratch.drawn.take()
+            && words.is_finished()
+            && let Some(words) = words.await.ok().and_then(|boxes| screen_words(ctx, &boxes))
+        {
+            text.push_str(&format!("<screen_text>\n{words}\n</screen_text>\n"));
+            read_before.here = read_words(&text).map(|words| (place, words));
+        }
         let before = if theirs {
             read_before.unseen()
         } else {
@@ -8161,10 +8969,11 @@ async fn run(
             None => span,
         };
         let mut cost = TurnCost::default();
-        if turn == 1 {
+        let checking_batch = claimed.is_some();
+        // A turn that retries or checks keeps those words on the pill.
+        if turn == 1 || !(retrying || checking_batch) {
             host.progress(Progress::Plan);
         }
-        let checking_batch = claimed.is_some();
         // Something new over the page is seen, not only read.
         let in_front: Vec<Rect> = obs
             .fronts
@@ -8181,8 +8990,13 @@ async fn run(
         let recover = (!read_screen || deep)
             && escalations < MAX_ESCALATIONS
             && scratch.recover == Some(win.win);
-        let seeing =
-            !checking_batch && !hidden && (deep || scratch.pictures || came_in_front || recover);
+        let seeing = !checking_batch
+            && !hidden
+            && (deep
+                || scratch.pictures
+                || came_in_front
+                || recover
+                || (sees && obs.screen_read.is_some()));
         let image = if seeing {
             turn_image(ctx, win, &obs, here.is_some()).await
         } else {
@@ -8202,7 +9016,7 @@ async fn run(
             let guided = local.as_deref().is_some_and(compact::supports);
             obs.text.push_str(&facts.read().await.planner_block(guided));
         }
-        let mut planner_history = std::borrow::Cow::Borrowed(recent);
+        let mut planner_history = Cow::Borrowed(recent);
         let mut confirm_field = None;
         let mut after_form_step = false;
         let mut menu_after_switch = false;
@@ -8245,12 +9059,15 @@ async fn run(
             last.push_str(hint);
         }
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
+        scratch.item = None;
         if let Some((png, picture)) = &image {
-            measure_tree(ctx, win, &obs, png, picture.area);
-            if let Some(read) = &obs.screen_read {
+            // This turn's words are kept for the windows the run goes on to.
+            let page = page.as_ref().map(|p| p.url.clone());
+            scratch.drawn = read_beside(ctx, win, &obs, png, picture.area)
+                .map(|words| (ReadPlace::Window(win.win, page), obs.text.clone(), words));
+            if let Some(boxes) = obs.screen_read.as_ref().and_then(|r| r.boxes.as_ref()) {
                 let secrets = ctx.typed_secrets();
-                let labels: Vec<_> = read
-                    .boxes
+                let labels: Vec<_> = boxes
                     .iter()
                     .filter_map(|b| {
                         let at = picture.label_center(b.frame)?;
@@ -8320,6 +9137,7 @@ async fn run(
             .attr("ms", json!(ms))
             .attr("attempts", json!(cost.attempts))
             .attr("input_tokens", json!(cost.input_tokens))
+            .attr("cached_tokens", json!(cost.cached_tokens))
             .attr("output_tokens", json!(cost.output_tokens));
         // Rejections hold only fixed messages, so they are safe to trace.
         let span = if cost.rejections.is_empty() {
@@ -8458,6 +9276,7 @@ async fn run(
                     scope,
                     wide,
                     read_screen,
+                    sees,
                     checked_target.as_ref(),
                 );
                 let holds = |now: &Result<Observed, _>| {
@@ -8630,9 +9449,12 @@ async fn run(
                     continue;
                 }
             }
-            // A menu command that changed nothing is evidence against "done". The agent checks
-            // the window once more, on an escalated turn; a second "done" stands.
-            if !doubted && let Some(press) = quiet_press.take() {
+            // A menu command that changed nothing is evidence against "done".
+            // The agent checks the window once more, on an escalated turn; a second "done" stands.
+            // A finished placement goes straight to its audit, which needs visible evidence anyway.
+            if !doubted
+                && let Some(press) = quiet_press.take().filter(|_| !(checking_batch && placing))
+            {
                 doubted = true;
                 retry_plan = true;
                 harder = true;
@@ -8801,8 +9623,17 @@ async fn run(
                     && !expects_reply
                     && !matches!(verdict, Some(Verdict::Achieved | Verdict::NotAchieved(_)))
                 {
+                    // The planner has not seen what its last batch did: it looks once itself.
+                    if checking_batch && !inspecting {
+                        inspecting = true;
+                        retry_plan = true;
+                        scratch.widen = true;
+                        history.push("The last change ran and may have landed, but the check could not confirm it. Inspect its destination now. Never repeat the change.".into());
+                        continue;
+                    }
                     return DriveEnd::Stopped("I couldn't confirm the item in its destination. I stopped to avoid adding it twice.".into());
                 }
+                settled = verdict == Some(Verdict::Achieved);
                 if verdict == Some(Verdict::WaitingForReply) {
                     if submissions.is_empty() {
                         return DriveEnd::Stopped(
@@ -8855,6 +9686,10 @@ async fn run(
             let done = DriveEnd::Done {
                 answer: plan.answer.map(|a| clip(&a, MAX_ANSWER)),
             };
+            // The pill says Done only for a confirmed task.
+            if settled {
+                host.progress(Progress::Confirmed);
+            }
             // Words that came in while it planned or checked change the goal it judged done.
             if let Some(added) = added_before_done(&done, host) {
                 expects_reply = false;
@@ -8877,76 +9712,8 @@ async fn run(
             ));
             continue;
         }
-        let mut change = None;
-        let mut batch_expects_reply = false;
-        if !ctx.cfg.dry_run
-            && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
-        {
-            let check =
-                destination::review(ctx, llm, goal, &obs, &plan, &scratch, &submissions, seen);
-            let span = ctx
-                .tracer
-                .start(names::DRIVE_REVIEW)
-                .utterance(goal.utterance)
-                .agent(&ctx.name);
-            let review = tokio::select! {
-                result = ticket.read_only(ctx,check) => result,
-                () = ends.wait() => return limit_reached(expects_reply, copy::DRIVE_TOO_LONG),
-            };
-            match review {
-                Err(end) => return end,
-                Ok(None) => {
-                    spoiled = true;
-                    continue;
-                }
-                Ok(Some(destination::Decision::Proceed {
-                    expects_reply,
-                    effect,
-                })) => {
-                    change = effect;
-                    batch_expects_reply = expects_reply;
-                    span.attr("decision", json!("proceed"))
-                        .attr("expects_reply", json!(expects_reply))
-                        .end();
-                    match ticket
-                        .read_only(ctx, destination::still_current(ctx, &obs))
-                        .await
-                    {
-                        Err(end) => return end,
-                        Ok(None) => {
-                            spoiled = true;
-                            continue;
-                        }
-                        Ok(Some(false)) => {
-                            retry_plan = true;
-                            history.push(CHANGED_SINCE_READ.into());
-                            continue;
-                        }
-                        Ok(Some(true)) => objections = 0,
-                    }
-                }
-                Ok(Some(destination::Decision::Replan(reason))) => {
-                    span.attr("decision", json!("replan")).end();
-                    if objections >= MAX_REJECTIONS {
-                        return DriveEnd::Stopped(format!("I paused before acting. {reason}"));
-                    }
-                    objections += 1;
-                    history.push(format!("Nothing in the proposed batch ran. Check the current view and earlier attempts. {reason}"));
-                    harder = true;
-                    scratch.widen = true;
-                    retry_plan = true;
-                    continue;
-                }
-                Ok(Some(destination::Decision::Unavailable)) => {
-                    span.attr("decision", json!("unavailable")).end();
-                    return DriveEnd::Stopped("I couldn't verify the destination or check for a repeat, so I paused before this step.".into());
-                }
-            }
-        }
-        // The batch that just ran, again, on a screen it ran on before: the window came back
-        // where it was, so the batch does not reach the goal (a toggle pressed on and off). It
-        // never runs again: the next turn thinks harder with a picture, and the same cycle
-        // again ends the run.
+        // The batch that just ran, again, on a screen it ran on before: the window came back where it was, so the batch does not reach the goal (a toggle pressed on and off).
+        // It never runs again: the next turn thinks harder with a picture, and the same cycle again ends the run.
         let tried = (
             obs.state,
             obs.styles.clone(),
@@ -8967,6 +9734,182 @@ async fn run(
             scratch.pictures = true;
             history.push(CAME_BACK.into());
             continue;
+        }
+        let mut change = None;
+        let mut batch_expects_reply = false;
+        // The steps of the batch that ran while its review read.
+        let mut ran_early = 0;
+        // An unconfirmed change may have landed, so no later batch skips the review.
+        if inspecting {
+            plan.places = Value::Null;
+        }
+        if !ctx.cfg.dry_run
+            && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
+        {
+            host.progress(Progress::CheckTarget);
+            // What the review's trace span records.
+            let mut traced = Vec::new();
+            // A copy, because the menu step beside the review writes to the scratch.
+            let so_far = destination::SoFar::of(&scratch);
+            let check = destination::review(
+                ctx,
+                llm,
+                goal,
+                &obs,
+                &plan,
+                &so_far,
+                &submissions,
+                seen,
+                &mut traced,
+            );
+            let mut span = ctx
+                .tracer
+                .start(names::DRIVE_REVIEW)
+                .utterance(goal.utterance)
+                .agent(&ctx.name);
+            // The review may not outlast the run.
+            let check = async {
+                tokio::select! {
+                    result = ticket.read_only(ctx, check) => Some(result),
+                    () = ends.wait() => None,
+                }
+            };
+            // A context menu changes nothing, so it opens while the review reads.
+            // The item in it waits for the answer.
+            let opening = async {
+                // Only in an app that needs no first permission.
+                let act = plan.actions.first().filter(|_| {
+                    actions.attempts < limits.max_actions
+                        && opens_menu_first(&plan)
+                        && (!ctx.cfg.asks_first(&win.bundle_id)
+                            || scratch.let_into.contains(&win.bundle_id.to_lowercase()))
+                })?;
+                let (line, hist) = describe(act, &obs, &ctx.typed_secrets());
+                let line = host.line(&line);
+                let span = ctx
+                    .tracer
+                    .start(names::DRIVE_ACTION)
+                    .utterance(goal.utterance)
+                    .agent(&ctx.name)
+                    .attr("do", json!(act.verb.as_str()))
+                    .attr("how", json!(act.how))
+                    .attr("at", json!(act.at));
+                scratch.then_item = true;
+                let did =
+                    click_at(ctx, win, &obs, act, None, host, &mut scratch, &ticket, goal).await;
+                span.attr("outcome", json!(did.said)).end();
+                host.line_end(line, did.ok);
+                // The menu is open, so its item is looked for at once.
+                if did.ok
+                    && let Some(words) = plan.actions.get(1).and_then(item_words)
+                {
+                    host.progress(Progress::CheckTarget);
+                    scratch.item = Some(find_item(ctx, win, &obs, words).await);
+                }
+                Some((did, hist))
+            };
+            let (review, opened) = tokio::join!(check, opening);
+            for (key, value) in traced {
+                span = span.attr(key, value);
+            }
+            // The menu step counts like any other step.
+            if let Some((did, hist)) = opened {
+                actions.attempts += 1;
+                actions.observe(
+                    &plan.actions[0],
+                    did.ok,
+                    scratch.delivered.take(),
+                    Sent::of(std::mem::take(&mut scratch.refused), false),
+                );
+                history.push(format!("{hist} → {}", did.said));
+                match did.flow {
+                    Flow::End(end) => return end,
+                    _ if !did.ok => {
+                        // The menu did not open, so the approval has nothing to act on.
+                        span.attr("decision", json!("unused")).end();
+                        harder = true;
+                        scratch.widen = true;
+                        retry_plan = true;
+                        continue;
+                    }
+                    _ => {
+                        // The batch goes on from its second step.
+                        moves.step(Verb::Click);
+                        ran_early = 1;
+                    }
+                }
+            }
+            // The run's time is up.
+            let Some(review) = review else {
+                return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
+            };
+            match review {
+                Err(end) => return end,
+                Ok(None) => {
+                    spoiled = true;
+                    continue;
+                }
+                Ok(Some(destination::Decision::Proceed {
+                    expects_reply,
+                    effect,
+                    titled,
+                })) => {
+                    change = effect;
+                    batch_expects_reply = expects_reply;
+                    span.attr("decision", json!("proceed"))
+                        .attr("expects_reply", json!(expects_reply))
+                        .end();
+                    match ticket
+                        .read_only(ctx, destination::still_current(ctx, &obs, titled))
+                        .await
+                    {
+                        Err(end) => return end,
+                        Ok(None) => {
+                            spoiled = true;
+                            continue;
+                        }
+                        Ok(Some(None)) => {
+                            // What the review approved is no longer on screen.
+                            retry_plan = true;
+                            history.push(CHANGED_SINCE_READ.into());
+                            continue;
+                        }
+                        Ok(Some(Some(title))) => {
+                            // A press on a page is refused under an older title.
+                            if obs.page {
+                                win.title = title;
+                            }
+                            objections = 0;
+                        }
+                    }
+                }
+                Ok(Some(destination::Decision::Replan(reason))) => {
+                    span.attr("decision", json!("replan"))
+                        .attr("reason", json!(reason))
+                        .end();
+                    if objections >= MAX_REJECTIONS {
+                        return DriveEnd::Stopped(format!("I paused before acting. {reason}"));
+                    }
+                    objections += 1;
+                    // The planner must know whether the menu opened.
+                    let ran = if ran_early > 0 {
+                        "Only the menu opened. Nothing in it was chosen."
+                    } else {
+                        "Nothing in the proposed batch ran."
+                    };
+                    history.push(format!(
+                        "{ran} Check the current view and earlier attempts. {reason}"
+                    ));
+                    harder = true;
+                    scratch.widen = true;
+                    retry_plan = true;
+                    continue;
+                }
+                Ok(Some(destination::Decision::Unavailable)) => {
+                    span.attr("decision", json!("unavailable")).end();
+                    return DriveEnd::Stopped("I couldn't verify the destination or check for a repeat, so I paused before this step.".into());
+                }
+            }
         }
         ran.insert(tried.clone());
         last_ran = Some(tried);
@@ -8999,9 +9942,11 @@ async fn run(
         scratch.batch += 1;
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
-        let mut ran_steps = 0;
+        let mut ran_steps = ran_early;
+        // How many placements were made before this batch.
+        let placed = scratch.placements.len();
         moves.batch();
-        for (i, act) in plan.actions.iter().enumerate() {
+        for (i, act) in plan.actions.iter().enumerate().skip(ran_early) {
             looked_elsewhere |= matches!(act.verb, Verb::Open | Verb::Go);
             // The page cannot do the goal: the run ends with why, before the rest of the batch.
             if act.verb == Verb::Leave {
@@ -9115,6 +10060,10 @@ async fn run(
             let (marked, entering) = entering(ctx, win, act, marked, &scratch).await;
             // Only the action right after a click can be placed on the read that checked it.
             scratch.before = scratch.after.take();
+            scratch.then_item = plan
+                .actions
+                .get(i + 1)
+                .is_some_and(|next| item_words(next).is_some());
             scratch.more_spots = plan.actions[i + 1..]
                 .iter()
                 .any(|next| next.verb == Verb::Click && next.at.is_some());
@@ -9201,6 +10150,29 @@ async fn run(
                         ..did
                     },
                     Err(end) => return end,
+                }
+            } else {
+                did
+            };
+            // Only a plain wait is left before the next turn looks, so the app gets that wait.
+            let only_waits = !plan.done
+                && win.win == was
+                && matches!(&plan.actions[i + 1..], [rest]
+                    if rest.verb == Verb::Wait && rest.text.is_none() && rest.gone.is_none());
+            // The drag that finishes the goal took, so the audit judges where it landed.
+            let finishing_drag = plan.done
+                && act.verb == Verb::Drag
+                && i + 1 == plan.actions.len()
+                && matches!(
+                    scratch.delivered,
+                    Some(StepOutcome::Done { changed: true, .. })
+                );
+            // Neither needs a look before the batch goes on.
+            let did = if did.ok && matches!(did.flow, Flow::Look) && (only_waits || finishing_drag)
+            {
+                Did {
+                    flow: Flow::Next,
+                    ..did
                 }
             } else {
                 did
@@ -9390,11 +10362,25 @@ async fn run(
         // Every step of a batch said to finish the goal ran: the next look is its "done", for
         // the audit to judge, where there is one in the cloud, with the answer it gives; marks
         // were for the screen before the batch.
-        if plan.done
+        let finished = plan.done
             && !expects_reply
             && ran_steps == plan.actions.len()
-            && llm.uses_cloud_for(LlmRole::Plan)
+            && llm.uses_cloud_for(LlmRole::Plan);
+        // The check of a "done" comes next.
+        if finished {
+            host.progress(Progress::CheckResult);
+        }
+        // An app draws a change a moment after it, and the audit or the next turn judges what it sees.
+        if (finished || scratch.placements.len() > placed)
+            && plan.actions.last().is_some_and(|a| a.verb != Verb::Wait)
         {
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
+                () = sleep(WAIT) => {}
+            }
+        }
+        if finished {
             claimed = Some(TurnAnswer {
                 actions: Vec::new(),
                 show: None,
@@ -9416,6 +10402,47 @@ mod line_room_tests {
         assert_eq!(line_room(vec![5000; 40], 1000), MAX_LINE_CHARS);
         assert_eq!(line_room(vec![5000, 90], 0), MAX_LINE_CHARS);
         assert_eq!(line_room(Vec::new(), 0), usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn the_rare_fields_go_in_one_object_and_come_back_out() {
+        let schema = with_more(drive_schema());
+        let required = schema["required"].as_array().unwrap();
+        for name in RARE {
+            assert!(schema["properties"].get(name).is_none(), "{name}");
+            assert!(!required.contains(&json!(name)), "{name}");
+        }
+        assert!(required.contains(&json!("more")) && required.contains(&json!("risky")));
+        let more = &schema["properties"]["more"]["anyOf"];
+        assert_eq!(more[0], json!({"type": "null"}));
+        assert_eq!(more[1]["properties"].as_object().unwrap().len(), RARE.len());
+
+        let kinds = &with_spot_drags(schema)["properties"]["actions"]["items"]["anyOf"];
+        let last = kinds.as_array().unwrap().last().unwrap();
+        assert_eq!(last["required"], json!(["do", "at", "to_at"]));
+
+        let told = r#"{"note":"","actions":[],"done":true,"risky":[],"placement":"none","places":false,"more":{"question":true,"answer":"Two.","ask":null,"checklist":null,"agents":null,"show":null}}"#;
+        let turn = parse_turn(told).unwrap();
+        assert_eq!(turn.answer.as_deref(), Some("Two."));
+        assert_eq!(turn.question, Some(true));
+        let plain = r#"{"note":"","actions":[{"do":"wait"}],"done":false,"risky":[],"placement":"none","places":false,"more":null}"#;
+        assert_eq!(parse_turn(plain).unwrap().answer, None);
+    }
+
+    #[test]
+    fn an_item_s_words_match_whatever_its_icon_case_and_dots() {
+        for shown in ["Rename…", "+ rename", "RENAME", " Rename "] {
+            assert!(same_words(shown, "Rename"), "{shown}");
+        }
+        for shown in ["Rename all", "Name", "", "…"] {
+            assert!(!same_words(shown, "Rename"), "{shown}");
+        }
+        assert!(!same_words("…", "…"));
     }
 }
 

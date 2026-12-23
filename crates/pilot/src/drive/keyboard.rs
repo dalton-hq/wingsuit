@@ -17,6 +17,7 @@ pub(super) fn has_focus(snap: &WindowSnapshot, selector: &Selector) -> bool {
 
 /// A single goal's last verified text. A replan may use different element
 /// numbers or omit the number entirely, so compare the actual control.
+#[derive(Clone)]
 pub(super) struct Entry {
     window: WindowRef,
     field: Selector,

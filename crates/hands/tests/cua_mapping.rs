@@ -1552,23 +1552,58 @@ async fn unsupported_driver_version_is_refused() {
 }
 
 #[tokio::test]
-async fn typed_letters_use_literal_text_only_in_the_lent_window() {
+async fn text_in_front_goes_whole_in_one_call_only_in_the_lent_window() {
     let fake = FakeCua::new(&[]);
     let d = fake.driver();
-    assert!(d.type_front_letter("A", TEXTEDIT, 'm').await.is_err());
+    assert!(d.type_front_text("A", TEXTEDIT, "m").await.is_err());
     d.set_foreground_allowed("A", true).await.unwrap();
-    d.type_front_letter("A", TEXTEDIT, 'm').await.unwrap();
+    d.type_front_text("A", TEXTEDIT, "Café 7:30").await.unwrap();
     let args = fake.last_args("type_text");
     assert_eq!(args["delivery_mode"], "foreground");
     assert_eq!(args["window_id"], TEXTEDIT.window_id);
     assert_eq!(args["pid"], TEXTEDIT.pid);
-    assert_eq!(args["text"], "m");
+    assert_eq!(args["text"], "Café 7:30");
     assert_eq!(args["literal"], true);
+    assert_eq!(args["delay_ms"], 20);
+    // A line break would press Return.
+    assert!(d.type_front_text("A", TEXTEDIT, "yes\n").await.is_err());
     d.press_keys("A", TEXTEDIT, "k").await.unwrap();
     assert_eq!(fake.last_args("press_key")["key"], "k");
     d.set_foreground_allowed("A", false).await.unwrap();
-    assert!(d.type_front_letter("A", TEXTEDIT, 'k').await.is_err());
+    assert!(d.type_front_text("A", TEXTEDIT, "k").await.is_err());
     assert_eq!(fake.count("type_text"), 1);
+}
+
+/// The driver reads the field after it typed everything: a short read is not a failure, and a real failure is told.
+/// Neither is sent again.
+#[tokio::test]
+async fn text_in_front_is_never_sent_twice() {
+    let fake = FakeCua::new(&[]);
+    let d = fake.driver();
+    d.set_foreground_allowed("A", true).await.unwrap();
+    fake.reply_once(
+        "type_text",
+        json!({
+            "isError": true,
+            "structuredContent": {
+                "code": "type_text_incomplete", "effect": "partial",
+                "requested_chars": 5, "delivered_chars": 2
+            }
+        }),
+    );
+    let out = d.type_front_text("A", TEXTEDIT, "0730p").await.unwrap();
+    assert_eq!(out.effect, Effect::Unconfirmed);
+    assert_eq!(fake.count("type_text"), 1);
+    fake.reply_once(
+        "type_text",
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "the focus moved"}],
+            "structuredContent": {"code": "tool_invocation_failed"}
+        }),
+    );
+    assert!(d.type_front_text("A", TEXTEDIT, "0730p").await.is_err());
+    assert_eq!(fake.count("type_text"), 2);
 }
 
 #[tokio::test]
@@ -2321,6 +2356,46 @@ async fn a_drag_refused_in_the_background_stays_refused() {
         Err(DriverError::StaleElement(_))
     ));
     assert_eq!(fake.count("drag"), 1);
+}
+
+/// The wheel over a point goes in the window's own capture pixels, in the background.
+/// A far scroll goes by pages, since cua turns the wheel at most 50 times a call.
+/// cua refuses one it has no screenshot of the window for, sending nothing: the window is captured again and the same scroll sent once more.
+#[tokio::test(start_paused = true)]
+async fn a_scroll_at_a_point_goes_in_window_pixels_in_the_background() {
+    let fake = FakeCua::new(&[]);
+    fake.set(
+        "get_window_state",
+        capture_reply(1312.0, TEXTEDIT_BOUNDS, "cap-1"),
+    );
+    let d = fake.driver();
+    // Each case: the lines asked for, and how cua is told them.
+    for (lines, by, amount) in [(6, "line", 6), (50, "line", 50), (250, "page", 50)] {
+        d.scroll_point("A", TEXTEDIT, (205.0, 134.0), "right", lines)
+            .await
+            .unwrap();
+        let args = fake.last_args("scroll");
+        assert_background_no_wait(&args, "scroll");
+        assert_eq!(args["pid"], 58107, "{args}");
+        assert_eq!(args["window_id"], 94013, "{args}");
+        assert_close(&args["x"], 20.0);
+        assert_close(&args["y"], 84.0);
+        assert_eq!(args["direction"], "right", "{args}");
+        assert_eq!(args["by"], by, "{args}");
+        assert_eq!(args["amount"], amount, "{args}");
+        assert!(args.get("element_token").is_none(), "{args}");
+    }
+
+    let sent = fake.count("scroll");
+    fake.reply_once(
+        "scroll",
+        json!({"isError": true, "content": [{"type": "text", "text": "no screenshot"}],
+               "structuredContent": {"code": "screenshot_context_missing"}}),
+    );
+    d.scroll_point("A", TEXTEDIT, (205.0, 134.0), "left", 6)
+        .await
+        .unwrap();
+    assert_eq!(fake.count("scroll"), sent + 2);
 }
 
 /// cua refuses a drag it has no screenshot of the window for, sending nothing: the window is

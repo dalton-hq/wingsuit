@@ -6,7 +6,12 @@ use common::*;
 use std::sync::Arc;
 use wingsuit_hands::fake::{DriverCall, FakeDriver};
 use wingsuit_llm::{Part, fake::FakeLlm};
-use wingsuit_pilot::{config::PilotConfig, events::PilotEvent, step::StepOutcome};
+use wingsuit_pilot::{
+    config::{ListenMode, PilotConfig},
+    copy,
+    events::PilotEvent,
+    step::StepOutcome,
+};
 use wingsuit_proto::{
     clock::now_ns,
     messages::{AgentState, BarFeedback},
@@ -31,12 +36,16 @@ fn board() -> WindowSnapshot {
 }
 
 fn harness(driver: Arc<FakeDriver>, replies: &[&str]) -> (P, Arc<FakeLlm>) {
+    harness_cfg(driver, replies, PilotConfig::default())
+}
+
+fn harness_cfg(driver: Arc<FakeDriver>, replies: &[&str], cfg: PilotConfig) -> (P, Arc<FakeLlm>) {
     let brain = Arc::new(FakeLlm::new(replies.iter().map(|s| end_turn(s)).collect()));
     let router = llm_router(brain.clone(), brain.clone(), true);
     let p = llm_pilot_harness(
         driver,
         picker(&[rule("type", "Body", "type")]),
-        PilotConfig::default(),
+        cfg,
         tokio::sync::watch::channel(router).1,
     );
     (p, brain)
@@ -541,5 +550,35 @@ async fn a_polite_app_request_cannot_become_text_in_the_current_editor() {
         assert!(typed(&p.fake).is_empty(), "{launch} {:?}", status(&p));
         assert_eq!(snapshots_of(&p.fake, MAIL), 0, "{launch}");
         assert_eq!(snapshots_of(&p.fake, VAULT), 0);
+    }
+}
+
+const ACHIEVED: &str = r#"{"verdict":"achieved","reason":"it shows"}"#;
+
+/// "Done" needs the final check's own yes.
+/// A check with no answer leaves the pill at rest.
+/// In Always mode the word sits beside the microphone, never in place of the person's speech.
+#[tokio::test(start_paused = true)]
+async fn the_pill_says_done_only_when_the_final_check_confirmed_it() {
+    for (script, word) in [
+        (&[GLOW, DONE, ACHIEVED][..], Some(copy::DONE)),
+        (&[GLOW, DONE][..], None),
+    ] {
+        for listen_mode in [ListenMode::Hold, ListenMode::Always] {
+            let cfg = PilotConfig {
+                listen_mode,
+                ..PilotConfig::default()
+            };
+            let (p, _) = harness_cfg(board_in_front(), script, cfg);
+            panel(&p, "Illuminate the illustration").await;
+            assert_eq!(board_clicks(&p.fake), ["m:0"], "{:?}", status(&p));
+            let bar = p.ui.rec.bars().pop().unwrap();
+            let (text, detail) = match listen_mode {
+                ListenMode::Always => ("", word),
+                _ => (word.unwrap_or_default(), None),
+            };
+            assert_eq!(bar.text, text, "{listen_mode:?}: {bar:?}");
+            assert_eq!(bar.detail.as_deref(), detail, "{listen_mode:?}: {bar:?}");
+        }
     }
 }

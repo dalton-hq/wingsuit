@@ -235,7 +235,7 @@ struct CursorTrail: View {
     }
 }
 
-/// Where the action lands: one ring that grows out of the tip and fades.
+/// Where a click lands: one ring that grows out of the tip and fades.
 struct LandingPulse: View {
     var at: CGPoint
     var progress: Double
@@ -252,7 +252,7 @@ struct LandingPulse: View {
     }
 }
 
-/// Only travel between targets needs animation. The tag shows the agent's state.
+/// Only travel between targets and a click's pulse need animation. The tag shows the agent's state.
 struct GhostCursorMark: View {
     var agent: String
     var label: String

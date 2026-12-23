@@ -6,6 +6,8 @@ use crate::web::Browser;
 
 pub const CONFIRM_SUBTITLE: &str = "Say stop to cancel";
 pub const STOPPED: &str = "Stopped";
+/// How a request ends on the pill when the final check confirmed it.
+pub const DONE: &str = "Done";
 pub const NO_SHORTCUT: &str = "I don't know the shortcut for that.";
 pub const WHICH_WINDOW: &str = "Which window?";
 /// A macOS prompt (a permission alert, a password sheet) is the user's to answer: never acted in.
@@ -83,6 +85,7 @@ pub const THINKING: &str = "Thinking";
 pub fn step_text(action: ActionKind, label: &str) -> String {
     match action {
         ActionKind::Click => format!("Clicking {label}"),
+        ActionKind::Type if label.is_empty() => "Typing".into(),
         ActionKind::Type => format!("Typing in {label}"),
         ActionKind::Scroll => format!("Scrolling {label}"),
         ActionKind::Open => format!("Opening {label}"),

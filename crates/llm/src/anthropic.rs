@@ -3,8 +3,8 @@
 use crate::credentials::Credential;
 use crate::error::describe_api_error;
 use crate::http::{Chunks, Timeouts, build_http, endpoint_url, map_reqwest, open_stream};
-use crate::sse::{MessageAssembler, SseParser, prompt_tokens, stop_reason};
-use crate::types::{base64_encode, refusal_to_error};
+use crate::sse::{MessageAssembler, SseParser, prompt_tokens, stop_reason, tokens};
+use crate::types::{cloud_image, refusal_to_error};
 use crate::{
     LlmClient, LlmError, LlmEvent, LlmMessage, LlmRequest, LlmResponse, Part, Role, policy,
 };
@@ -456,12 +456,15 @@ fn message_json(m: &LlmMessage) -> Result<Value, LlmError> {
         .iter()
         .map(|p| match p {
             Part::Text(t) => json!({"type": "text", "text": t}),
-            Part::ImagePng(png) => json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": "image/png", "data": base64_encode(png)},
-                // Fail loudly instead of silently downscaling, which would shift coordinates.
-                "transformations": {"oversized_image": "error"}
-            }),
+            Part::ImagePng(png) => {
+                let (media_type, data) = cloud_image(png);
+                json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": data},
+                    // Fail loudly instead of silently downscaling, which would shift coordinates.
+                    "transformations": {"oversized_image": "error"}
+                })
+            }
         })
         .collect();
     let role = match m.role {
@@ -526,6 +529,7 @@ fn parse_message(v: &Value) -> Result<LlmResponse, LlmError> {
         text,
         stop,
         input_tokens: prompt_tokens(usage),
+        cached_tokens: tokens(usage, "cache_read_input_tokens"),
         output_tokens: usage["output_tokens"]
             .as_u64()
             .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),

@@ -1101,6 +1101,85 @@ async fn always_allow_does_not_preempt_a_background_click() {
     assert_eq!(point_clicks(&p), [(60., 162., true)]);
 }
 
+const PLAY: &str = "play the tango game that's open";
+const FOX: &str = "the quick brown fox jumps over the lazy";
+
+/// A board whose cell takes text in front, after a click on it with the mouse.
+async fn cell_that_takes_text(text: &str) -> P {
+    let (probe, _, llm) = page_pilot_on(board(), &[SOLVED]);
+    panel(&probe, PLAY).await;
+    let cell = numbers(&observation(&llm, 0), "Empty")[0];
+    let look = r#"{"note":"Looking","actions":[{"do":"look"}],"done":false}"#;
+    let fill = format!(
+        r#"{{"note":"Filling","actions":[{{"do":"click","n":{cell},"how":"mouse"}},{{"do":"type","n":{cell},"text":"{text}"}}],"done":false}}"#
+    );
+    let win = board().info.win;
+    let (p, _, _) = page_pilot_on(board(), &[look, &fill, SOLVED, VERDICT]);
+    p.fake.pointer_only(win);
+    p.fake.set_capture(win, drawn_board().1);
+    p.fake.on_click("m:40", |s| {
+        if let Some(cell) = s.elements.iter_mut().find(|e| e.idx == 40) {
+            cell.label = "Sun".into();
+        }
+    });
+    p.fake.set_latency_for("type_front_text", ms(1000));
+    send(&p, input_policy(true)).await;
+    p
+}
+
+fn typed_in_front(p: &P) -> Vec<String> {
+    p.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            DriverCall::TypeFrontText { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_in_front_goes_in_stretches_under_one_lend() {
+    let p = cell_that_takes_text(FOX).await;
+    panel(&p, PLAY).await;
+    assert_eq!(
+        typed_in_front(&p),
+        ["the quick brown fox jumps over", " the lazy"],
+        "{:?}",
+        outcomes(&p)
+    );
+    // One lend for the click and one for the text.
+    assert_eq!(foreground_calls(&p), [true, false, true, false]);
+    assert!(typed(&p.fake).is_empty() && pressed(&p.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_more_is_typed_in_front_after_a_stop_or_a_withdrawn_permission() {
+    for event in [
+        input_policy(false),
+        PilotEvent::Stop {
+            agent: None,
+            t_ns: now_ns(),
+        },
+    ] {
+        let p = cell_that_takes_text(FOX).await;
+        send(
+            &p,
+            PilotEvent::UserTask {
+                text: PLAY.into(),
+                t_ns: now_ns(),
+            },
+        )
+        .await;
+        until(|| !typed_in_front(&p).is_empty()).await;
+        send(&p, event).await;
+        idle(&p).await;
+        assert_eq!(typed_in_front(&p), ["the quick brown fox jumps over"]);
+        assert_eq!(foreground_calls(&p).last(), Some(&false));
+        assert!(typed(&p.fake).is_empty() && pressed(&p.fake).is_empty());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn always_allow_can_be_revoked_while_another_agent_holds_the_screen() {
     for event in [
@@ -1147,6 +1226,8 @@ async fn disabling_always_allow_requires_a_fresh_loan_before_return() {
             tx.try_send(input_policy(false)).unwrap();
         }
     });
+    // A real read leaves the pilot time to take the setting in.
+    p.fake.set_latency_for("snapshot", ms(1));
     send(&p, input_policy(true)).await;
     type_in(&p, "Type a question and submit it with Return").await;
     until(|| bars(&p.ui).iter().any(|b| b.borrow_id.is_some())).await;

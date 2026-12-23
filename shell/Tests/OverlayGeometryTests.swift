@@ -115,8 +115,8 @@ func overlayGeometryTests() {
     }
 
     test("the overlay redraws once when the last landing pulse ends, so idle cursors stop animating") {
-        let a = Glide(from: .zero, to: CGPoint(x: 10, y: 0), startNs: 0, durationMs: 180)
-        let b = Glide(from: .zero, to: CGPoint(x: 10, y: 0), startNs: 100 * ms, durationMs: 180)
+        let a = Glide(from: .zero, to: CGPoint(x: 10, y: 0), startNs: 0, durationMs: 180, press: true)
+        let b = Glide(from: .zero, to: CGPoint(x: 10, y: 0), startNs: 100 * ms, durationMs: 180, press: true)
         expectEqual(Glide.settleDelayMs([a, b], nowNs: 50 * ms), 230 + Glide.landingMs)
         expectEqual(Glide.settleDelayMs([a, b], nowNs: (280 + UInt64(Glide.landingMs)) * ms), nil)  // all settled
         expectEqual(Glide.settleDelayMs([], nowNs: 0), nil)
@@ -147,13 +147,47 @@ func overlayGeometryTests() {
     }
 
     test("the landing pulse grows and fades out after arrival") {
-        let glide = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
+        let glide = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180, press: true)
         expectEqual(glide.landing(at: 90 * ms), nil)
         let early = glide.landing(at: 200 * ms)!, late = glide.landing(at: (180 + UInt64(Glide.landingMs) - 20) * ms)!
         expect(late > early, "it grows: \(early) → \(late)")
         expectEqual(glide.landing(at: (180 + UInt64(Glide.landingMs)) * ms), nil)
-        let still = Glide(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
-        expectEqual(still.landing(at: 200 * ms), nil, "no pulse for a cursor that did not move")
+        let typing = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
+        expectEqual(typing.landing(at: 200 * ms), nil, "no pulse without a click")
+        // A second click before the cursor arrives does not turn it back; later it pulses in place.
+        let early2 = typing.pressedAgain(nowNs: 90 * ms), late2 = glide.pressedAgain(nowNs: 900 * ms)
+        expectEqual(early2, glide)
+        expectEqual(late2.position(at: 900 * ms), glide.to)
+        expectEqual(late2.landing(at: 900 * ms), 0)
+    }
+
+    test("a click pulses once where it is made, and a second click there pulses again") {
+        let model = OverlayModel()
+        func draw(_ id: UInt64, _ when: UInt64, _ label: String = "A · Clicking Save") -> Double? {
+            let mark = Mark.ghostCursor(agent: "A", x: 10, y: 42, label: label, state: .working)
+            return model.update([id: LiveMark(mark: mark, expiresAtNs: nil)], nowNs: when * ms, durationMs: 180)
+        }
+        expectEqual(draw(1, 0), Glide.landingMs, "the first click")
+        expectEqual(draw(1, 1_000), nil, "a redraw is the same click")
+        expectEqual(draw(2, 2_000), Glide.landingMs, "the second click")
+        expect(model.drawings.first?.glide?.landing(at: 2_100 * ms) != nil, "a ring at the target")
+        expectEqual(draw(3, 3_000, "A · Typing in Save"), nil, "only a click pulses")
+    }
+
+    test("the pointer travels on from its last target during one request and starts in place in the next") {
+        let model = OverlayModel()
+        func draw(_ id: UInt64, _ x: Double, _ when: UInt64) -> CGPoint? {
+            let mark = Mark.ghostCursor(agent: "A", x: x, y: 42, label: "A · Clicking", state: .working)
+            _ = model.update([id: LiveMark(mark: mark, expiresAtNs: nil)], nowNs: when * ms, durationMs: 180,
+                             working: true)
+            return model.drawings.first?.glide?.from
+        }
+        expectEqual(draw(1, 10, 0), CGPoint(x: 10, y: 42))
+        _ = model.update([:], nowNs: 5_000 * ms, durationMs: 180, working: true)
+        expect(model.drawings.isEmpty, "the first mark faded")
+        expectEqual(draw(2, 200, 6_000), CGPoint(x: 10, y: 42), "from where it last pointed")
+        _ = model.update([:], nowNs: 11_000 * ms, durationMs: 180)
+        expectEqual(draw(3, 10, 12_000), CGPoint(x: 10, y: 42), "nothing left of the first request")
     }
 
     test("the fastest cursor setting jumps instead of gliding") {
@@ -162,7 +196,7 @@ func overlayGeometryTests() {
     }
 
     test("cursor animation ends after its landing pulse and respects Reduce Motion") {
-        let glide = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180)
+        let glide = Glide(from: .zero, to: CGPoint(x: 10, y: 10), startNs: 0, durationMs: 180, press: true)
         expect(glide.animates(at: 90 * ms, motion: true, reduceMotion: false), "travel")
         expect(glide.animates(at: 200 * ms, motion: true, reduceMotion: false), "the landing pulse")
         expect(!glide.animates(at: 90 * ms, motion: true, reduceMotion: true), "Reduce Motion")
@@ -186,7 +220,7 @@ func overlayGeometryTests() {
         let first = model.drawings
         expectEqual(draw(2, 0, 500), nil)
         expectEqual(model.drawings, first)
-        expectEqual(draw(3, 100, 600), 180 + Glide.landingMs)  // the glide, then its landing pulse
+        expectEqual(draw(3, 100, 600), 180)
         guard let moving = model.drawings.first?.glide else { return expect(false, "missing glide") }
         expectEqual(moving.from, CGPoint(x: 0, y: 42))
         expectEqual(moving.to, CGPoint(x: 100, y: 42))

@@ -853,8 +853,9 @@ pub(super) fn ground_controls(schema: &mut serde_json::Value, obs: &Observed) {
             .then_some(c.n)
         })
         .collect();
+    let sides = ["scroll_up", "scroll_down", "scroll_left", "scroll_right"];
     let scrolling =
-        |verb: &serde_json::Value| matches!(verb.as_str(), Some("scroll_up" | "scroll_down"));
+        |verb: &serde_json::Value| verb.as_str().is_some_and(|verb| sides.contains(&verb));
     for (index, kind) in variants.iter_mut().enumerate() {
         let props = &mut kind["properties"];
         if props.get("n").is_none() {
@@ -867,7 +868,7 @@ pub(super) fn ground_controls(schema: &mut serde_json::Value, obs: &Observed) {
             // scroll area appears only as read-only evidence.
             if !areas.is_empty() {
                 let mut scroll = kind.clone();
-                scroll["properties"]["do"]["enum"] = json!(["scroll_up", "scroll_down"]);
+                scroll["properties"]["do"]["enum"] = json!(sides);
                 scroll["properties"]["n"]["enum"] = json!(areas);
                 variants.insert(index + 1, scroll);
             }

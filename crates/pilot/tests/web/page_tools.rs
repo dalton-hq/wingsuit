@@ -360,6 +360,138 @@ fn board_with_a_dot() -> Vec<u8> {
     board_png(&pixels)
 }
 
+/// Every turn of the wheel over a point: where, to which side, and how many lines.
+fn wheels(p: &P) -> Vec<((f64, f64), String, u32)> {
+    p.fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            DriverCall::ScrollPoint {
+                at,
+                direction,
+                lines,
+                ..
+            } => Some((at, direction, lines)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One turn that takes the step `action` and is not done yet.
+fn step(action: &str) -> String {
+    format!(r#"{{"note":"Moving","actions":[{action}],"answer":null,"ask":null,"done":false}}"#)
+}
+
+/// A sideways scroll turns the wheel over the middle of the window, in the background.
+/// A view that moves is pushed once, one that springs back is pushed once more and hard, and one that never moves gets no third push.
+/// Breaks if the first picture after a push is trusted: a phone's page still shows its way back then.
+#[tokio::test(start_paused = true)]
+async fn a_view_that_springs_back_gets_one_hard_push() {
+    // Each case: the fewest lines that turn the page, the pushes sent, and what the next turn is told.
+    for (needs, pushes, said) in [
+        (1, vec![6], "the view moved"),
+        (100, vec![6, 250], "the view moved"),
+        (1000, vec![6, 250], "the view is where it was"),
+    ] {
+        let (page, white) = drawn_board();
+        let win = page.info.win;
+        let (p, _, llm) = page_pilot_on(page, &[&step(r#"{"do":"scroll_right"}"#), SOLVED]);
+        p.fake.set_capture(win, white.clone());
+        let fake = p.fake.clone();
+        // The page to the right, all black.
+        let next = board_png(&vec![0u8; 800 * 600 * 3]);
+        p.fake.on_scroll_point(win, move |lines| {
+            fake.set_capture(win, next.clone());
+            // A push that is too light shows the next page, then lets go of it.
+            if lines < needs {
+                let (fake, back) = (fake.clone(), white.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(400)).await;
+                    fake.set_capture(win, back);
+                });
+            }
+        });
+        panel(&p, "nyt wordle is open in safari, finish the game").await;
+        let sent: Vec<_> = pushes
+            .into_iter()
+            .map(|lines| ((400., 300.), "right".to_string(), lines))
+            .collect();
+        assert_eq!(wheels(&p), sent, "{needs}");
+        let next = observation(&llm, 1);
+        assert!(next.contains(said), "{needs}: {next}");
+    }
+}
+
+/// A scroll at a spot in the picture turns the wheel over the point it shows, up and down too.
+/// A spot outside the picture, or one given on a turn without a picture, turns nothing.
+#[tokio::test(start_paused = true)]
+async fn a_scroll_at_a_spot_goes_where_the_spot_shows() {
+    // The picture is the page's area: picture (325, 245) is (325, 325) on screen.
+    // Each case: whether the turn before asked for a picture, the spot, and where the wheel turns.
+    for (looked, at, lands) in [
+        (true, "[325,245]", Some((325., 325.))),
+        (true, "[900,245]", None),
+        (false, "[325,245]", None),
+    ] {
+        let (page, white) = drawn_board();
+        let win = page.info.win;
+        let (look, scroll) = (
+            step(r#"{"do":"look"}"#),
+            step(&format!(r#"{{"do":"scroll_down","at":{at}}}"#)),
+        );
+        // The look goes first only when the case has one.
+        let replies: Vec<&str> = if looked {
+            vec![look.as_str(), scroll.as_str(), SOLVED]
+        } else {
+            vec![scroll.as_str(), SOLVED]
+        };
+        let (p, _, _) = page_pilot_on(page, &replies);
+        p.fake.set_capture(win, white);
+        let fake = p.fake.clone();
+        p.fake.on_scroll_point(win, move |_| {
+            fake.set_capture(win, board_png(&vec![0u8; 800 * 600 * 3]))
+        });
+        panel(&p, "nyt wordle is open in safari, finish the game").await;
+        let sent: Vec<_> = lands
+            .into_iter()
+            .map(|at| (at, "down".to_string(), 6))
+            .collect();
+        assert_eq!(wheels(&p), sent, "{at} {looked}");
+    }
+}
+
+/// A numbered part longer than its window scrolls sideways by the middle of what shows of it.
+#[tokio::test(start_paused = true)]
+async fn a_numbered_part_scrolls_sideways_where_it_shows() {
+    let (mut page, white) = drawn_board();
+    let win = page.info.win;
+    // It starts at 700 and runs 1000 past the window's right edge at 800.
+    let mut strip = el(
+        72,
+        "AXButton",
+        "Photo strip",
+        wingsuit_proto::screen::Rect {
+            x: 700.,
+            y: 400.,
+            w: 1100.,
+            h: 100.,
+        },
+    );
+    strip.path = "AXWindow/AXWebArea/AXGroup/AXButton".into();
+    page.elements.push(strip);
+    // The numbers the first turn is shown.
+    let (probe, _, probe_llm) = page_pilot_on(page.clone(), &[SOLVED]);
+    panel(&probe, "nyt wordle is open in safari, finish the game").await;
+    let listed = numbers(&observation(&probe_llm, 0), "Photo strip");
+    assert_eq!(listed.len(), 1);
+    let scroll = step(&format!(r#"{{"do":"scroll_left","n":{}}}"#, listed[0]));
+    let (p, _, _) = page_pilot_on(page, &[&scroll, SOLVED]);
+    p.fake.set_capture(win, white);
+    panel(&p, "nyt wordle is open in safari, finish the game").await;
+    let (at, direction, _) = wheels(&p).swap_remove(0);
+    assert_eq!((at, direction.as_str()), ((750., 450.), "left"));
+}
+
 /// Text typed with no number after a click at a spot goes where the spot is, never into the
 /// field typed in before it. Breaks if it goes to the batch's last field: on httpbin's form in
 /// Dia the delivery time, a field with no number, was clicked at its spot and "1930" went into

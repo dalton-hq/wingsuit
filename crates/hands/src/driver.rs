@@ -271,6 +271,12 @@ pub trait Driver: Send + Sync {
 
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError>;
 
+    /// Whether the app of `win` has the keyboard focus in a password field, told by the focused element's role alone.
+    /// `None` when that does not settle it: the caller reads the window.
+    async fn secure_focus(&self, _win: WindowRef) -> Option<bool> {
+        None
+    }
+
     /// Local, exact browser window metadata only. Never log this address
     /// or fall back to a screen read, toolbar draft or page snapshot.
     async fn browser_address(&self, _win: &WindowInfo) -> Option<String> {
@@ -412,14 +418,15 @@ pub trait Driver: Send + Sync {
         Vec::new()
     }
 
-    /// Type a letter in the lent window independently of the active keyboard layout.
-    async fn type_front_letter(
+    /// Type `text` in the lent window independently of the active keyboard layout, with a pause between keys.
+    /// A call that fails may have typed a part of it.
+    async fn type_front_text(
         &self,
         _session: &str,
         _win: WindowRef,
-        _letter: char,
+        _text: &str,
     ) -> Result<ActionOutcome, DriverError> {
-        Err(DriverError::BackgroundUnsupported("literal letter".into()))
+        Err(DriverError::BackgroundUnsupported("text in front".into()))
     }
 
     /// One key (`return`) or a chord (`cmd+z`), sent to `win`.
@@ -447,6 +454,23 @@ pub trait Driver: Send + Sync {
         target: &ElementRef,
         dy: i32,
     ) -> Result<ActionOutcome, DriverError>;
+
+    /// Turns the wheel over the point `at` (global screen points) of window `win`, in the background.
+    /// `direction` is "up", "down", "left" or "right": the side whose content comes into view.
+    /// `lines` is how far.
+    /// The user's pointer never moves, and the driver never verifies what moved.
+    /// A driver without a background route refuses.
+    async fn scroll_point(
+        &self,
+        session: &str,
+        win: WindowRef,
+        at: (f64, f64),
+        direction: &str,
+        lines: u32,
+    ) -> Result<ActionOutcome, DriverError> {
+        let _ = (session, win, at, direction, lines);
+        Err(DriverError::BackgroundUnsupported("scroll".into()))
+    }
 
     /// Replace the element's value. Used for rollback, because ⌘Z cannot undo
     /// text typed through Accessibility.

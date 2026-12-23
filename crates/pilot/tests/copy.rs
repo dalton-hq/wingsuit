@@ -58,6 +58,7 @@ fn confirm_titles() {
 fn step_texts() {
     assert_eq!(step_text(ActionKind::Click, "Reply"), "Clicking Reply");
     assert_eq!(step_text(ActionKind::Type, "Body"), "Typing in Body");
+    assert_eq!(step_text(ActionKind::Type, ""), "Typing");
     assert_eq!(step_text(ActionKind::Scroll, "list"), "Scrolling list");
     assert_eq!(step_text(ActionKind::Open, "Mail"), "Opening Mail");
     assert_eq!(step_text(ActionKind::Select, "row 2"), "Selecting row 2");
