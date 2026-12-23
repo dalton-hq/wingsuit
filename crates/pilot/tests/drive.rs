@@ -20,6 +20,8 @@ mod file_tool;
 mod pages;
 #[path = "drive/reading.rs"]
 mod reading;
+#[path = "drive/repeat.rs"]
+mod repeat;
 #[path = "drive/risky.rs"]
 mod risky;
 #[path = "drive/spatial.rs"]
@@ -12261,6 +12263,7 @@ fn each_kind_of_action_carries_only_its_fields() {
             "caret_after",
             "caret_before",
             "click",
+            "click_all",
             "double_click",
             "drag",
             "file",
@@ -12293,6 +12296,7 @@ fn each_kind_of_action_carries_only_its_fields() {
         spot["properties"]["do"]["enum"],
         json!([
             "click",
+            "click_all",
             "double_click",
             "right_click",
             "mouse_click",
@@ -12343,6 +12347,10 @@ fn plain_verbs_read_as_their_action_and_option() {
         (a.verb, a.n, a.how, a.dir)
     };
     for (plain, older) in [
+        (
+            r#"{"do":"click_all","n":4}"#,
+            r#"{"do":"click","n":4,"how":"all"}"#,
+        ),
         (
             r#"{"do":"double_click","n":4}"#,
             r#"{"do":"click","n":4,"how":"double"}"#,

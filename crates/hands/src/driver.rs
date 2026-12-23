@@ -356,6 +356,13 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// Every control and link of the web page at `url` in window `win`, in the page's order, also
+    /// those a snapshot's cap leaves out. Read through Accessibility, for telling where they are:
+    /// they carry no token. None when the window shows no such page, or the browser does not tell.
+    async fn page_controls(&self, _win: WindowRef, _url: &str) -> Option<Vec<Element>> {
+        None
+    }
+
     /// The fonts of text area `el`'s text, run by run in order, read through Accessibility
     /// without moving the focus, the selection or the pointer. None when the app does not tell
     /// them, or for a password field.

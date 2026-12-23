@@ -75,6 +75,7 @@ pub(crate) mod observation;
 mod placement;
 use placement::Placement;
 mod reading;
+mod repeat;
 pub mod risky;
 pub mod show;
 mod tab;
@@ -530,7 +531,8 @@ pub struct Act {
     pub into: Option<String>,
     /// For `click`: "double" opens the element (a double-click), "right" shows its context menu
     /// (a right-click), "cmd" adds it to a selection and "shift" extends a selection to it. Each
-    /// is the driver's own press by the element.
+    /// is the driver's own press by the element. "all" clicks it and every control like it
+    /// ([`repeat`]).
     #[serde(default)]
     pub how: Option<String>,
     /// For `drag` with `n`: the number of the element to drop it on.
@@ -796,7 +798,8 @@ fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
 /// What a verb means beside the action it is read as: `(verb, read as, field, value)`. The
 /// model writes one plain verb ("double_click", "scroll_down") instead of an action and an
 /// option: fewer words a turn, and a schema small enough for the provider's grammar.
-const PLAIN_VERBS: [(&str, &str, &str, &str); 9] = [
+const PLAIN_VERBS: [(&str, &str, &str, &str); 10] = [
+    ("click_all", "click", "how", "all"),
     ("double_click", "click", "how", "double"),
     ("right_click", "click", "how", "right"),
     ("mouse_click", "click", "how", "mouse"),
@@ -876,13 +879,13 @@ pub fn drive_schema() -> Value {
                     // "mouse_click" clicks with the person's own mouse, on their yes. cmd and shift
                     // are not offered while a background press refuses them.
                     kind(
-                        &["click", "double_click", "right_click", "mouse_click", "select", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
+                        &["click", "click_all", "double_click", "right_click", "mouse_click", "select", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
                         json!({"n": n}),
                     ),
                     kind(&["type", "set", "select", "caret_before", "caret_after"], json!({"n": n, "text": string})),
                     // Picture coordinates support the same gestures as listed elements.
                     kind(
-                        &["click", "double_click", "right_click", "mouse_click", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
+                        &["click", "click_all", "double_click", "right_click", "mouse_click", "scroll_up", "scroll_down", "scroll_left", "scroll_right"],
                         json!({"at": spot}),
                     ),
                     // By numbers only: a spot drag ("at", "to_at") took the union to 16 kinds,
@@ -4157,6 +4160,8 @@ struct Scratch {
     /// with the focus, a password, a number not in the list) sent nothing. Consumed with
     /// `delivered`.
     tried: bool,
+    /// This attempt pressed every control like its target, to both ends of the view.
+    swept: bool,
 }
 
 /// Whether `e` is a document's body in `win` ([`commit::is_document_body`]).
@@ -4481,7 +4486,12 @@ fn describe(act: &Act, obs: &Observed, secrets: &[String]) -> (String, String) {
         v => v.as_str(),
     });
     let line = copy::drive_line(verb, &what);
-    let mut hist = pressed.unwrap_or(act.verb.as_str()).to_string();
+    let mut hist = match pressed {
+        Some(pressed) => pressed,
+        None if repeat::wanted(act) => "click_all",
+        None => act.verb.as_str(),
+    }
+    .to_string();
     // The words a select chose in a field, or it reads like the whole field.
     if act.verb == Verb::Select
         && let Some(words) = act.text.as_deref().filter(|t| !t.trim().is_empty())
@@ -5470,7 +5480,11 @@ async fn act_one(
     // verified document. Pixels, scroll positions and keyboard focus can
     // be stale on another Space. Never redirect them to the current Space.
     if win.other_desktop && !obs.unread {
-        if wants_mouse(act) || act.at.is_some() || act.verb == Verb::Drag || scrolls_at_a_point(act)
+        if wants_mouse(act)
+            || act.at.is_some()
+            || act.verb == Verb::Drag
+            || scrolls_at_a_point(act)
+            || repeat::wanted(act)
         {
             return present(scratch, Some(copy::MOUSE_ON_ANOTHER_DESKTOP)).await;
         }
@@ -5673,6 +5687,10 @@ async fn act_one(
             }
             drop = Some(ends.to);
             (ActionKind::Drag, ends.from, intent(ends.label))
+        }
+        Verb::Click if repeat::wanted(act) => {
+            return repeat::press_all(ctx, win, obs, act, marked, host, scratch, ticket, goal)
+                .await;
         }
         Verb::Click if act.n.is_none() && act.at.is_some() => {
             // Never turn an unknown gesture into a plain click.
@@ -8909,15 +8927,22 @@ async fn run(
         // A page that says more than the list shows: its own words, all at once.
         if obs.cut
             && obs.page
-            && let Some(said) = reading::page_words(ctx, &obs.snap).await
             && let Some(url) = web::page_address(&obs.snap, &obs.snap.info)
         {
-            let cloud = ctx
-                .llm
-                .as_ref()
-                .is_some_and(|llm| llm.uses_cloud_for(LlmRole::Plan));
-            let block = scratch.pages.block(url, mind == Mind::Deep, &said, cloud);
-            obs.text.push_str(&block);
+            let thinks = mind == Mind::Deep;
+            let block = match scratch.pages.known(url, thinks, &obs.snap) {
+                Some(block) => Some(block),
+                None => {
+                    let cloud = ctx
+                        .llm
+                        .as_ref()
+                        .is_some_and(|llm| llm.uses_cloud_for(LlmRole::Plan));
+                    reading::page_words(ctx, &obs.snap)
+                        .await
+                        .map(|said| scratch.pages.block(url, thinks, &said, cloud))
+                }
+            };
+            obs.text.push_str(&block.unwrap_or_default());
         }
         // What the file tool listed or read, or a find found, last batch: this turn only.
         if let Some(view) = scratch.shown_next.take() {
@@ -10167,8 +10192,13 @@ async fn run(
                     scratch.delivered,
                     Some(StepOutcome::Done { changed: true, .. })
                 );
-            // Neither needs a look before the batch goes on.
-            let did = if did.ok && matches!(did.flow, Flow::Look) && (only_waits || finishing_drag)
+            // Every control it was for is pressed and checked, so the audit judges the result.
+            let finishing_sweep =
+                std::mem::take(&mut scratch.swept) && plan.done && i + 1 == plan.actions.len();
+            // None of them needs a look before the batch goes on.
+            let did = if did.ok
+                && matches!(did.flow, Flow::Look)
+                && (only_waits || finishing_drag || finishing_sweep)
             {
                 Did {
                     flow: Flow::Next,

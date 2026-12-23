@@ -1,0 +1,280 @@
+//! `click_all`: one planned press lands on every control like the one the model chose, and on no
+//! other, in one model turn: past the end of the view, in a list that moves under each press,
+//! and with boxes whose state only their pixels show.
+
+use super::*;
+
+const LIST: WindowRef = WindowRef {
+    pid: 61,
+    window_id: 610,
+};
+const SIDE: f64 = 200.;
+const ROWS: usize = 12;
+/// How far a light turn of the wheel goes: no multiple of a row, as on a real page.
+const NOTCH: f64 = 100.;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Boxes that read the same on or off, in rows that fold once ticked.
+    Drawn,
+    /// Boxes that tell their state.
+    Told,
+    /// Buttons that take their row off the list.
+    Leaves,
+    /// Buttons that add to a total and stay as they are.
+    Adds,
+}
+
+/// A scrolling list with one control a row, as a window that shows five rows at a time.
+struct List {
+    kind: Kind,
+    /// Each row still there: which one, and whether it is on.
+    rows: Vec<(usize, bool)>,
+    scrolled: f64,
+    /// The rows pressed, in order.
+    pressed: Vec<usize>,
+}
+
+impl List {
+    fn height(&self, on: bool) -> f64 {
+        if on && self.kind == Kind::Drawn {
+            24.
+        } else {
+            40.
+        }
+    }
+
+    fn longest_scroll(&self) -> f64 {
+        let all: f64 = self.rows.iter().map(|(_, on)| self.height(*on)).sum();
+        (all - SIDE).max(0.)
+    }
+
+    /// The window as it reads, and as it looks.
+    fn view(&self) -> (WindowSnapshot, Vec<u8>) {
+        let side = SIDE as usize;
+        let mut pixels = vec![255u8; side * side * 4];
+        let mut dark = |x: f64, y: f64, w: f64, h: f64| {
+            for py in y.max(0.) as usize..(y + h).clamp(0., SIDE) as usize {
+                for px in x as usize..(x + w) as usize {
+                    pixels[(py * side + px) * 4..][..3].fill(20);
+                }
+            }
+        };
+        let mut total = el(0, "AXStaticText", "", r(110., 0.));
+        total.label = format!("Total {}", self.pressed.len());
+        let mut elements = vec![total];
+        let mut y = -self.scrolled;
+        for &(row, on) in &self.rows {
+            let (role, label) = match self.kind {
+                Kind::Drawn | Kind::Told => ("AXCheckBox", "Viewed"),
+                Kind::Leaves => ("AXButton", "Archive"),
+                Kind::Adds => ("AXButton", "Add one"),
+            };
+            let frame = Rect {
+                x: 20.,
+                y: y + 5.,
+                w: 14.,
+                h: 14.,
+            };
+            let mut control = el(row as u32 + 1, role, label, frame);
+            if self.kind == Kind::Told {
+                control.value = Some(if on { "1" } else { "0" }.into());
+            }
+            elements.push(control);
+            dark(20., y + 5., 14., 2.);
+            if on {
+                dark(20., y + 5., 14., 14.);
+            }
+            // Every row looks its own.
+            dark(40., y + 5., 5. + 3. * row as f64, 10.);
+            y += self.height(on);
+        }
+        let mut info = info(LIST, "Files", "test.files", "Changed files", true);
+        (info.frame.w, info.frame.h) = (SIDE, SIDE);
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, side as u32, side as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        let snap = WindowSnapshot {
+            info,
+            elements,
+            t_ns: 1,
+        };
+        (snap, png)
+    }
+}
+
+/// The loop in a [`List`] of `kind`, scrolled down by `scrolled`, with the rows in `on` on.
+fn list(
+    llm: &Arc<ScriptLlm>,
+    kind: Kind,
+    on: &[usize],
+    scrolled: f64,
+) -> (Harness, Arc<Mutex<List>>) {
+    let list = Arc::new(Mutex::new(List {
+        kind,
+        rows: (0..ROWS).map(|row| (row, on.contains(&row))).collect(),
+        scrolled,
+        pressed: Vec::new(),
+    }));
+    let h = cloud_harness(llm.clone());
+    let fake = &h.s.fake;
+    let (snap, png) = list.lock().unwrap().view();
+    fake.add_window(snap);
+    fake.set_capture(LIST, png);
+    for row in 0..ROWS {
+        let (list, driver) = (list.clone(), fake.clone());
+        fake.on_click(&format!("m:{}", row + 1), move |snap| {
+            let mut list = list.lock().unwrap();
+            list.pressed.push(row);
+            match list.kind {
+                Kind::Leaves => list.rows.retain(|(id, _)| *id != row),
+                Kind::Adds => {}
+                // A second press takes the first one back.
+                Kind::Drawn | Kind::Told => {
+                    for (id, on) in &mut list.rows {
+                        *on ^= *id == row;
+                    }
+                }
+            }
+            // A page that got shorter shows its end, never what is past it.
+            list.scrolled = list.scrolled.min(list.longest_scroll());
+            let (now, png) = list.view();
+            *snap = now;
+            driver.set_capture(LIST, png);
+        });
+    }
+    let (turned, driver) = (list.clone(), fake.clone());
+    fake.on_scroll_point(LIST, move |lines| {
+        let up = matches!(
+            driver.calls().last(),
+            Some(DriverCall::ScrollPoint { direction, .. }) if direction == "up"
+        );
+        let far = if lines >= 100 { 10. * NOTCH } else { NOTCH };
+        let mut list = turned.lock().unwrap();
+        let to = if up {
+            list.scrolled - far
+        } else {
+            list.scrolled + far
+        };
+        list.scrolled = to.clamp(0., list.longest_scroll());
+        let (now, png) = list.view();
+        driver.add_window(now);
+        driver.set_capture(LIST, png);
+    });
+    h.s.ctx
+        .leases
+        .lock()
+        .unwrap()
+        .acquire(&h.s.ctx.name, LIST)
+        .unwrap();
+    (h, list)
+}
+
+/// Looks first, so the next turn has a picture, then presses all like the control at `at`.
+fn looks_then_presses_all(at: [f64; 2]) -> Arc<ScriptLlm> {
+    let llm = ScriptLlm::new(vec![
+        says(turn("Looking", vec![act(json!({"do": "look"}))], false)),
+        says(turn(
+            "Pressing them all",
+            vec![act(json!({"do": "click_all", "at": at}))],
+            true,
+        )),
+        says(turn("All done", vec![], true)),
+        says(turn("All done", vec![], true)),
+    ]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":"all of them are on"}"#]);
+    llm
+}
+
+async fn press_them(h: &Harness, list: &Arc<Mutex<List>>) -> String {
+    let target = list.lock().unwrap().view().0.info;
+    drive(
+        &h.s.ctx,
+        &target,
+        &goal("do it for all of them"),
+        h.host.as_ref(),
+    )
+    .await;
+    let steps = marks_named(&h.s.sink, "drive.action");
+    let step = steps.iter().find(|s| s.attrs["how"] == "all");
+    step.expect("the click_all ran").attrs["outcome"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn pressed(list: &Arc<Mutex<List>>) -> Vec<usize> {
+    let mut pressed = list.lock().unwrap().pressed.clone();
+    pressed.sort_unstable();
+    pressed
+}
+
+/// Live 2026-12-23: 38 boxes of a code review took 41 model calls, one a click, and the job
+/// stopped halfway. The boxes read the same on or off, their rows fold once ticked, and the page
+/// takes a click only at its point.
+#[tokio::test(start_paused = true)]
+async fn boxes_whose_state_only_shows_are_all_ticked_in_one_turn_and_none_is_unticked() {
+    // From the top, and from the middle of the list: row 4 is at the top there.
+    for (scrolled, on) in [(0., vec![1, 6, 7]), (160., vec![9])] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, Kind::Drawn, &on, scrolled);
+        let off: Vec<usize> = (0..ROWS).filter(|row| !on.contains(row)).collect();
+        h.s.fake.pointer_only(LIST);
+        h.s.fake.points_land(LIST);
+        let said = press_them(&h, &list).await;
+        assert_eq!(pressed(&list), off, "from {scrolled}: {said}");
+        assert!(list.lock().unwrap().rows.iter().all(|(_, on)| *on));
+        assert!(said.contains(&format!("pressed {}", off.len())), "{said}");
+        assert!(said.contains("none like it is left"), "{said}");
+        // The look, the one plan, and nothing for the clicks or the scrolls between them.
+        assert_eq!(llm.requests().len(), 2, "{said}");
+        assert_eq!(mouse_asks(&h), 0, "the background was enough");
+    }
+}
+
+/// Boxes that tell their state, and buttons whose press takes their row away: by the element,
+/// each once, those out of view too.
+#[tokio::test(start_paused = true)]
+async fn controls_that_change_or_leave_are_each_pressed_once() {
+    for (kind, on) in [(Kind::Told, vec![2, 8]), (Kind::Leaves, vec![])] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, kind, &on, 0.);
+        let said = press_them(&h, &list).await;
+        let wanted: Vec<usize> = (0..ROWS).filter(|row| !on.contains(row)).collect();
+        assert_eq!(pressed(&list), wanted, "{said}");
+        assert_eq!(llm.requests().len(), 2, "{said}");
+    }
+}
+
+/// A button that stays as it was after its press is never pressed twice.
+#[tokio::test(start_paused = true)]
+async fn a_control_that_stays_the_same_is_pressed_once_and_the_model_hears_it() {
+    let llm = looks_then_presses_all([27., 12.]);
+    let (h, list) = list(&llm, Kind::Adds, &[], 0.);
+    let said = press_them(&h, &list).await;
+    assert_eq!(pressed(&list), (0..ROWS).collect::<Vec<_>>(), "{said}");
+    assert!(said.contains("look and read the same"), "{said}");
+}
+
+/// A window that takes no press in the background: the mouse is asked for once, and a no ends
+/// it there. With a yes, every one is clicked in front.
+#[tokio::test(start_paused = true)]
+async fn the_mouse_is_asked_for_once_and_only_when_the_background_does_nothing() {
+    for lent in [false, true] {
+        let llm = looks_then_presses_all([27., 12.]);
+        let (h, list) = list(&llm, Kind::Told, &[], 0.);
+        h.s.fake.pointer_only(LIST);
+        if lent {
+            *h.host.mouse.lock().unwrap() = Some(h.s.fake.clone());
+        }
+        let said = press_them(&h, &list).await;
+        assert_eq!(mouse_asks(&h), 1, "{said}");
+        let all: Vec<usize> = if lent { (0..ROWS).collect() } else { vec![] };
+        assert_eq!(pressed(&list), all, "{said}");
+        assert_eq!(said.starts_with("failed"), !lent, "{said}");
+    }
+}
