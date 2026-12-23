@@ -9675,6 +9675,7 @@ async fn run(
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
         let mut ran_steps = ran_early;
+        let placed = scratch.placements.len();
         moves.batch();
         for (i, act) in plan.actions.iter().enumerate().skip(ran_early) {
             looked_elsewhere |= matches!(act.verb, Verb::Open | Verb::Go);
@@ -9899,6 +9900,23 @@ async fn run(
             } else {
                 did
             };
+            // The drag said to finish the goal took: the audit judges where it landed.
+            let did = if did.ok
+                && plan.done
+                && i + 1 == plan.actions.len()
+                && act.verb == Verb::Drag
+                && matches!(did.flow, Flow::Look)
+                && matches!(
+                    scratch.delivered,
+                    Some(StepOutcome::Done { changed: true, .. })
+                ) {
+                Did {
+                    flow: Flow::Next,
+                    ..did
+                }
+            } else {
+                did
+            };
             // Another window now: the rest of the batch was planned on the old one's
             // observation. The next turn looks at the new one first.
             let did = if win.win != was && matches!(did.flow, Flow::Next) {
@@ -10084,20 +10102,24 @@ async fn run(
         // Every step of a batch said to finish the goal ran: the next look is its "done", for
         // the audit to judge, where there is one in the cloud, with the answer it gives; marks
         // were for the screen before the batch.
-        if plan.done
+        let finished = plan.done
             && !expects_reply
             && ran_steps == plan.actions.len()
-            && llm.uses_cloud_for(LlmRole::Plan)
-        {
+            && llm.uses_cloud_for(LlmRole::Plan);
+        if finished {
             host.progress(Progress::CheckResult);
-            // An app draws a step's result a moment after it, and the audit judges what it sees.
-            if plan.actions.last().is_some_and(|a| a.verb != Verb::Wait) {
-                tokio::select! {
-                    biased;
-                    () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
-                    () = sleep(WAIT) => {}
-                }
+        }
+        // An app draws a change a moment after it, and the audit or the next turn judges what it sees.
+        if (finished || scratch.placements.len() > placed)
+            && plan.actions.last().is_some_and(|a| a.verb != Verb::Wait)
+        {
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return DriveEnd::Cancelled,
+                () = sleep(WAIT) => {}
             }
+        }
+        if finished {
             claimed = Some(TurnAnswer {
                 actions: Vec::new(),
                 show: None,

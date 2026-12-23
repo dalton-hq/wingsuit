@@ -757,3 +757,57 @@ async fn a_wait_on_a_thin_page_reads_only_its_document() {
     assert!(!seen.is_empty());
     assert!(seen.iter().all(|s| *s == ((1600, 1000), DOCUMENT)));
 }
+
+/// An app draws a change a moment after it. With more left to do, the next turn sees it drawn.
+#[tokio::test(start_paused = true)]
+async fn the_turn_after_a_change_sees_what_it_did() {
+    let (add, up) = (["Jobs", "Add to queue"], ["Jobs", "Move up"]);
+    let llm = ScriptLlm::new(vec![
+        queueing(json!({"do": "menu", "path": add}), json!(true), false),
+        queueing(json!({"do": "menu", "path": up}), json!(true), true),
+    ]);
+    const MOVE_REPORT: &str = r#"{"requested":"","evidence":"Report is last","reason":"Moves the report","expects_reply":false,"decision":"proceed","item":"Report","destination":"Jobs","moves":true}"#;
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([ADD_REPORT, MOVE_REPORT]);
+    llm.script_verdicts(&[REPORT_FIRST]);
+    let h = placing_harness(&llm, vec![menu(&add, None), menu(&up, None)]);
+    let (target, asked) = (notes_win(), goal("Queue the report first"));
+    let draws = async {
+        while h.menus.pressed.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut listed = notes();
+        listed
+            .elements
+            .push(el(2, "AXButton", "Report, queued last", r(2., 30.)));
+        h.s.fake.add_window(listed);
+    };
+    let (out, ()) = tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), draws);
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert!(
+        llm.seen(1).contains("Report, queued last"),
+        "{}",
+        llm.seen(1)
+    );
+}
+
+/// A drag said to finish the goal takes no turn to say so again: the audit judges where it landed.
+#[tokio::test(start_paused = true)]
+async fn a_drag_that_finishes_the_goal_goes_straight_to_the_audit() {
+    let drag = json!({"do": "drag", "at": [60, 92], "to_at": [60, 32]});
+    let llm = ScriptLlm::new(vec![look(), says(turn("Moving it", vec![act(drag)], true))]);
+    llm.script_verdicts(&[r#"{"verdict":"achieved","reason":""}"#]);
+    let h = mouse_harness(llm.clone());
+    h.host
+        .lent_before
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let asked = goal("put it first");
+    let out = drive(&h.s.ctx, &mail_win(), &asked, h.host.as_ref()).await;
+    assert!(matches!(out.end, DriveEnd::Done { .. }), "{out:?}");
+    assert_eq!(drags(&h.s.fake), vec![((60.0, 92.0), (60.0, 32.0))]);
+    assert_eq!(llm.requests().len(), 2);
+    assert_eq!(llm.audits().len(), 1);
+}
