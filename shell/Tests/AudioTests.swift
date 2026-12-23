@@ -260,6 +260,62 @@ func audioTests() {
         expect(abs(error) <= 1_000_000, "onset stamped \(Double(error) / 1e6) ms from the truth")
     }
 
+    // MARK: Echo cancellation
+
+    test("a voice-processed mic keeps the cleaned channel and never the speaker's sound") {
+        // Channel 0 is the user, quiet; the other eight are Wingsuit's own voice, loud.
+        let rate = 48_000.0
+        let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 9)!
+        let user = tone(count: 48_000, freq: 440, rate: rate, amp: 0.1)
+        let own = tone(count: 48_000, freq: 1000, rate: rate, amp: 0.8)
+        func hear(_ interleaved: Bool) throws -> [Int16] {
+            let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, interleaved: interleaved,
+                                    channelLayout: layout)
+            guard let p = MicPipeline(inputFormat: fmt, voiceProcessed: true) else {
+                expect(false, "no pipeline")
+                return []
+            }
+            var chunks: [AudioChunk] = []
+            for start in stride(from: 0, to: user.count, by: 1024) {
+                let n = min(1024, user.count - start)
+                let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n))!
+                buf.frameLength = AVAudioFrameCount(n)
+                for ch in 0..<9 {
+                    for i in 0..<n {
+                        buf.floatChannelData![ch][i * buf.stride] = ch == 0 ? user[start + i] : own[start + i]
+                    }
+                }
+                chunks += try p.process(buf, captureNs: UInt64(Double(start) / rate * 1e9))
+            }
+            return (chunks + (try p.flush())).flatMap(\.samples)
+        }
+        guard let mono = MicPipeline(inputFormat: floatBuffer([0], rate: rate).format) else { return }
+        let alone = (try mono.process(floatBuffer(user, rate: rate), captureNs: 0) + (try mono.flush())).flatMap(\.samples)
+        for interleaved in [false, true] {
+            let heard = try hear(interleaved)
+            expectEqual(heard.count, alone.count)
+            // The same as a mic that heard the user alone.
+            let worst = zip(heard, alone).map { abs(Int($0) - Int($1)) }.max() ?? .max
+            expect(worst <= 40, "interleaved \(interleaved): off by \(worst)")
+        }
+    }
+
+    test("a mic whose devices refuse echo cancellation still opens") {
+        var tries: [Bool] = []
+        expect(try startCancellingEcho(true) { tries.append($0) }, "it runs")
+        expect(!(try startCancellingEcho(true) {
+            tries.append($0)
+            if $0 { throw MicError.noInputDevice }
+        }), "refused: the plain mic")
+        expect(!(try startCancellingEcho(false) { tries.append($0) }), "not asked for")
+        expectEqual(tries, [true, true, false, false])
+    }
+
+    test("the device voice processing makes is never offered as a microphone") {
+        expect(MicInputs.isVoiceProcessing("VPAUAggregateAudioDevice-0x600002d1c0a0"), "macOS's own")
+        expect(!MicInputs.isVoiceProcessing("BuiltInMicrophoneDevice"), "a real one")
+    }
+
     // MARK: Transcript assembly
 
     test("apple's transcriber runs only while the core's stt.engine says apple") {
@@ -607,6 +663,14 @@ func audioTests() {
         expect(!Speaker.enabled([:]), "off by default")
         expect(Speaker.enabled(["general.speak_confirms": .bool(true)]), "on")
         expect(!Speaker.enabled(["general.speak_confirms": .bool(false)]), "off")
+    }
+
+    test("the user's words stop the voice, and its own words never do") {
+        let stop = BarState(kind: .listening, text: "stop")
+        expect(Speaker.interrupted(by: stop, echoCancelled: true), "said over the voice")
+        expect(!Speaker.interrupted(by: stop, echoCancelled: false), "it may be hearing itself")
+        expect(!Speaker.interrupted(by: BarState(kind: .listening, text: ""), echoCancelled: true), "a noise")
+        expect(!Speaker.interrupted(by: BarState(kind: .waiting, text: "It is 44."), echoCancelled: true), "the answer")
     }
 }
 
