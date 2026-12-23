@@ -379,6 +379,47 @@ async fn only_one_item_that_just_came_up_is_clicked_by_its_words() {
     assert_eq!(mouse_clicks(&h.s.fake), [(400., 50., false)]);
 }
 
+/// The window changed while the planner thought: a menu opened there would be another item's, so
+/// nothing is clicked and the next turn sees the window as it is.
+#[tokio::test(start_paused = true)]
+async fn a_menu_is_not_opened_on_a_spot_that_changed_since_the_picture() {
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(2), menu_batch()),
+        (Duration::ZERO, says(answer_turn("I stopped."))),
+    ]);
+    llm.reviews.lock().unwrap().push_back(ADD_REPORT);
+    let (h, _) = seeing(&llm, drawn(), true);
+    let (target, asked) = (drawn().info, goal("Queue the report first"));
+    let changes = async {
+        while llm.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        *h.menus.screen.lock().unwrap() = Some(shade_png(1600, 1200, 40));
+    };
+    tokio::join!(drive(&h.s.ctx, &target, &asked, h.host.as_ref()), changes);
+    assert!(mouse_clicks(&h.s.fake).is_empty());
+    let seen = llm.seen(1);
+    assert!(seen.contains("changed since the picture"), "{seen}");
+}
+
+/// A window with nothing to press, not even its own buttons, is a view that hides its controls.
+#[tokio::test(start_paused = true)]
+async fn a_view_that_hides_its_controls_is_named_beside_its_picture() {
+    let hidden = WindowSnapshot {
+        elements: vec![],
+        ..drawn()
+    };
+    for (win, named) in [(hidden, true), (drawn(), false)] {
+        let llm = ScriptLlm::new(vec![says(answer_turn("I stopped."))]);
+        let (h, _) = seeing(&llm, win.clone(), true);
+        let asked = goal("Queue the report first");
+        drive(&h.s.ctx, &win.info, &asked, h.host.as_ref()).await;
+        let seen = llm.seen(0);
+        assert!(seen.contains("Current image"), "{seen}");
+        assert_eq!(seen.contains("lists nothing to press"), named, "{seen}");
+    }
+}
+
 /// The prompt teaches the batch for any app, and a turn's picture repeats it.
 #[test]
 fn the_prompt_opens_a_menu_and_chooses_its_item_in_one_batch() {

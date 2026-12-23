@@ -970,6 +970,9 @@ fn with_more(mut schema: Value) -> Value {
     schema
 }
 
+/// What a picture's turn adds when its window lists nothing to press.
+const NO_CONTROLS: &str = "This window lists nothing to press: it is likely a view that hides its controls, such as a player or a full-screen video. A menu command that does the whole job still works here. Only for a control it does not show, such as a search box, press escape alone first to leave the view.\n";
+
 /// What [`with_spot_drags`] tells the model.
 const SPOT_DRAGS: &str = "\nTo move something with no number, drag between two spots in this turn's image: {\"do\": \"drag\", \"at\": [312, 400], \"to_at\": [312, 260]}. To put a row of a list before another one, let go on the top edge of that one. It is often the only way to change an order the app draws itself.";
 
@@ -3469,8 +3472,14 @@ async fn decide(
         Some((png, picture)) => vec![
             Part::ImagePng(png),
             Part::Text(format!(
-                "{text}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. End the batch before any step that needs a view this image does not show, except a menu's item: open the menu and click the item by its words, both now.\n",
-                picture.size.0, picture.size.1
+                "{text}{}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. End the batch before any step that needs a view this image does not show, except a menu's item: open the menu and click the item by its words, both now.\n",
+                if !obs.page && sparse::actionable_count(&obs.snap) == 0 {
+                    NO_CONTROLS
+                } else {
+                    ""
+                },
+                picture.size.0,
+                picture.size.1
             )),
         ],
         None => vec![Part::Text(text)],
@@ -4083,6 +4092,8 @@ struct Scratch {
     more_spots: bool,
     /// The next step of this batch clicks an item by its words, in what this step opens.
     then_item: bool,
+    /// The last such step was held back, because its spot had changed since the picture.
+    spot_changed: bool,
     /// That item, looked for while the review of the batch read. `None` inside when it did not
     /// show.
     item: Option<Option<Item>>,
@@ -6882,6 +6893,15 @@ async fn click_at(
         return did;
     }
     let mut front = mouse_lent(scratch, host, win);
+    // The item is chosen without its menu being seen, so the menu must open on what the model saw.
+    // A spot that never keeps still is held back only every other time.
+    if scratch.then_item
+        && !std::mem::take(&mut scratch.spot_changed)
+        && spot_changed(ctx, win, obs, (x, y)).await
+    {
+        scratch.spot_changed = true;
+        return Did::guided(SPOT_CHANGED).looking();
+    }
     // Some pages and apps take no background click at a point, and their text can't tell. The
     // first one in a window is checked in its pixels, before a whole board goes the same way.
     // Menu and open gestures get a fresh turn without repeating the click.
@@ -7024,6 +7044,35 @@ async fn click_point(
         json!({"front": front, "spot": true, "ok": matches!(clicked, Some(Ok(())))}),
     );
     Ok(clicked)
+}
+
+/// A menu that would open on something the model did not choose.
+const SPOT_CHANGED: &str = "what was at that spot changed since the picture, so nothing was clicked. Choose again from this turn's picture";
+
+/// Whether the window's pixels around the point `x`, `y` changed since this turn's picture.
+async fn spot_changed(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    (x, y): (f64, f64),
+) -> bool {
+    let Some(read) = &obs.screen_read else {
+        return false;
+    };
+    let cut = obs.page.then_some(Cut {
+        window: obs.snap.info.frame,
+        area: read.area,
+    });
+    // About the words of one row.
+    let spot = Rect {
+        x: x - 20.,
+        y: y - 6.,
+        w: 40.,
+        h: 12.,
+    };
+    pixels(ctx, win, cut).await.is_some_and(|(now, area)| {
+        area == read.area && crate::vision::redrawn(&read.png, &now, area, spot) == Some(true)
+    })
 }
 
 /// How long a spot gets to show a click in the window's pixels.
