@@ -389,6 +389,8 @@ async fn a_spot_click_follows_what_a_scroll_moved() {
             w.model.clone(),
             true,
         )));
+        // The window's pixels are read only where a text reader is set up.
+        w.ctx.ocr = Some(Arc::new(crate::vision::FakeOcr::new(Vec::new())));
         // One button is too little to tell what the window draws.
         w.update(|s| s.elements.truncate(1));
         w.driver
