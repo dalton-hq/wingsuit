@@ -3287,16 +3287,14 @@ impl Turn {
     async fn dispatch_crew(&mut self, shares: Vec<crew::Share>, windows: &[WindowInfo]) {
         let start = usable_start(windows, &self.cfg).map(|w| w.app_name);
         let by_app = same_app(shares, |share| {
-            match share
+            share
                 .app
                 .as_deref()
                 .map(str::trim)
                 .filter(|a| !a.is_empty())
-            {
-                Some(app) => Some(app.to_owned()),
-                None => start.clone(),
-            }
-            .map(|app| app.to_lowercase())
+                .map(|app| drive::window_parts(app).map_or(app, |(name, _)| name.trim()))
+                .or(start.as_deref())
+                .map(str::to_lowercase)
         });
         let grouped: Vec<Vec<crew::Share>> = bucket(by_app, self.shared.agents.max_agents())
             .into_iter()
@@ -3458,6 +3456,13 @@ impl Turn {
         windows: &[WindowInfo],
     ) -> Result<WindowInfo, StepOutcome> {
         let blackout = self.cfg.blackout_list();
+        if drive::window_parts(app).is_some() {
+            match drive::listed_window(&self.ctx, None, app).await {
+                Ok(Some(window)) => return Ok(window),
+                Ok(None) => {}
+                Err(why) => return Err(StepOutcome::Failed(why.into())),
+            }
+        }
         if let Some(win) = front_window(windows, app) {
             if !blackout.allows(&win.bundle_id) {
                 return Err(StepOutcome::Blocked(copy::blackout(&win.app_name)));

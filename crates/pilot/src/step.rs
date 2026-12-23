@@ -1790,11 +1790,17 @@ async fn changed_in_place(
 /// A persistent window can reuse a generically named editor when the user
 /// changes the active item. Check the surrounding context as well as the field.
 pub(crate) fn same_editor_context(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
-    fn context(snap: &WindowSnapshot) -> impl Iterator<Item = (&str, &str, bool)> {
+    fn context(snap: &WindowSnapshot) -> impl Iterator<Item = (&str, &str, Option<&str>, bool)> {
         snap.elements
             .iter()
             .filter(|e| e.role == "AXHeading" || e.selected)
-            .map(|e| (e.role.as_str(), e.label.as_str(), e.selected))
+            .map(|e| {
+                let value = e
+                    .value
+                    .as_deref()
+                    .filter(|_| !commit::is_text_role(&e.role));
+                (e.role.as_str(), e.label.as_str(), value, e.selected)
+            })
     }
     context(before).eq(context(after))
 }

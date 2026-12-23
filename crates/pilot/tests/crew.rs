@@ -314,6 +314,26 @@ fn card(name: &str, app: &str, state: AgentState) -> (String, String, AgentState
 const GROCERIES: &str = "write a grocery list in Notes";
 const FLIGHTS: &str = "look up flights to Denver in Safari";
 
+#[tokio::test(start_paused = true)]
+async fn a_share_can_use_an_exact_window_but_never_launch_its_title() {
+    for (label, found) in [(r#"Notes — "Notes""#, true), (r#"Notes — "Gone""#, false)] {
+        let (p, _) = harness(
+            Brain::new()
+                .shares(&[(Some(label), GROCERIES), (Some("Safari"), FLIGHTS)])
+                .word(GROCERIES, "milk")
+                .word(FLIGHTS, "Denver flights"),
+        );
+        ask(&p, "Write my list and check flights").await;
+        assert_eq!(typed_in(&p.fake).contains(&(NOTES, "milk".into())), found);
+        assert!(
+            !p.fake
+                .calls()
+                .iter()
+                .any(|c| matches!(c, DriverCall::OpenApp { .. }))
+        );
+    }
+}
+
 // ---------------------------------------------------------------- separate tasks, separate agents
 
 #[tokio::test(start_paused = true)]

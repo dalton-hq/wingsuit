@@ -513,7 +513,9 @@ impl Choices {
             let mut line = other_window(w, typed, browser || page);
             let multiple =
                 w.app_name == current.app_name || counts.get(&w.app_name).is_some_and(|n| *n > 1);
-            if index.is_some() || page || (browser && (hits > 0 || multiple)) {
+            // A shortened document title cannot identify the original window by itself.
+            let shortened = !browser && w.title.trim().chars().count() > WINDOW_TITLE_CHARS;
+            if index.is_some() || page || shortened || (browser && (hits > 0 || multiple)) {
                 let mut hint = format!("window {}", choices.targets.len() + 1);
                 if let Some(i) = index {
                     hint.push_str(&format!(", {}", label(&frames, i)));
@@ -553,7 +555,7 @@ impl Choices {
                 .find(|t| Some(t.window.win) == best.unique)
                 .ok_or("The app name alone is ambiguous. Use the exact listed window or ask which document.")?
         } else {
-            return Ok(None);
+            return listed_window(ctx, Some(self.current), said).await;
         };
         let windows = ctx.driver.workable_windows().await.map_err(|_| STALE)?;
         let frames = ctx.driver.display_frames();
