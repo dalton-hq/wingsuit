@@ -199,10 +199,7 @@ impl Ticket {
 
 /// Whether the plan only acts: it says, asks and shares nothing that was judged from the old view.
 pub(super) fn only_acts(plan: &TurnAnswer) -> bool {
-    !plan.actions.is_empty()
-        && plan.answer.is_none()
-        && plan.ask.is_none()
-        && plan.agents.is_none()
+    !plan.actions.is_empty() && plan.answer.is_none() && plan.ask.is_none() && plan.agents.is_none()
 }
 
 /// Only explicit targets can be checked again without guessing where input would land.
