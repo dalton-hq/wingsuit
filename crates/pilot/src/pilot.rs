@@ -58,7 +58,7 @@ use crate::gate::PauseGate;
 use crate::notice::NoticeUi;
 use crate::risk::RiskCategory;
 use crate::skills::SkillStore;
-use crate::status::{AgentStatus, PilotStatus, Progress, TASK_HISTORY, TaskRecord};
+use crate::status::{AgentStatus, PanelGoal, PilotStatus, Progress, TASK_HISTORY, TaskRecord};
 use crate::step::{self, StepOutcome};
 use crate::sysprompt;
 use crate::text::words;
@@ -271,6 +271,23 @@ struct Board {
     generation: u64,
 }
 
+impl Board {
+    fn clear_agents(&mut self) {
+        self.generation += 1;
+        self.status.agents.clear();
+        self.status.progress.clear();
+    }
+
+    fn assign_share(&mut self, name: &str, share: &crew::Share) {
+        self.status.progress.remove(name);
+        let card = Shared::agent(&mut self.status, name);
+        card.goal = Some(PanelGoal::new(&share.goal));
+        card.win = None;
+        card.app.clear();
+        card.title.clear();
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LineRef {
     generation: u64,
@@ -354,6 +371,7 @@ struct DriveAsk {
     cancel: CancellationToken,
     /// The goal, with any earlier questions and replies.
     goal: String,
+    panel_goal: PanelGoal,
     question: String,
     target: ReplyTarget,
     /// When the question went up ([`wingsuit_proto::clock::now_ns`]). Words
@@ -426,6 +444,7 @@ impl Shared {
         }
         status.agents.push(AgentStatus {
             name: name.to_string(),
+            goal: None,
             app: String::new(),
             win: None,
             state: AgentState::Working,
@@ -438,11 +457,9 @@ impl Shared {
     /// A new request: a fresh panel.
     fn new_request(&self, you_said: &str, interactive: bool) {
         self.board(|b| {
-            b.generation += 1;
+            b.clear_agents();
             b.status.interactive = interactive;
             b.status.you_said = you_said.to_string();
-            b.status.agents.clear();
-            b.status.progress.clear();
             b.status.outcomes.clear();
         });
     }
@@ -453,6 +470,10 @@ impl Shared {
 
     fn set_busy(&self, busy: bool) {
         self.board(|b| b.status.busy = busy);
+    }
+
+    fn show_goal(&self, name: &str, goal: PanelGoal) {
+        self.board(|b| Self::agent(&mut b.status, name).goal = Some(goal));
     }
 
     fn card(&self, name: &str, win: &WindowInfo, cfg: &PilotConfig) {
@@ -2020,7 +2041,9 @@ impl Controller {
         {
             let leases = self.shared.agents.leases();
             let mut leases = lock(&leases);
-            if !leases.worked(win) {
+            // While the agent has its window in front for a moment, keys and clicks meant for the
+            // person's own app land there. They change the view and never take the window back.
+            if !leases.worked(win) || self.shared.agents.has_screen(&holder) {
                 leases.scrolled(win);
                 return;
             }
@@ -2222,6 +2245,10 @@ impl Turn {
         if !wait_all(&after, self.cancel()).await {
             return;
         }
+        // Queued turns reuse agent letters only after the previous turn has released them.
+        if !shared.status.borrow().agents.is_empty() {
+            shared.board(Board::clear_agents);
+        }
         if self.task.is_none() {
             shared.agents.start_user_turn(self.seat);
         }
@@ -2291,6 +2318,7 @@ impl Turn {
                 return;
             }
             *lock(&self.shared.drive_ask) = None;
+            self.shared.show_goal(self.name(), ask.panel_goal);
             let goal = format!(
                 "{}\nYou asked: {}\nThey answered: {}",
                 ask.goal,
@@ -2346,6 +2374,8 @@ impl Turn {
         if self.gated && !self.for_me().await {
             return;
         }
+        let goal = PanelGoal::new(&self.text);
+        self.shared.show_goal(self.name(), goal);
         lock(&self.shared.last_agents).clear();
         let windows = match list_windows(&self.shared, self.cancel()).await {
             Ok(w) => w,
@@ -3176,12 +3206,22 @@ impl Turn {
 
     fn remember_question(&self, goal: String, question: &str, target: ReplyTarget) {
         if self.task.is_none() {
+            let panel_goal = self
+                .shared
+                .status
+                .borrow()
+                .agents
+                .iter()
+                .find(|a| a.name == self.name())
+                .and_then(|a| a.goal)
+                .unwrap_or_else(|| PanelGoal::new(&self.text));
             self.ui.remember_question(DriveAsk {
                 agent: self.name().to_owned(),
                 utterance: self.utterance,
                 shell: self.shared.shell.subscribe(),
                 cancel: self.cancel().clone(),
                 goal,
+                panel_goal,
                 question: question.into(),
                 target,
                 asked_at: wingsuit_proto::clock::now_ns(),
@@ -3262,6 +3302,15 @@ impl Turn {
             .into_iter()
             .map(|groups| groups.into_iter().flatten().collect())
             .collect();
+        let names: Vec<String> = (0..grouped.len()).map(copy::agent_name).collect();
+        // The cards in order, whichever agent gets going first.
+        self.shared.board(|b| {
+            for (name, shares) in names.iter().zip(&grouped) {
+                if let Some(share) = shares.first() {
+                    b.assign_share(name, share);
+                }
+            }
+        });
         if grouped.len() <= 1 {
             let shares = grouped.into_iter().next().unwrap_or_default();
             let _end = self.run_shares(shares, windows).await;
@@ -3269,7 +3318,6 @@ impl Turn {
         }
         // Parallel agents never take the screen. Each one works in its own window.
         self.open_mode = OpenMode::Background;
-        let names: Vec<String> = (0..grouped.len()).map(copy::agent_name).collect();
         let group = self.start_group(&names);
         let mut mine = Vec::new();
         let mut joins = Vec::new();
@@ -3338,6 +3386,7 @@ impl Turn {
                 break;
             }
             if i > 0 {
+                self.shared.board(|b| b.assign_share(self.name(), &share));
                 match list_windows(&self.shared, self.cancel()).await {
                     Ok(found) => windows = found,
                     Err(None) => break,
@@ -3452,12 +3501,6 @@ impl Turn {
         *lock(&self.shared.addressed) = None;
         let group = Arc::new(Group::new(names));
         *lock(&self.shared.group) = Some(group.clone());
-        // The cards in order, whichever agent gets going first.
-        self.shared.board(|b| {
-            for n in names {
-                Shared::agent(&mut b.status, n);
-            }
-        });
         self.ui.join(group.clone());
         group
     }
@@ -3806,6 +3849,9 @@ impl drive::DriveHost for PanelHost<'_> {
             );
         }
         let words = texts(&said);
+        if let Some(goal) = words.iter().rev().find_map(|s| PanelGoal::change(s)) {
+            self.turn.shared.show_goal(self.turn.name(), goal);
+        }
         lock(&self.added).extend(said);
         words
     }
@@ -4592,6 +4638,7 @@ mod tests {
                 shell: shell.subscribe(),
                 cancel: CancellationToken::new(),
                 goal: format!("Choose a color in {name}"),
+                panel_goal: PanelGoal::new("Choose a color"),
                 question: question.into(),
                 target: ReplyTarget::Window(window(name, id, false)),
                 asked_at: 0,

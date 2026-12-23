@@ -24,9 +24,32 @@ struct Given {
     /// Which model: each has its own first look.
     deep: bool,
     words: HashSet<String>,
+    /// How many characters the page said.
+    length: usize,
+}
+
+/// Where the words of a page are, for a model that had them.
+fn searchable(length: usize) -> String {
+    format!(
+        "<page_text>\nThe page says more than <text> shows ({length} characters). {{\"do\": \"find\", \"text\": \"words, other words\"}} reads all of it for the places that have them.\n</page_text>\n"
+    )
 }
 
 impl Pages {
+    /// The `<page_text>` block for page `url` without reading its words again: this model had
+    /// them, and what `snap` shows of the page is still mostly what they said. A long page takes
+    /// a second or two to read, on every turn that changed anything on it.
+    pub(super) fn known(&self, url: &str, deep: bool, snap: &WindowSnapshot) -> Option<String> {
+        let given = self.0.iter().find(|g| g.url == url && g.deep == deep)?;
+        let shown: Vec<String> = snap
+            .elements
+            .iter()
+            .filter(|e| e.path.contains("AXWebArea/"))
+            .filter_map(said_by)
+            .collect();
+        (!mostly_new(&given.words, &vocabulary(&shown.join(" ")))).then(|| searchable(given.length))
+    }
+
     /// The `<page_text>` block for page `url`, which says `text`: all of it when this model
     /// hasn't had it yet or most of it is new, else how to read it.
     pub(super) fn block(&mut self, url: &str, deep: bool, text: &str, cloud: bool) -> String {
@@ -35,9 +58,7 @@ impl Pages {
         let given = self.0.iter().position(|g| g.url == url && g.deep == deep);
         let had = given.is_some_and(|i| !mostly_new(&self.0[i].words, &words));
         if had || !cloud {
-            return format!(
-                "<page_text>\nThe page says more than <text> shows ({length} characters). {{\"do\": \"find\", \"text\": \"words, other words\"}} reads all of it for the places that have them.\n</page_text>\n"
-            );
+            return searchable(length);
         }
         if let Some(i) = given {
             self.0.remove(i);
@@ -46,6 +67,7 @@ impl Pages {
             url: url.to_owned(),
             deep,
             words,
+            length,
         });
         let (head, shown) = if length > PAGE_CHARS {
             (
