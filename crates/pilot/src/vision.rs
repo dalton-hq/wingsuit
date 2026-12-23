@@ -98,20 +98,22 @@ pub fn fit_for_claude(png: &[u8]) -> Option<(Vec<u8>, (u32, u32))> {
     Some((encode_rgba(&small, tw, th)?, (tw, th)))
 }
 
-/// The long edge of a turn's picture, in pixels. Models aimed at a full-screen window's rows and
-/// buttons as well at this size as at twice the pixels, and answered sooner.
+/// The long edge of a turn's picture, in pixels.
+/// Models aimed at a full-screen window's rows and buttons as well at this size as at twice the pixels, and answered sooner.
 const TURN_EDGE: u32 = 1600;
 
-/// The picture of `area` a planner's turn or an audit gets, with its size: about a pixel per
-/// screen point, never more than [`claude_size`] and never blown up. `None` for an unreadable
-/// PNG.
+/// The picture of `area` a planner's turn or an audit gets, with its size: about a pixel per screen point, never more than [`claude_size`] and never blown up.
+/// `None` for an unreadable PNG.
 pub fn fit_for_turn(png: &[u8], area: Rect) -> Option<(Vec<u8>, (u32, u32))> {
     let (w, h) = png_size(png)?;
+    // The window's longer side in screen points.
     let points = area.w.max(area.h).ceil() as u32;
     let edge = f64::from(points.max(TURN_EDGE));
+    // Never above 1, so a small picture is not blown up.
     let scale = (edge / f64::from(w.max(h).max(1))).min(1.0);
     let small = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
     let size = claude_size(small(w), small(h));
+    // It already has the right size.
     if size == (w, h) {
         return Some((png.to_vec(), size));
     }
@@ -228,9 +230,10 @@ pub(crate) fn click_shows(
     Some(near * 200 > near_all || far * 50 > w * h)
 }
 
-/// Whether `area` looks different in two captures of `window`, all in screen points: other text or
-/// another background, not a pixel of smoothing. `None` when the two can't be compared.
+/// Whether `area` looks different in two captures of `window`, all in screen points: other text or another background, not a pixel of smoothing.
+/// `None` when the two can't be compared.
 pub(crate) fn redrawn(before: &[u8], after: &[u8], window: Rect, area: Rect) -> Option<bool> {
+    // A resized window can't be compared pixel by pixel.
     if png_size(before)? != png_size(after)? {
         return None;
     }
@@ -240,21 +243,25 @@ pub(crate) fn redrawn(before: &[u8], after: &[u8], window: Rect, area: Rect) -> 
     );
     let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
     let changed = pixels.filter(|(p, q)| differs(p, q)).count();
+    // One pixel in fifty is more than smoothing.
     Some(changed * 50 > a.len() / 4)
 }
 
 /// Whether two captures of a window look the same but for a caret, a clock or a progress bar.
 /// False when they can't be compared.
 pub(crate) fn looks_same(before: &[u8], after: &[u8]) -> bool {
+    // The same bytes need no decoding.
     if before == after {
         return true;
     }
+    // A resized window looks different.
     if png_size(before) != png_size(after) {
         return false;
     }
     decode_rgba(before)
         .zip(decode_rgba(after))
         .is_some_and(|(a, b)| {
+            // One pixel in five hundred is still a caret or a clock.
             let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
             pixels.filter(|(p, q)| differs(p, q)).count() * 500 <= a.len() / 4
         })

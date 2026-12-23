@@ -1,5 +1,4 @@
-//! Turns the loop saves: a box filled in one batch, a menu's item chosen in the batch that opens
-//! it, a thin window seen on every turn, and a wait that also reads what a thin window draws.
+//! Turns the loop saves: a box filled in one batch, a menu's item chosen in the batch that opens it, a thin window seen on every turn, and a wait that also reads what a thin window draws.
 
 use wingsuit_pilot::drive::{DRAWN_WAIT, DRIVE_PROMPT, WAIT};
 use wingsuit_pilot::vision::{FakeOcr, Ocr};
@@ -12,8 +11,7 @@ const DRAWN: WindowRef = WindowRef {
     window_id: 410,
 };
 
-/// A window that draws its own content: its tree tells one button, and its search box shows
-/// only in the pixels.
+/// A window that draws its own content: its tree tells one button, and its search box shows only in the pixels.
 fn drawn() -> WindowSnapshot {
     WindowSnapshot {
         info: info(DRAWN, "Canvas", "test.canvas", "Library", true),
@@ -22,8 +20,7 @@ fn drawn() -> WindowSnapshot {
     }
 }
 
-/// The loop in `win`, leased, with a 2× screenshot, OCR that reads "Row 1: C A T", and a host
-/// that lends the person's mouse.
+/// The loop in `win`, leased, with a 2× screenshot, OCR that reads "Row 1: C A T", and a host that lends the person's mouse.
 fn seeing(llm: &Arc<ScriptLlm>, win: WindowSnapshot, cloud: bool) -> (Harness, Arc<RecordingOcr>) {
     let mut h = harness(PilotConfig::default(), llm.clone(), vec![]);
     let ocr = Arc::new(RecordingOcr::default());
@@ -44,8 +41,7 @@ fn seeing(llm: &Arc<ScriptLlm>, win: WindowSnapshot, cloud: bool) -> (Harness, A
     (h, ocr)
 }
 
-/// A box with no number is clicked, typed into and waited on in one planner turn, and the next
-/// turn sees the window as it is after the wait.
+/// A box with no number is clicked, typed into and waited on in one planner turn, and the next turn sees the window as it is after the wait.
 #[tokio::test(start_paused = true)]
 async fn a_box_seen_only_in_the_picture_is_filled_in_one_turn() {
     let llm = ScriptLlm::new(vec![
@@ -90,8 +86,7 @@ async fn a_box_seen_only_in_the_picture_is_filled_in_one_turn() {
     assert_eq!(images(&reqs[1].1), [(1600, 1200)]);
 }
 
-/// A plain wait in a window that only draws what it shows ends once it looks different, and never
-/// goes on for long when it does not.
+/// A plain wait in a window that only draws what it shows ends once it looks different, and never goes on for long when it does not.
 #[tokio::test(start_paused = true)]
 async fn a_plain_wait_in_a_drawn_window_ends_when_its_results_show() {
     let took = async |shows: Option<Duration>| {
@@ -119,8 +114,7 @@ async fn a_plain_wait_in_a_drawn_window_ends_when_its_results_show() {
     assert!(still < DRAWN_WAIT + WAIT, "{still:?}");
 }
 
-/// A Return the window's text says nothing of is told by the next picture: the run goes on, the
-/// key is pressed once, and the wait planned after it still runs.
+/// A Return the window's text says nothing of is told by the next picture: the run goes on, the key is pressed once, and the wait planned after it still runs.
 #[tokio::test(start_paused = true)]
 async fn a_return_in_a_drawn_window_is_checked_in_the_next_picture() {
     let llm = ScriptLlm::new(vec![
@@ -167,8 +161,8 @@ fn the_prompt_fills_a_box_with_no_number_in_one_batch() {
     );
 }
 
-/// A window whose tree says little is seen on the first turn, so no turn goes to a look. Its
-/// words are read beside the turn, from the same capture.
+/// A window whose tree says little is seen on the first turn, so no turn goes to a look.
+/// Its words are read beside the turn, from the same capture.
 #[tokio::test(start_paused = true)]
 async fn a_thin_window_is_seen_on_the_first_turn_from_one_capture() {
     let llm = ScriptLlm::new(vec![says(answer_turn("The first row reads CAT."))]);
@@ -287,8 +281,7 @@ fn menu_batch() -> Turn {
     says(plan)
 }
 
-/// Runs `llm` in the drawn window, where a right-click opens a menu with `menu`'s lines, and
-/// returns where it clicked.
+/// Runs `llm` in the drawn window, where a right-click opens a menu with `menu`'s lines, and returns where it clicked.
 async fn with_menu(
     llm: &Arc<ScriptLlm>,
     menu: Vec<TextBox>,
@@ -310,8 +303,7 @@ async fn with_menu(
     (mouse_clicks(&h.s.fake), out)
 }
 
-/// One turn opens the menu and chooses the item, and the review sees both before the item is
-/// clicked.
+/// One turn opens the menu and chooses the item, and the review sees both before the item is clicked.
 #[tokio::test(start_paused = true)]
 async fn a_menu_s_item_is_chosen_by_its_words_in_the_turn_that_opens_the_menu() {
     let llm = ScriptLlm::new(vec![menu_batch()]);
@@ -347,8 +339,7 @@ async fn a_vetoed_menu_item_is_never_clicked() {
     assert!(seen.contains("That row is another report"), "{seen}");
 }
 
-/// No item, two of them, or one that was there before the menu opened: nothing is chosen, and the
-/// next turn sees the menu.
+/// No item, two of them, or one that was there before the menu opened: nothing is chosen, and the next turn sees the menu.
 #[tokio::test(start_paused = true)]
 async fn only_one_item_that_just_came_up_is_clicked_by_its_words() {
     let item = |y| line_at("Add to jobs", y);
@@ -379,8 +370,7 @@ async fn only_one_item_that_just_came_up_is_clicked_by_its_words() {
     assert_eq!(mouse_clicks(&h.s.fake), [(400., 50., false)]);
 }
 
-/// The window changed while the planner thought: a menu opened there would be another item's, so
-/// nothing is clicked and the next turn sees the window as it is.
+/// The window changed while the planner thought: a menu opened there would be another item's, so nothing is clicked and the next turn sees the window as it is.
 #[tokio::test(start_paused = true)]
 async fn a_menu_is_not_opened_on_a_spot_that_changed_since_the_picture() {
     let llm = ScriptLlm::slow(vec![
@@ -533,8 +523,7 @@ async fn on_this_mac_a_thin_window_starts_without_a_picture() {
     );
 }
 
-/// No lease, or no macOS permission: the first turn goes on from the text, and a capture that
-/// failed is not tried again for the picture.
+/// No lease, or no macOS permission: the first turn goes on from the text, and a capture that failed is not tried again for the picture.
 #[tokio::test(start_paused = true)]
 async fn a_window_that_may_not_be_captured_starts_without_a_picture() {
     for leased in [true, false] {
@@ -620,8 +609,7 @@ impl Ocr for Reads {
     }
 }
 
-/// Runs one `wait` in the drawn window, whose pixels `ocr` reads, stopped after `stop` when
-/// there is one: how the run ended, what the wait said, and how long it all took.
+/// Runs one `wait` in the drawn window, whose pixels `ocr` reads, stopped after `stop` when there is one: how the run ended, what the wait said, and how long it all took.
 async fn waited(
     wait: serde_json::Value,
     ocr: Arc<dyn Ocr>,
@@ -648,8 +636,7 @@ async fn waited(
     (out.end, said, took)
 }
 
-/// Words that show only in the pixels end the wait as soon as they are read there, and nothing
-/// else that was read is told.
+/// Words that show only in the pixels end the wait as soon as they are read there, and nothing else that was read is told.
 #[tokio::test(start_paused = true)]
 async fn a_wait_ends_on_words_a_thin_window_only_draws() {
     let ocr = Arc::new(FakeOcr::new(vec![line("Night Train"), line("3:41")]));

@@ -262,8 +262,9 @@ struct BarContent: View {
         }
     }
 
-    /// The words of the running step, cross-fading in place. They truncate inside the pill's one
-    /// width. In the text ink: grey would read as disabled.
+    /// The words of the running step, cross-fading in place.
+    /// They truncate inside the pill's one width.
+    /// In the text ink: grey would read as disabled.
     private func workWords(_ text: String) -> some View {
         ZStack(alignment: .leading) {
             Text(text)
@@ -314,18 +315,21 @@ struct BarContent: View {
 
 /// How long the request has run, small and quiet. VoiceOver skips it.
 struct WorkClock: View {
+    /// When the work began (shell clock), or nil with no work running.
     var startNs: UInt64?
     @Environment(\.motion) private var motion
 
     /// A shorter wait needs no number.
     static let afterNs: UInt64 = 3_000_000_000
 
+    /// The time to show, or nil while it is too early for one.
     static func text(since start: UInt64?, now: UInt64) -> String? {
         guard let start, now >= start, now - start >= afterNs else { return nil }
         return PanelText.elapsed(since: start, now: now)
     }
 
     var body: some View {
+        // Reduce Motion and snapshots get no ticking clock.
         if motion, startNs != nil {
             TimelineView(.periodic(from: .now, by: 1)) { _ in label }
         } else {

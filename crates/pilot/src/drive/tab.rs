@@ -118,10 +118,13 @@ impl Moves {
 /// How the loop looks at the window this turn.
 #[derive(Clone)]
 pub(super) struct Looking {
+    /// What the last `look` action saw, as text.
     pub(super) look: Option<String>,
+    /// Whether the turn lists more of the window, after a setback.
     pub(super) wide: bool,
+    /// Whether the screen's words are read even when the tree is full.
     pub(super) read_screen: bool,
-    /// See [`super::observe`].
+    /// Whether the planner sees a thin window's picture instead of its words.
     pub(super) pictured: bool,
     /// Whether a page that can't be read is given time. Not again on the turns right after one.
     pub(super) patient: bool,

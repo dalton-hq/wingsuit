@@ -23,9 +23,9 @@ enum PillMetrics {
     /// The pill's one width while an agent works, so Stop stays in place between steps.
     static let workWidth: CGFloat = 304
 
-    /// The pill's width for `state`, measured from its content before the pill animates to it: idle is
-    /// exactly the three-button row; work has one width; every other state is its content's natural
-    /// width, in whole points.
+    /// The pill's width for `state`, measured from its content before the pill animates to it.
+    /// Idle is exactly the three-button row, and work has one width.
+    /// Every other state is its content's natural width, in whole points.
     @MainActor
     static func width(for state: BarState) -> CGFloat {
         guard !state.isDock else { return DockLayout.size.width }
@@ -82,6 +82,7 @@ struct PillView: View {
     var countdown: Countdown? = nil
     var micOpen = false
     var tone: PillTone = .normal
+    /// When the running work began, for the seconds beside its words.
     var workStartedNs: UInt64? = nil
     var orientation: PillOrientation = .horizontal
     var width: CGFloat? = nil
@@ -142,6 +143,7 @@ final class PillModel: ObservableObject {
     @Published var countdown: Countdown?
     @Published var micOpen = false
     @Published var tone: PillTone = .normal
+    /// When the running work began, for the seconds beside its words.
     @Published var workStartedNs: UInt64?
     @Published var orientation: PillOrientation = .horizontal
     @Published var width: CGFloat = DockLayout.size.width

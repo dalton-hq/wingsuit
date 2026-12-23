@@ -65,8 +65,8 @@ pub enum Progress {
     /// Reviews where the planned actions would land before they run.
     CheckTarget,
     CheckResult,
-    /// The final check confirmed the task. The end of the request reads it, and it keeps the
-    /// words of the check it ends.
+    /// The final check confirmed the task.
+    /// The end of the request reads it, and it keeps the words of the check it ends.
     Confirmed,
     /// Every model is cooling down after transient errors; the loop waits, then plans again.
     WaitModel,

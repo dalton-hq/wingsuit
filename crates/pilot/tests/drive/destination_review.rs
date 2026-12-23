@@ -717,8 +717,8 @@ fn retitled_in_review(h: &Harness, llm: &Arc<ScriptLlm>, win: WindowRef) {
 
 const ADDS: &str = r#"{"requested":"","evidence":"The button adds it","reason":"Adds the file","expects_reply":false,"decision":"proceed","item":"file","destination":"Design review"}"#;
 
-/// An app can put what is playing in its title. Only an approval that named a destination, or
-/// one for an editor, rests on that title.
+/// An app can put what is playing in its title.
+/// Only an approval that named a destination, or one for an editor, rests on that title.
 #[tokio::test(start_paused = true)]
 async fn a_title_change_ends_only_an_approval_that_rests_on_it() {
     const NAMED: &str = r#"{"requested":"Design review","evidence":"Design review","reason":"Adds the file","expects_reply":false,"decision":"proceed","item":"file","destination":"Design review"}"#;
@@ -749,8 +749,7 @@ async fn a_title_change_ends_only_an_approval_that_rests_on_it() {
     }
 }
 
-/// A press on a page is checked against the page's title as well, so it goes by the one the
-/// page has when the review ends.
+/// A press on a page is checked against the page's title as well, so it goes by the one the page has when the review ends.
 #[tokio::test(start_paused = true)]
 async fn a_page_that_takes_another_title_in_a_review_still_gets_the_press() {
     let llm = ScriptLlm::new(vec![place_with("Later"), says(answer_turn("Checked."))]);

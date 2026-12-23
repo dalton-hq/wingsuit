@@ -294,8 +294,7 @@ async fn words_said_while_the_driver_tells_of_a_focused_password_field_are_refus
     assert_eq!(snapshots_of(&p.fake, NOTES), 0);
 }
 
-/// When the driver knows the focus, the check reads no window: one read fewer than when it does
-/// not.
+/// When the driver knows the focus, the check reads no window: one read fewer than when it does not.
 #[tokio::test(start_paused = true)]
 async fn words_said_while_the_driver_tells_of_no_password_field_go_on_without_a_read() {
     let mut reads = Vec::new();

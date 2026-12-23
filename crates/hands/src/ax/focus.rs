@@ -83,17 +83,19 @@ fn read(win: WindowRef, deadline: Instant) -> Option<(String, Rect)> {
     (frame.w > 0. && frame.h > 0. && Instant::now() <= deadline).then_some((role, frame))
 }
 
-/// Whether the app of `win` has the keyboard focus in a password field. Reads the focused
-/// element's role and subrole only, never its contents or name.
+/// Whether the app of `win` has the keyboard focus in a password field.
+/// Reads the focused element's role and subrole only, never its contents or name.
 pub(crate) fn secure(win: WindowRef, deadline: Instant) -> Option<bool> {
     let read = viewport::Read(deadline);
     let app = AxMenus::new(win.pid, viewport::BUDGET).ok()?;
     let field = read.get(&app.app, "AXFocusedUIElement")?;
+    // Focus in another app tells nothing about this one.
     if owner(&read, &field)? != win.pid {
         return None;
     }
     let role = read.text(&field, "AXRole")?;
     read.prepare(&field)?;
+    // No subrole is an answer. A failed read is not.
     let subrole = match attr(&field, "AXSubrole").ok()? {
         Some(subrole) => Some(borrowed_string(subrole.0)?),
         None => None,
@@ -109,10 +111,10 @@ pub(crate) fn secure(win: WindowRef, deadline: Instant) -> Option<bool> {
     Some(secure)
 }
 
-/// What the role and subrole of the focused element settle: a password field, or a control that
-/// takes no text. A plain text field may be a PIN box by its name, and a page or a group may
-/// only hold the field with the focus: neither is settled.
+/// What the role and subrole of the focused element settle: a password field, or a control that takes no text.
+/// A plain text field may be a PIN box by its name, and a page or a group may only hold the field with the focus: neither is settled.
 fn settled(role: &str, subrole: Option<&str>) -> Option<bool> {
+    // Controls that take no typed text.
     const NO_TEXT: [&str; 9] = [
         "AXButton",
         "AXCheckBox",
@@ -124,6 +126,7 @@ fn settled(role: &str, subrole: Option<&str>) -> Option<bool> {
         "AXSlider",
         "AXTable",
     ];
+    // macOS marks a password field by its role or its subrole.
     if role == "AXSecureTextField" || subrole == Some("AXSecureTextField") {
         return Some(true);
     }

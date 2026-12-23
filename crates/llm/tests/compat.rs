@@ -209,8 +209,7 @@ async fn strict_mode_gets_kinds_of_an_object_as_one_flat_object() {
     );
 }
 
-/// OpenAI's strict mode takes the union as it is, so its models write only the fields of the
-/// kind they chose.
+/// OpenAI's strict mode takes the union as it is, so its models write only the fields of the kind they chose.
 #[tokio::test]
 async fn openai_gets_kinds_of_an_object_as_they_are() {
     let server = MockServer::start().await;

@@ -556,8 +556,9 @@ async fn a_polite_app_request_cannot_become_text_in_the_current_editor() {
 
 const ACHIEVED: &str = r#"{"verdict":"achieved","reason":"it shows"}"#;
 
-/// "Done" needs the final check's own yes. A check with no answer leaves the pill at rest. In
-/// Always mode the word sits beside the microphone, never in place of the person's speech.
+/// "Done" needs the final check's own yes.
+/// A check with no answer leaves the pill at rest.
+/// In Always mode the word sits beside the microphone, never in place of the person's speech.
 #[tokio::test(start_paused = true)]
 async fn the_pill_says_done_only_when_the_final_check_confirmed_it() {
     for (script, word) in [

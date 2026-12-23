@@ -249,11 +249,13 @@ fn least_unsaid(model: &str) -> bool {
 /// Whether `provider`'s `model` takes a marked cache breakpoint: OpenAI's GPT-5.6 and later.
 /// A name without a readable version does not count, as an unsupported field can fail the request.
 fn takes_breakpoint(provider: &str, model: &str) -> bool {
+    // Only the GPT names carry a version to compare.
     let Some(name) = model.strip_prefix("gpt-") else {
         return false;
     };
     let version = name.split_once('-').map_or(name, |(version, _)| version);
     let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    // Anything but two numbers counts as unknown.
     let parsed = major.parse::<u32>().ok().zip(minor.parse::<u32>().ok());
     provider == "openai" && parsed.is_some_and(|version| version >= (5, 6))
 }
@@ -379,6 +381,7 @@ fn build_body(
         // The automatic breakpoint ends at the latest message, which changes every turn.
         json!([{"type": "text", "text": req.system, "prompt_cache_breakpoint": {"mode": "explicit"}}])
     } else {
+        // Every other model takes plain text.
         json!(req.system)
     };
     let mut messages = vec![json!({"role": "system", "content": system})];
@@ -423,6 +426,7 @@ fn build_body(
         body.insert("stream_options".into(), json!({"include_usage": true}));
     }
     if let Some(schema) = &req.json_schema {
+        // The others need the kinds as one flat object.
         let schema = if takes_kinds(p.name) {
             schema.clone()
         } else {
@@ -445,16 +449,14 @@ fn build_body(
     Ok(Value::Object(body))
 }
 
-/// Whether `provider` takes a union of closed objects in strict mode. OpenAI's GPT-5.4 to GPT-6.2
-/// models were checked live.
+/// Whether `provider` takes a union of closed objects in strict mode.
+/// OpenAI's GPT-5.4 to GPT-6.2 models were checked live.
 fn takes_kinds(provider: &str) -> bool {
     provider == "openai"
 }
 
-/// Claude and OpenAI get one closed object per kind of thing (an `anyOf` of them), so they write
-/// only the fields that kind takes. Not every compatible provider takes such a union in strict
-/// mode, so the others get it as one closed object: the kinds' string enums merged, every other
-/// field required and nullable.
+/// Claude and OpenAI get one closed object per kind of thing (an `anyOf` of them), so they write only the fields that kind takes.
+/// Not every compatible provider takes such a union in strict mode, so the others get it as one closed object: the kinds' string enums merged, every other field required and nullable.
 fn flat_kinds(schema: &Value) -> Value {
     match schema {
         Value::Object(map) => {
@@ -583,11 +585,17 @@ fn parse_completion(v: &Value) -> Result<LlmResponse, LlmError> {
 /// Folds `chat.completion.chunk`s into text and a final response. Reasoning deltas are skipped.
 #[derive(Default)]
 struct Assembler {
+    /// The answer so far.
     text: String,
+    /// The model's words when it declines.
     refusal: String,
+    /// The provider's reason for stopping, once it says so.
     finish: Option<String>,
+    /// Whole prompt, cache included.
     input_tokens: u32,
+    /// Prompt tokens read from the provider's cache.
     cached_tokens: u32,
+    /// Tokens the model wrote.
     output_tokens: u32,
 }
 

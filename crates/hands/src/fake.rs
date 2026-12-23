@@ -43,9 +43,13 @@ pub enum DriverCall {
         target: ElementRef,
         text: String,
     },
+    /// Text typed in the window the person lent.
     TypeFrontText {
+        /// The session that holds the lend.
         session: String,
+        /// The lent window.
         win: WindowRef,
+        /// The text as it was sent.
         text: String,
     },
     PressKeys {
@@ -667,8 +671,7 @@ impl FakeDriver {
         };
     }
 
-    /// Whether the keyboard focus is in a password field, as the driver tells it from now on;
-    /// None: it does not know.
+    /// Whether the keyboard focus is in a password field, as the driver tells it from now on; None: it does not know.
     pub fn set_secure_focus(&self, secure: Option<bool>) {
         self.lock().secure_focus = secure;
     }
@@ -1260,6 +1263,7 @@ impl Driver for FakeDriver {
         {
             return Ok(refused());
         }
+        // The real driver types in front only while the person lends the window.
         if !self.foreground_allowed(session) {
             return Err(DriverError::BackgroundUnsupported("text in front".into()));
         }

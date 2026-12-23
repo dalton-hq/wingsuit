@@ -8,10 +8,9 @@
 //! Stop. Once dispatched it is never retried automatically. A second stale element means
 //! nothing landed: the loop looks again and plans afresh.
 //!
-//! A pause (barge-in, or the user taking the window back) holds the step before its commit
-//! point, both at the start and after the last read. A paused step redraws its ghost
-//! cursor on resume. A step whose cursor was drawn more than half its TTL ago refreshes
-//! it too, so the cursor is on screen when the action lands.
+//! A pause (barge-in, or the user taking the window back) holds the step before its commit point, both at the start and after the last read.
+//! A paused step redraws its ghost cursor on resume.
+//! A step whose cursor was drawn more than half its TTL ago refreshes it too, so the cursor is on screen when the action lands.
 //!
 //! Every read the action needs (whether an app runs) happens before the commit point, so
 //! nothing new starts after a stop. After a stale element, only a Safe action may follow the
@@ -20,8 +19,7 @@
 //! After the action, the check (`verify`): did the window change the way the action should
 //! change it? What it saw goes back to the loop, whose next turn sees the window as it is.
 //!
-//! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark,
-//! and no action waits for it to arrive.
+//! Nothing here activates an app or moves the user's cursor: the ghost cursor is an overlay mark, and no action waits for it to arrive.
 
 use std::time::Duration;
 
@@ -266,8 +264,7 @@ impl Aim {
 struct Landed<'a> {
     /// The verified editor behind a proposed submission by click.
     click_draft: Option<&'a Element>,
-    /// Generic planner actions must retain the same observation through
-    /// the reads and the last pre-dispatch check.
+    /// Generic planner actions must retain the same observation through the reads and the last pre-dispatch check.
     ticket: Option<crate::drive::observation::Ticket>,
     role: Option<String>,
     opened: Option<WindowInfo>,
@@ -312,9 +309,10 @@ impl Landed<'_> {
     }
 }
 
-/// A launch has no on-screen element to point at. The pill names its destination
-/// before dispatch. A pause replaces the pill, so show the
-/// preview again on resume. Paths and URLs never belong in the event trace.
+/// A launch has no on-screen element to point at.
+/// The pill names its destination before dispatch.
+/// A pause replaces the pill, so show the preview again on resume.
+/// Paths and URLs never belong in the event trace.
 pub(crate) async fn preview_open(ctx: &AgentCtx, utterance: u64, label: &str) -> bool {
     let text = copy::step_text(ActionKind::Open, label);
     loop {
@@ -608,8 +606,8 @@ async fn attempt(
         if review.is_some_and(|epoch| !review_intact(ctx, epoch)) {
             return review_lost(ctx, &[cursor]);
         }
-        // Recheck the browser origin after the read or pause. Use the new
-        // element token only while the proof still holds.
+        // Recheck the browser origin after the read or pause.
+        // Use the new element token only while the proof still holds.
         if page_link || reviewed {
             let f = forced;
             let snap = tokio::select! {
@@ -1338,6 +1336,7 @@ fn draw_cursor(
         (ActionKind::Shortcut, Some(keys)) => copy::keys_label(keys),
         _ => target.label.clone(),
     };
+    // Only a mark that was drawn is traced.
     if send_cursor(ctx, id, win, (x, y), action, &shown) {
         ctx.tracer.mark(
             names::OVERLAY_SHOWN,
@@ -1348,9 +1347,10 @@ fn draw_cursor(
     }
 }
 
-/// Shows the agent's own pointer at `at`, the point an action made with the person's mouse is
-/// about to use. Sends the mark and returns its id at once.
+/// Shows the agent's own pointer at `at`, the point an action made with the person's mouse is about to use.
+/// The action never waits for it.
 pub(crate) fn show_press(ctx: &AgentCtx, win: &WindowInfo, at: (f64, f64), action: ActionKind) {
+    // Only a mark that was drawn is traced.
     if send_cursor(ctx, ctx.ids.next(), win, at, action, "") {
         ctx.tracer.mark(
             names::OVERLAY_SHOWN,
@@ -1361,9 +1361,8 @@ pub(crate) fn show_press(ctx: &AgentCtx, win: &WindowInfo, at: (f64, f64), actio
     }
 }
 
-/// Sends the ghost cursor at `(x, y)`, with a fresh TTL. False when nothing was drawn: nobody
-/// sees a window on another desktop, and a cursor there would point at whatever is on screen in
-/// its place.
+/// Sends the ghost cursor at `(x, y)`, with a fresh TTL.
+/// False when nothing was drawn, because a cursor for a window on another desktop would point at whatever is on screen instead.
 fn send_cursor(
     ctx: &AgentCtx,
     id: u64,
@@ -2279,8 +2278,8 @@ mod tests {
     use wingsuit_hands::fake::FakeDriver;
     use wingsuit_trace::{MemorySink, Tracer};
 
-    /// The pointer of a click made with the person's mouse goes to the exact point, names no
-    /// target and is only sent. A window on another desktop shows none.
+    /// The pointer of a click made with the person's mouse goes to the exact point, names no target and is only sent.
+    /// A window on another desktop shows none.
     #[test]
     fn a_press_shows_the_pointer_at_its_point_and_never_on_another_desktop() {
         let ui = Arc::new(RecordingUi::default());

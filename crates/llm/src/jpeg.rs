@@ -5,15 +5,21 @@
 use std::ffi::c_void;
 use std::ptr::null;
 
+/// Any CoreFoundation object.
 type CFTypeRef = *const c_void;
+/// CoreFoundation's signed size.
 type CFIndex = isize;
 
+/// `kCFStringEncodingUTF8`.
 const UTF8: u32 = 0x0800_0100;
+/// `kCFNumberDoubleType`.
 const NUMBER_DOUBLE: CFIndex = 13;
 /// How every complete PNG ends: the type and checksum of its empty last chunk.
 const PNG_END: &[u8] = b"IEND\xae\x42\x60\x82";
+/// The name ImageIO knows the JPEG format by.
 const JPEG_TYPE: &[u8] = b"public.jpeg";
 
+/// An Apple structure used only by its address.
 #[repr(C)]
 struct Opaque {
     _p: [u8; 0],
@@ -89,6 +95,7 @@ pub(crate) fn encode(png: &[u8]) -> Option<Vec<u8>> {
     if !png.ends_with(PNG_END) {
         return None;
     }
+    // High enough to keep small text sharp.
     let quality = 0.9_f64;
     // SAFETY: each Create result (+1) is owned by a `Cf` that outlives the calls borrowing it.
     // `CFDataCreate` copies `png`, and the JPEG is copied out before `out` is released.
@@ -119,10 +126,12 @@ pub(crate) fn encode(png: &[u8]) -> Option<Vec<u8>> {
         let out = Cf::owned(CFDataCreateMutable(null(), 0))?;
         let dest = Cf::owned(CGImageDestinationCreateWithData(out.0, kind.0, 1, null()))?;
         CGImageDestinationAddImage(dest.0, image.0, properties.0);
+        // ImageIO wrote no complete file.
         if !CGImageDestinationFinalize(dest.0) {
             return None;
         }
         let bytes = CFDataGetBytePtr(out.0);
+        // An empty result has nothing to copy.
         if bytes.is_null() {
             return None;
         }

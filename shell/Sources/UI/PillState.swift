@@ -170,8 +170,7 @@ struct PillNote: Equatable {
         return min(12_000_000_000, max(showNs, length * 1_000_000_000 / 18))
     }
 
-    /// The core's word that the final check confirmed the request: an idle bar's text, or beside
-    /// the microphone in hands-free mode.
+    /// The core's word that the final check confirmed the request: an idle bar's text, or beside the microphone in hands-free mode.
     static func saysDone(_ bar: BarState) -> Bool {
         bar.kind == .idle && bar.text == done
             || bar.kind == .listening && bar.text.isEmpty && bar.detail == done
@@ -202,8 +201,10 @@ struct PillNote: Equatable {
             return
         }
         if feedbackDot != nil, next.isEmptyRest, quietMarks { return }
+        // The final check confirmed the request, so Done shows for a moment.
         if Self.saysDone(next) {
             self = PillNote()
+            // A request with a failed agent is never done.
             guard !previous.agents.contains(where: { failedAgents.contains($0.agent) }) else { return }
             text = Self.done
             sources = Set(previous.agents.map(\.agent))

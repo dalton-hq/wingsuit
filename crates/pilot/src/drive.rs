@@ -6,11 +6,8 @@
 //! fresh observation, and runs the one to twelve actions it answers, until it says the goal is
 //! reached.
 //!
-//! **Observe.** Structure before pixels: the window's numbered candidates (the step's builder,
-//! with typed secrets hidden), the other text it shows, the app's menu-bar commands
-//! (`Driver::menu_commands`), the other windows on screen (with their titles; a browser by app name), and the OCR's text
-//! when the tree is thin. Pixels go to a model that sees when the planner asks to `look`, after
-//! a setback, and on the first turn in a window with a thin tree.
+//! **Observe.** Structure before pixels: the window's numbered candidates (the step's builder, with typed secrets hidden), the other text it shows, the app's menu-bar commands (`Driver::menu_commands`), the other windows on screen (with their titles; a browser by app name), and the OCR's text when the tree is thin.
+//! Pixels go to a model that sees when the planner asks to `look`, after a setback, and on every turn in a window with a thin tree.
 //!
 //! **Act.** Every action goes through the step's own pipeline ([`step::drive_planned_action`]): the
 //! blackout check, the commit rules with their risk floor and shell checks, the ghost cursor,
@@ -385,9 +382,8 @@ pub trait DriveHost: Send + Sync {
     async fn input_in_front(&self, _input: FieldInput<'_>) -> FieldResult {
         FieldResult::Failed(copy::BACKGROUND_TYPING)
     }
-    /// Keys for what has focus in `win`, one after another, after a click there with the
-    /// person's mouse: each goes to the window in front, under the same lend as the click, and
-    /// the screen is given back after them. With `typing`, each is a stretch of text instead.
+    /// Keys for what has focus in `win`, one after another, after a click there with the person's mouse: each goes to the window in front, under the same lend as the click, and the screen is given back after them.
+    /// With `typing`, each is a stretch of text instead.
     /// `None` when it was never lent.
     async fn keys_in_front(
         &self,
@@ -647,8 +643,8 @@ pub struct TurnAnswer {
     /// The requested outcome stays the same while the agent navigates.
     #[serde(default)]
     placement: Placement,
-    /// Whether this batch makes the placement. Only a plain `false` skips its review: a missing
-    /// or malformed value counts as true.
+    /// Whether this batch makes the placement.
+    /// Only a plain `false` skips its review: a missing or malformed value counts as true.
     #[serde(default)]
     places: Value,
     /// Set by the planner after validating a 4B action. Never taken from model output.
@@ -735,6 +731,7 @@ fn parse_plan(text: &str) -> Result<TurnAnswer, Rejection> {
             "The model returned invalid JSON.",
         )
     })?;
+    // The rare fields come back out of `more`, to where every provider's answer has them.
     if let Some(more) = v.get_mut("more").map(Value::take)
         && let (Some(turn), Value::Object(more)) = (v.as_object_mut(), more)
     {
@@ -952,15 +949,17 @@ const RARE: [&str; 6] = ["question", "answer", "ask", "checklist", "agents", "sh
 /// What [`with_more`] tells the model.
 const MORE: &str = "\nquestion, answer, ask, checklist, agents and show go together inside one field, more. Write more as null when the turn needs none of them: then question is false and the others are null.";
 
-/// The schema with the [`RARE`] fields in one object, `more`, null on an ordinary turn: a model
-/// that is slow to write says them in one word.
+/// The schema with the [`RARE`] fields in one object, `more`.
+/// An ordinary turn leaves it null, so a model that is slow to write says them all in one word.
 fn with_more(mut schema: Value) -> Value {
     let mut rare = serde_json::Map::new();
+    // Each rare field moves out of the turn and into `more`.
     if let Some(fields) = schema["properties"].as_object_mut() {
         for name in RARE {
             rare.extend(fields.remove(name).map(|field| (name.to_owned(), field)));
         }
     }
+    // `more` is required in their place.
     if let Some(required) = schema["required"].as_array_mut() {
         required.retain(|name| !RARE.iter().any(|rare| name == rare));
         required.push(json!("more"));
@@ -978,7 +977,9 @@ const SPOT_DRAGS: &str = "\nTo move something with no number, drag between two s
 
 /// The schema with a drag between two spots, for a provider whose grammar has room for it.
 fn with_spot_drags(mut schema: Value) -> Value {
+    // The x and y of a point in the picture.
     let spot = json!({"type": "array", "items": {"type": "number"}});
+    // The drag joins the other kinds of action.
     if let Some(kinds) = schema
         .pointer_mut("/properties/actions/items/anyOf")
         .and_then(Value::as_array_mut)
@@ -1768,7 +1769,7 @@ async fn observe(
     if snap.info.frame.w <= 0. || snap.info.frame.h <= 0. {
         snap.info.frame = win.frame;
     }
-    // The picture taken below shows the window at its present size, so its spots are mapped by that size.
+    // The picture shows the window at its present size, so its spots are mapped by that size.
     let win = &WindowInfo {
         frame: snap.info.frame,
         ..win.clone()
@@ -2011,9 +2012,8 @@ async fn observe(
             others.lines.join("\n")
         ));
     }
-    // A thin tree, or an escalated turn on this Mac: the pixels join it, as a picture where the
-    // planner sees one, else as their words, read on this Mac. On a page, only the document's
-    // own area is taken, and nothing when it cannot be told apart from the browser's.
+    // A thin tree, or an escalated turn on this Mac: the pixels join it, as a picture where the planner sees one, else as their words, read on this Mac.
+    // On a page, only the document's own area is taken, and nothing when it cannot be told apart from the browser's.
     let thin = is_thin(ctx, win, &snap, visible, page);
     let wanted = if pictured {
         thin
@@ -2110,14 +2110,15 @@ fn fold_words(text: &str) -> String {
         .to_lowercase()
 }
 
-/// Waits until `words` show in the window (`show`), or are gone from it, reading it every
-/// moment, up to `WORDS_WAIT`. A window whose tree says too little is read from its pixels too.
-/// Words waited on to go that stay while the window keeps still for `STILL_WAIT` are part of it,
-/// and the wait ends. Secure fields are never read. The next turn looks either way.
+/// Waits until `words` show in the window (`show`), or are gone from it, reading it every moment, up to `WORDS_WAIT`.
+/// A window whose tree says too little is read from its pixels too.
+/// Words waited on to go that stay while the window keeps still for `STILL_WAIT` are part of it, and the wait ends.
+/// Secure fields are never read.
+/// The next turn looks either way.
 async fn wait_for_words(
     ctx: &AgentCtx,
     win: &WindowInfo,
-    obs: &Observed,
+    obs: &Observed, // the view the wait was planned on
     words: &str,
     show: bool,
 ) -> Did {
@@ -2138,17 +2139,21 @@ async fn wait_for_words(
             _ => Instant::now(),
         };
         still = Some((now, since));
+        // The tree is asked first, because pixels take longer to read.
         let told = snap.elements.iter().filter(|e| !e.secure).any(|e| {
             fold_words(&e.label).contains(&want)
                 || e.value
                     .as_deref()
                     .is_some_and(|v| fold_words(v).contains(&want))
         });
+        // On a page only the document counts, not the browser around it.
         let document = obs.page.then(|| embedded::page(&snap, &obs.hidden).0);
         let visible = document.as_ref().unwrap_or(&snap);
+        // Pixels are read only when the tree may have left the words out.
         if told || obs.unread || !is_thin(ctx, win, &snap, visible, obs.page) {
             drawn = false;
         } else {
+            // The read may not outlast the wait, and a stop ends it at once.
             let left = WORDS_WAIT.saturating_sub(started.elapsed());
             let read = tokio::select! {
                 biased;
@@ -2162,6 +2167,7 @@ async fn wait_for_words(
                 drawn = boxes.iter().any(|b| fold_words(&b.text).contains(&want));
             }
         }
+        // The words are now as the wait wants them.
         if (told || drawn) == show {
             return Did {
                 ok: true,
@@ -2341,13 +2347,17 @@ fn desktop_note(w: &WindowInfo) -> String {
     }
 }
 
+/// One capture of a window, or of the document in it.
 struct ScreenRead {
+    /// The pixels.
     png: Vec<u8>,
+    /// The part of the screen they show.
     area: Rect,
-    /// The words in it. `None` when they were not read.
+    /// The words in them, or `None` when they were not read.
     boxes: Option<Vec<wingsuit_proto::messages::TextBox>>,
 }
 
+/// Captures the window, or only `cut` of it, and reads its words when `words` is set.
 async fn screen_read(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -2356,6 +2366,7 @@ async fn screen_read(
 ) -> Option<ScreenRead> {
     let engine = ctx.ocr.as_ref()?;
     let (png, area) = pixels(ctx, win, cut).await?;
+    // A turn that sees the picture never waits for its words.
     let boxes = if words {
         Some(engine.recognize(&png, area).await.unwrap_or_default())
     } else {
@@ -2394,8 +2405,7 @@ impl Picture {
     }
 }
 
-/// The window's pixels for a turn that sees it, sized by [`crate::vision::fit_for_turn`]: on a
-/// page, only the document, and nothing when its area cannot be told apart from the browser's.
+/// The window's pixels for a turn that sees it, sized by [`crate::vision::fit_for_turn`]: on a page, only the document, and nothing when its area cannot be told apart from the browser's.
 async fn turn_image(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -2451,8 +2461,8 @@ fn is_thin(
     ctx: &AgentCtx,
     win: &WindowInfo,
     snap: &WindowSnapshot,
-    visible: &WindowSnapshot,
-    page: bool,
+    visible: &WindowSnapshot, // the part of `snap` the turn works in
+    page: bool,               // whether that part is a web page
 ) -> bool {
     sparse::actionable_count(visible) < 3
         || sparse::is_sparse(visible)
@@ -2461,24 +2471,28 @@ fn is_thin(
 
 /// Whether the turn's window mostly draws what it shows, so only its pixels tell a change.
 fn only_drawn(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed) -> bool {
+    // On a page only the document counts, not the browser around it.
     let document = obs.page.then(|| embedded::page(&obs.snap, &obs.hidden).0);
     let visible = document.as_ref().unwrap_or(&obs.snap);
     is_thin(ctx, win, &obs.snap, visible, obs.page)
 }
 
-/// A plain wait. With `drawn` it goes on until the window looks different, up to [`DRAWN_WAIT`]:
-/// results can take longer than a moment to come, and nothing but the pixels says they did.
+/// A plain wait.
+/// With `drawn` it goes on until the window looks different, up to [`DRAWN_WAIT`], because only the pixels say that results came.
 async fn catch_up(ctx: &AgentCtx, win: &WindowInfo, drawn: bool) {
     let started = Instant::now();
+    // How the window looks before the wait, to tell a change.
     let before = if drawn {
         verify::capture(ctx, win).await
     } else {
         None
     };
     sleep(WAIT.saturating_sub(started.elapsed())).await;
+    // With nothing to compare, the plain wait was all.
     let Some(before) = before else {
         return;
     };
+    // It looks again until the window changes or the time is up.
     while started.elapsed() < DRAWN_WAIT {
         match verify::capture(ctx, win).await {
             Some(now) if crate::vision::looks_same(&before, &now) => sleep(SPOT_POLL).await,
@@ -2487,14 +2501,15 @@ async fn catch_up(ctx: &AgentCtx, win: &WindowInfo, drawn: bool) {
     }
 }
 
-/// The text in the pixels of `snap`'s window as it is now, read on this Mac: on a page, only in
-/// the document's own area. `None` when it may not be captured or could not be read.
+/// The text in the pixels of `snap`'s window as it is now, read on this Mac: on a page, only in the document's own area.
+/// `None` when it may not be captured or could not be read.
 async fn drawn_text(
     ctx: &AgentCtx,
     snap: &WindowSnapshot,
     page: bool,
 ) -> Option<Vec<wingsuit_proto::messages::TextBox>> {
     let engine = ctx.ocr.as_ref()?;
+    // On a page the browser's own words are left out.
     let cut = if page {
         Some(Cut {
             window: snap.info.frame,
@@ -2510,10 +2525,9 @@ async fn drawn_text(
 /// The words of a turn's picture, read on this Mac beside the turn.
 type Beside = tokio::task::JoinHandle<Vec<wingsuit_proto::messages::TextBox>>;
 
-/// Measures once, beside the turn that took `png` (an image of `area`), how many of the words
-/// on screen the window's tree leaves out ([`AgentCtx::trees`]). Read on this Mac; only the
-/// share is kept. A thin window's words are read on every such turn and returned, for the
-/// windows the run goes on to.
+/// Measures once, beside the turn that took `png` (an image of `area`), how many of the words on screen the window's tree leaves out ([`AgentCtx::trees`]).
+/// Read on this Mac; only the share is kept.
+/// A thin window's words are read on every such turn and returned, for the windows the run goes on to.
 fn read_beside(
     ctx: &AgentCtx,
     win: &WindowInfo,
@@ -2523,7 +2537,9 @@ fn read_beside(
 ) -> Option<Beside> {
     let engine = ctx.ocr.clone()?;
     let place = tree_place(&obs.snap, win, obs.page);
+    // Whether this app or site was measured before.
     let measured = ctx.trees.measured(&place);
+    // The turn already read the words, so they are only compared.
     if let Some(boxes) = obs.screen_read.as_ref().and_then(|r| r.boxes.as_ref()) {
         if !measured && let Some(missed) = sparse::tree_misses(&obs.snap, boxes) {
             ctx.trees.note(place, missed > sparse::MISSED_SHARE);
@@ -2531,10 +2547,12 @@ fn read_beside(
         return None;
     }
     let thin = obs.screen_read.is_some();
+    // A full tree that was measured once needs no read.
     if measured && !thin {
         return None;
     }
     let (trees, snap, png) = (ctx.trees.clone(), obs.snap.clone(), png.to_vec());
+    // The planner never waits for this read.
     let read = tokio::spawn(async move {
         let boxes = engine.recognize(&png, area).await.unwrap_or_default();
         if !measured && let Some(missed) = sparse::tree_misses(&snap, &boxes) {
@@ -3332,8 +3350,8 @@ async fn audited(
 
 /// The longest an audit may take.
 const AUDIT_LIMIT: Duration = Duration::from_secs(8);
-/// When an audit that has not answered is asked again alongside. Live, audits answered in 3 s
-/// at the median, but a slow tail took over 6 s, and some ran out the limit.
+/// When an audit that has not answered is asked again alongside.
+/// Live, audits answered in 3 s at the median, but a slow tail took over 6 s, and some ran out the limit.
 const AUDIT_HEDGE: Duration = Duration::from_millis(4000);
 /// The longest the reasoning model's second check may take, and when it is asked again
 /// alongside. Live, Opus audited a window in 2.3 to 5.2 s.
@@ -3395,6 +3413,7 @@ async fn decide(
     // Observe the result before choosing another control or entering more text.
     let single_step = compact && image.is_none();
     let four_b = single_step && model == SMALL_MODEL;
+    // OpenAI's models take a drag by spots, and write the rare fields in one word.
     let (prompt, schema) = if cloud && client.provider() == "openai" {
         (
             Cow::Owned(format!("{DRIVE_PROMPT}{SPOT_DRAGS}{MORE}")),
@@ -3482,6 +3501,7 @@ async fn decide(
             Part::ImagePng(png),
             Part::Text(format!(
                 "{text}{}Current image, {}×{} pixels. Use a listed number or, for an unnumbered control, \"at\": [x, y] from the top left with click, right_click, double_click or mouse_click. End the batch before any step that needs a view this image does not show, except a menu's item: open the menu and click the item by its words, both now.\n",
+                // With nothing to press, the view may be hiding its controls.
                 if !obs.page && sparse::actionable_count(&obs.snap) == 0 {
                     NO_CONTROLS
                 } else {
@@ -4103,8 +4123,8 @@ struct Scratch {
     then_item: bool,
     /// The last such step was held back, because its spot had changed since the picture.
     spot_changed: bool,
-    /// That item, looked for while the review of the batch read. `None` inside when it did not
-    /// show.
+    /// That item, looked for while the review of the batch read.
+    /// `None` inside when it did not show.
     item: Option<Option<Item>>,
     /// A press changed only how its control looks: the text can't tell whether the goal is
     /// reached, so a "done" is audited with a picture.
@@ -4955,6 +4975,7 @@ fn press_of(act: &Act) -> Option<Press> {
 /// The words of a click on an item by what it says: one with no number and no spot.
 fn item_words(act: &Act) -> Option<&str> {
     let words = act.text.as_deref().map(str::trim)?;
+    // A double or right click never goes by words.
     let plain = act.verb == Verb::Click && act.how.is_none();
     (plain && act.n.is_none() && act.at.is_none() && !words.is_empty()).then_some(words)
 }
@@ -4980,22 +5001,25 @@ const ITEM_SHOWS: Duration = Duration::from_millis(1500);
 /// A click on an item that never showed.
 const ITEM_MISSING: &str = "nothing that opened shows those words exactly once, so nothing was clicked. Choose from this turn's view, by number or by its spot";
 
-/// The one item reading exactly `words` that was not there when the turn looked. `None` when none
-/// or several show in time: the model has not seen what opened, so nothing is chosen for it.
+/// The one item reading exactly `words` that was not there when the turn looked.
+/// `None` when none or several show in time: the model has not seen what opened, so nothing is chosen for it.
 async fn find_item(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, words: &str) -> Option<Item> {
     let until = Instant::now() + ITEM_SHOWS;
+    // On a page only the document's part of the window is read.
     let cut = |area| {
         obs.page.then_some(Cut {
             window: obs.snap.info.frame,
             area,
         })
     };
+    // What opens takes a moment to draw, so it looks until an item shows.
     loop {
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return None,
             () = sleep(SPOT_POLL) => {}
         }
+        // An item in the tree is exact, so the tree is asked first.
         if let Ok(now) = read_window(ctx, win, obs.page).await {
             let mut listed = now.elements.iter().filter(|e| {
                 same_words(&e.label, words)
@@ -5012,21 +5036,25 @@ async fn find_item(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, words: &str
                 return one.then(|| Item::Listed(Selector::within(&now, item), item.label.clone()));
             }
         }
+        // A menu the app draws itself shows only in the pixels.
         if let (Some(read), Some(engine)) = (&obs.screen_read, &ctx.ocr)
             && let Some((png, area)) = pixels(ctx, win, cut(read.area)).await
             && area == read.area
             && let Ok(boxes) = engine.recognize(&png, area).await
         {
+            // Only words that came up after the turn's picture count.
             let mut drawn = boxes.iter().filter(|b| {
                 same_words(&b.text, words)
                     && crate::vision::redrawn(&read.png, &png, area, b.frame) == Some(true)
             });
+            // It never guesses between two items that read the same.
             match (drawn.next(), drawn.next()) {
                 (Some(item), None) => return Some(Item::Drawn(item.frame, png)),
                 (Some(_), Some(_)) => return None,
                 (None, _) => {}
             }
         }
+        // Nothing showed in time.
         if Instant::now() >= until {
             return None;
         }
@@ -5035,6 +5063,7 @@ async fn find_item(ctx: &AgentCtx, win: &WindowInfo, obs: &Observed, words: &str
 
 /// Whether two labels say the same words, whatever their case, icons and punctuation.
 fn same_words(a: &str, b: &str) -> bool {
+    // Only the words, in lower case.
     let words = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
@@ -5045,8 +5074,8 @@ fn same_words(a: &str, b: &str) -> bool {
     !a.is_empty() && a == words(b)
 }
 
-/// A click on an item found in the window's pixels. One found before the review answered is
-/// looked at again first, as it may have closed or moved since.
+/// A click on an item found in the window's pixels.
+/// One found before the review answered is looked at again first, as it may have closed or moved since.
 #[allow(clippy::too_many_arguments)]
 async fn click_drawn(
     ctx: &AgentCtx,
@@ -5054,7 +5083,7 @@ async fn click_drawn(
     obs: &Observed,
     words: &str,
     (mut frame, shot): (Rect, Vec<u8>),
-    waited: bool,
+    waited: bool, // found before the review answered
     host: &dyn DriveHost,
     scratch: &mut Scratch,
     ticket: &observation::Ticket,
@@ -5069,6 +5098,7 @@ async fn click_drawn(
         let still = pixels(ctx, win, cut).await.is_some_and(|(now, seen)| {
             seen == area && crate::vision::redrawn(&shot, &now, area, frame) == Some(false)
         });
+        // It moved or closed, so it is looked for once more.
         if !still {
             match find_item(ctx, win, obs, words).await {
                 Some(Item::Drawn(at, _)) => frame = at,
@@ -5076,6 +5106,7 @@ async fn click_drawn(
             }
         }
     }
+    // The window must still stand as the picture showed it.
     match ticket.current(ctx) {
         Ok(true) => {}
         Ok(false) => {
@@ -5091,6 +5122,7 @@ async fn click_drawn(
         Ok(None) => Did::end(false, "stopped", DriveEnd::Cancelled),
         Ok(Some(Err(why))) => Did::failed(why),
         Ok(Some(Ok(()))) => {
+            // Only the next picture shows the result.
             scratch.pictures = true;
             scratch.field = None;
             scratch.spot = None;
@@ -5663,6 +5695,7 @@ async fn act_one(
             if let Err(did) = approve_direct(ctx, goal, risk).await {
                 return did;
             }
+            // The item may have been found while the review read.
             let waited = scratch.item.take();
             let early = waited.is_some();
             let item = match waited {
@@ -5674,6 +5707,7 @@ async fn act_one(
                     return Did::end(false, "stopped", DriveEnd::Cancelled);
                 }
                 None => {
+                    // The next turn sees what did open.
                     scratch.pictures = true;
                     return Did::guided(ITEM_MISSING).looking();
                 }
@@ -5693,6 +5727,7 @@ async fn act_one(
                     .await;
                 }
                 Some(Item::Listed(selector, label)) => {
+                    // From here it is an ordinary click.
                     scratch.refused = false;
                     (ActionKind::Click, Aim::Element(selector), intent(label))
                 }
@@ -7065,6 +7100,7 @@ async fn spot_changed(
     obs: &Observed,
     (x, y): (f64, f64),
 ) -> bool {
+    // With no earlier pixels there is nothing to compare.
     let Some(read) = &obs.screen_read else {
         return false;
     };
@@ -7288,9 +7324,9 @@ const MOUSE_SPOT: &str = "done with the person's mouse: the next picture shows w
 /// Keys that went to the window in front after a click with the person's mouse.
 const KEYS_IN_FRONT: &str = "typed in front, as written, into what the mouse click focused: the next picture shows what it took";
 
-/// `text` as the stretches typed in front, exactly as written ("0730p" into a time field). A
-/// Stop is heard between two stretches. Long text, and text with a line break or another key
-/// that is not a character, goes the usual way.
+/// `text` as the stretches typed in front, exactly as written ("0730p" into a time field).
+/// A Stop is heard between two stretches.
+/// Long text, and text with a line break or another key that is not a character, goes the usual way.
 fn front_text_keys(text: &str) -> Option<Vec<String>> {
     const MAX_FRONT_TEXT: usize = 40;
     /// Under a second of typing.
@@ -7306,8 +7342,7 @@ fn front_text_keys(text: &str) -> Option<Vec<String>> {
     })
 }
 
-/// A key that may go in front: one key with no modifier that moves or edits within a field, or
-/// select all, so the text typed next replaces what the field holds.
+/// A key that may go in front: one key with no modifier that moves or edits within a field, or select all, so the text typed next replaces what the field holds.
 /// Return, Escape and other chords never do: they keep the commit rules of the background.
 fn front_key(keys: &str) -> Option<String> {
     let key = keys.trim().to_ascii_lowercase();
@@ -7316,6 +7351,7 @@ fn front_key(keys: &str) -> Option<String> {
         key.as_str(),
         "space" | "tab" | "delete" | "up" | "down" | "left" | "right" | "home" | "end"
     );
+    // Select all changes nothing until text is typed over it.
     let selects = matches!(key.as_str(), "cmd+a" | "command+a");
     (single || moves || selects).then_some(key)
 }
@@ -7361,12 +7397,14 @@ async fn keys_in_front(
     // A failure may leave a part of it typed: it counts as sent, and the next turn looks.
     scratch.tried = true;
     scratch.pictures = true;
+    // The pointer shows where the text goes.
     if typing {
         step::show_press(ctx, win, at, ActionKind::Type);
     }
     let done = host
         .keys_in_front(&ctx.session, win.win, &keys, typing)
         .await;
+    // Text counts by the character, keys by the press.
     let sent = if typing {
         keys.concat().chars().count()
     } else {
@@ -7406,6 +7444,7 @@ async fn drag_in_front(
     to: (f64, f64),
     risk: Option<RiskCategory>,
 ) -> Did {
+    // Nothing is sent before the person's rules allow it.
     if let Err(did) = approve_direct(ctx, goal, risk).await {
         return did;
     }
@@ -7928,6 +7967,7 @@ async fn by_pointer(
         Ok(false) => return Err(changed()),
         Err(end) => return Err(Did::end(false, "stopped", end)),
     }
+    // The pointer shows where the person's mouse is about to click.
     if front {
         step::show_press(ctx, win, (x, y), ActionKind::Click);
     }
@@ -8436,6 +8476,7 @@ async fn run(
         let goal = &steered;
         *turns += 1;
         let turn = *turns;
+        // The last plan, or its "done", was sent back.
         let retrying = std::mem::take(&mut retry_plan) || rejected.is_some();
         if turn > 1 {
             host.progress(if retrying {
@@ -8725,6 +8766,7 @@ async fn run(
         };
         let mut cost = TurnCost::default();
         let checking_batch = claimed.is_some();
+        // A turn that retries or checks keeps those words on the pill.
         if turn == 1 || !(retrying || checking_batch) {
             host.progress(Progress::Plan);
         }
@@ -8815,6 +8857,7 @@ async fn run(
         scratch.picture = image.as_ref().map(|(_, picture)| *picture);
         scratch.item = None;
         if let Some((png, picture)) = &image {
+            // This turn's words are kept for the windows the run goes on to.
             let page = page.as_ref().map(|p| p.url.clone());
             scratch.drawn = read_beside(ctx, win, &obs, png, picture.area)
                 .map(|words| (ReadPlace::Window(win.win, page), obs.text.clone(), words));
@@ -9202,9 +9245,9 @@ async fn run(
                     continue;
                 }
             }
-            // A menu command that changed nothing is evidence against "done". The agent checks
-            // the window once more, on an escalated turn; a second "done" stands. A finished
-            // placement goes straight to its audit, which needs visible evidence anyway.
+            // A menu command that changed nothing is evidence against "done".
+            // The agent checks the window once more, on an escalated turn; a second "done" stands.
+            // A finished placement goes straight to its audit, which needs visible evidence anyway.
             if !doubted
                 && let Some(press) = quiet_press.take().filter(|_| !(checking_batch && placing))
             {
@@ -9439,6 +9482,7 @@ async fn run(
             let done = DriveEnd::Done {
                 answer: plan.answer.map(|a| clip(&a, MAX_ANSWER)),
             };
+            // The pill says Done only for a confirmed task.
             if settled {
                 host.progress(Progress::Confirmed);
             }
@@ -9464,10 +9508,8 @@ async fn run(
             ));
             continue;
         }
-        // The batch that just ran, again, on a screen it ran on before: the window came back
-        // where it was, so the batch does not reach the goal (a toggle pressed on and off). It
-        // never runs again: the next turn thinks harder with a picture, and the same cycle
-        // again ends the run.
+        // The batch that just ran, again, on a screen it ran on before: the window came back where it was, so the batch does not reach the goal (a toggle pressed on and off).
+        // It never runs again: the next turn thinks harder with a picture, and the same cycle again ends the run.
         let tried = (
             obs.state,
             obs.styles.clone(),
@@ -9501,7 +9543,9 @@ async fn run(
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
         {
             host.progress(Progress::CheckTarget);
+            // What the review's trace span records.
             let mut traced = Vec::new();
+            // A copy, because the menu step beside the review writes to the scratch.
             let so_far = destination::SoFar::of(&scratch);
             let check = destination::review(
                 ctx,
@@ -9519,15 +9563,17 @@ async fn run(
                 .start(names::DRIVE_REVIEW)
                 .utterance(goal.utterance)
                 .agent(&ctx.name);
+            // The review may not outlast the run.
             let check = async {
                 tokio::select! {
                     result = ticket.read_only(ctx, check) => Some(result),
                     () = ends.wait() => None,
                 }
             };
-            // A context menu changes nothing, so it opens while the review reads. The item in it
-            // waits for the answer.
+            // A context menu changes nothing, so it opens while the review reads.
+            // The item in it waits for the answer.
             let opening = async {
+                // Only in an app that needs no first permission.
                 let act = plan.actions.first().filter(|_| {
                     actions.attempts < limits.max_actions
                         && opens_menu_first(&plan)
@@ -9549,6 +9595,7 @@ async fn run(
                     click_at(ctx, win, &obs, act, None, host, &mut scratch, &ticket, goal).await;
                 span.attr("outcome", json!(did.said)).end();
                 host.line_end(line, did.ok);
+                // The menu is open, so its item is looked for at once.
                 if did.ok
                     && let Some(words) = plan.actions.get(1).and_then(item_words)
                 {
@@ -9561,6 +9608,7 @@ async fn run(
             for (key, value) in traced {
                 span = span.attr(key, value);
             }
+            // The menu step counts like any other step.
             if let Some((did, hist)) = opened {
                 actions.attempts += 1;
                 actions.observe(
@@ -9573,6 +9621,7 @@ async fn run(
                 match did.flow {
                     Flow::End(end) => return end,
                     _ if !did.ok => {
+                        // The menu did not open, so the approval has nothing to act on.
                         span.attr("decision", json!("unused")).end();
                         harder = true;
                         scratch.widen = true;
@@ -9580,11 +9629,13 @@ async fn run(
                         continue;
                     }
                     _ => {
+                        // The batch goes on from its second step.
                         moves.step(Verb::Click);
                         ran_early = 1;
                     }
                 }
             }
+            // The run's time is up.
             let Some(review) = review else {
                 return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
             };
@@ -9614,6 +9665,7 @@ async fn run(
                             continue;
                         }
                         Ok(Some(None)) => {
+                            // What the review approved is no longer on screen.
                             retry_plan = true;
                             history.push(CHANGED_SINCE_READ.into());
                             continue;
@@ -9635,6 +9687,7 @@ async fn run(
                         return DriveEnd::Stopped(format!("I paused before acting. {reason}"));
                     }
                     objections += 1;
+                    // The planner must know whether the menu opened.
                     let ran = if ran_early > 0 {
                         "Only the menu opened. Nothing in it was chosen."
                     } else {
@@ -9686,6 +9739,7 @@ async fn run(
         scratch.elsewhere = obs.elsewhere;
         quiet_press = None;
         let mut ran_steps = ran_early;
+        // How many placements were made before this batch.
         let placed = scratch.placements.len();
         moves.batch();
         for (i, act) in plan.actions.iter().enumerate().skip(ran_early) {
@@ -10108,6 +10162,7 @@ async fn run(
             && !expects_reply
             && ran_steps == plan.actions.len()
             && llm.uses_cloud_for(LlmRole::Plan);
+        // The check of a "done" comes next.
         if finished {
             host.progress(Progress::CheckResult);
         }

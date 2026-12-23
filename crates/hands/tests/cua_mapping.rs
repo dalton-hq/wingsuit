@@ -1574,8 +1574,8 @@ async fn text_in_front_goes_whole_in_one_call_only_in_the_lent_window() {
     assert_eq!(fake.count("type_text"), 1);
 }
 
-/// The driver reads the field after it typed everything: a short read is not a failure, and a
-/// real failure is told. Neither is sent again.
+/// The driver reads the field after it typed everything: a short read is not a failure, and a real failure is told.
+/// Neither is sent again.
 #[tokio::test]
 async fn text_in_front_is_never_sent_twice() {
     let fake = FakeCua::new(&[]);

@@ -842,8 +842,7 @@ fn harness_with(
     }
 }
 
-/// Leases `win` and slows the reads: a risky step then has a read between its preview and its
-/// dispatch, for a stop to meet.
+/// Leases `win` and slows the reads: a risky step then has a read between its preview and its dispatch, for a stop to meet.
 fn slow_reads(h: &Harness, win: &WindowInfo) {
     h.s.ctx
         .leases
@@ -5939,8 +5938,8 @@ async fn at_most_three_turns_of_a_goal_get_a_picture() {
     assert_eq!(pictured, [false, true, true, true, false, false]);
 }
 
-/// Whether an app's tree leaves words out is measured when a turn needs to see the window, in any
-/// app: from then on every turn there sees it. A tree that says them all stays text.
+/// Whether an app's tree leaves words out is measured when a turn needs to see the window, in any app: from then on every turn there sees it.
+/// A tree that says them all stays text.
 #[tokio::test(start_paused = true)]
 async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
     for (missing, read) in [(true, true), (false, false)] {
@@ -15527,8 +15526,7 @@ async fn a_drag_by_spots_goes_between_the_points_the_picture_shows() {
     assert_eq!(drag.attrs["to_at"], json!([60.0, 92.0]), "{:?}", drag.attrs);
 }
 
-/// What an app draws itself moves only under a real pointer: with the person's mouse lent, a drag
-/// by spots goes in front, once, and the mouse goes back.
+/// What an app draws itself moves only under a real pointer: with the person's mouse lent, a drag by spots goes in front, once, and the mouse goes back.
 #[tokio::test(start_paused = true)]
 async fn a_drag_by_spots_goes_with_the_persons_mouse_once_it_is_lent() {
     let drag = json!({"do": "drag", "at": [60, 92], "to_at": [60, 32]});
@@ -16482,8 +16480,7 @@ async fn after_typing_that_shows_nothing_the_next_turn_sees_the_window() {
     assert!(pictured, "the next turn has a picture");
 }
 
-/// The keys the loop pressed and the text it typed in front, one item a call, and whether each
-/// went with the foreground allowed.
+/// The keys the loop pressed and the text it typed in front, one item a call, and whether each went with the foreground allowed.
 fn keys_pressed(fake: &FakeDriver) -> Vec<(String, bool)> {
     let mut front = false;
     fake.calls()
@@ -16511,10 +16508,8 @@ fn spot_then(next: serde_json::Value) -> Turn {
     ))
 }
 
-/// Live 2026-12-19: with the person's mouse lent, a page's time field was clicked with it, and
-/// the digits pressed after it went in the background and were lost: the field takes only real
-/// keys. Text typed with no number right after a click with the person's mouse goes to the
-/// window in front, in one call, under the same lend.
+/// Live 2026-12-19: with the person's mouse lent, a page's time field was clicked with it, and the digits pressed after it went in the background and were lost: the field takes only real keys.
+/// Text typed with no number right after a click with the person's mouse goes to the window in front, in one call, under the same lend.
 #[tokio::test(start_paused = true)]
 async fn text_typed_after_a_click_with_the_persons_mouse_goes_in_front() {
     let llm = ScriptLlm::new(vec![
@@ -16690,8 +16685,7 @@ async fn text_with_capitals_after_a_click_with_the_mouse_goes_in_front_as_writte
     }
 }
 
-/// A line break would press Return and U+F702 is the left arrow, which text never presses in
-/// front, and long text would hold the person's screen: all go the usual way.
+/// A line break would press Return and U+F702 is the left arrow, which text never presses in front, and long text would hold the person's screen: all go the usual way.
 #[tokio::test(start_paused = true)]
 async fn text_with_keys_or_long_text_after_a_click_with_the_mouse_goes_the_usual_way() {
     let long = "a".repeat(41);
@@ -16717,8 +16711,7 @@ async fn text_with_keys_or_long_text_after_a_click_with_the_mouse_goes_the_usual
     }
 }
 
-/// A call that failed may have typed a part of the text: it is not sent again, the next turn
-/// hears of it, and a "done" on top of it does not stand.
+/// A call that failed may have typed a part of the text: it is not sent again, the next turn hears of it, and a "done" on top of it does not stand.
 #[tokio::test(start_paused = true)]
 async fn text_that_failed_in_front_is_never_sent_again() {
     let mut done = turn("Set", vec![], true);
@@ -16780,8 +16773,7 @@ async fn select_all_after_a_click_with_the_mouse_goes_in_front_with_the_typing()
     );
 }
 
-/// Return, Escape and other chords never go in front: they keep the commit rules of the
-/// background.
+/// Return, Escape and other chords never go in front: they keep the commit rules of the background.
 #[tokio::test(start_paused = true)]
 async fn a_return_after_a_click_with_the_persons_mouse_stays_in_the_background() {
     let llm = ScriptLlm::new(vec![
@@ -17717,8 +17709,8 @@ async fn a_step_that_only_prepares_a_placement_runs_without_a_review() {
     assert!(llm.reviewed.lock().unwrap().is_empty());
 }
 
-/// The planner's note says it queues the item while its action skips the current one. The review
-/// judges the action alone, and only a plain `false` goes without it.
+/// The planner's note says it queues the item while its action skips the current one.
+/// The review judges the action alone, and only a plain `false` goes without it.
 #[tokio::test(start_paused = true)]
 async fn a_change_that_contradicts_its_note_is_vetoed_unless_it_plainly_prepares() {
     let next = || json!({"do":"menu","path":["Jobs","Next"]});
@@ -17754,8 +17746,7 @@ async fn a_change_that_contradicts_its_note_is_vetoed_unless_it_plainly_prepares
     }
 }
 
-/// A change said to finish the goal needs no turn to look at it first: the audit judges a fresh
-/// picture, whichever way the change was made and whether or not it showed at once.
+/// A change said to finish the goal needs no turn to look at it first: the audit judges a fresh picture, whichever way the change was made and whether or not it showed at once.
 #[tokio::test(start_paused = true)]
 async fn a_placement_that_finishes_the_goal_goes_straight_to_its_audit() {
     for action in [
@@ -17786,8 +17777,8 @@ async fn a_placement_that_finishes_the_goal_goes_straight_to_its_audit() {
     }
 }
 
-/// The planner has not seen what its last batch did, so an audit that can't tell gives it one
-/// look. The change is refused there even when the planner says it only prepares.
+/// The planner has not seen what its last batch did, so an audit that can't tell gives it one look.
+/// The change is refused there even when the planner says it only prepares.
 #[tokio::test(start_paused = true)]
 async fn an_unconfirmed_placement_is_inspected_once_and_never_repeated() {
     let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
@@ -17819,8 +17810,7 @@ async fn an_unconfirmed_placement_is_inspected_once_and_never_repeated() {
     assert!(llm.seen(2).contains("already attempted"));
 }
 
-/// A change the screen shows did not take is made again: the review sees all of the destination
-/// without the item.
+/// A change the screen shows did not take is made again: the review sees all of the destination without the item.
 #[tokio::test(start_paused = true)]
 async fn a_change_the_screen_shows_is_missing_is_made_again() {
     let add = json!({"do":"menu","path":["Jobs","Add to queue"]});
@@ -17849,8 +17839,7 @@ async fn a_change_the_screen_shows_is_missing_is_made_again() {
     assert_eq!(h.menus.pressed.lock().unwrap().len(), 2);
 }
 
-/// An app that only adds at the end takes two changes: the review knows the first one does not
-/// finish the goal, and moving the item it added is no repeat of it.
+/// An app that only adds at the end takes two changes: the review knows the first one does not finish the goal, and moving the item it added is no repeat of it.
 #[tokio::test(start_paused = true)]
 async fn an_item_added_at_the_end_is_then_moved_to_its_position() {
     let (add, up) = (["Jobs", "Add to queue"], ["Jobs", "Move up"]);

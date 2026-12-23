@@ -271,8 +271,8 @@ pub trait Driver: Send + Sync {
 
     async fn snapshot(&self, session: &str, win: WindowRef) -> Result<WindowSnapshot, DriverError>;
 
-    /// Whether the app of `win` has the keyboard focus in a password field, told by the focused
-    /// element's role alone. `None` when that does not settle it: the caller reads the window.
+    /// Whether the app of `win` has the keyboard focus in a password field, told by the focused element's role alone.
+    /// `None` when that does not settle it: the caller reads the window.
     async fn secure_focus(&self, _win: WindowRef) -> Option<bool> {
         None
     }
@@ -418,8 +418,8 @@ pub trait Driver: Send + Sync {
         Vec::new()
     }
 
-    /// Type `text` in the lent window independently of the active keyboard layout, with a pause
-    /// between keys. A call that fails may have typed a part of it.
+    /// Type `text` in the lent window independently of the active keyboard layout, with a pause between keys.
+    /// A call that fails may have typed a part of it.
     async fn type_front_text(
         &self,
         _session: &str,

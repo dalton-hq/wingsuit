@@ -82,10 +82,15 @@ impl SseParser {
 /// thinking, signatures, fallback markers, pings and any unknown event or block type are skipped.
 #[derive(Debug, Default)]
 pub struct MessageAssembler {
+    /// The answer so far.
     text: String,
+    /// Why the model stopped, once it says so.
     stop: Option<StopReason>,
+    /// Whole prompt, cache included.
     input_tokens: u32,
+    /// Prompt tokens read from the provider's cache.
     cached_tokens: u32,
+    /// Tokens the model wrote.
     output_tokens: u32,
 }
 
@@ -150,6 +155,7 @@ impl MessageAssembler {
     }
 }
 
+/// One count of a usage block, or 0 when it is missing.
 pub(crate) fn tokens(usage: &Value, key: &str) -> u32 {
     usage.get(key).and_then(Value::as_u64).map_or(0, clamp_u32)
 }

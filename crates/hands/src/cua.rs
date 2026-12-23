@@ -259,8 +259,8 @@ fn check_refusal(result: &Value) -> Result<(), DriverError> {
 /// the first.
 const SLOW_KEY_MS: u64 = 60;
 
-/// The pause between keys typed in front. With none, the driver sends several letters as one key
-/// press.
+/// The pause between keys typed in front.
+/// With none, the driver sends several letters as one key press.
 const FRONT_KEY_MS: u64 = 20;
 
 /// cua-driver's code for a call that threw: its text is the only account of why.
@@ -2134,12 +2134,15 @@ impl Driver for CuaMcpDriver {
         read.await.unwrap_or_default()
     }
 
+    /// See [`Driver::secure_focus`].
     #[cfg(target_os = "macos")]
     async fn secure_focus(&self, win: WindowRef) -> Option<bool> {
+        // A test connection never reads the real desktop's focus.
         if !self.desktop {
             return None;
         }
         let budget = crate::ax::viewport::BUDGET;
+        // One deadline covers the read and the wait for it.
         let deadline = Instant::now() + budget;
         let read = tokio::task::spawn_blocking(move || crate::ax::focus::secure(win, deadline));
         tokio::time::timeout(budget, read).await.ok()?.ok()?
@@ -2509,6 +2512,7 @@ impl Driver for CuaMcpDriver {
         if text.contains(char::is_control) || !slot.as_ref().is_some_and(|t| t.foreground) {
             return Err(DriverError::BackgroundUnsupported("text in front".into()));
         }
+        // `literal` types the characters themselves, whatever the keyboard layout.
         let args = json!({"text": text, "literal": true, "delay_ms": FRONT_KEY_MS});
         match self.act_on(&mut slot, win, "type_text", args).await {
             // Every key went out: only the driver's read of the field came up short.

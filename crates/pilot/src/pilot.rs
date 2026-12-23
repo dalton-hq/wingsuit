@@ -2196,6 +2196,7 @@ impl Turn {
             agent.state = AgentState::Working;
             changed = b.status.progress.insert(self.name().to_owned(), phase) != Some(phase);
         });
+        // A confirmed end keeps the words of its check on the pill.
         if changed && phase != Progress::Confirmed {
             self.ui
                 .send(CoreMsg::Bar(bar_driving(self.name(), phase.label())));
@@ -2421,6 +2422,7 @@ impl Turn {
         else {
             return false;
         };
+        // The focused field alone settles most cases, without reading the window.
         if let Some(secure) = self.shared.driver.secure_focus(win.win).await {
             return secure;
         }
@@ -2514,6 +2516,7 @@ impl Turn {
                 self.shared.agent_state(self.name(), AgentState::Done);
                 // A risky step that may or may not have landed: the bar keeps saying so.
                 let held = lock(&self.cant_tell).take();
+                // Done needs a finished last step and no doubt left over.
                 let confirmed = held.is_none()
                     && matches!(last, Some(StepOutcome::Done { .. }))
                     && self.confirmed();
@@ -3345,6 +3348,7 @@ impl Turn {
             last = Some(self.drive_share(&share, &windows).await);
             confirmed &= self.confirmed();
         }
+        // One unconfirmed share leaves the whole request unconfirmed.
         if !confirmed {
             self.shared.board(|b| {
                 b.status.progress.remove(self.name());
@@ -4061,6 +4065,7 @@ impl drive::DriveHost for PanelHost<'_> {
     ) -> Option<Result<wingsuit_hands::driver::ActionOutcome, String>> {
         let driver = self.turn.shared.driver.clone();
         let drag = driver.drag(session, win, from, to);
+        // The outer result is the lend, the inner one is the driver's.
         match self.turn.in_front(win, copy::DRIVE_POINTER, drag).await? {
             Ok(Ok(done)) => Some(Ok(done)),
             Ok(Err(e)) => Some(Err(e.to_string())),
@@ -4123,6 +4128,7 @@ impl drive::DriveHost for PanelHost<'_> {
                 if !self.turn.input_allowed(win) {
                     return Err("stopped".to_string());
                 }
+                // Text goes as written, and a key goes by its name.
                 let result = if typing {
                     driver.type_front_text(session, win, key).await
                 } else {
@@ -4277,6 +4283,7 @@ impl GroupNotice {
 struct AgentEnd {
     /// A finished agent can still be stopped while its peers are running.
     cancel: CancellationToken,
+    /// What the agent still has to tell the person.
     notice: Option<GroupNotice>,
     /// Its work is done, and the final check confirmed all of it.
     confirmed: bool,

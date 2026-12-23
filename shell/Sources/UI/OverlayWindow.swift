@@ -182,13 +182,16 @@ func easeOut(_ t: Double) -> Double {
     return 1 - pow(1 - c, 3)
 }
 
-/// One glide of a ghost cursor from `from` to `to`, over `durationMs`, with an ease-out curve. It flies
-/// a gentle arc, like a glide, not a ruler line; a short trail follows it, and a pulse marks a click
-/// where it lands.
+/// One glide of a ghost cursor from `from` to `to`, over `durationMs`, with an ease-out curve.
+/// It flies a gentle arc, like a glide, not a ruler line; a short trail follows it, and a pulse marks a click where it lands.
 struct Glide: Equatable {
+    /// Where the cursor leaves from.
     var from: CGPoint
+    /// Where it goes.
     var to: CGPoint
+    /// When it leaves (shell clock).
     var startNs: UInt64
+    /// How long the trip takes. 0 jumps.
     var durationMs: Double
     /// The agent clicks at `to`: a pulse shows there on arrival.
     var press = false
@@ -357,8 +360,8 @@ final class OverlayModel: ObservableObject {
     @Published var settleTick = 0
     /// Where cards with no target open from: the pill and its attached cards, global top-left.
     @Published var pill: CGRect?
-    /// Each agent's last pointer mark and its target. Kept between the steps of one request, so the
-    /// next cursor travels from there.
+    /// Each agent's last pointer mark and its target.
+    /// Kept between the steps of one request, so the next cursor travels from there.
     private var aimed: [String: (mark: UInt64, at: CGPoint)] = [:]
 
     /// A TTL refresh changes expiry in UIState without restarting travel or rebuilding the tag.
@@ -369,7 +372,9 @@ final class OverlayModel: ObservableObject {
                 return Drawing(id: .mark(id), mark: live.mark, shownAtNs: live.shownAtNs)
             }
             let target = CGPoint(x: x, y: y)
+            // Only a click pulses.
             let press = OverlayMotion.isClick(live.mark)
+            // Where this agent's pointer was last.
             let last = aimed[agent]
             let old = drawings.first { $0.id == .cursor(agent) }?.glide
                 ?? last.map { Glide(from: $0.at, to: $0.at, startNs: nowNs, durationMs: 0) }
@@ -380,6 +385,7 @@ final class OverlayModel: ObservableObject {
             aimed[agent] = (id, target)
             return Drawing(id: .cursor(agent), mark: live.mark, glide: glide)
         }
+        // Between requests only the pointers still on screen are remembered.
         if !working {
             aimed = aimed.filter { agent, _ in next.contains { $0.id == .cursor(agent) } }
         }

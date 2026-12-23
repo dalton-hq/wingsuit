@@ -67,12 +67,15 @@ pub enum StopReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmResponse {
+    /// The whole answer.
     pub text: String,
+    /// Why the model stopped.
     pub stop: StopReason,
     /// Whole prompt, including prompt-cache reads and writes.
     pub input_tokens: u32,
     /// The part of `input_tokens` the provider read from its prompt cache.
     pub cached_tokens: u32,
+    /// Tokens the model wrote.
     pub output_tokens: u32,
     /// The model that wrote the answer, when it was not the one asked: a backup took the turn.
     pub answered_by: Option<String>,
@@ -119,6 +122,7 @@ pub(crate) fn refusal_to_error(res: LlmResponse) -> Result<LlmResponse, LlmError
 /// The media type and base64 of a screenshot for a cloud model, where a smaller upload is faster.
 pub(crate) fn cloud_image(png: &[u8]) -> (&'static str, String) {
     #[cfg(target_os = "macos")]
+    // A picture that can't be converted, or that would grow, goes as it is.
     if let Some(jpeg) = crate::jpeg::encode(png).filter(|jpeg| jpeg.len() < png.len()) {
         return ("image/jpeg", base64_encode(&jpeg));
     }
