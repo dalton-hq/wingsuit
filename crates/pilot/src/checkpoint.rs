@@ -170,9 +170,9 @@ impl Checkpoint {
         }
     }
 
-    /// A step is about to run in `app`: its number, or the question to ask in its place.
-    /// A send, a payment or a delete from before the restart is never repeated unasked.
-    pub fn begin(&self, step: Step, app: &str) -> Result<usize, String> {
+    /// The question to ask in place of `step`, when it could repeat a send, a payment or a
+    /// delete from before the restart.
+    pub fn question(&self, step: &Step) -> Option<String> {
         let mut live = self.live();
         let before = live.before;
         let repeats = |old: &Step| {
@@ -193,9 +193,15 @@ impl Checkpoint {
             // Asked once: the user's answer decides from here on.
             old.risk = None;
         }
-        if let Some(question) = question {
+        question
+    }
+
+    /// A step is about to run in `app`: its number, or the question to ask in its place.
+    pub fn begin(&self, step: Step, app: &str) -> Result<usize, String> {
+        if let Some(question) = self.question(&step) {
             return Err(question);
         }
+        let mut live = self.live();
         live.saved.app = app.to_owned();
         live.saved.steps.push(step);
         if live.id.is_some() {

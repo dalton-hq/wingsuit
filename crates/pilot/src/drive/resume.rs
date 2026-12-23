@@ -9,6 +9,26 @@ use crate::checkpoint::{Reached, Step};
 /// Roles whose name is what a window holds, such as a message or a file, more than a control.
 const CONTENT_ROLES: [&str; 3] = ["AXLink", "AXCell", "AXRow"];
 
+/// The question about a repeat, before a model reviews the plan: a review that fails or objects
+/// would end the run without it.
+pub(super) fn ask_first(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    plan: &TurnAnswer,
+    picture: Option<Picture>,
+) -> Option<DriveEnd> {
+    let checkpoint = ctx.checkpoint.as_ref()?;
+    let planned = plan.actions.iter().enumerate();
+    let question = planned
+        .filter_map(|(i, act)| {
+            let marked = risky::of_turn(&plan.risky, i, plan.actions.len());
+            step(ctx, win, obs, act, marked, picture)
+        })
+        .find_map(|step| checkpoint.question(&step));
+    question.map(DriveEnd::Asked)
+}
+
 /// Notes that `act` is about to run: its number in the checkpoint, when it has one.
 /// Ends the run with a question when it could repeat a step from before a restart.
 pub(super) fn begin(
@@ -22,13 +42,8 @@ pub(super) fn begin(
     let Some(checkpoint) = &ctx.checkpoint else {
         return Ok(None);
     };
-    if !act.makes() && act.verb != Verb::Select {
+    let Some(step) = step(ctx, win, obs, act, marked, picture) else {
         return Ok(None);
-    }
-    let step = Step {
-        text: named(ctx, win, obs, act),
-        risk: risk(obs, act, marked, picture),
-        reached: Reached::Started,
     };
     checkpoint
         .begin(step, &win.bundle_id)
@@ -46,6 +61,22 @@ pub(super) fn end(ctx: &AgentCtx, step: Option<usize>, ok: bool, sent: Sent) {
         };
         checkpoint.end(step, reached);
     }
+}
+
+/// What is saved of `act`. `None` when it changes nothing.
+fn step(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    obs: &Observed,
+    act: &Act,
+    marked: Option<RiskCategory>,
+    picture: Option<Picture>,
+) -> Option<Step> {
+    (act.makes() || act.verb == Verb::Select).then(|| Step {
+        text: named(ctx, win, obs, act),
+        risk: risk(obs, act, marked, picture),
+        reached: Reached::Started,
+    })
 }
 
 /// The step in a few words, without what it types or the content it touches.

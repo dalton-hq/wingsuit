@@ -9765,6 +9765,9 @@ async fn run(
         if inspecting {
             plan.places = Value::Null;
         }
+        if let Some(end) = resume::ask_first(ctx, win, &obs, &plan, scratch.picture) {
+            return end;
+        }
         if !ctx.cfg.dry_run
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
         {
