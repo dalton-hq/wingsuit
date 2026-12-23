@@ -5957,7 +5957,13 @@ async fn at_most_three_turns_of_a_goal_get_a_picture() {
 #[tokio::test(start_paused = true)]
 async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
     for (missing, read) in [(true, true), (false, false)] {
-        let llm = ScriptLlm::new(fail_then_settle("Item 1"));
+        let mut turns = fail_then_settle("Item 1");
+        // The turn after a change always sees it, so only the one after a wait tells the two apart.
+        turns.insert(
+            2,
+            says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        );
+        let llm = ScriptLlm::new(turns);
         let (mut h, _, win) = ledger_harness(llm.clone(), true);
         let words = (0..40).map(|i| wingsuit_proto::messages::TextBox {
             text: if missing {
@@ -5979,7 +5985,7 @@ async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
             .iter()
             .map(|(_, r)| !images(r).is_empty())
             .collect();
-        assert_eq!(pictured[..3], [false, true, read]);
+        assert_eq!(pictured[..4], [false, true, true, read]);
     }
 }
 
