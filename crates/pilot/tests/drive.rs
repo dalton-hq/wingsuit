@@ -3,6 +3,8 @@
 //! Hermetic: a scripted LLM whose turns read the observation they are sent, a `FakeDriver`
 //! wrapped with menu commands, a scripted picker that is never asked, and paused time.
 
+#[path = "drive/action_result.rs"]
+mod action_result;
 #[path = "drive/apps.rs"]
 mod apps;
 mod common;
@@ -5822,8 +5824,8 @@ fn fail_then_settle(item: &'static str) -> Vec<Turn> {
 
 /// After a setback the next turn escalates: in the cloud the reasoning model
 /// takes the rest of the goal, and the turn right after the setback has the
-/// window's pixels attached, when this agent may take them. A turn after a
-/// success has no picture.
+/// window's pixels attached, when this agent may take them. So has the turn
+/// after a step that changed the window.
 #[tokio::test(start_paused = true)]
 async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window() {
     for leased in [true, false] {
@@ -5855,7 +5857,7 @@ async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window
         );
         let pictures: Vec<_> = reqs.iter().map(|(_, r)| images(r)).collect();
         let shot = if leased { vec![(1600, 1200)] } else { vec![] };
-        assert_eq!(pictures, [vec![], shot, vec![]], "leased {leased}");
+        assert_eq!(pictures, [vec![], shot.clone(), shot], "leased {leased}");
     }
 }
 
@@ -5902,7 +5904,7 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
 }
 
 /// A thinking model that can't see the screen never gets a picture: the turn that carries one
-/// goes to the model that sees, and the next turn is back with the thinking model.
+/// goes to the model that sees.
 #[tokio::test(start_paused = true)]
 async fn a_picture_goes_to_the_seeing_model_when_the_thinking_model_is_text_only() {
     let llm = ScriptLlm::new(fail_then_settle("Item 150"));
@@ -5921,9 +5923,9 @@ async fn a_picture_goes_to_the_seeing_model_when_the_thinking_model_is_text_only
     drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
     let reqs = llm.requests();
     let models: Vec<&str> = reqs.iter().map(|(m, _)| m.as_str()).collect();
-    assert_eq!(models, [PLAN_MODEL, SEE_MODEL, REASON_MODEL]);
+    assert_eq!(models, [PLAN_MODEL, SEE_MODEL, SEE_MODEL]);
     assert_eq!(images(&reqs[1].1), [(1600, 1200)]);
-    assert!(images(&reqs[2].1).is_empty());
+    assert_eq!(images(&reqs[2].1), [(1600, 1200)]);
 }
 
 /// Escalation's picture is bounded: at most three turns of a goal get one.
