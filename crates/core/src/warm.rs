@@ -12,6 +12,8 @@
 //!   counts as ended.
 //! - Nothing waits on it: [`Warmer::warm`] spawns it and returns.
 //! - Its result is only a `picker.warm` mark (`ok`, `ms`, `cause`).
+//! - Only while Always listening is on ([`Config::asks_picker`]): nothing else asks the picker, and
+//!   waking it pages about 1.5 GB back in.
 //! - Never to a non-loopback picker in local-only mode ([`warm_allowed`]).
 
 use std::sync::{Arc, Mutex};
@@ -110,11 +112,12 @@ impl Warmer {
     }
 }
 
-/// Whether a warm-up may go to the config's picker: in local-only mode only to loopback.
+/// Whether a warm-up may go to the config's picker: only in the mode that asks it, and in
+/// local-only mode only to loopback.
 /// `Runtime::start` already refuses a remote picker there, and so do the settings; this holds
 /// even if a later change slipped past them.
 pub fn warm_allowed(cfg: &Config) -> bool {
-    !cfg.privacy.local_only || is_local_endpoint(&cfg.models.picker_endpoint)
+    cfg.asks_picker() && (!cfg.privacy.local_only || is_local_endpoint(&cfg.models.picker_endpoint))
 }
 
 /// Passes each ask through and notes it: running while it runs, ended when it ends or drops.

@@ -63,7 +63,7 @@ use wingsuit_trace::{Tracer, names};
 
 use crate::turn_model::WINDOW_SECONDS;
 use crate::vad::FRAME;
-use crate::{TurnModel, Vad};
+use crate::{EarsError, TurnModel, Vad};
 
 const SAMPLE_RATE: usize = 16_000;
 /// One sample at 16 kHz.
@@ -271,6 +271,26 @@ impl Ears {
             turn_errors: 0,
             in_vad_error_streak: false,
         }
+    }
+
+    /// Lets the models leave memory. False (and nothing happens) while a turn is open.
+    pub fn rest(&mut self) -> bool {
+        if self.state != State::Idle {
+            return false;
+        }
+        self.vad.rest();
+        self.turn.rest();
+        self.audio = VecDeque::new();
+        // The VAD comes back without its streaming state, as after a reset.
+        self.samples_since_reset = 0;
+        self.quiet_windows = 0;
+        true
+    }
+
+    /// Loads the models again after a [`rest`](Ears::rest), before the first frame needs them.
+    pub fn wake(&mut self) -> Result<(), EarsError> {
+        self.vad.wake()?;
+        self.turn.wake()
     }
 
     /// Feeds 16 kHz PCM of any length. Samples are scored in 512-sample frames;

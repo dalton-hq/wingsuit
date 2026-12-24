@@ -212,11 +212,7 @@ If `~/.local/bin` is not on your `PATH`, the script says so. This adds it, for n
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 ```
 
-Kev does not start on its own after a restart. Start it again with:
-
-```sh
-wingsuit models up
-```
+Kev holds about 1.5 GB of memory, and only **Always** listening uses it, so it runs only in that mode. Wingsuit starts an installed Kev when you turn **Always** on, which takes a few seconds, and stops it when you choose another mode or quit. Starting it never downloads anything. Without the app, use `wingsuit models up` and `wingsuit models down`.
 
 The Wingsuit menu shows the version and a build ID derived from the app and core binaries. Open the app, then check the installation at any time.
 

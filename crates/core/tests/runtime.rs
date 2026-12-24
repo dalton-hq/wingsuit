@@ -2106,8 +2106,39 @@ fn counted_rig() -> (Rig, Arc<FakeDecider>) {
     (r, d)
 }
 
+/// Always listening is the one mode that asks the picker.
+fn always() -> Config {
+    let mut cfg = Config::default();
+    cfg.general.listen_mode = wingsuit_core::config::ListenMode::Always;
+    cfg
+}
+
 async fn push(rt: &Runtime, msg: ShellMsg) {
     rt.push_shell(Inbound::Msg(msg)).await;
+}
+
+/// In Hold and Tap nothing will ask the picker, so nothing wakes it.
+#[tokio::test]
+async fn hold_and_tap_leave_the_picker_asleep() {
+    let _env = env().await;
+    let (r, d) = counted_rig();
+    let sink = r.sink.clone();
+    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    for msg in [
+        ShellMsg::Hotkey {
+            action: HotkeyAction::PttDown,
+            t_ns: now_ns(),
+        },
+        ShellMsg::UiIntent {
+            kind: UiIntentKind::PanelOpen,
+            t_ns: now_ns(),
+        },
+    ] {
+        push(&rt, msg).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!((warm_ups(&d), warm_marks(&sink).len()), (0, 0));
+    rt.shutdown().await;
 }
 
 #[tokio::test]
@@ -2115,7 +2146,7 @@ async fn the_talk_hotkey_going_down_warms_the_picker_once() {
     let _env = env().await;
     let (r, d) = counted_rig();
     let sink = r.sink.clone();
-    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let rt = Runtime::start(always(), r.opts).await.unwrap();
     push(
         &rt,
         ShellMsg::Hotkey {
@@ -2151,7 +2182,7 @@ async fn the_panel_opening_and_typing_within_20_s_warm_once() {
     let _env = env().await;
     let (r, d) = counted_rig();
     let sink = r.sink.clone();
-    let rt = Runtime::start(Config::default(), r.opts).await.unwrap();
+    let rt = Runtime::start(always(), r.opts).await.unwrap();
     for kind in [UiIntentKind::PanelOpen, UiIntentKind::PanelTyping] {
         push(
             &rt,
@@ -2179,7 +2210,7 @@ async fn a_refused_warm_up_only_marks() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let mut cfg = Config::default();
+    let mut cfg = always();
     cfg.models.picker_endpoint = format!("http://127.0.0.1:{port}/v1/systemone");
     cfg.models.quick_endpoint = cfg.models.picker_endpoint.clone();
     let mut r = rig(Some(env.socket()), EarsChoice::Off);
