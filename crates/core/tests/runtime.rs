@@ -2565,6 +2565,7 @@ async fn panel_follows_a_tagged_task_without_exposing_its_contents_and_resyncs()
         let CoreMsg::Panel(p) = m else { return false };
         p.agents.iter().any(|a| {
             a.state == AgentState::Working
+                && a.goal.as_deref() == Some("Click a control")
                 && a.steps
                     .iter()
                     .any(|s| s.status == StepStatus::Active && s.text == "Clicking")
@@ -2593,6 +2594,9 @@ async fn panel_follows_a_tagged_task_without_exposing_its_contents_and_resyncs()
         assert!(p.you_said.is_empty() && p.footer.is_empty());
         for a in &p.agents {
             assert_eq!(a.agent, "A");
+            if a.state == AgentState::Done {
+                assert_eq!(a.goal, None);
+            }
             assert!(
                 a.title.is_empty() && a.app.is_empty() && a.win.is_none() && a.question.is_none()
             );

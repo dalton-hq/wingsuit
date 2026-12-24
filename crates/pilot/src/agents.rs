@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{Notify, mpsc};
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use wingsuit_proto::screen::WindowRef;
 
@@ -29,6 +30,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------- assign
 
 // ---------------------------------------------------------------- the manager
+
+/// How long after a lend input made during it can still arrive from the shell.
+const LEND_ECHO: Duration = Duration::from_millis(150);
 
 /// Whether `from` waits, directly or through other waiting agents, on a window `on` holds.
 /// The graph has at most one edge per agent, so the walk ends within `waits.len()` steps.
@@ -73,6 +77,7 @@ pub enum Leased {
 /// One agent's turn with the screen lent ([`AgentManager::lend`]), until dropped.
 pub struct Lend<'a> {
     lent_to: &'a Mutex<Option<String>>,
+    last_lend: &'a Mutex<Option<(String, Instant)>>,
     _turn: tokio::sync::MutexGuard<'a, ()>,
 }
 
@@ -80,7 +85,8 @@ impl Drop for Lend<'_> {
     fn drop(&mut self) {
         // Cleared before the turn is given up (fields drop after this): the next agent's
         // `lend` sets its own name.
-        *lock(self.lent_to) = None;
+        let agent = lock(self.lent_to).take();
+        *lock(self.last_lend) = agent.map(|agent| (agent, Instant::now()));
     }
 }
 
@@ -127,6 +133,8 @@ pub struct AgentManager {
     lend: tokio::sync::Mutex<()>,
     /// The agent the screen is lent to, while it is.
     lent_to: Mutex<Option<String>>,
+    /// The agent the screen was last lent to, and when it gave it back.
+    last_lend: Mutex<Option<(String, Instant)>>,
     inner: Mutex<Inner>,
 }
 
@@ -139,6 +147,7 @@ impl AgentManager {
             released: Notify::new(),
             lend: tokio::sync::Mutex::new(()),
             lent_to: Mutex::new(None),
+            last_lend: Mutex::new(None),
             inner: Mutex::new(Inner {
                 root,
                 live: Vec::new(),
@@ -494,8 +503,18 @@ impl AgentManager {
         *lock(&self.lent_to) = Some(agent.to_string());
         Some(Lend {
             lent_to: &self.lent_to,
+            last_lend: &self.last_lend,
             _turn: turn,
         })
+    }
+
+    /// Whether `agent` has the screen lent, or gave it back so lately that input made during the
+    /// lend is still arriving.
+    pub fn has_screen(&self, agent: &str) -> bool {
+        lock(&self.lent_to).as_deref() == Some(agent)
+            || lock(&self.last_lend)
+                .as_ref()
+                .is_some_and(|(last, at)| last == agent && at.elapsed() < LEND_ECHO)
     }
 
     /// Gives back every window `agent` holds.

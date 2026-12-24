@@ -114,6 +114,8 @@ If one step depends on another, ask for them in order. For example, “Find the 
 
 Each agent keeps its letter and color on the pointer, label, pill and progress panel. A is sky blue, B is purple, C is mint and D is pink. Settings supports up to eight agents. Click an agent's window button to see its work, or Stop on its row to cancel that agent.
 
+Open the panel to see each active agent’s goal above its current step. For example, **Summarize a page** stays visible while the step changes from **Planning the next step** to **Reading the window**. Hiding steps keeps the goals visible. Wingsuit uses short, general labels to keep names, typed values and other private details out of the goal.
+
 `./install.sh --pull-models` downloads the local models (about 13 GB, with [Ollama](https://ollama.com/download) installed and running).
 
 ### How it decides
@@ -272,6 +274,7 @@ Wingsuit does not need Speech Recognition, Full Disk Access, an admin password, 
 - **Cloud is opt-in, twice.** You connect a provider (sign in to Claude with `ant auth login`, or paste a key under Settings › Models › Providers), then pick Cloud under **Runs on** and agree to Wingsuit's question: *Use cloud models? Wingsuit sends your request, window text and, when needed, a picture of the window to your provider. If a model fails, Wingsuit may send the same data through any connected account. Apps on your Never look at list are never sent.* Only after both does Wingsuit send anything. Runs on is the only cloud control: switching back to On this Mac withdraws your yes, so Cloud asks again next time.
 - **What is sent when you agree:** the text of the window an agent works in, your request, and a picture of that one window when the agent needs to see it. The picker and the quick questions stay local unless you choose a hosted picker yourself.
 - **Blackout list.** Apps on the "Never look at" list are never captured, read or sent anywhere. The defaults are 1Password (both versions), Bitwarden, Keychain Access and Passwords. You can add more in Settings › Privacy › Never look at.
+- **Password fields.** A password, PIN or one-time-code field in a window an agent works in is covered in the picture before any model gets it. When Wingsuit can't tell where such a field is, it sends no picture. It finds these fields through Accessibility, so a field an app only draws can't be covered.
 - **Sensitive apps.** Wingsuit must be open for an agent to launch one of these apps or start working in its window. The “Never look at” list always takes priority. The defaults are System Settings, Keychain Access, Passwords, Terminal and Activity Monitor. Change the list in Settings › Safety.
 - **Sites you name.** With every model on your Mac, an agent opens only sites your own words named by address.
 - **Leased windows only.** By default Wingsuit captures only the window an agent has been given, never the whole desktop.

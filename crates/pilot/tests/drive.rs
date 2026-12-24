@@ -3,6 +3,8 @@
 //! Hermetic: a scripted LLM whose turns read the observation they are sent, a `FakeDriver`
 //! wrapped with menu commands, a scripted picker that is never asked, and paused time.
 
+#[path = "drive/action_result.rs"]
+mod action_result;
 #[path = "drive/apps.rs"]
 mod apps;
 mod common;
@@ -20,6 +22,8 @@ mod file_tool;
 mod pages;
 #[path = "drive/reading.rs"]
 mod reading;
+#[path = "drive/repeat.rs"]
+mod repeat;
 #[path = "drive/risky.rs"]
 mod risky;
 #[path = "drive/spatial.rs"]
@@ -587,6 +591,9 @@ impl Driver for Menus {
     }
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         self.fake.text_caret(win, el).await
+    }
+    async fn field_stands(&self, win: &WindowInfo, el: &Element) -> bool {
+        self.fake.field_stands(win, el).await
     }
     async fn open_app(&self, session: &str, app: &str) -> Result<WindowInfo, DriverError> {
         self.fake.open_app(session, app).await
@@ -5822,8 +5829,8 @@ fn fail_then_settle(item: &'static str) -> Vec<Turn> {
 
 /// After a setback the next turn escalates: in the cloud the reasoning model
 /// takes the rest of the goal, and the turn right after the setback has the
-/// window's pixels attached, when this agent may take them. A turn after a
-/// success has no picture.
+/// window's pixels attached, when this agent may take them. So has the turn
+/// after a step that changed the window.
 #[tokio::test(start_paused = true)]
 async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window() {
     for leased in [true, false] {
@@ -5855,7 +5862,7 @@ async fn after_a_setback_the_reasoning_model_plans_the_next_turn_with_the_window
         );
         let pictures: Vec<_> = reqs.iter().map(|(_, r)| images(r)).collect();
         let shot = if leased { vec![(1600, 1200)] } else { vec![] };
-        assert_eq!(pictures, [vec![], shot, vec![]], "leased {leased}");
+        assert_eq!(pictures, [vec![], shot.clone(), shot], "leased {leased}");
     }
 }
 
@@ -5902,7 +5909,7 @@ async fn an_escalated_turn_on_a_page_sees_only_the_page() {
 }
 
 /// A thinking model that can't see the screen never gets a picture: the turn that carries one
-/// goes to the model that sees, and the next turn is back with the thinking model.
+/// goes to the model that sees.
 #[tokio::test(start_paused = true)]
 async fn a_picture_goes_to_the_seeing_model_when_the_thinking_model_is_text_only() {
     let llm = ScriptLlm::new(fail_then_settle("Item 150"));
@@ -5921,9 +5928,9 @@ async fn a_picture_goes_to_the_seeing_model_when_the_thinking_model_is_text_only
     drive(&h.s.ctx, &win, &goal("settle the account"), h.host.as_ref()).await;
     let reqs = llm.requests();
     let models: Vec<&str> = reqs.iter().map(|(m, _)| m.as_str()).collect();
-    assert_eq!(models, [PLAN_MODEL, SEE_MODEL, REASON_MODEL]);
+    assert_eq!(models, [PLAN_MODEL, SEE_MODEL, SEE_MODEL]);
     assert_eq!(images(&reqs[1].1), [(1600, 1200)]);
-    assert!(images(&reqs[2].1).is_empty());
+    assert_eq!(images(&reqs[2].1), [(1600, 1200)]);
 }
 
 /// Escalation's picture is bounded: at most three turns of a goal get one.
@@ -5955,7 +5962,13 @@ async fn at_most_three_turns_of_a_goal_get_a_picture() {
 #[tokio::test(start_paused = true)]
 async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
     for (missing, read) in [(true, true), (false, false)] {
-        let llm = ScriptLlm::new(fail_then_settle("Item 1"));
+        let mut turns = fail_then_settle("Item 1");
+        // The turn after a change always sees it, so only the one after a wait tells the two apart.
+        turns.insert(
+            2,
+            says(turn("Waiting", vec![act(json!({"do": "wait"}))], false)),
+        );
+        let llm = ScriptLlm::new(turns);
         let (mut h, _, win) = ledger_harness(llm.clone(), true);
         let words = (0..40).map(|i| wingsuit_proto::messages::TextBox {
             text: if missing {
@@ -5977,7 +5990,7 @@ async fn an_app_whose_tree_misses_the_screens_words_is_seen_from_then_on() {
             .iter()
             .map(|(_, r)| !images(r).is_empty())
             .collect();
-        assert_eq!(pictured[..3], [false, true, read]);
+        assert_eq!(pictured[..4], [false, true, true, read]);
     }
 }
 
@@ -6512,6 +6525,7 @@ async fn progress_between_actions_is_local_and_never_inflates_action_history() {
         let state = status(&p);
         assert_eq!(state.agents[0].steps.len(), lines);
         let panel = state.progress_panel();
+        assert_eq!(panel.agents[0].goal.as_deref(), Some("Adjust the font"));
         let steps = &panel.agents[0].steps;
         let active = steps.last().unwrap();
         assert_eq!(active.text, expected);
@@ -6531,6 +6545,7 @@ async fn progress_between_actions_is_local_and_never_inflates_action_history() {
     idle(&p).await;
     let state = status(&p);
     assert_eq!(state.agents[0].steps.len(), 2);
+    assert_eq!(state.progress_panel().agents[0].goal, None);
     assert!(
         state.progress_panel().agents[0]
             .steps
@@ -6725,6 +6740,7 @@ async fn a_sideways_scroll_without_a_picture_goes_once_and_never_in_a_dry_run() 
                 })
                 .collect();
         let middle = mail_win().frame.center();
+        assert_eq!(pointer_path(&h), vec![middle; turns]);
         assert_eq!(
             wheels,
             vec![(middle, "right".to_string()); turns],
@@ -12261,6 +12277,7 @@ fn each_kind_of_action_carries_only_its_fields() {
             "caret_after",
             "caret_before",
             "click",
+            "click_all",
             "double_click",
             "drag",
             "file",
@@ -12293,6 +12310,7 @@ fn each_kind_of_action_carries_only_its_fields() {
         spot["properties"]["do"]["enum"],
         json!([
             "click",
+            "click_all",
             "double_click",
             "right_click",
             "mouse_click",
@@ -12343,6 +12361,10 @@ fn plain_verbs_read_as_their_action_and_option() {
         (a.verb, a.n, a.how, a.dir)
     };
     for (plain, older) in [
+        (
+            r#"{"do":"click_all","n":4}"#,
+            r#"{"do":"click","n":4,"how":"all"}"#,
+        ),
         (
             r#"{"do":"double_click","n":4}"#,
             r#"{"do":"click","n":4,"how":"double"}"#,
@@ -15413,6 +15435,20 @@ fn pointer_path(h: &Harness) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Each background gesture must have its own cursor at the point sent to the driver.
+fn assert_background_cursors(h: &Harness) {
+    let when = h.s.ui.calls_at_cursor.lock().unwrap();
+    let shown: Vec<_> = when.iter().copied().zip(pointer_path(h)).collect();
+    for (i, call) in h.s.fake.calls().into_iter().enumerate() {
+        let point = match call {
+            DriverCall::ClickPoint { x, y, .. } => (x, y),
+            DriverCall::ScrollPoint { at, .. } => at,
+            _ => continue,
+        };
+        assert!(shown.contains(&(i, point)), "call {i} at {point:?}");
+    }
+}
+
 /// Checks that the agent's own pointer went with a drag from `from` to `to`, a step at a time.
 fn assert_pointer_followed(h: &Harness, from: (f64, f64), to: (f64, f64)) {
     let path = pointer_path(h);
@@ -16434,6 +16470,7 @@ async fn special_picture_clicks_keep_their_gesture_and_end_the_batch() {
         let clicks = mouse_clicks(&h.s.fake);
         assert_eq!(clicks.len(), 1);
         assert_eq!(clicks[0].2, lent);
+        assert_eq!(pointer_path(&h), [(clicks[0].0, clicks[0].1)]);
         assert!(h.s.fake.calls().iter().any(|call| matches!(
             call,
             DriverCall::ClickPoint { press: Some(p), .. } if *p == press

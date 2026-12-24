@@ -51,7 +51,8 @@ pub struct DriveLimits {
 impl Default for DriveLimits {
     fn default() -> Self {
         Self {
-            max_turns: 40,
+            // Only a backstop: a job that still moves forward is bounded by its time.
+            max_turns: 100,
             max_actions: 150,
             local_ms: 20_000,
             local_first_ms: 45_000,
