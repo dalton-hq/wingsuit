@@ -10,7 +10,7 @@ Steps that normally have a countdown run as soon as the other checks pass. There
 
 This preference (`safety.always_allow_mouse_keyboard`) stays on across restarts. Wingsuit may bring an app forward and interrupt your work. Turn it off to restore the prompt, including for work already in progress. **Stop** cancels current work and leaves the preference as you set it.
 
-Questions and cloud consent still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers. While it is on, Wingsuit removes its own voice from the microphone, so you can talk over an answer to stop it. macOS can lower the sound of other apps a little while the microphone is open.
+Questions and cloud consent still need your answer. Risky actions require Wingsuit to be open. Saved `safety.countdown_ms` and `safety.confirm_*` values remain compatible with other builds and cannot turn countdowns back on here. **Read answers aloud** in Settings › Voice controls spoken answers.
 
 <details>
 <summary>See the Safety settings in 0.1.6</summary>

@@ -19,7 +19,7 @@ struct MicInputs: Equatable {
             guard (try? device.isAlive) == true, (try? device.isHidden) != true,
                   let buffers = try? device.inputStreamConfiguration,
                   buffers.contains(where: { $0.mNumberChannels > 0 }),
-                  let uid = try? device.uid, !uid.isEmpty, !isVoiceProcessing(uid),
+                  let uid = try? device.uid, !uid.isEmpty,
                   let name = try? device.name, !name.isEmpty else { return nil }
             return MicDevice(id: device.id, uid: uid, name: name)
         }.sorted {
@@ -27,12 +27,6 @@ struct MicInputs: Equatable {
             return order == .orderedSame ? $0.uid < $1.uid : order == .orderedAscending
         }
         return MicInputs(devices: devices, defaultID: try? system.defaultInputDevice?.id)
-    }
-
-    /// Voice processing joins the mic and the speaker in a device of its own, which is not a choice
-    /// for the user.
-    static func isVoiceProcessing(_ uid: String) -> Bool {
-        uid.hasPrefix("VPAUAggregateAudioDevice")
     }
 
     func route(_ uid: String) -> MicRoute {

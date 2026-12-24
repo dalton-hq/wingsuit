@@ -458,12 +458,6 @@ engine.prepare(); try engine.start()
 - A 48 kHz Float32 tone (5.000 s) became 79,796 Int16 frames at 16 kHz, against 80,000 expected. With `.noDataNow` the converter holds back ~13 ms of filter tail until it is flushed. That's fine for streaming. Stamp frames from the tap's `hostTime`, not from an output sample count.
 - Live capture was not run, because it would raise the mic prompt (section 4).
 
-**Echo cancellation: compiled, not run live.** `input.setVoiceProcessingEnabled(true)` takes the sound the output device plays out of the mic (`AVAudioIONode.h`).
-- Call it while the engine is stopped, and read the format afterwards. It turns a mono mic into several channels. The header does not say which one is cleaned. Other projects report channel 0, so Wingsuit copies that one before conversion.
-- It works on real devices only, never in manual rendering, so no offline test can cover the cancellation itself.
-- It lowers other apps' sound. `voiceProcessingOtherAudioDuckingConfiguration` sets how much; there is no "off".
-- It fails for some pairs of input and output devices, and makes a private `VPAUAggregateAudioDevice` that can show up among the inputs.
-
 ### 5.8 Vision text recognition with boxes: verified (`services.swift`)
 ```swift
 // Swift API (macOS 15+)

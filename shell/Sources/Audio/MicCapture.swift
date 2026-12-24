@@ -198,43 +198,26 @@ struct Chunker {
     }
 }
 
-/// The first channel of a float buffer as a mono buffer of its own. Voice processing puts the
-/// cleaned voice there; its other channels can still hold the sound of the speaker.
-func firstChannel(of buffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
-    guard let source = buffer.floatChannelData,
-          let mono = AVAudioFormat(standardFormatWithSampleRate: buffer.format.sampleRate, channels: 1),
-          let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength),
-          let target = out.floatChannelData else { throw PCMError.unsupportedFormat }
-    out.frameLength = buffer.frameLength
-    for i in 0..<Int(buffer.frameLength) { target[0][i] = source[0][i * buffer.stride] }
-    return out
-}
-
 /// One capture stream: converter, conversion clock and chunker together. Not thread-safe; the mic
 /// serializes calls.
 final class MicPipeline {
     private let converter: PCMConverter
-    private let voiceProcessed: Bool
     private var clock: ConversionClock
     private var chunker = Chunker()
     /// The capture time just past the last input sample, for stamping the flushed tail.
     private var endNs: UInt64 = 0
 
-    /// `voiceProcessed`: the input comes from Apple's voice processing (see `firstChannel`).
-    init?(inputFormat: AVAudioFormat, voiceProcessed: Bool = false) {
-        let mono = AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 1)
+    init?(inputFormat: AVAudioFormat) {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
-              let taken = voiceProcessed ? mono : inputFormat,
-              let c = PCMConverter(from: taken, to: PCMConverter.pcm16k) else { return nil }
+              let c = PCMConverter(from: inputFormat, to: PCMConverter.pcm16k) else { return nil }
         converter = c
-        self.voiceProcessed = voiceProcessed
         clock = ConversionClock(inRate: inputFormat.sampleRate, outRate: 16_000)
     }
 
     /// Converts a tap buffer captured at `captureNs` and returns the chunks it completes.
     func process(_ buffer: AVAudioPCMBuffer, captureNs: UInt64) throws -> [AudioChunk] {
         let first = clock.firstOutputNs(bufferCaptureNs: captureNs)
-        let out = try converter.convert(voiceProcessed ? firstChannel(of: buffer) : buffer)
+        let out = try converter.convert(buffer)
         clock.advance(inFrames: Int(buffer.frameLength), outFrames: Int(out.frameLength))
         endNs = captureNs + UInt64((Double(buffer.frameLength) / clock.inRate * 1e9).rounded())
         return chunker.push(int16Samples(out), firstSampleNs: first)
@@ -256,21 +239,6 @@ enum MicError: Error {
     case selectDevice(OSStatus)
 }
 
-/// Starts with echo cancellation when `wanted`, and without it when macOS refuses it for these
-/// devices: the user is heard either way. Returns whether it runs.
-func startCancellingEcho(_ wanted: Bool, _ start: (Bool) throws -> Void) throws -> Bool {
-    if wanted {
-        do {
-            try start(true)
-            return true
-        } catch {
-            Log("mic").notice("no echo cancellation on these devices: \(error)")
-        }
-    }
-    try start(false)
-    return false
-}
-
 /// The microphone. `start()` never asks for permission itself: the caller checks `permission` (a
 /// silent check) first, and onboarding asks. `onChunk(tNs, samples)` runs on the audio thread with
 /// 512 samples of 16 kHz mono PCM16; `tNs` is the capture time of the first sample.
@@ -285,8 +253,6 @@ final class MicCapture {
     private var observer: NSObjectProtocol?
     private(set) var deviceID: AudioDeviceID?
     var isRunning: Bool { deviceID != nil }
-    /// Whether what the Mac plays, Wingsuit's own voice included, is taken out of the open mic.
-    private(set) var cancelsEcho = false
 
     /// The silent microphone permission check. Never prompts.
     static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
@@ -296,34 +262,24 @@ final class MicCapture {
     }
 
     /// Opens the mic. Call only when `permission == .authorized`, or it prompts.
-    func start(route: MicRoute, cancelEcho: Bool) throws {
+    func start(route: MicRoute) throws {
         guard !isRunning else { return }
-        deviceID = try route.open { id in
-            cancelsEcho = try startCancellingEcho(cancelEcho) { try openEngine(id, cancelEcho: $0) }
-        }
+        deviceID = try route.open(openEngine)
     }
 
-    private func openEngine(_ id: AudioDeviceID?, cancelEcho: Bool) throws {
+    private func openEngine(_ id: AudioDeviceID?) throws {
         // A fresh engine for each route, so System Default cannot inherit a previous binding.
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        if cancelEcho {
-            // Before the device and the format are read: it replaces the node's audio unit.
-            try input.setVoiceProcessingEnabled(true)
-            // Other apps' sound is lowered as little as macOS allows, and only while someone speaks.
-            input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)
-        }
         if var id {
             guard let unit = input.audioUnit else { throw MicError.noInputDevice }
-            // The voice processing unit has two devices: 1 is its input, 0 the speaker it listens to.
             let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
-                                              kAudioUnitScope_Global, cancelEcho ? 1 : 0, &id,
-                                              UInt32(MemoryLayout<AudioDeviceID>.size))
+                                              kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
             guard status == noErr else { throw MicError.selectDevice(status) }
         }
         // The selected hardware determines the tap's channel count and sample rate.
-        let format = cancelEcho ? input.outputFormat(forBus: 0) : input.inputFormat(forBus: 0)
-        guard let p = MicPipeline(inputFormat: format, voiceProcessed: cancelEcho) else { throw MicError.noInputDevice }
+        let format = input.inputFormat(forBus: 0)
+        guard let p = MicPipeline(inputFormat: format) else { throw MicError.noInputDevice }
         lock.lock()
         pipeline = p
         lock.unlock()
@@ -351,7 +307,7 @@ final class MicCapture {
                 self.onConfigurationChange()
             }
         }
-        log.info("mic open: \(format.sampleRate) Hz, \(format.channelCount) ch\(cancelEcho ? ", no echo" : "")")
+        log.info("mic open: \(format.sampleRate) Hz, \(format.channelCount) ch")
     }
 
     /// Closes the mic. The converter's tail and the last (padded) chunk go out through `onChunk`
@@ -364,7 +320,6 @@ final class MicCapture {
         engine.stop()
         self.engine = nil
         deviceID = nil
-        cancelsEcho = false
         lock.lock()
         let p = pipeline
         pipeline = nil
