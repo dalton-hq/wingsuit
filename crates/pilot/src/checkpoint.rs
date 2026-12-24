@@ -21,7 +21,7 @@ const KEEP_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// The most earlier steps the model is told of, the latest ones.
 const TOLD_STEPS: usize = 60;
 /// The last history line a resumed task starts with.
-const RESTARTED: &str = "Wingsuit stopped in the middle of this task and started again. Never run a step from before the restart again. The window may have changed: check what it shows now, then do only what is left.";
+const RESTARTED: &str = "Wingsuit restarted here. Don't repeat steps that are done. Go on from what the window shows now.";
 
 /// The table, made when the database opens.
 /// Dates are wall-clock seconds, because the uptime clock starts again with the Mac.
