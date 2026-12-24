@@ -794,3 +794,30 @@ async fn heading_levels_are_not_part_of_the_destination_name() {
         );
     }
 }
+
+/// A review on this Mac may take as long as any other local call. A cloud review may not.
+#[tokio::test(start_paused = true)]
+async fn a_slow_review_counts_only_on_this_mac() {
+    for cloud in [false, true] {
+        let llm = ScriptLlm::new(vec![
+            write("Which date works?"),
+            says(turn("Checked", vec![], true)),
+        ]);
+        llm.reviews.lock().unwrap().extend([PROCEED]);
+        *llm.review_delay.lock().unwrap() = Duration::from_secs(15);
+        let h = if cloud {
+            cloud_harness(llm.clone())
+        } else {
+            harness(PilotConfig::default(), llm.clone(), vec![])
+        };
+        h.s.fake.add_window(rooms());
+        drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("ask Design review about the date"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(typed(&h.s.fake).is_empty(), cloud);
+    }
+}

@@ -472,7 +472,11 @@ pub(super) async fn review(
         }
     }
     let (client, model) = llm.pick_for(role, goal.utterance, &ctx.name);
-    let limit = deadline(ctx, llm, false, role).min(RECHECK_LIMIT);
+    // A model on this Mac needs its whole turn: it answers slower than any cloud model.
+    let mut limit = deadline(ctx, llm, false, role);
+    if llm.uses_cloud_for(role) {
+        limit = limit.min(RECHECK_LIMIT);
+    }
     let Ok(Ok(answer)) = timeout(limit, client.complete(&model, &req)).await else {
         traced.push(("model", json!(model)));
         return Decision::Unavailable;

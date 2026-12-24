@@ -70,6 +70,8 @@ struct ScriptLlm {
     reviews: Mutex<VecDeque<&'static str>>,
     reviewed: Mutex<Vec<String>>,
     review_calls: Mutex<Vec<(String, LlmRequest)>>,
+    /// How long each review takes to answer.
+    review_delay: Mutex<Duration>,
     /// Calls of other roles, answered with `{}`.
     others: Mutex<Vec<LlmRequest>>,
     /// The audit calls (a model asked whether "done" is true), answered in order, then `{}`.
@@ -92,6 +94,7 @@ impl ScriptLlm {
             reviews: Mutex::default(),
             reviewed: Mutex::default(),
             review_calls: Mutex::default(),
+            review_delay: Mutex::default(),
             requests: Mutex::new(Vec::new()),
             others: Mutex::new(Vec::new()),
             verdicts: Mutex::new(VecDeque::new()),
@@ -157,6 +160,8 @@ impl LlmClient for ScriptLlm {
                 .unwrap()
                 .push((model.to_owned(), req.clone()));
             let text = self.reviews.lock().unwrap().pop_front().unwrap_or("{}");
+            let delay = *self.review_delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
             return Ok(LlmResponse {
                 text: text.into(),
                 stop: StopReason::EndTurn,
