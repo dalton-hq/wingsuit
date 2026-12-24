@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use wingsuit_core::config::Config;
+use wingsuit_core::config::{Config, ListenMode};
 use wingsuit_core::sidecars::warm_up_request;
 use wingsuit_core::warm::{PICKER_WARM, WARM_QUIET, Warmer, warm_allowed};
 use wingsuit_decide::{DecideError, Decider, FakeDecider, SystemOneResponse};
@@ -161,12 +161,27 @@ async fn a_refused_connection_only_marks() {
 #[test]
 fn never_to_a_remote_picker_in_local_only_mode() {
     let mut cfg = Config::default();
+    cfg.general.listen_mode = ListenMode::Always;
     assert!(cfg.privacy.local_only);
     assert!(warm_allowed(&cfg));
     cfg.models.picker_endpoint = "http://10.1.2.3:8080/v1/systemone".into();
     assert!(!warm_allowed(&cfg));
     cfg.privacy.local_only = false;
     assert!(warm_allowed(&cfg));
+}
+
+/// Only Always listening asks the picker, so nothing else may bring its 2 GB back.
+#[test]
+fn only_always_listening_warms_the_picker() {
+    let mut cfg = Config::default();
+    for (mode, warms) in [
+        (ListenMode::Hold, false),
+        (ListenMode::Tap, false),
+        (ListenMode::Always, true),
+    ] {
+        cfg.general.listen_mode = mode;
+        assert_eq!(warm_allowed(&cfg), warms, "{mode:?}");
+    }
 }
 
 /// The router asks the quick bundle again on the picker only when they are different

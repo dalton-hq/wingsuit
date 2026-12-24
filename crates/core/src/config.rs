@@ -606,6 +606,12 @@ impl Config {
         Ok(())
     }
 
+    /// Whether anything can ask the picker. Only Always listening does ("is this for me?"):
+    /// Hold, Tap and typed requests never do, so its memory is not worth holding for them.
+    pub fn asks_picker(&self) -> bool {
+        self.general.listen_mode == ListenMode::Always
+    }
+
     /// Every setting as nested JSON (`{"general": {"listen_mode": "hold", …}, …}`), for
     /// `settings.snapshot`. Its leaves are exactly [`KEYS`].
     pub fn to_json(&self) -> Value {

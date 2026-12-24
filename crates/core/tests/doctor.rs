@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use wingsuit_core::config::Config;
+use wingsuit_core::config::{Config, ListenMode};
 use wingsuit_core::doctor::{self, DoctorReport};
 use wingsuit_core::runtime::CredentialChoice;
 
@@ -29,6 +29,7 @@ async fn doctor_reports_missing_sidecars() {
         std::env::set_var("WINGSUIT_HOME", home.path());
     }
     let mut cfg = Config::default();
+    cfg.general.listen_mode = ListenMode::Always;
     cfg.models.picker_endpoint = "http://127.0.0.1:1/v1/systemone".into();
     cfg.models.quick_endpoint = "http://127.0.0.1:1/v1/systemone".into();
     cfg.models.ollama_url = "http://127.0.0.1:1".into();
@@ -104,6 +105,15 @@ async fn doctor_reports_missing_sidecars() {
     // No provider key in the home either: optional, a warning.
     let keys = check(&report, "provider keys");
     assert!(keys.ok && keys.fix.is_some(), "{keys:?}");
+
+    // Hold and Tap never ask the picker, and it leaves memory then: nothing to fix.
+    let mut hold = cfg.clone();
+    hold.general.listen_mode = ListenMode::Hold;
+    let asleep = doctor::picker_check(&hold).await;
+    assert!(asleep.ok && asleep.fix.is_none(), "{asleep:?}");
+    assert!(asleep.detail.contains("Always listening"), "{asleep:?}");
+    let quick = doctor::quick_check(&hold, asleep.ok).await;
+    assert!(quick.ok && quick.fix.is_none(), "{quick:?}");
 
     let ollama = check(&report, "ollama");
     assert!(!ollama.ok, "{ollama:?}");

@@ -580,11 +580,14 @@ async fn bench_cmd(cmd: BenchCmd) -> Result<ExitCode> {
             let mut decide = decide;
             if decide {
                 let cfg = load_config()?;
-                let check = doctor::picker_check(&cfg).await;
-                if !check.ok {
+                let m = &cfg.models;
+                // The doctor passes a picker that sleeps outside Always listening; this needs it now.
+                if let Err(why) =
+                    doctor::systemone_health(&cfg, &m.picker_endpoint, &m.picker_model).await
+                {
                     eprintln!(
-                        "the picker is not answering ({}); deciding with the instant fake",
-                        check.detail
+                        "the picker is not answering ({} {why}); deciding with the instant fake",
+                        m.picker_endpoint
                     );
                     decide = false;
                 }

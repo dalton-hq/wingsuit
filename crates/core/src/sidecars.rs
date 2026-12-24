@@ -1,7 +1,8 @@
 //! `wingsuit models up|down|status|fetch|install`: the model servers beside the core.
 //!
 //! - **Kev** (the picker, `/v1/systemone` on 127.0.0.1:8080) starts through `models/kev.sh`,
-//!   detached, logging to `<home>/logs/kev.log`.
+//!   detached, logging to `<home>/logs/kev.log`. The app runs it only while Always
+//!   listening is on, because no other mode asks it.
 //! - **Laya** (quick questions on 127.0.0.1:8081, through Verdict in Docker) is opt-in: it
 //!   starts only when `models.quick_endpoint` is on port 8081, with
 //!   `docker compose -f models/compose.yaml up -d`.
