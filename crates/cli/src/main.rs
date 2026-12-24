@@ -7,6 +7,10 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use wingsuit::Cli;
 
+/// The core waits on models and apps, and slow calls run on the blocking pool, so it does not
+/// need a worker (a stack and a heap cache) for every CPU core.
+const WORKERS: usize = 4;
+
 fn main() -> ExitCode {
     // The official ONNX Runtime may send an initialization event before the
     // API can disable telemetry. Suppress its uploader and device ID at startup.
@@ -21,7 +25,11 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let rt = match tokio::runtime::Runtime::new() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("wingsuit: {e}");

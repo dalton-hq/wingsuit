@@ -275,7 +275,7 @@ fn exit(ok: bool) -> ExitCode {
 
 async fn run_core(a: RunArgs) -> Result<ExitCode> {
     // Before anything slow: a shell that dies while the core starts is still noticed.
-    let parent_gone = parent::gone(parent::alive_probe());
+    let parent_gone = parent::gone();
     let cfg = load_config()?;
     let socket = (!a.headless).then(|| a.socket.clone().unwrap_or_else(paths::socket_path));
     // Headless with only a transcript has no audio to hear: the finals end the turns.

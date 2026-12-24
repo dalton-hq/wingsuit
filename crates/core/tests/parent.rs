@@ -1,27 +1,47 @@
 //! The core leaves with its parent: a shell that is killed takes its core (and so the driver
-//! daemon) with it. The "parent alive?" probe is injected; no process is touched.
+//! daemon) with it. The kernel reports the exit, so the core never wakes up to look.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use tokio::time::{Instant, timeout};
-use wingsuit_core::parent::{self, PARENT_POLL};
+use tokio::time::timeout;
+use wingsuit_core::parent;
 
-#[tokio::test(start_paused = true)]
-async fn waits_while_the_parent_lives_and_ends_within_a_second_of_its_exit() {
-    let alive = Arc::new(AtomicBool::new(true));
-    let probe = alive.clone();
-    let mut gone = Box::pin(parent::gone(move || probe.load(Ordering::SeqCst)));
-    assert!(timeout(Duration::from_secs(60), &mut gone).await.is_err());
+/// A process that stays until it is killed.
+fn stand_in() -> std::process::Child {
+    Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+}
 
-    alive.store(false, Ordering::SeqCst);
-    let left = Instant::now();
+#[tokio::test]
+async fn waits_while_the_parent_lives_and_ends_when_it_exits() {
+    let mut shell = stand_in();
+    let mut gone = Box::pin(parent::exited(shell.id()));
+    assert!(
+        timeout(Duration::from_millis(200), &mut gone)
+            .await
+            .is_err(),
+        "still running"
+    );
+    shell.kill().unwrap();
     timeout(Duration::from_secs(5), gone)
         .await
-        .expect("the parent is gone");
-    assert!(left.elapsed() <= PARENT_POLL, "{:?}", left.elapsed());
-    assert!(PARENT_POLL <= Duration::from_secs(1));
+        .expect("the exit is reported, even before anyone reaps the process");
+    shell.wait().unwrap();
+}
+
+#[tokio::test]
+async fn a_parent_that_already_exited_is_noticed() {
+    let mut shell = stand_in();
+    let pid = shell.id();
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    timeout(Duration::from_secs(5), parent::exited(pid))
+        .await
+        .expect("it is gone");
 }
 
 #[test]
