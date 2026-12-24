@@ -5,12 +5,16 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import torch
 
 import assets
+import slim
 from entry import build_router
 from guard import Encoded
 from network import Model, Speech
@@ -19,6 +23,38 @@ from turns import Focus
 FOCUS = Focus("mail", "composer", True, "field1", "ok")
 DRAFT = Speech(True, -4.0, -0.8, -3.0, 1.0, 4, 4.0, False, "See you next week")
 REQUEST = Speech(True, 6.0, -4.0, -6.0, 5.0, 6, 15.0, True, "Open calendar")
+
+
+class WordTable(unittest.TestCase):
+    """The table on disk answers as the one in memory, and one that differs is not used."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.rows = mx.random.normal((40, 8)).astype(mx.bfloat16)
+        mx.save_safetensors(f"{self.folder}/model.safetensors", {"x.embed_tokens.weight": self.rows})
+
+    def model(self, rows):
+        table = nn.Embedding(*rows.shape)
+        table.weight = rows
+        return SimpleNamespace(text=SimpleNamespace(embed_tokens=table))
+
+    def test_same_rows_same_type_from_disk(self):
+        model, ids = self.model(self.rows), mx.array([[3, 39, 0], [7, 7, 1]], dtype=mx.int32)
+        before = model.text.embed_tokens(ids)
+        self.assertTrue(slim.word_table_on_disk(model, self.folder))
+        table = model.text.embed_tokens
+        self.assertIsInstance(table, slim.DiskTable)
+        self.assertEqual((table.weight.shape, table.weight.dtype), ((40, 8), mx.bfloat16))
+        self.assertEqual(table(ids).dtype, mx.bfloat16)
+        self.assertTrue(mx.array_equal(table(ids), before).item())
+
+    def test_a_table_the_model_changed_stays_in_memory(self):
+        model = self.model(self.rows + (mx.arange(40)[:, None] == 39).astype(mx.bfloat16))
+        table = model.text.embed_tokens
+        self.assertFalse(slim.word_table_on_disk(model, self.folder))
+        self.assertIs(model.text.embed_tokens, table)
 
 
 class Assets(unittest.TestCase):

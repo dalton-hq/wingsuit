@@ -12,6 +12,7 @@ import json
 import time
 
 from assets import REPO_ID, REVISION, load_weights, verified
+import slim
 
 
 def classify_request(state, questions, spec):
@@ -95,14 +96,22 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
 
+    slim.skip_unused()
     from kev import serve
-    from kev.checkpoint import Checkpoint, LoadOptions
+    from kev.checkpoint import Checkpoint, LoadOptions, resolve_run
+    import mlx.core as mx
     import torch
     import uvicorn
 
     torch.set_num_threads(2)
     ck = Checkpoint(f"{REPO_ID}@{REVISION}")
     tok, model = ck.load("mps", LoadOptions(backend="mlx"))
+    # Loading sets Kev's own 1 GB limit, so this comes after it.
+    mx.set_cache_limit(slim.CACHE_LIMIT)
+    # The adapter leaves the word table alone, so the base model's own file has it.
+    if not slim.word_table_on_disk(model, resolve_run(f"{ck.meta.base}@{ck.meta.base_revision or ''}")):
+        print("Kev keeps its word table in memory: the file on disk differs.", flush=True)
+    mx.clear_cache()
     check = SpeechCheck(model)
 
     class GuardedServer(serve.Server):

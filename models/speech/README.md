@@ -6,6 +6,8 @@ On Apple silicon, `models/kev.sh` uses `speech_server.py` for the default local 
 
 This check uses no speaker identity or editor history. Explicit gestures and typed requests bypass the Always gate. Set `WINGSUIT_KEV_SPEECH=0` before starting Kev to disable it. The 4B model, custom checkpoints, non-MLX backends and custom model loading options use the upstream server. Restart any running Kev server to pick up changes.
 
+The app runs Kev only while Always listening is on, because nothing else asks it. `slim.py` more than halves the memory of the 0.8B server, to about 1.5 GB, with the same answers at the same speed: the model's word table stays in its file and MLX keeps no spare buffers.
+
 ## Standalone context and draft experiments
 
 The separate `entry.py` command tests full turn routing with trusted host events. It opens no microphone, reads no live window and never types or sends anything.
