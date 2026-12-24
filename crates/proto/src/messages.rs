@@ -504,6 +504,9 @@ pub struct AgentCard {
     pub app: String,
     pub win: Option<WindowRef>,
     pub title: String,
+    /// A short, privacy-filtered goal independent of the current step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     pub state: AgentState,
     pub steps: Vec<StepLine>,
     pub question: Option<PanelQuestion>,

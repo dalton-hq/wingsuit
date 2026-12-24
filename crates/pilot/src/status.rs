@@ -9,6 +9,9 @@ use wingsuit_proto::screen::WindowRef;
 
 use crate::step::StepOutcome;
 
+mod goal;
+pub(crate) use goal::PanelGoal;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PilotStatus {
     /// A turn is being handled, or an agent or a mid-sentence probe is running.
@@ -52,6 +55,7 @@ pub struct TaskRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentStatus {
     pub name: String,
+    pub(crate) goal: Option<PanelGoal>,
     pub app: String,
     pub win: Option<WindowRef>,
     pub state: AgentState,
@@ -118,6 +122,7 @@ impl PilotStatus {
             app: String::new(),
             win: None,
             title: String::new(),
+            goal: None,
             state: AgentState::Waiting,
             steps: Vec::new(),
             question: Some(question.clone()),
@@ -143,6 +148,10 @@ impl PilotStatus {
                 },
                 win: a.win.filter(|_| self.interactive),
                 title: String::new(),
+                goal: match a.state {
+                    AgentState::Done | AgentState::Failed => None,
+                    _ => a.goal.map(PanelGoal::label),
+                },
                 state: a.state,
                 steps: progress_steps(a, self.progress.get(&a.name).copied()),
                 question: None,
@@ -311,6 +320,7 @@ mod tests {
             you_said: "transcript payload".into(),
             agents: vec![AgentStatus {
                 name: "A".into(),
+                goal: Some(PanelGoal::new("Type private payload")),
                 app: "private application".into(),
                 win: Some(WindowRef {
                     pid: 55,
@@ -377,6 +387,8 @@ mod tests {
         ] {
             state.agents[0].state = agent;
             let panel = state.progress_panel();
+            let goal = (agent != AgentState::Failed).then_some("Enter text");
+            assert_eq!(panel.agents[0].goal.as_deref(), goal);
             let steps = &panel.agents[0].steps;
             assert_eq!(steps[0].text, "Typed");
             assert_eq!(steps[0].status, StepStatus::Done);

@@ -714,6 +714,67 @@ async fn a_think_turn_sees_the_window() {
     );
 }
 
+/// A password field on a page is covered in the picture, and there is no picture when its place is not certain.
+#[tokio::test(start_paused = true)]
+async fn a_picture_never_shows_a_password_field() {
+    use wingsuit_proto::screen::Rect;
+    let think = r#"{"note":"Working it out","actions":[{"do":"think"}],"answer":null,"ask":null,"done":false}"#;
+    let field = Rect {
+        x: 200.,
+        y: 400.,
+        w: 120.,
+        h: 30.,
+    };
+    // Each case: what happens to the field, and whether the turn still gets a picture.
+    for (case, pictured) in [("stays", true), ("moves", false), ("missed", false)] {
+        let (mut page, png) = drawn_board();
+        let win = page.info.win;
+        let mut secret = el(80, "AXTextField", "Password", field);
+        secret.path = "AXWindow/AXWebArea/AXGroup/AXTextField".into();
+        secret.secure = true;
+        if case != "missed" {
+            page.elements.push(secret);
+        }
+        let (p, _, llm) = page_pilot_on(page.clone(), &[think, SOLVED]);
+        p.fake.set_capture(win, png);
+        // The keyboard is in a password field that the read does not tell of.
+        p.fake.set_secure_focus((case == "missed").then_some(true));
+        p.fake
+            .set_latency_for("capture_png", std::time::Duration::from_millis(100));
+        let moves = async {
+            if case == "moves" {
+                let taken = |c: &DriverCall| matches!(c, DriverCall::CapturePng { .. });
+                until(|| p.fake.calls().iter().any(taken)).await;
+                page.elements.last_mut().unwrap().frame.y -= 60.;
+                p.fake.add_window(page.clone());
+            }
+        };
+        let request = "nyt wordle is open in safari, finish the game";
+        tokio::join!(panel(&p, request), moves);
+        let asked = turns(&llm);
+        let image = asked[1]
+            .1
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .find_map(|part| match part {
+                wingsuit_llm::Part::ImagePng(png) => Some(png.clone()),
+                wingsuit_llm::Part::Text(_) => None,
+            });
+        assert_eq!(image.is_some(), pictured, "{case}");
+        let Some(image) = image else { continue };
+        let mut reader = png::Decoder::new(std::io::Cursor::new(image))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        // The page starts at y 80, and the picture has a pixel for each point.
+        let red = |x: usize, y: usize| pixels[((y - 80) * 800 + x) * 4];
+        assert_ne!(red(260, 415), 255, "the field");
+        assert_eq!(red(260, 460), 255, "below it");
+    }
+}
+
 /// A look at a page also reads the page's own rows: each cell where it is, with the color
 /// behind it, measured on this Mac. A game's key colors reach even a planner that cannot see
 /// the pixels.

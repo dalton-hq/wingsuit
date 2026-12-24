@@ -603,6 +603,36 @@ func settingsTests() {
         expectEqual(PanelText.prompt(active: true, readout: reply, changesTask: true), "Type your reply…")
     }
 
+    test("the goal stays on one line with steps shown or hidden and never takes over the pill") {
+        var card = AgentCard(agent: "A", app: "", win: nil, title: "", state: .working,
+                             steps: [StepLine(text: "Planning the next step", status: .active)], question: nil)
+        let panel = { PanelState(youSaid: "", agents: [card], footer: "") }
+        let readout = PanelReadout(BarState(kind: .thinking, text: "Planning"))
+        MainActor.assumeIsolated {
+            for expanded in [true, false] {
+                let size = { renderedSize(PanelView(panel: panel(), readout: readout, showActivity: expanded)) }
+                card.goal = nil
+                let before = size()
+                card.goal = "Update a note"
+                let withGoal = size()
+                expect(withGoal.height > before.height, "the goal has its own line")
+                card.goal = String(repeating: "Update a note\n", count: 30)
+                expectEqual(size(), withGoal)
+            }
+        }
+        var ui = UIState()
+        reduce(&ui, .hello(protocol: 1, coreVersion: "test"), nowNs: 1)
+        reduce(&ui, .panel(panel()), nowNs: 2)
+        expectEqual(ui.activityBar.text, "Planning the next step")
+        for state in AgentState.allCases {
+            card.state = state
+            expectEqual(PanelText.goal(card) != nil, state.canStop)
+        }
+        card.state = .working
+        card.goal = "  \n"
+        expectEqual(PanelText.goal(card), nil)
+    }
+
     test("duplicate panel summaries fold while warnings and requested details remain readable") {
         let panel = samplePanel()
         let summary = BarState(kind: .agents, text: "Two tasks", button: .stop)

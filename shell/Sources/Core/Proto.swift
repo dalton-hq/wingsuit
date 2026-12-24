@@ -292,6 +292,7 @@ struct AgentCard: Codable, Equatable {
     var steps: [StepLine]
     var question: PanelQuestion?
     var retryable: Bool? = nil
+    var goal: String? = nil
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -303,6 +304,7 @@ struct AgentCard: Codable, Equatable {
         try c.encode(steps, forKey: .steps)
         try c.encodeNullable(question, forKey: .question)
         try c.encodeIfPresent(retryable, forKey: .retryable)
+        try c.encodeIfPresent(goal, forKey: .goal)
     }
 }
 

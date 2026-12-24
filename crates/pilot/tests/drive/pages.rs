@@ -961,6 +961,7 @@ async fn a_click_at_the_point_that_only_changes_how_it_looks_is_seen() {
     let end = run(&h, &page, "pick the large shirt for Ari Cohen").await;
     assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
     assert_eq!(presses(&h.s.fake), (1, 1));
+    assert_background_cursors(&h);
     assert_eq!(h.host.mouse_asks.load(Ordering::SeqCst), 0);
     let second = llm.seen(1);
     assert!(second.contains("looks different now"), "{second}");

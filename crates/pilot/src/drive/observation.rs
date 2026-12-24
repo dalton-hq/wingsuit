@@ -197,12 +197,14 @@ impl Ticket {
     }
 }
 
+/// Whether the plan only acts: it says, asks and shares nothing that was judged from the old view.
+pub(super) fn only_acts(plan: &TurnAnswer) -> bool {
+    !plan.actions.is_empty() && plan.answer.is_none() && plan.ask.is_none() && plan.agents.is_none()
+}
+
 /// Only explicit targets can be checked again without guessing where input would land.
 pub(super) fn targeted(plan: &TurnAnswer) -> bool {
-    !plan.actions.is_empty()
-        && plan.answer.is_none()
-        && plan.ask.is_none()
-        && plan.agents.is_none()
+    only_acts(plan)
         && plan.actions.iter().all(|act| {
             matches!(
                 act.verb,
@@ -212,8 +214,8 @@ pub(super) fn targeted(plan: &TurnAnswer) -> bool {
         })
 }
 
-/// Whether a fresh read shows the same window, page and numbered targets the plan used.
-pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) -> bool {
+/// Whether a fresh read shows the same window and page, saying the same.
+pub(super) fn same_view(shown: &Observed, now: &Observed) -> bool {
     let before = &shown.snap;
     let after = &now.snap;
     // An unchanged Send button can belong to a different message or recipient.
@@ -234,6 +236,14 @@ pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) 
         if url.is_none() || url != web::page_address(after, &after.info) {
             return false;
         }
+    }
+    true
+}
+
+/// Whether a fresh read shows the same window, page and numbered targets the plan used.
+pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) -> bool {
+    if !same_view(shown, now) {
+        return false;
     }
     plan.actions.iter().all(|act| {
         // Coordinates and focus alone cannot identify a control after a view change.

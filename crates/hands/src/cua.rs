@@ -2258,6 +2258,22 @@ impl Driver for CuaMcpDriver {
     }
 
     #[cfg(target_os = "macos")]
+    async fn field_stands(&self, win: &WindowInfo, el: &Element) -> bool {
+        let (win, role, frame) = (win.clone(), el.role.clone(), el.frame);
+        tokio::task::spawn_blocking(move || crate::ax::text_range::stands(&win, &role, frame))
+            .await
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn page_controls(&self, win: WindowRef, url: &str) -> Option<Vec<Element>> {
+        let url = url.to_owned();
+        tokio::task::spawn_blocking(move || crate::ax::page_controls(win, &url))
+            .await
+            .ok()?
+    }
+
+    #[cfg(target_os = "macos")]
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         if el.secure {
             return None;

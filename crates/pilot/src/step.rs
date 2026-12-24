@@ -1348,7 +1348,7 @@ fn draw_cursor(
     }
 }
 
-/// Shows the agent's own pointer at `at`, the point an action made with the person's mouse is about to use.
+/// Show the agent's pointer at the action's screen coordinates, even in the background.
 /// The action never waits for it.
 /// Returns the mark's id.
 pub(crate) fn show_press(
@@ -2334,8 +2334,7 @@ mod tests {
     use wingsuit_hands::fake::FakeDriver;
     use wingsuit_trace::{MemorySink, Tracer};
 
-    /// The pointer of a click made with the person's mouse goes to the exact point, names no target and is only sent.
-    /// A window on another desktop shows none.
+    /// A visible window needs no focus for its pointer, but a hidden desktop gets none.
     #[test]
     fn a_press_shows_the_pointer_at_its_point_and_never_on_another_desktop() {
         let ui = Arc::new(RecordingUi::default());
@@ -2366,7 +2365,7 @@ mod tests {
             },
             on_screen: true,
             other_desktop: false,
-            focused: true,
+            focused: false,
         };
         show_press(&ctx, &win, (40.0, 60.0), ActionKind::Click);
         win.other_desktop = true;
