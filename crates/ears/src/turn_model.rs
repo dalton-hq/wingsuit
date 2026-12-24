@@ -23,6 +23,13 @@ pub trait TurnModel: Send {
     /// `P(turn complete)` for the whole turn so far (16 kHz, [-1, 1)).
     /// `> 0.5` means complete.
     fn end_prob(&mut self, audio: &[f32]) -> Result<f32, EarsError>;
+    /// Gets a model that [`rest`](TurnModel::rest)ed ready again.
+    fn wake(&mut self) -> Result<(), EarsError> {
+        Ok(())
+    }
+    /// Gives back memory until the next [`wake`](TurnModel::wake) or look (see
+    /// [`crate::Resting`]).
+    fn rest(&mut self) {}
 }
 
 /// Smart Turn v3.2. Works with either the int8 (`-cpu`) or the fp32 (`-gpu`)

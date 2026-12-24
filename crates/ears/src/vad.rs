@@ -26,6 +26,12 @@ pub trait Vad: Send {
     fn prob(&mut self, frame: &[f32]) -> Result<f32, EarsError>;
     /// Forgets all streaming state.
     fn reset(&mut self);
+    /// Gets a model that [`rest`](Vad::rest)ed ready again.
+    fn wake(&mut self) -> Result<(), EarsError> {
+        Ok(())
+    }
+    /// Gives back memory until the next [`wake`](Vad::wake) or frame (see [`crate::Resting`]).
+    fn rest(&mut self) {}
 }
 
 fn check_frame(frame: &[f32]) -> Result<(), EarsError> {

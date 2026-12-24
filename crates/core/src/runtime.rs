@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -28,7 +28,9 @@ use wingsuit_decide::{
 use wingsuit_ears::models::{silero_path, smart_turn_path};
 use wingsuit_ears::turn::OpeningCue;
 use wingsuit_ears::voxtral::VoxtralOpts;
-use wingsuit_ears::{EarEvent, Ears, SileroVad, SmartTurn, SttEvent, TurnConfig, TurnModel, Vad};
+use wingsuit_ears::{
+    EarEvent, Ears, Resting, SileroVad, SmartTurn, SttEvent, TurnConfig, TurnModel, Vad,
+};
 use wingsuit_hands::Driver;
 use wingsuit_hands::cua::CuaMcpDriver;
 use wingsuit_hands::fake::FakeDriver;
@@ -511,7 +513,7 @@ impl Runtime {
         let (ears, heard, ears_done) = match ears {
             Some(ears) => {
                 let (thread, heard, done) =
-                    EarsThread::spawn(ears, pilot.status.clone(), opts.voxtral.clone())?;
+                    EarsThread::spawn(ears, pilot.status.clone(), opts.voxtral.clone(), EARS_REST)?;
                 (Some(thread), Some(heard), Some(done))
             }
             None => (None, None, None),
@@ -948,8 +950,8 @@ fn while_open(
 
 async fn load_ears(tracer: Tracer) -> Result<Ears> {
     tokio::task::spawn_blocking(move || -> Result<Ears> {
-        let vad = SileroVad::load(&silero_path())?;
-        let turn = SmartTurn::load(&smart_turn_path())?;
+        let vad = Resting::load(|| SileroVad::load(&silero_path()))?;
+        let turn = Resting::load(|| SmartTurn::load(&smart_turn_path()))?;
         Ok(Ears::new(
             Box::new(vad),
             Box::new(turn),
@@ -969,8 +971,14 @@ const HEARD_CAPACITY: usize = 256;
 /// How long [`Runtime::shutdown`] waits for the ears thread to finish its current chunk.
 const EARS_STOP: Duration = Duration::from_secs(2);
 
+/// The speech models leave memory after this long without audio. Coming back takes about 35 ms,
+/// and the audio that arrives meanwhile waits its turn.
+const EARS_REST: Duration = Duration::from_secs(60);
+
 /// To the ears thread, in arrival order.
 enum ToEars {
+    /// The talk key went down: audio follows, so get the models ready.
+    Wake,
     Audio(AudioChunk),
     /// Ordered with the audio. Only a coarse hint crosses the thread boundary.
     Cue {
@@ -1030,6 +1038,7 @@ impl EarsThread {
         mut ears: Ears,
         status: watch::Receiver<PilotStatus>,
         voxtral: VoxtralOpts,
+        rest_after: Duration,
     ) -> Result<(Self, mpsc::Receiver<Heard>, oneshot::Receiver<()>)> {
         let (tx, rx) = std::sync::mpsc::channel::<ToEars>();
         let (heard_tx, heard_rx) = mpsc::channel(HEARD_CAPACITY);
@@ -1042,10 +1051,32 @@ impl EarsThread {
                 // Voxtral, when it runs: it hears each chunk before the ears do, and a turn end
                 // waits on this thread for Voxtral's final (see `stt`).
                 let mut stt = stt::EarsStt::new(voxtral);
-                while let Ok(msg) = stt.recv(&rx) {
+                // When the models were last needed; `None` while they rest.
+                let mut used = Some(Instant::now());
+                while let Ok(msg) =
+                    stt.recv(&rx, used.map(|t| rest_after.saturating_sub(t.elapsed())))
+                {
                     // The loop is gone: drop the backlog rather than hear it after shutdown.
                     if heard_tx.is_closed() {
                         break;
+                    }
+                    match &msg {
+                        Some(ToEars::Audio(_) | ToEars::Wake) => {
+                            if used.is_none()
+                                && let Err(e) = ears.wake()
+                            {
+                                // As for models missing at the start: final transcripts end
+                                // turns from now on.
+                                tracing::warn!("the speech models would not load again: {e}");
+                                break;
+                            }
+                            used = Some(Instant::now());
+                        }
+                        None if used.is_some_and(|t| t.elapsed() >= rest_after) => {
+                            // An open turn keeps them for another round.
+                            used = (!ears.rest()).then(Instant::now);
+                        }
+                        _ => {}
                     }
                     let heard = match msg {
                         Some(ToEars::Audio(chunk)) => {
@@ -1058,6 +1089,7 @@ impl EarsThread {
                                 utterance: ears.utterance(),
                             })
                         }
+                        Some(ToEars::Wake) => None,
                         Some(ToEars::Cue { vad, t_ns, cue }) => {
                             ears.cue(vad, t_ns, cue);
                             None
@@ -1641,6 +1673,10 @@ impl Core {
             ShellMsg::Hotkey { action, t_ns } => {
                 if matches!(action, HotkeyAction::PttDown | HotkeyAction::Toggle) {
                     self.warm("hotkey");
+                    // No answer needed: a thread that is gone shows on the next chunk.
+                    if let Some(ears) = &self.ears {
+                        let _ = ears.tx.send(ToEars::Wake);
+                    }
                 }
                 self.stt_hotkey(action);
                 PilotEvent::Hotkey { action, t_ns }
@@ -2403,7 +2439,120 @@ impl LlmClient for CloudGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use wingsuit_ears::{EarsError, ScriptedTurn, ScriptedVad};
     use wingsuit_llm::router::LlmRole;
+
+    const REST: Duration = Duration::from_millis(60);
+
+    /// An ears thread that hears speech in every frame, how often its VAD was loaded, and how
+    /// many loads may succeed.
+    struct RestingEars {
+        thread: EarsThread,
+        heard: mpsc::Receiver<Heard>,
+        loads: Arc<AtomicUsize>,
+        _status: watch::Sender<PilotStatus>,
+    }
+
+    impl RestingEars {
+        fn new(max_loads: usize) -> Self {
+            let loads = Arc::new(AtomicUsize::new(0));
+            let n = loads.clone();
+            let vad = Resting::load(move || {
+                if n.fetch_add(1, Ordering::SeqCst) >= max_loads {
+                    return Err(EarsError::ModelMissing("silero_vad.onnx".into()));
+                }
+                Ok(ScriptedVad::new(vec![0.9]))
+            })
+            .unwrap();
+            let ears = Ears::new(
+                Box::new(vad),
+                Box::new(ScriptedTurn::new(vec![0.9])),
+                TurnConfig::default(),
+                Tracer::noop(),
+            );
+            let (status_tx, status) = watch::channel(PilotStatus::default());
+            let (thread, heard, _) =
+                EarsThread::spawn(ears, status, VoxtralOpts::default(), REST).unwrap();
+            Self {
+                thread,
+                heard,
+                loads,
+                _status: status_tx,
+            }
+        }
+
+        fn loads(&self) -> usize {
+            self.loads.load(Ordering::SeqCst)
+        }
+
+        /// Ten voiced frames from frame `from`: enough to start an utterance.
+        fn talk(&self, from: u64) {
+            for i in from..from + 10 {
+                let _ = self.thread.tx.send(ToEars::Audio(AudioChunk {
+                    t_ns: 1_000_000_000 + i * 32_000_000,
+                    samples: vec![1; 512],
+                }));
+            }
+        }
+
+        async fn next(&mut self) -> Option<Vec<EarEvent>> {
+            match tokio::time::timeout(Duration::from_secs(5), self.heard.recv()).await {
+                Ok(Some(Heard::Events { events, .. })) => Some(events),
+                Ok(None) => None,
+                other => panic!("no events: {:?}", other.is_ok()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_speech_models_rest_when_the_mic_is_quiet_and_wake_for_the_talk_key() {
+        let mut e = RestingEars::new(usize::MAX);
+        e.talk(0);
+        assert!(matches!(
+            e.next().await.unwrap()[..],
+            [EarEvent::SpeechStart { .. }]
+        ));
+        // The turn is still open, however long the silence between chunks: nothing rests.
+        tokio::time::sleep(REST * 3).await;
+        e.thread.tx.send(ToEars::EndOfAudio).unwrap();
+        assert!(matches!(
+            e.next().await.unwrap()[..],
+            [EarEvent::TurnEnd { .. }]
+        ));
+        assert_eq!(e.loads(), 1);
+
+        tokio::time::sleep(REST * 4).await;
+        e.thread.tx.send(ToEars::Wake).unwrap();
+        e.thread.tx.send(ToEars::Wake).unwrap();
+        e.talk(1000);
+        assert!(matches!(
+            e.next().await.unwrap()[..],
+            [EarEvent::SpeechStart { .. }]
+        ));
+        assert_eq!(e.loads(), 2, "one rest, one wake");
+    }
+
+    #[tokio::test]
+    async fn audio_alone_wakes_the_speech_models() {
+        let mut e = RestingEars::new(usize::MAX);
+        tokio::time::sleep(REST * 4).await;
+        e.talk(0);
+        assert!(matches!(
+            e.next().await.unwrap()[..],
+            [EarEvent::SpeechStart { .. }]
+        ));
+        assert_eq!(e.loads(), 2);
+    }
+
+    /// The core sees the thread end and falls back to final transcripts (`lose_ears`).
+    #[tokio::test]
+    async fn speech_models_that_will_not_load_again_end_the_ears() {
+        let mut e = RestingEars::new(1);
+        tokio::time::sleep(REST * 4).await;
+        e.talk(0);
+        assert!(e.next().await.is_none());
+    }
 
     fn router_for(cfg: &Config, keys: &[(&'static str, &str)]) -> LlmRouter {
         let keys = keys
