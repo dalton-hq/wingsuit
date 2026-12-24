@@ -202,9 +202,21 @@ async fn a_note_from_one_task_is_shown_in_a_later_one_after_a_restart() {
     let later = Model::new(&[press("Bigger")], json!({}));
     task(desktop(false), &later, &reopened, PilotConfig::default()).await;
     assert!(later.first_turn().contains(HINT));
-    // A smooth task asks for no notes.
-    assert!(later.learned().is_empty());
     assert_eq!(texts(&reopened), [HINT]);
+}
+
+/// Breaks if a wish the user states is lost because the task went well.
+#[tokio::test(start_paused = true)]
+async fn a_smooth_task_keeps_a_lasting_wish() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    let wish = "Big text is what they want.";
+    let model = Model::new(
+        &[press("Bigger")],
+        lesson(wish, None, Some("I always want big text")),
+    );
+    task(desktop(false), &model, &store, PilotConfig::default()).await;
+    assert_eq!(texts(&store), [wish]);
 }
 
 /// Breaks if a note stays after its own step ended the other way.

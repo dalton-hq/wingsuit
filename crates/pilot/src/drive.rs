@@ -8393,7 +8393,7 @@ pub(crate) async fn drive_from(
     )
     .await;
     show_end(ctx, &end);
-    memory.finish(ctx, goal, turns, &end);
+    memory.finish(ctx, goal, &end);
     Driven {
         end,
         turns,

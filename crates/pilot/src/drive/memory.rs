@@ -1,8 +1,8 @@
 //! What a run shows, learns and corrects of the app memory (`crate::notes`).
 //!
 //! A turn reads the notes of the app or site it works in.
-//! After a finished run that met a setback, a correction or a long way round, the planning model
-//! may write notes beside the user's next work, so no turn waits for it.
+//! After a finished run the planning model may write notes beside the user's next work, so no
+//! turn waits for it.
 //! It sees the names of the controls that were used, never the screen or the typed words.
 //! Code checks what each note rests on before it is saved.
 
@@ -26,8 +26,6 @@ const MAX_LEARNED: usize = 2;
 const MAX_STEPS: usize = 40;
 /// The longest control name in a step.
 const MAX_NAME: usize = 60;
-/// A run of this many turns went a long way round, even with no step that failed.
-const LONG_WAY: usize = 4;
 /// Digits in a row that make a number private: a code, a phone or an account.
 const PRIVATE_DIGITS: usize = 4;
 /// Typed words in a row that make a note a copy of them.
@@ -184,7 +182,7 @@ impl Memory {
 
     /// The run is over: drops the notes its steps went against, then lets the model learn from
     /// a finished one in the background.
-    pub(super) fn finish(self, ctx: &AgentCtx, goal: &Goal, turns: usize, end: &DriveEnd) {
+    pub(super) fn finish(self, ctx: &AgentCtx, goal: &Goal, end: &DriveEnd) {
         let Some(store) = ctx.notes.clone().filter(|_| !ctx.cfg.dry_run) else {
             return;
         };
@@ -196,10 +194,7 @@ impl Memory {
                 let _ = store.forget_note(note.id);
             }
         }
-        let corrected = self.goal != goal.text;
-        let setback = self.steps.iter().any(|s| s.ending != Ending::Worked);
-        let worth = corrected || (!self.steps.is_empty() && (setback || turns >= LONG_WAY));
-        let Some(llm) = ctx.llm.clone().filter(|_| worth) else {
+        let Some(llm) = ctx.llm.clone().filter(|_| self.here.is_some()) else {
             return;
         };
         if !matches!(end, DriveEnd::Done { .. }) {
