@@ -350,20 +350,7 @@ struct WorkClock: View {
     }
 }
 
-/// The acting mark's breath: a slow, soft rise and fall of its opacity, so a pill at work looks
-/// alive without moving. nil time (Reduce Motion, snapshots) holds it at full.
-enum Breath {
-    static let period: Double = 2.2
-    static let low: Double = 0.6
-
-    static func opacity(at t: Double?) -> Double {
-        guard let t else { return 1 }
-        let phase = (1 + cos(2 * .pi * t / period)) / 2  // 1 → 0 → 1
-        return low + (1 - low) * phase
-    }
-}
-
-/// The mark while Wingsuit acts: it breathes.
+/// The mark while Wingsuit acts: it breathes. Under Reduce Motion and in snapshots it holds still.
 struct ActingMark: View {
     var agent: String? = nil
     @Environment(\.motion) private var motion
@@ -375,9 +362,7 @@ struct ActingMark: View {
 
     var body: some View {
         if motion && !reduceMotion {
-            TimelineView(.animation) { ctx in
-                mark.opacity(Breath.opacity(at: ctx.date.timeIntervalSinceReferenceDate))
-            }
+            LoopingMark(loop: .breath) { mark }
         } else {
             mark
         }
@@ -460,9 +445,7 @@ struct Spinner: View {
 
     var body: some View {
         if motion && !reduceMotion {
-            TimelineView(.animation) { ctx in
-                ring.rotationEffect(.degrees(ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360))
-            }
+            LoopingMark(loop: .spin) { ring }
         } else {
             ring.rotationEffect(.degrees(-40))
         }
