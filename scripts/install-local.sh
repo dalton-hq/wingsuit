@@ -236,6 +236,10 @@ else
   if command -v uv >/dev/null 2>&1; then
     say run "KEV_MODEL=$kev_model models/kev.sh   (the first run downloads the model; this can take minutes)"
     KEV_MODEL="$kev_model" bash "$ROOT/models/kev.sh" 2>&1 | sed 's/^/    /' || warned+=("Kev")
+    # Only Always listening asks Kev, and Wingsuit starts it for that mode.
+    if [[ "$(setting general.listen_mode)" != always ]]; then
+      bash "$ROOT/models/kev.sh" stop 2>&1 | sed 's/^/    /'
+    fi
   fi
 fi
 

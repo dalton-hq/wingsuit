@@ -297,6 +297,10 @@ else
   if command -v uv >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/uv" ]]; then
     say run "KEV_MODEL=$kev_model models/kev.sh   (the first run downloads the model; this can take minutes)"
     KEV_MODEL="$kev_model" bash "$ROOT/models/kev.sh" 2>&1 | sed 's/^/    /' || warned+=("Kev")
+    # Only Always listening asks Kev, and Wingsuit starts it for that mode.
+    if [[ "$("$cli" config get general.listen_mode 2>/dev/null || true)" != always ]]; then
+      bash "$ROOT/models/kev.sh" stop 2>&1 | sed 's/^/    /'
+    fi
   fi
 fi
 if [[ $with_laya == 0 && $pull_models == 0 && $local == 0 ]]; then
@@ -401,7 +405,7 @@ else
 install done. Next:
   1. Open Wingsuit from $app_dir. Its Setup window asks for four permissions, once.
   2. Check it any time: $run doctor
-  3. Kev does not start on its own after a restart. Start it with: $run models up
+  3. Kev runs only while Always listening is on. Wingsuit starts and stops it for you.
 EOF
   if ! local_bin_on_path "$USER_PATH"; then path_note; fi
 fi

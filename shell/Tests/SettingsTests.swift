@@ -488,6 +488,110 @@ func settingsTests() {
         expect(!KevModel.serving("jaredpalmer/kev-0.8b", data: Data()), "no response")
     }
 
+    // Kev holds about 1.5 GB, and only Always listening asks it anything.
+    test("Kev runs only while Always listening is on, and never downloads by itself") {
+        MainActor.assumeIsolated {
+            // A stand-in script and server: a file says whether Kev runs, another records each call.
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kev-\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let (log, up, script) = (dir.appendingPathComponent("calls"), dir.appendingPathComponent("up"), dir.appendingPathComponent("kev.sh"))
+            try! """
+            if [ "$1" = stop ]; then echo "stop $2" >> "\(log.path)"; rm -f "\(up.path)"; exit 0; fi
+            echo "start $1 $KEV_MODEL offline=$HF_HUB_OFFLINE$UV_OFFLINE uv=$WINGSUIT_INSTALL_UV" >> "\(log.path)"
+            [ -e "\(dir.path)/broken" ] && exit 1
+            touch "\(up.path)"
+            """.write(to: script, atomically: true, encoding: .utf8)
+            func running() -> Bool { FileManager.default.fileExists(atPath: up.path) }
+            /// The calls since the last look.
+            func calls() -> [String] {
+                defer { try? FileManager.default.removeItem(at: log) }
+                return ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+            }
+            // Checks and exits arrive on the main thread. Settled means nothing changes for a moment.
+            func settle(_ kev: KevModel, _ phase: KevModel.Phase, line: UInt = #line) {
+                let end = Date().addingTimeInterval(5)
+                var calm = 0
+                while calm < 10, Date() < end {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                    calm = kev.phase == phase && !kev.busy ? calm + 1 : 0
+                }
+                expectEqual(kev.phase, phase, line: line)
+            }
+            func settings(_ mode: String, custom: Bool = false) -> [String: JSONValue] {
+                ["general.listen_mode": .string(mode),
+                 "models.quick_endpoint": .string("http://127.0.0.1:\(custom ? 8090 : 8080)/v1/systemone"),
+                 "models.quick_model": .string("jaredpalmer/kev-0.8b")]
+            }
+            func model() -> KevModel { KevModel(look: { _, _ in running() ? .ready : .stopped }, script: { script }) }
+            let start = "start 8080 jaredpalmer/kev-0.8b offline=11 uv="
+
+            let kev = model()
+            kev.configure(settings("hold"))
+            settle(kev, .stopped)
+            expectEqual(calls(), [], "Hold never asks Kev")
+            kev.configure(settings("always"))
+            settle(kev, .ready)
+            expectEqual(calls(), [start], "started once, without the network")
+            kev.configure(settings("tap"))
+            settle(kev, .stopped)
+            expectEqual(calls(), ["stop 8080"], "nothing asks it any more")
+
+            // Changing your mind while it loads ends in the mode you chose last.
+            kev.configure(settings("always"))
+            while !kev.busy { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
+            kev.configure(settings("hold"))
+            settle(kev, .stopped)
+            expectEqual(calls(), [start, "stop 8080"])
+
+            // One left over from before Wingsuit opened goes too.
+            FileManager.default.createFile(atPath: up.path, contents: nil)
+            let opened = model()
+            opened.configure(settings("hold"))
+            settle(opened, .stopped)
+            expectEqual(calls(), ["stop 8080"])
+
+            // A download outside Always ends with Kev on disk, not in memory.
+            opened.install()
+            settle(opened, .stopped)
+            expectEqual(calls(), ["start 8080 jaredpalmer/kev-0.8b offline= uv=1", "stop 8080"])
+
+            // Quitting and choosing another server both leave Kev unused.
+            kev.configure(settings("always"))
+            settle(kev, .ready)
+            kev.quit()
+            expectEqual(calls(), [start, "stop 8080"], "stopped before the app is gone")
+            FileManager.default.createFile(atPath: up.path, contents: nil)
+            kev.configure(settings("always", custom: true))
+            settle(kev, .hidden)
+            expectEqual(calls(), ["stop 8080"])
+            kev.quit()
+            expectEqual(calls(), [], "a custom server is the user's own")
+
+            // A server the script did not start answers on. Ask once, then leave it.
+            var asked = 0
+            let theirs = KevModel(look: { _, _ in asked += 1; return .ready }, script: { script })
+            theirs.configure(settings("hold"))
+            settle(theirs, .ready)
+            expectEqual(calls(), ["stop 8080"])
+            expect(asked <= 3, "no loop: \(asked)")
+
+            // A missing Kev waits for the user's click on Download.
+            let missing = KevModel(look: { _, _ in .missing }, script: { script })
+            missing.configure(settings("always"))
+            settle(missing, .missing)
+            expectEqual(calls(), [])
+
+            // A start that fails leaves the Start button, which may use the network.
+            FileManager.default.createFile(atPath: dir.path + "/broken", contents: nil)
+            let broken = model()
+            broken.configure(settings("always"))
+            while !broken.busy { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
+            settle(broken, .stopped)
+            expectEqual(calls(), [start], "one try, no loop")
+        }
+    }
+
     test("the detected model chip names the picker model") {
         expectEqual(SettingsOptions.modelChip("jaredpalmer/kev-4b"), "Kev 4B")
         expectEqual(SettingsOptions.modelChip("jaredpalmer/kev-0.8b"), "Kev 0.8B")
