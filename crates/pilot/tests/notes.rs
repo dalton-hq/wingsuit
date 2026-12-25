@@ -42,6 +42,8 @@ struct Model {
     turns: Mutex<Vec<String>>,
     /// What the calls that write notes were sent.
     learned: Mutex<Vec<String>>,
+    /// What the calls that check an edit before it runs were sent.
+    reviews: Mutex<Vec<String>>,
 }
 
 impl Model {
@@ -51,6 +53,7 @@ impl Model {
             lesson,
             turns: Mutex::default(),
             learned: Mutex::default(),
+            reviews: Mutex::default(),
         })
     }
 
@@ -85,6 +88,12 @@ impl LlmClient for Model {
         if req.system == LEARN_PROMPT {
             self.learned.lock().unwrap().push(text);
             return end_turn(&self.lesson.to_string());
+        }
+        if text.contains("\"proposed\"") {
+            self.reviews.lock().unwrap().push(text);
+            return end_turn(
+                r#"{"requested":"","evidence":"Note","expects_reply":false,"reason":"Asked for","decision":"proceed"}"#,
+            );
         }
         if !req
             .system
@@ -131,6 +140,8 @@ fn desktop(smaller_works: bool) -> Arc<FakeDriver> {
             el(0, "AXButton", "Bigger", r(500.0, 10.0)),
             el(1, "AXButton", "Smaller", r(600.0, 10.0)),
             body,
+            // A window with a heading has its edits checked before they run.
+            el(3, "AXHeading", "Today", r(200.0, 60.0)),
         ],
         t_ns: 1,
     });
@@ -217,6 +228,12 @@ async fn a_smooth_task_keeps_a_lasting_wish() {
     );
     task(desktop(false), &model, &store, PilotConfig::default()).await;
     assert_eq!(texts(&store), [wish]);
+
+    // The check of a later edit knows the wish too, or it would refuse to follow it.
+    let later = Model::new(&[("Note", Some("Milk"))], json!({}));
+    task(desktop(false), &later, &store, PilotConfig::default()).await;
+    assert!(later.first_turn().contains(wish));
+    assert!(later.reviews.lock().unwrap()[0].contains(wish));
 }
 
 /// Breaks if a note stays after its own step ended the other way.

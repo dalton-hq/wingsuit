@@ -9845,6 +9845,7 @@ async fn run(
             let mut traced = Vec::new();
             // A copy, because the menu step beside the review writes to the scratch.
             let so_far = destination::SoFar::of(&scratch);
+            let wishes = memory.wishes();
             let check = destination::review(
                 ctx,
                 llm,
@@ -9853,6 +9854,7 @@ async fn run(
                 &plan,
                 &so_far,
                 &submissions,
+                &wishes,
                 seen,
                 &mut traced,
             );
