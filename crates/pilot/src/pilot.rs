@@ -3287,16 +3287,14 @@ impl Turn {
     async fn dispatch_crew(&mut self, shares: Vec<crew::Share>, windows: &[WindowInfo]) {
         let start = usable_start(windows, &self.cfg).map(|w| w.app_name);
         let by_app = same_app(shares, |share| {
-            match share
+            share
                 .app
                 .as_deref()
                 .map(str::trim)
                 .filter(|a| !a.is_empty())
-            {
-                Some(app) => Some(app.to_owned()),
-                None => start.clone(),
-            }
-            .map(|app| app.to_lowercase())
+                .map(|app| drive::window_parts(app).map_or(app, |(name, _)| name.trim()))
+                .or(start.as_deref())
+                .map(str::to_lowercase)
         });
         let grouped: Vec<Vec<crew::Share>> = bucket(by_app, self.shared.agents.max_agents())
             .into_iter()
@@ -3458,6 +3456,11 @@ impl Turn {
         windows: &[WindowInfo],
     ) -> Result<WindowInfo, StepOutcome> {
         let blackout = self.cfg.blackout_list();
+        if drive::window_parts(app).is_some()
+            && let Some(window) = drive::listed_window(&self.ctx, None, app).await
+        {
+            return Ok(window);
+        }
         if let Some(win) = front_window(windows, app) {
             if !blackout.allows(&win.bundle_id) {
                 return Err(StepOutcome::Blocked(copy::blackout(&win.app_name)));
@@ -3466,8 +3469,14 @@ impl Turn {
                 return Ok(win.clone());
             }
         }
-        if drive::private_app(&self.ctx, app).await {
-            return Err(StepOutcome::Blocked(copy::blackout(app)));
+        match drive::check_launch(&self.ctx, app).await {
+            Err(drive::LaunchBlock::Private) => {
+                return Err(StepOutcome::Blocked(copy::blackout(app)));
+            }
+            Err(drive::LaunchBlock::MissingWindow) => {
+                return Err(StepOutcome::Failed(drive::WINDOW_MISSING.into()));
+            }
+            Ok(()) => {}
         }
         if self.cfg.dry_run {
             return Err(StepOutcome::WouldDo {
@@ -3694,7 +3703,7 @@ impl Turn {
             return;
         };
         let blackout = self.cfg.blackout_list();
-        if drive::private_app(&self.ctx, label).await
+        if drive::check_launch(&self.ctx, label).await.is_err()
             || win.is_some_and(|w| !blackout.allows(&w.bundle_id))
             || !self.checkpoint().await
         {

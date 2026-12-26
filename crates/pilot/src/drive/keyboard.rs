@@ -148,6 +148,9 @@ impl FieldInput<'_> {
         let Ok(Some(Ok(before))) = read().await else {
             return changed();
         };
+        if !step::same_editor_context(self.reviewed, &before) {
+            return changed();
+        }
         if before.info.other_desktop {
             // The renderer can report a visible editor during a Space
             // transition. Verify the destination, then end this batch and
@@ -155,10 +158,7 @@ impl FieldInput<'_> {
             if !self.host.can_present(self.win.win) {
                 return FieldResult::OffDesktop;
             }
-            if self.target(&before).is_none()
-                || !step::same_editor_context(self.reviewed, &before)
-                || !step::review_intact(ctx, self.epoch)
-            {
+            if self.target(&before).is_none() || !step::review_intact(ctx, self.epoch) {
                 return changed();
             }
             if let Err(why) = self.host.refresh_lent_window(&before.info).await {

@@ -472,6 +472,197 @@ async fn an_approval_must_connect_a_named_destination_to_the_observed_label() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stale_window_from_the_browser_can_recover_and_send_once() {
+    let open = |app: &str| {
+        says(turn(
+            "Returning to the chat",
+            vec![act(json!({"do":"open","app":app}))],
+            false,
+        ))
+    };
+    let llm = ScriptLlm::new(vec![
+        open("Messages — Old title"),
+        open("Messages"),
+        write("Please update issue 28."),
+        submit(),
+        says(answer_turn("Sent.")),
+    ]);
+    llm.reviews.lock().unwrap().extend([PROCEED; 2]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let page = browser_page("https://example.com/issue/28");
+    h.s.fake.add_window(page.clone());
+    h.s.fake.add_window(rooms());
+    h.menus
+        .on_action_late("return", |s| s.elements[1].value = None);
+    drive(
+        &h.s.ctx,
+        &page.info,
+        &goal("In Messages ask Design review to update issue 28"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(llm.seen(1).contains("window choice"));
+    assert!(opened(&h.s.fake).iter().all(|app| app == "Messages"));
+    assert_eq!(typed_into(&h.s.fake), [CHAT]);
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+    assert_eq!(llm.reviewed.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn returning_from_a_browser_requires_the_same_active_chat_and_editor() {
+    for changed in [false, true] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Checking the page",
+                vec![act(json!({"do":"open","app":"Safari"}))],
+                false,
+            )),
+            says(turn(
+                "Returning",
+                vec![act(json!({"do":"open","app":"Messages"}))],
+                false,
+            )),
+            write("Any news?"),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        h.s.fake.add_window(rooms());
+        h.s.fake
+            .add_window(browser_page("https://example.com/update"));
+        let calls = llm.clone();
+        h.s.fake.on_read(CHAT, move |s| {
+            if changed && calls.requests().len() >= 2 {
+                s.elements[4].label = "Another room".into();
+            }
+        });
+        drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("Read the page in Safari and come back to this chat in Messages"),
+            h.host.as_ref(),
+        )
+        .await;
+        let reviews = llm.reviewed.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(
+            reviews[0].contains(r#""returned_to_editor":true"#),
+            !changed
+        );
+        assert!(typed(&h.s.fake).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_numbered_reference_requires_the_same_name_and_number_on_the_active_item() {
+    const REVIEW: &str = r#"{"requested":"Issue 28","evidence":"Message Issue #28","reason":"Active item.","expects_reply":false,"decision":"proceed"}"#;
+    for (active, heading, sidebar, expected) in [
+        ("Issue #28", "Issue #28", "Other", true),
+        ("Issue #28", "Issue #28", "Issue 28", false),
+        ("Issue #280", "Issue #280", "Issue #28", false),
+        ("Other #28", "Other #28", "Issue #28", false),
+        ("Issue #29", "Issue #29", "Issue #28", false),
+        ("Issue #28", "Issue #29", "Issue #28", false),
+        ("Issue #29", "Issue #28", "Issue #28", false),
+    ] {
+        let llm = ScriptLlm::new(vec![write("Send the update."), says(answer_turn("Read."))]);
+        llm.reviews.lock().unwrap().push_back(REVIEW);
+        let h = harness(PilotConfig::default(), llm, vec![]);
+        let mut view = rooms();
+        view.elements[1].label = format!("Message {active}");
+        view.elements[2].label = sidebar.into();
+        view.elements[4].label = heading.into();
+        h.s.fake.add_window(view);
+        drive(
+            &h.s.ctx,
+            &rooms().info,
+            &goal("Draft an update in Issue 28"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(typed(&h.s.fake).len(), usize::from(expected), "{active}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_missing_destination_asks_once_without_writing() {
+    let llm = ScriptLlm::new(vec![write("Private draft"), write("Private draft")]);
+    llm.reviews.lock().unwrap().extend([LAUNCH; 2]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    h.s.fake.add_window(rooms());
+    let out = drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("Ask Launch planning about the release"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Asked(ref q) if q.contains("title")));
+    assert_eq!(llm.requests().len(), 2);
+    assert!(typed(&h.s.fake).is_empty() && pressed(&h.s.fake).is_empty());
+    let spans = marks_named(&h.s.sink, "drive.review");
+    assert_eq!(spans[0].attrs["check"], "missing_active_name");
+    assert_eq!(
+        spans[0].attrs["sources"],
+        json!(["window", "heading", "editor"])
+    );
+    assert_eq!(spans[1].attrs["decision"], "ask");
+    for span in spans {
+        let data = span.attrs.to_string();
+        for private in ["Launch planning", "Design review", "Private draft"] {
+            assert!(!data.contains(private), "{data}");
+        }
+    }
+}
+
+const UNCLEAR: &str = r#"{"decision":"clarify","reason":"The speaker might have said piano."}"#;
+
+#[tokio::test(start_paused = true)]
+async fn unclear_dictation_never_changes_the_message_or_enters_the_trace() {
+    let llm = ScriptLlm::new(vec![write("Change the panel")]);
+    llm.reviews.lock().unwrap().push_back(UNCLEAR);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(rooms());
+    let out = drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("Tell Design review exactly 'Change the piano'"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Asked(ref q) if q.contains("wording")));
+    assert!(typed(&h.s.fake).is_empty() && pressed(&h.s.fake).is_empty());
+    let spans = marks_named(&h.s.sink, "drive.review");
+    assert_eq!(spans[0].attrs["check"], "unclear_wording");
+    assert!(!spans[0].attrs.to_string().contains("piano"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unclear_follow_up_stops_without_restarting_a_previous_send() {
+    let llm = ScriptLlm::new(vec![
+        write("Any news?"),
+        submit(),
+        write("Change the panel"),
+    ]);
+    llm.reviews
+        .lock()
+        .unwrap()
+        .extend([PROCEED, PROCEED, UNCLEAR]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(rooms());
+    h.menus
+        .on_action_late("return", |s| s.elements[1].value = None);
+    let out = drive(
+        &h.s.ctx,
+        &rooms().info,
+        &goal("Ask Design review for news and then send 'Change the piano'"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Stopped(ref msg) if msg.contains("wording")));
+    assert_eq!(typed(&h.s.fake).len(), 1);
+    assert_eq!(pressed(&h.s.fake), ["return"]);
+}
+
 const QUESTION: &str = r#"{"requested":"Design review","evidence":"Design review","reason":"The question needs a reply.","expects_reply":true,"decision":"proceed"}"#;
 const PENDING: &str =
     r#"{"verdict":"waiting_for_reply","reason":"Only the outgoing message is visible."}"#;

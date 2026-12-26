@@ -35,6 +35,113 @@ fn campaign() -> WindowSnapshot {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stale_window_from_a_page_never_becomes_an_app_launch() {
+    for label in [r#"Notes — "Gone""#, "Notes - “Gone”", "Notes — Shared"] {
+        let llm = ScriptLlm::new(vec![
+            says(turn(
+                "Finding the document",
+                vec![act(json!({"do":"open","app":label}))],
+                false,
+            )),
+            says(answer_turn("No unique match.")),
+        ]);
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        let start = browser_page("https://example.com/chat");
+        h.s.fake.add_window(start.clone());
+        h.s.fake.add_window(second_note("Shared"));
+        let mut duplicate = second_note("Shared");
+        duplicate.info.win.window_id += 1;
+        h.s.fake.add_window(duplicate);
+        let out = drive(
+            &h.s.ctx,
+            &start.info,
+            &goal("Go back to the document"),
+            h.host.as_ref(),
+        )
+        .await;
+        assert_eq!(out.win.win, start.info.win, "{label}");
+        assert!(opened(&h.s.fake).is_empty(), "{label}");
+        assert!(llm.seen(1).contains("window choice"), "{label}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_installed_app_can_have_a_dash_in_its_name() {
+    let app = "Writer - Studio";
+    let llm = ScriptLlm::new(vec![
+        says(turn(
+            "Opening the app",
+            vec![act(json!({"do":"open","app":app}))],
+            false,
+        )),
+        says(answer_turn("Opened.")),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.set_apps(vec![app.into()]);
+    drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Open Writer - Studio"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(opened(&h.s.fake), [app]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_stale_window_choice_asks_for_the_window() {
+    let open = || {
+        says(turn(
+            "Finding the document",
+            vec![act(json!({"do":"open","app":"Notes — Missing"}))],
+            false,
+        ))
+    };
+    let llm = ScriptLlm::new(vec![open(), open()]);
+    let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Find the missing window"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert!(matches!(out.end, DriveEnd::Asked(ref q) if q.contains("window")));
+    assert_eq!(llm.requests().len(), 2);
+    assert!(opened(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shortened_window_line_keeps_the_identity_of_the_document() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen| {
+            let line = seen.lines().find(|s| s.contains("Quarterly")).unwrap();
+            assert!(line.contains('…') && line.contains("[window "));
+            turn(
+                "Opening the document",
+                vec![act(json!({"do":"open","app":line}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(answer_turn("Read.")),
+    ]);
+    let h = harness(PilotConfig::default(), llm, vec![]);
+    h.s.fake.add_window(second_note(
+        "Quarterly planning for the entire department and the engineering team",
+    ));
+    let out = drive(
+        &h.s.ctx,
+        &notes_win(),
+        &goal("Read my other document"),
+        h.host.as_ref(),
+    )
+    .await;
+    assert_eq!(out.win.win, SECOND);
+    assert!(opened(&h.s.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_verified_page_can_switch_to_a_second_browser_window_without_reading_it_first() {
     let llm = ScriptLlm::new(vec![
         Box::new(|seen| {

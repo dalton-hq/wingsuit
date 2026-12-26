@@ -135,6 +135,7 @@ const LOCAL_RECOVERY_TEXT_LINES: usize = MAX_TEXT_LINES;
 const MAX_ESCALATIONS: usize = 3;
 /// The most other windows listed.
 const MAX_WINDOWS: usize = 12;
+const WINDOW_TITLE_CHARS: usize = 60;
 /// The most OCR lines in one observation.
 const MAX_OCR_LINES: usize = 60;
 /// Characters of one text line, when there is no room for all of it.
@@ -2284,20 +2285,26 @@ async fn read_window(
     }
 }
 
-/// How another window on screen is listed: `App — "title"`, so the agent can find the
-/// document a request means. A browser's title is a page the user reads, a macOS prompt is
-/// the user's, and an untitled window has nothing to add: those by app name only.
-/// The one window on screen, other than `win`, that `said` names the way the windows block
+/// A window description must never reach the app launcher.
+pub(crate) fn window_parts(said: &str) -> Option<(&str, &str)> {
+    said.split_once(" — ").or_else(|| said.split_once(" - "))
+}
+
+/// The one window on screen, other than the current one, that `said` names the way the windows block
 /// lists it: `App — "title"`, or its title alone where that is not just its app's name. Never a
 /// browser's (its tabs are not listed), a prompt, a private browser window or a blacked-out app.
-async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<WindowInfo> {
+pub(crate) async fn listed_window(
+    ctx: &AgentCtx,
+    current: Option<WindowRef>,
+    said: &str,
+) -> Option<WindowInfo> {
     let said = said.trim();
     let said = said
         .strip_suffix(copy::ON_ANOTHER_DESKTOP)
         .unwrap_or(said)
         .trim_end();
     let bare = |t: &str| t.trim().trim_matches(['"', '“', '”']).trim().to_lowercase();
-    let (app, title) = match said.split_once(" — ").or_else(|| said.split_once(" - ")) {
+    let (app, title) = match window_parts(said) {
         Some((app, title)) => (Some(app.trim().to_lowercase()), bare(title)),
         None => (None, bare(said)),
     };
@@ -2306,15 +2313,14 @@ async fn listed_window(ctx: &AgentCtx, win: &WindowInfo, said: &str) -> Option<W
     }
     let blackout = ctx.cfg.blackout_list();
     let windows = ctx.driver.workable_windows().await.ok()?;
-    if app.is_none()
-        && windows
-            .iter()
-            .any(|w| w.app_name.eq_ignore_ascii_case(said))
+    if windows
+        .iter()
+        .any(|w| w.app_name.eq_ignore_ascii_case(said))
     {
         return None;
     }
     let mut found = windows.into_iter().filter(|w| {
-        w.win != win.win
+        Some(w.win) != current
             && blackout.allows(&w.bundle_id)
             && sysprompt::usable(w)
             && !web::private_browser_window(w)
@@ -2337,6 +2343,9 @@ fn window_label(raw: &str, max: usize, typed: &[String]) -> String {
         .replace('>', "＞")
 }
 
+/// How another window on screen is listed: `App — "title"`, so the agent can find the
+/// document a request means. A browser's title is a page the user reads, a macOS prompt is
+/// the user's, and an untitled window has nothing to add: those by app name only.
 /// `browser`: its app opens web links.
 fn other_window(w: &WindowInfo, typed: &[String], browser: bool) -> String {
     let title = w.title.trim();
@@ -2346,7 +2355,7 @@ fn other_window(w: &WindowInfo, typed: &[String], browser: bool) -> String {
     format!(
         "{} — \"{}\"{}",
         window_label(&w.app_name, MAX_LINE_CHARS, typed),
-        window_label(title, 60, typed),
+        window_label(title, WINDOW_TITLE_CHARS, typed),
         desktop_note(w)
     )
 }
@@ -4827,13 +4836,34 @@ async fn apps_called(ctx: &AgentCtx, said: &str) -> Vec<App> {
     apps
 }
 
-/// Whether `app` names an app on the blackout list, running or not.
-pub(crate) async fn private_app(ctx: &AgentCtx, app: &str) -> bool {
+pub(crate) enum LaunchBlock {
+    Private,
+    MissingWindow,
+}
+
+pub(crate) const WINDOW_MISSING: &str = "I couldn't verify that window choice. Check the current list and use the exact window or the app name alone to look again.";
+
+/// A partial name can identify a private app, even when it looks like a window title.
+pub(crate) async fn check_launch(ctx: &AgentCtx, app: &str) -> Result<(), LaunchBlock> {
     let blackout = ctx.cfg.blackout_list();
-    apps_called(ctx, app)
-        .await
-        .iter()
-        .any(|a| !blackout.allows(&a.bundle_id))
+    let matches = apps_called(ctx, app).await;
+    if matches.iter().any(|a| !blackout.allows(&a.bundle_id)) {
+        return Err(LaunchBlock::Private);
+    }
+    let app = app.trim();
+    let name = app.strip_suffix(".app").unwrap_or(app).to_lowercase();
+    // Only an exact app name can override the window separator.
+    if window_parts(&name).is_some()
+        && !matches.iter().any(|a| a.name.to_lowercase() == name)
+        && !ctx
+            .driver
+            .list_apps()
+            .await
+            .is_ok_and(|names| names.iter().any(|n| n.to_lowercase() == name))
+    {
+        return Err(LaunchBlock::MissingWindow);
+    }
+    Ok(())
 }
 
 /// Whether `app` names a sensitive app ([`PilotConfig::sensitive`]).
@@ -6325,8 +6355,7 @@ async fn act_one(
             // turn, with no launch, no menu and no focus taken.
             let listed = match obs.windows.resolve(ctx, &app).await {
                 Err(why) => return Did::guided(why),
-                Ok(Some(next)) => Some(next),
-                Ok(None) => listed_window(ctx, win, &app).await,
+                Ok(window) => window,
             };
             let there = match listed {
                 Some(next) => Some(next),
@@ -6350,16 +6379,20 @@ async fn act_one(
                 return Did::ok(format!(
                     "done: now in {} — \"{}\"",
                     win.app_name,
-                    clip(win.title.trim(), 60)
+                    clip(win.title.trim(), WINDOW_TITLE_CHARS)
                 ));
             }
             // A private app is never launched on the model's say-so, let alone looked at.
-            if private_app(ctx, &app).await {
-                return Did::end(
-                    false,
-                    "stopped: that app is private",
-                    blocked_end(ctx, copy::drive_blackout(app.trim())),
-                );
+            match check_launch(ctx, &app).await {
+                Err(LaunchBlock::Private) => {
+                    return Did::end(
+                        false,
+                        "stopped: that app is private",
+                        blocked_end(ctx, copy::drive_blackout(app.trim())),
+                    );
+                }
+                Err(LaunchBlock::MissingWindow) => return Did::guided(WINDOW_MISSING),
+                Ok(()) => {}
             }
             let i = intent(app.clone());
             (ActionKind::Open, Aim::App(app), i)
@@ -8504,6 +8537,8 @@ async fn run(
     // Only an actual submission incurs the obligation, never a draft.
     let mut expects_reply = false;
     let mut objections = 0;
+    let mut missing_target = None;
+    let mut previous_editor = None;
     let mut placement = Placement::None;
     let mut history: Vec<String> = seed;
     // Bind a result hint to the step that produced it. Steering or changing
@@ -9827,6 +9862,7 @@ async fn run(
                 &obs,
                 &plan,
                 &so_far,
+                previous_editor.as_ref(),
                 &submissions,
                 seen,
                 &mut traced,
@@ -9949,10 +9985,37 @@ async fn run(
                                 win.title = title;
                             }
                             objections = 0;
+                            missing_target = None;
                         }
                     }
                 }
-                Ok(Some(destination::Decision::Replan(reason))) => {
+                Ok(Some(destination::Decision::Clarify)) => {
+                    if !submissions.is_empty() {
+                        span.attr("decision", json!("stop")).end();
+                        return DriveEnd::Stopped(
+                            "I paused because the wording of the next message is unclear.".into(),
+                        );
+                    }
+                    span.attr("decision", json!("ask")).end();
+                    return DriveEnd::Asked("What exact wording should I use?".into());
+                }
+                Ok(Some(destination::Decision::Replan {
+                    reason,
+                    missing_name,
+                })) => {
+                    let missing = missing_name.map(|name| (win.win, name));
+                    if missing.is_some()
+                        && missing == missing_target
+                        && submissions.is_empty()
+                        && plan.placement == Placement::None
+                    {
+                        span.attr("decision", json!("ask")).end();
+                        return DriveEnd::Asked(
+                            "What is the title of the conversation or document I should use?"
+                                .into(),
+                        );
+                    }
+                    missing_target = missing;
                     span.attr("decision", json!("replan"))
                         .attr("reason", json!(reason))
                         .end();
@@ -10385,6 +10448,13 @@ async fn run(
                 let failed = (was, act.clone(), did.said.clone());
                 if rejected.as_ref() == Some(&failed) {
                     repeats += 1;
+                    if act.verb == Verb::Open
+                        && act.app.as_deref().and_then(window_parts).is_some()
+                        && did.guided
+                        && submissions.is_empty()
+                    {
+                        return DriveEnd::Asked("Which app and window should I use?".into());
+                    }
                     if repeats >= 3 {
                         return DriveEnd::Stopped(copy::DRIVE_LOOPED.into());
                     }
@@ -10424,6 +10494,9 @@ async fn run(
                 *page = None;
             }
             if win.win != was {
+                if !obs.page && matches!(act.verb, Verb::Go | Verb::Open) {
+                    previous_editor = destination::Origin::of(&obs);
+                }
                 moves.window();
                 unread = 0;
                 ticket = match observation::Ticket::new(ctx, win, leased) {
