@@ -1,10 +1,10 @@
 name: Windows installer
 on:
   pull_request:
-    paths: ['windows/**', '.github/workflows/windows.yml']
+    paths: ['Cargo.toml', 'windows/**', '.github/workflows/windows.yml']
   push:
     branches: [main]
-    paths: ['windows/**', '.github/workflows/windows.yml']
+    paths: ['Cargo.toml', 'windows/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 permissions:
