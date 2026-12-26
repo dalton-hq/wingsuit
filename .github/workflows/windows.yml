@@ -1,0 +1,47 @@
+name: Windows installer
+on:
+  pull_request:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  push:
+    branches: [main]
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish and package
+        run: |
+          $version = (Select-String '^version = "([0-9.]+)"' Cargo.toml).Matches[0].Groups[1].Value
+          dotnet publish windows/Wingsuit.csproj -c Release -r win-x64 --self-contained true -p:Version=$version -o build/win-x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" windows/setup.iss
+      - name: Test installed app and uninstaller
+        run: |
+          function Invoke-Checked($file, $arguments) {
+            $p = Start-Process $file -ArgumentList $arguments -PassThru
+            if (!$p.WaitForExit(90000)) { $p.Kill(); throw "Timeout running $file" }
+            if ($p.ExitCode -ne 0) { throw "$file exited with $($p.ExitCode)" }
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\Wingsuit"
+          $flags = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          Invoke-Checked build/Wingsuit-Setup-x64.exe $flags
+          Invoke-Checked "$dir\Wingsuit.exe" '--self-test'
+          Invoke-Checked "$dir\unins000.exe" $flags
+          if (Test-Path "$dir\Wingsuit.exe") { throw 'Uninstall failed' }
+          Set-Location build
+          $file = 'Wingsuit-Setup-x64.exe'
+          "$((Get-FileHash $file).Hash.ToLower())  $file" | Set-Content "$file.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: build/Wingsuit-Setup-x64.exe*
+          if-no-files-found: error

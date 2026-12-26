@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit.dmg"><strong>Download for Mac ↓</strong></a> ·
   <a href="https://raw.githubusercontent.com/dalton-hq/wingsuit/main/docs/demo/Wingsuit-examples.zip">Get the demo files (ZIP)</a> ·
+  <a href="#windows-preview">Windows preview</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/guide.md">Guide</a>
 </p>
@@ -63,6 +64,16 @@ The installer builds and signs Wingsuit on your Mac. Preview the steps with `./i
 If setup stalls, reopen **Setup…** in the menu bar. See [model setup](docs/guide.md#quick-start) and [permission troubleshooting](docs/onboarding.md#if-something-asks-again).
 
 **Updates.** Choose **Check for Updates…** in the Wingsuit menu, then **Update and Restart**. If you’re on 0.1.0, quit Wingsuit and install the download above once. [How updates work](docs/guide.md#update-wingsuit)
+
+## Windows preview
+
+Download [Wingsuit-Setup-x64.exe](https://github.com/dalton-hq/wingsuit/releases/latest/download/Wingsuit-Setup-x64.exe). The installer is unsigned, so Windows may show a publisher warning.
+
+1. On Windows 10 or 11 x64, run the installer. It installs for your account and adds Wingsuit to Start. The .NET runtime is included.
+2. Open Wingsuit and choose **Get Ollama for Windows**. Install and open Ollama, then return to Wingsuit and choose **Download Qwen3 4B** or refresh to use an existing model.
+3. Open Calculator in Standard mode. Refresh the window list, select Calculator, type “Click the seven button once” and choose **Run task**. Check the proposed button before approving.
+
+The preview sends your task and accessible control labels from one selected window to Ollama on this PC. Use a local model and avoid sensitive windows. It can read labels, invoke buttons and replace entire editable values where the app supports Windows UI Automation. Each change requires confirmation. **Stop** cancels pending work. It cannot undo an action. Voice, parallel agents and automatic updates remain Mac-only. Uninstall via Windows Settings → Apps. Ollama and its models are managed separately.
 
 ## What to ask for
 
