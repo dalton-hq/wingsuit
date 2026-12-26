@@ -73,11 +73,13 @@ pub use keyboard::{FieldInput, FieldResult};
 mod layout;
 mod lines;
 pub(crate) mod link;
+pub mod memory;
 pub(crate) mod observation;
 mod placement;
 use placement::Placement;
 mod reading;
 mod repeat;
+mod resume;
 pub mod risky;
 pub mod show;
 mod tab;
@@ -232,7 +234,7 @@ const ADDITION: &str = "\nThey added: ";
 
 /// `text` with `words` the user added while the loop worked, oldest first, each on a line of
 /// its own.
-fn with_added(text: &str, words: &[String]) -> String {
+pub(crate) fn with_added(text: &str, words: &[String]) -> String {
     let mut text = text.to_string();
     for said in words {
         text.push_str(ADDITION);
@@ -8369,8 +8371,12 @@ pub(crate) async fn drive_from(
     let limits = ctx.cfg.drive;
     let mut win = start.clone();
     let mut turns = 0;
-    let mut actions = ActionLog::default();
+    let mut actions = ActionLog {
+        made: ctx.checkpoint.as_ref().is_some_and(|c| c.worked()),
+        ..ActionLog::default()
+    };
     let mut cant_tell = None;
+    let mut memory = memory::Memory::default();
     let end = run(
         ctx,
         &mut win,
@@ -8383,9 +8389,11 @@ pub(crate) async fn drive_from(
         seed,
         &mut page,
         expected.cloned(),
+        &mut memory,
     )
     .await;
     show_end(ctx, &end);
+    memory.finish(ctx, goal, &end);
     Driven {
         end,
         turns,
@@ -8475,6 +8483,8 @@ async fn run(
     page: &mut Option<WebRequest>,
     // Keep the original selection across a lease wait, until the first real read.
     mut expected: Option<windows::Target>,
+    // The notes about the apps it works in, and what this run can teach.
+    memory: &mut memory::Memory,
 ) -> DriveEnd {
     let local_progress = host.progress(Progress::ReadWindow);
     if !local_progress {
@@ -8500,7 +8510,11 @@ async fn run(
         .map(|w| w.win)
         .chain([win.win])
         .collect();
-    let mut submissions: Vec<String> = Vec::new();
+    let mut submissions = ctx
+        .checkpoint
+        .as_ref()
+        .map(|c| c.submissions())
+        .unwrap_or_default();
     // Only an actual submission incurs the obligation, never a draft.
     let mut expects_reply = false;
     let mut objections = 0;
@@ -8997,6 +9011,8 @@ async fn run(
         if expects_reply {
             obs.text.push_str("<reply_required>Bring back the new reply to this run's question. Read it in the intended conversation and report its substance in answer. While it is pending or streaming, wait. Never resend to get a response.</reply_required>\n");
         }
+        let place = (!hidden).then(|| tree_place(&obs.snap, win, obs.page));
+        obs.text.push_str(&memory.turn(ctx, &goal.text, place));
         let keep = limits.history.max(1);
         let recent = &history[history.len().saturating_sub(keep)..];
         let span = ctx
@@ -9408,6 +9424,12 @@ async fn run(
         if let Some(list) = &plan.checklist {
             // Line by line, as the model wrote it: only its length is cut.
             checklist = Some(list.trim().chars().take(MAX_CHECKLIST).collect());
+            // One agent's share is not the whole list.
+            if let Some(checkpoint) = &ctx.checkpoint
+                && goal.whole.is_none()
+            {
+                checkpoint.checklist(&candidates::hide(list.trim(), &ctx.typed_secrets()));
+            }
         }
         // A quick model that lost track of a long job hands it to the reasoning model, which
         // keeps it from the next turn on, with a picture.
@@ -9812,6 +9834,9 @@ async fn run(
         if inspecting {
             plan.places = Value::Null;
         }
+        if let Some(end) = resume::ask_first(ctx, win, &obs, &plan, scratch.picture) {
+            return end;
+        }
         if !ctx.cfg.dry_run
             && destination::needed(&obs, &plan, scratch.picture, !submissions.is_empty())
         {
@@ -9820,6 +9845,7 @@ async fn run(
             let mut traced = Vec::new();
             // A copy, because the menu step beside the review writes to the scratch.
             let so_far = destination::SoFar::of(&scratch);
+            let wishes = memory.wishes();
             let check = destination::review(
                 ctx,
                 llm,
@@ -9828,6 +9854,7 @@ async fn run(
                 &plan,
                 &so_far,
                 &submissions,
+                &wishes,
                 seen,
                 &mut traced,
             );
@@ -10128,6 +10155,10 @@ async fn run(
             };
             let was = win.win;
             let marked = risky::of_turn(&plan.risky, i, plan.actions.len());
+            let saved = match resume::begin(ctx, win, &obs, act, marked, scratch.picture) {
+                Ok(step) => step,
+                Err(end) => return end,
+            };
             let (marked, entering) = entering(ctx, win, act, marked, &scratch).await;
             // Only the action right after a click can be placed on the read that checked it.
             scratch.before = scratch.after.take();
@@ -10366,15 +10397,17 @@ async fn run(
                     win,
                 );
             }
-            actions.observe(
-                act,
-                did.ok,
-                scratch.delivered.take(),
-                Sent::of(
-                    std::mem::take(&mut scratch.refused),
-                    std::mem::take(&mut scratch.unsent) | !std::mem::take(&mut scratch.tried),
-                ),
+            let receipt = scratch.delivered.take();
+            let sent = Sent::of(
+                std::mem::take(&mut scratch.refused),
+                std::mem::take(&mut scratch.unsent) | !std::mem::take(&mut scratch.tried),
             );
+            // Only what reached the window this turn read says anything about its controls.
+            if sent == Sent::Maybe && was == obs.snap.info.win {
+                memory.step(act, &obs, did.ok, receipt.as_ref());
+            }
+            resume::end(ctx, saved, did.ok, sent);
+            actions.observe(act, did.ok, receipt, sent);
             scratch.widen |= !did.ok && !did.guided;
             span.attr("outcome", json!(did.said)).end();
             host.line_end(line, did.ok);

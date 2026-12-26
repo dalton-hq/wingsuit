@@ -91,6 +91,9 @@ pub enum ShellMsg {
     /// never parses as this one.
     #[serde(rename = "doctor.request")]
     DoctorRequest(NoFields),
+    /// The user deletes every note Wingsuit saved about apps and sites.
+    #[serde(rename = "memory.forget")]
+    MemoryForget(NoFields),
     /// The user is about to ask through the panel (it opened, or the first key landed in its
     /// field). The core may warm the picker up; nothing else follows from it.
     #[serde(rename = "ui.intent")]

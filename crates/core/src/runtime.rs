@@ -76,6 +76,9 @@ pub use driver_down::{CUA_DID_NOT_START, CUA_MISSING, CUA_WRONG_VERSION};
 pub const SPEECH_MODELS_MISSING: &str = "Wingsuit can't hear you: its speech models are missing. Reinstall Wingsuit, or type your request in the panel.";
 /// The bar when the user consents to the cloud with neither a provider key nor a Claude sign-in.
 pub const SIGN_IN_FIRST: &str = "To use cloud models, connect a provider in Settings › Models.";
+/// The bar when the notes about apps could not be deleted.
+pub const NOTES_NOT_DELETED: &str =
+    "Wingsuit couldn't delete its app notes. Restart Wingsuit and try again.";
 /// The bar when a key typed in Settings could not be written.
 pub const KEY_NOT_SAVED: &str =
     "I couldn't save that key. Check that Wingsuit's folder is writable.";
@@ -496,7 +499,7 @@ impl Runtime {
             }),
             llm: Some(llm_rx),
             ocr: ocr.clone().map(|o| o as Arc<dyn Ocr>),
-            skills,
+            skills: skills.clone(),
             facts: Some(Arc::new(wingsuit_pilot::facts::SystemFacts::new())),
         };
         let pilot = Pilot::spawn_finding(deps, opener, files);
@@ -520,6 +523,7 @@ impl Runtime {
         };
         let mut core = Core {
             cfg,
+            skills,
             config_path: home.join("config.toml"),
             link: link.clone(),
             pilot: pilot.tx.clone(),
@@ -1162,6 +1166,8 @@ fn system_bar(text: &str) -> CoreMsg {
 
 struct Core {
     cfg: Config,
+    /// Holds the notes about apps and sites, which the user can delete.
+    skills: Option<Arc<SkillStore>>,
     /// Warms the picker when the user is about to ask (see `warm`).
     warmer: Arc<Warmer>,
     config_path: PathBuf,
@@ -1720,6 +1726,14 @@ impl Core {
             }
             ShellMsg::Hello { .. } => return,
             ShellMsg::DoctorRequest(_) => return self.doctor(DoctorAsker::Shell),
+            ShellMsg::MemoryForget(_) => {
+                let forgot = self.skills.as_ref().map(|store| store.forget_notes());
+                if !matches!(forgot, Some(Ok(_))) {
+                    tracing::warn!("app notes not deleted: {forgot:?}");
+                    self.link.send(system_bar(NOTES_NOT_DELETED));
+                }
+                return;
+            }
             ShellMsg::ModelsRequest { id } => return self.models(id),
             ShellMsg::ModelsUseLocal { current, model } => {
                 return self

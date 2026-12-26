@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use wingsuit_proto::messages::{
-    AgentCard, AgentState, PanelState, StepLine, StepStatus, TaskState,
+    AgentCard, AgentState, PanelQuestion, PanelState, StepLine, StepStatus, TaskState,
 };
 use wingsuit_proto::screen::WindowRef;
 
@@ -33,7 +33,12 @@ pub struct PilotStatus {
     /// One task loop of the user's own runs, unstopped: text they type now changes it instead
     /// of queuing as another task.
     pub changes_task: bool,
+    /// A task a crash or a restart cut off, until the user continues or drops it.
+    pub unfinished: Option<PanelQuestion>,
 }
+
+/// The agent that asks about an unfinished task: the one that would go on with it.
+const OFFERS: &str = "A";
 
 /// Finished tasks kept in [`PilotStatus::tasks`] for their waiters.
 pub const TASK_HISTORY: usize = 64;
@@ -111,9 +116,23 @@ impl PilotStatus {
     /// present before `task` is set and after it clears. Never project free text.
     /// Only a person at the pill can jump to the app their agent is working in.
     pub fn progress_panel(&self) -> PanelState {
+        let offer = self.unfinished.as_ref().filter(|_| !self.busy);
+        let offer = offer.map(|question| AgentCard {
+            agent: OFFERS.into(),
+            app: String::new(),
+            win: None,
+            title: String::new(),
+            goal: None,
+            state: AgentState::Waiting,
+            steps: Vec::new(),
+            question: Some(question.clone()),
+            retryable: false,
+        });
         let agents = self
             .agents
             .iter()
+            // One card per agent.
+            .filter(|a| offer.is_none() || a.name != OFFERS)
             // Stop-all cancels the agents before their cards can be updated.
             .filter(|a| self.busy || matches!(a.state, AgentState::Done | AgentState::Failed))
             .filter(|a| {
@@ -139,6 +158,7 @@ impl PilotStatus {
                 retryable: a.state == AgentState::Working
                     && self.progress.get(&a.name) == Some(&Progress::WaitModel),
             })
+            .chain(offer.clone())
             .collect();
         // The pill belongs to whoever is currently acting or reviewing.
         // Count waiting clients in Activity without exposing their payloads.

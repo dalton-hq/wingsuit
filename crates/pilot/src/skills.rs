@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Deserializer, Serialize};
+use tokio::sync::Notify;
 use wingsuit_eyes::candidates::actionable;
 use wingsuit_eyes::text::words;
 use wingsuit_proto::clock::now_ns;
@@ -30,8 +31,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How many actionable elements the fingerprint reads (pinned).
 const FINGERPRINT_ELEMENTS: usize = 30;
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Separates the role from the label, and one element from the next.
 const FIELD_SEP: u8 = b'|';
 const ELEMENT_SEP: u8 = 0x1e;
@@ -208,6 +209,8 @@ pub struct SkillStore {
     unforgotten: Mutex<BTreeSet<i64>>,
     /// How long an ordinary call waits on another process's lock.
     busy: Mutex<Duration>,
+    /// Ends a call that learns notes on this Mac's own model, when a turn needs the model.
+    pub(crate) learning: Notify,
 }
 
 impl SkillStore {
@@ -215,6 +218,10 @@ impl SkillStore {
     pub fn open(path: &Path) -> Result<Self, SkillError> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // What is deleted is overwritten too, not only unlinked.
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        conn.execute_batch(crate::notes::SCHEMA)?;
+        conn.execute_batch(crate::checkpoint::SCHEMA)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS skills(
                 id INTEGER PRIMARY KEY,
@@ -231,6 +238,7 @@ impl SkillStore {
             conn: Mutex::new(conn),
             unforgotten: Mutex::default(),
             busy: Mutex::new(BUSY_TIMEOUT),
+            learning: Notify::new(),
         })
     }
 
@@ -242,7 +250,7 @@ impl SkillStore {
         Ok(())
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
