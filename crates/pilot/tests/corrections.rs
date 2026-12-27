@@ -289,6 +289,38 @@ async fn words_said_over_a_running_loop_join_its_goal() {
     );
 }
 
+/// Breaks if the loop sits out a wait for words on screen while the user is telling it something else.
+#[tokio::test(start_paused = true)]
+async fn words_said_while_the_loop_waits_for_the_screen_end_the_wait() {
+    let wait: Turn = Box::new(|_| {
+        let wait = json!({"do": "wait", "text": "Export finished"});
+        turn("Waiting", vec![wait], false).to_string()
+    });
+    let llm = ScriptLlm::slow(vec![
+        (Duration::ZERO, wait),
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, finished()),
+    ]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    // The words never show, so the wait has most of its 30 s left.
+    tokio::time::sleep(ms(2_000)).await;
+    assert_eq!(llm.seen().len(), 1, "still waiting");
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "actually make it smaller").await;
+    let said = tokio::time::Instant::now();
+    until(|| llm.seen().len() == 2).await;
+    assert!(
+        said.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        said.elapsed()
+    );
+    idle(&p).await;
+    assert!(llm.seen()[1].contains("actually make it smaller"));
+    assert_eq!(clicked(&p.fake), vec![SMALLER]);
+}
+
 /// Breaks if, while the pilot always listens, words the user says to someone else in the room
 /// join the loop's goal before the pilot has checked that they were for it.
 #[tokio::test(start_paused = true)]
