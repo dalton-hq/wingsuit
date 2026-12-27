@@ -8633,6 +8633,8 @@ async fn run(
     let mut doubted = false;
     // Whether a "done" after a failed step was already sent back for a check.
     let mut failure_doubted = false;
+    // Whether a "done" planned without the window already waited once to see it.
+    let mut unseen_done = false;
     // Whether a placement the audit couldn't confirm was already sent back once to be inspected.
     let mut inspecting = false;
     // The last look was spoiled before anything came of it.
@@ -9530,6 +9532,21 @@ async fn run(
             .attr("note", json!(plan.note))
             .attr("checklist", checklist_counts(checklist.as_deref()))
             .end();
+        // A "done" after a change, planned while the window was not shown, says nothing of how the change turned out: it waits once to see the window.
+        if theirs
+            && !unseen_done
+            && actions.made
+            && plan.done
+            && plan.actions.is_empty()
+            && plan.ask.is_none()
+        {
+            unseen_done = true;
+            waits = true;
+            if checking_batch {
+                claimed = Some(plan);
+            }
+            continue;
+        }
         // A "done" read from a window that changed while the model planned (a page still
         // filling in when it was read) stands on a view that is gone: it is planned again from
         // the window as it is now, a bounded number of times, never judged from the old view.

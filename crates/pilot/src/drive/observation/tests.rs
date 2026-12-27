@@ -793,6 +793,28 @@ async fn a_goal_in_the_window_the_person_works_in_waits_for_them() {
     assert_eq!(w.clicks(), ["z0"]);
 }
 
+/// Breaks if a "done" said without the window ends the run: nobody has seen what the click did.
+#[tokio::test(start_paused = true)]
+async fn a_done_planned_without_the_window_waits_to_see_it() {
+    let w = Window::new(&[CLICK, DONE, DONE, DONE, DONE]);
+    let (end, ()) = tokio::join!(w.run(TASK), async {
+        // The person starts to work in the window while the turn after the click is planned.
+        until_for(Duration::from_secs(20), || w.calls() == 2).await;
+        keeps_working(&w, 8_000).await;
+    });
+    assert!(matches!(end, DriveEnd::Done { .. }), "{end:?}");
+    let unseen = (0..w.calls())
+        .find(|&i| w.told(i).contains("working in this window right now"))
+        .expect("no turn was planned without the window");
+    assert!(
+        w.calls() > unseen + 1,
+        "the run ended on what it did not see"
+    );
+    let seen = w.told(unseen + 1);
+    assert!(seen.contains("Contours"), "{seen}");
+    assert_eq!(w.clicks(), ["z0"]);
+}
+
 /// A click every 1.5 s leaves gaps that look quiet but are too short to finish a look.
 /// The agent then plans without that window instead of looking again and again, and its steps elsewhere run.
 #[tokio::test(start_paused = true)]
