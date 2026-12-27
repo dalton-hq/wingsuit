@@ -1111,7 +1111,9 @@ async fn a_click_queued_behind_another_agent_is_planned_again_once_the_person_us
     let tick =
         format!(r#"{{"note":"Ticking","actions":[{{"do":"click","n":{bacon}}}],"done":false}}"#);
     let win = order_form().info.win;
-    let (p, _, llm) = page_pilot_on(order_form(), &[&tick, &tick, SOLVED, VERDICT, SOLVED]);
+    // Planned blind, planned again seeing and pressed in the background, then pressed with the person's mouse.
+    let replies: [&str; 6] = [&tick, &tick, &tick, SOLVED, VERDICT, SOLVED];
+    let (p, _, llm) = page_pilot_on(order_form(), &replies);
     // Only the person's mouse reaches the box.
     p.fake.pointer_only(win);
     p.fake.set_capture(win, drawn_board().1);
@@ -1149,6 +1151,7 @@ async fn a_click_queued_behind_another_agent_is_planned_again_once_the_person_us
     let told = shown(&turns(&llm)[planned].1);
     assert!(told.contains(copy::DRIVE_VIEW_MOVED), "{told}");
     idle(&p).await;
+    assert!(foreground_calls(&p).is_empty(), "the mouse was taken");
 }
 
 const PLAY: &str = "play the tango game that's open";
