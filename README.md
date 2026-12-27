@@ -20,7 +20,7 @@
   Free and open source · Apple silicon · macOS 26+ · Notarized by Apple
 </p>
 
-The venue changed. **One agent updates the event page in Chromium. Another drafts an email to 64 guests in TextEdit.** Click into the draft to rewrite the opening line. The writer pauses while the browser agent keeps going.
+The venue changed. **One agent updates the event page in Chromium. Another drafts an email to 64 guests in TextEdit.** Click into the draft to rewrite the opening line. The writer looks at the draft again before it goes on, and both agents keep working. Pause on an agent’s card holds that one.
 
 **Local by default.** You can talk or type and run one task at a time without an API key. To split one request between agents as shown below, [connect a cloud model](#models-and-privacy).
 
