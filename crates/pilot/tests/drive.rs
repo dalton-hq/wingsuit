@@ -16869,6 +16869,87 @@ async fn text_with_keys_or_long_text_after_a_click_with_the_mouse_goes_the_usual
     }
 }
 
+/// Breaks if a longer message for what the mouse focused is given up, or cut into pieces over several turns, when the app refuses it in the background.
+#[tokio::test(start_paused = true)]
+async fn long_text_an_app_refuses_in_the_background_goes_in_front_in_the_same_step() {
+    let text = "Please check the last run and tell me everything that changed in it.";
+    let (x, y) = (650.0, 450.0);
+    let llm = ScriptLlm::new(vec![
+        look(),
+        says(turn(
+            "Writing the message",
+            vec![
+                act(json!({"do": "click", "at": [x, y], "how": "mouse"})),
+                act(json!({"do": "type", "text": text})),
+            ],
+            false,
+        )),
+        says(turn("Written", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    // An editor that draws its own text: the read shows a plain group, not a text field.
+    let mut mail = h.s.fake.snapshot_of(MAIL).unwrap();
+    mail.elements
+        .push(el(6, "AXGroup", "Composer", r(x - 20.0, y - 10.0)));
+    h.s.fake.add_window(mail);
+    h.s.fake.needs_foreground("type_text");
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("write the message"),
+        h.host.as_ref(),
+    )
+    .await;
+    let pressed = keys_pressed(&h.s.fake);
+    assert!(pressed.iter().all(|(_, front)| *front), "{pressed:?}");
+    let written: String = pressed.iter().map(|(keys, _)| keys.as_str()).collect();
+    assert_eq!(written, text, "typed once, whole");
+    // The background was tried once, and refused all of it.
+    assert_eq!(typed_texts(&h.s.fake), [text]);
+    let after = llm.seen(2);
+    assert!(
+        after.contains("in front") && !after.contains("nothing was typed"),
+        "{after}"
+    );
+}
+
+/// A search box that lists results as you type is no plain text field to read back.
+/// Breaks if the agent is only told that the app refused, and not how the text gets there.
+#[tokio::test(start_paused = true)]
+async fn typing_refused_in_a_search_box_says_how_to_type_there() {
+    let llm = ScriptLlm::new(vec![
+        Box::new(|seen: &str| {
+            let n = n_of(seen, "Search threads");
+            turn(
+                "Searching",
+                vec![act(json!({"do": "type", "n": n, "text": "SEC"}))],
+                false,
+            )
+            .to_string()
+        }),
+        says(turn("Stopping", vec![], true)),
+    ]);
+    let h = mouse_harness(llm.clone());
+    let mut mail = h.s.fake.snapshot_of(MAIL).unwrap();
+    mail.elements
+        .push(el(6, "AXComboBox", "Search threads", r(650.0, 20.0)));
+    h.s.fake.add_window(mail);
+    h.s.fake.needs_foreground("type_text");
+    drive(
+        &h.s.ctx,
+        &mail_win(),
+        &goal("search the threads for SEC"),
+        h.host.as_ref(),
+    )
+    .await;
+    let after = llm.seen(1);
+    assert!(
+        after.contains("nothing was typed") && after.contains("mouse_click it"),
+        "{after}"
+    );
+    assert!(keys_pressed(&h.s.fake).is_empty());
+}
+
 /// A call that failed may have typed a part of the text: it is not sent again, the next turn hears of it, and a "done" on top of it does not stand.
 #[tokio::test(start_paused = true)]
 async fn text_that_failed_in_front_is_never_sent_again() {
