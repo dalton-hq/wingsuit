@@ -326,7 +326,7 @@ If you already use Cloud, Wingsuit stays with the accounts selected in your four
 
 | Role | Default | Where it runs | Notes |
 |---|---|---|---|
-| Speech-to-text | Apple `DictationTranscriber` | on device, in the app | Voxtral Realtime is opt-in on any Mac (a 9 GB download) |
+| Speech-to-text | Apple `DictationTranscriber` | on device, in the app | It gets the names of your open apps, so it can expect them. Voxtral Realtime is opt-in on any Mac (a 9 GB download) |
 | Voice activity | Silero VAD (ONNX) | the core | about 2 MB |
 | End of turn | Smart Turn v3 (ONNX) | the core | decides when you are done, on every pause |
 | "Is this for me?" (Always listening only) | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone`; Laya through `docker compose` on `:8081` if it scores better on `make eval`. Hold and Tap never ask it |
