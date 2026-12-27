@@ -105,6 +105,13 @@ struct Live {
     done: CancellationToken,
 }
 
+impl Live {
+    /// Neither over nor stopped.
+    fn at_work(&self) -> bool {
+        !self.done.is_cancelled() && !self.cancel.is_cancelled()
+    }
+}
+
 struct Inner {
     /// Every agent token's parent. Stop-all cancels and replaces it.
     root: CancellationToken,
@@ -327,15 +334,25 @@ impl AgentManager {
         }
     }
 
-    /// The user paused agent `name`: it waits until resumed. True when it was not held already.
-    pub fn hold(&self, name: &str) -> bool {
+    /// The context at work as agent `name`, which its card stands for: its id, and whether the
+    /// user holds it.
+    pub(crate) fn at_work(&self, name: &str) -> Option<(u64, bool)> {
+        // Later requests may already have seats by this name: the first one is at work.
+        lock(&self.inner)
+            .live
+            .iter()
+            .find(|l| l.name == name && l.at_work())
+            .map(|l| (l.id, l.held))
+    }
+
+    /// The user paused agent `name` in context `id`: it waits until resumed. True when it was not
+    /// held already. A context that is over by now is left alone, and so is one that came after it.
+    pub fn hold(&self, name: &str, id: u64) -> bool {
         let mut inner = lock(&self.inner);
-        // Later requests may already have seats by this name, but only the
-        // one at work is being interrupted.
         let Some(l) = inner
             .live
             .iter_mut()
-            .find(|l| l.name == name && !l.done.is_cancelled() && !l.cancel.is_cancelled())
+            .find(|l| l.id == id && l.name == name && l.at_work())
         else {
             return false;
         };

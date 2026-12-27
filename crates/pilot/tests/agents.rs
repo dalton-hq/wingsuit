@@ -252,8 +252,9 @@ async fn a_barge_in_pause_keeps_the_users_holds() {
     // Registered during a barge-in: it starts paused.
     let c = m.register("C", m.root().child_token(), None);
     assert!(c.gate.is_paused());
-    assert!(m.hold("B"));
-    assert!(!m.hold("B"), "held once");
+    assert!(!m.hold("B", a.id), "that seat is not B's");
+    assert!(m.hold("B", b.id));
+    assert!(!m.hold("B", b.id), "held once");
     m.resume_unheld();
     assert!(!a.gate.is_paused());
     assert!(b.gate.is_paused(), "the user's hold stays");
@@ -265,7 +266,10 @@ async fn a_barge_in_pause_keeps_the_users_holds() {
     // Stop one: the others' tokens live on. Stop-all: every token, and a fresh root.
     let (ta, tb) = (m.root().child_token(), m.root().child_token());
     m.register("A", ta.clone(), None);
-    m.register("B", tb.clone(), None);
+    m.unregister(b.id);
+    let next = m.register("B", tb.clone(), None);
+    assert!(!m.hold("B", b.id), "a late Pause of the task before");
+    assert!(!next.gate.is_paused());
     m.stop("B");
     assert!(tb.is_cancelled() && !ta.is_cancelled());
     let old = m.root();

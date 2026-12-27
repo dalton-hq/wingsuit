@@ -1,6 +1,9 @@
 //! A plan belongs to the window and viewport the model was shown. A
 //! pause may end before the reply arrives, even on an identical screen.
-use super::{AgentCtx, DriveEnd, Observed, TurnAnswer, Verb, WindowInfo, element, web};
+use super::{
+    AgentCtx, DriveEnd, Observed, TurnAnswer, Verb, WindowInfo, WindowSnapshot, element,
+    read_window, web,
+};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -122,6 +125,27 @@ impl Ticket {
         Ok(())
     }
 
+    /// Takes the window as it is now for a plan that uses nothing of the view it was shown.
+    /// One that `reads` the window goes on only while the page or document of `obs` is still in it.
+    /// False when it is not, or can't be told.
+    pub(super) async fn follow(
+        &mut self,
+        ctx: &AgentCtx,
+        obs: &Observed,
+        reads: bool,
+    ) -> Result<bool, DriveEnd> {
+        if !reads {
+            self.rebase(ctx)?;
+            return Ok(true);
+        }
+        let now = read_window(ctx, &obs.snap.info, obs.page);
+        let same = |now: &Result<WindowSnapshot, _>| {
+            now.as_ref()
+                .is_ok_and(|now| same_document(&obs.snap, now, obs.page))
+        };
+        Ok(self.recheck(ctx, now, same).await?.is_some())
+    }
+
     /// Reads the window again and takes that view as shown only when `holds` accepts the read.
     pub(super) async fn recheck<T>(
         &mut self,
@@ -216,30 +240,32 @@ pub(super) fn checkable(plan: &TurnAnswer) -> bool {
             })
 }
 
+/// Whether a fresh read is of the same page, or of the same document in an app's own window.
+pub(super) fn same_document(before: &WindowSnapshot, after: &WindowSnapshot, page: bool) -> bool {
+    if before.info.win != after.info.win {
+        return false;
+    }
+    // An app's window names its document in the title.
+    if !page {
+        return before.info.title == after.info.title;
+    }
+    let url = web::page_address(before, &before.info);
+    // Two missing addresses cannot establish that this is the same page.
+    url.is_some() && url == web::page_address(after, &after.info)
+}
+
 /// Whether a fresh read shows the same window and page, saying the same.
 pub(super) fn same_view(shown: &Observed, now: &Observed) -> bool {
     let before = &shown.snap;
     let after = &now.snap;
     // An unchanged Send button can belong to a different message or recipient.
-    if before.info.win != after.info.win
-        || before.info.other_desktop != after.info.other_desktop
-        || before.info.on_screen != after.info.on_screen
-        || before.digest() != after.digest()
-        || shown.carets != now.carets
-        || shown.hidden != now.hidden
-        || shown.fronts != now.fronts
-    {
-        return false;
-    }
-    // A web page must still be at the same address.
-    if shown.page {
-        let url = web::page_address(before, &before.info);
-        // Two missing addresses cannot establish that this is the same page.
-        if url.is_none() || url != web::page_address(after, &after.info) {
-            return false;
-        }
-    }
-    true
+    same_document(before, after, shown.page)
+        && before.info.other_desktop == after.info.other_desktop
+        && before.info.on_screen == after.info.on_screen
+        && before.digest() == after.digest()
+        && shown.carets == now.carets
+        && shown.hidden == now.hidden
+        && shown.fronts == now.fronts
 }
 
 /// Whether a fresh read shows the same window, page and numbered targets the plan used.

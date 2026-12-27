@@ -4,6 +4,7 @@
   "agents": [
     {
       "agent": "A",
+      "seat": 4,
       "app": "Notes",
       "win": {
         "pid": 3,

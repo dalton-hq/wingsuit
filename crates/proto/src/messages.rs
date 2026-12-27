@@ -74,6 +74,7 @@ pub enum ShellMsg {
     #[serde(rename = "ui.pause")]
     UiPause {
         agent: String, // agent letter, as on its card
+        seat: u64,     // the card's seat, so a late tap never pauses the next task
     },
     #[serde(rename = "ui.resume")]
     UiResume {
@@ -502,18 +503,21 @@ pub struct PanelState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentCard {
-    pub agent: String,
-    pub app: String,
-    pub win: Option<WindowRef>,
-    pub title: String,
+    pub agent: String, // agent letter: A, B, …
+    /// The run of the agent this card stands for, which Pause names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<u64>,
+    pub app: String,            // app it works in, empty when it may not be shown
+    pub win: Option<WindowRef>, // window it works in, for a jump to it
+    pub title: String,          // window title, empty when it may not be shown
     /// A short, privacy-filtered goal independent of the current step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
-    pub state: AgentState,
-    pub steps: Vec<StepLine>,
-    pub question: Option<PanelQuestion>,
+    pub state: AgentState,               // what it is doing now
+    pub steps: Vec<StepLine>,            // what it did so far, oldest first
+    pub question: Option<PanelQuestion>, // open question to the user
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub retryable: bool,
+    pub retryable: bool, // waits for a busy model, which the user may retry
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

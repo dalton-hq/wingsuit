@@ -1,4 +1,5 @@
 {
   "type": "ui.pause",
-  "agent": "A"
+  "agent": "A",
+  "seat": 4
 }

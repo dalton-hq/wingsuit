@@ -237,7 +237,8 @@ enum PanelActions {
 
     /// Only an agent at work can be paused. One that waits for the user is already still.
     static func pause(_ card: AgentCard) -> ShellMsg? {
-        card.state == .working ? .uiPause(agent: card.agent) : nil
+        guard card.state == .working, let seat = card.seat else { return nil }
+        return .uiPause(agent: card.agent, seat: seat)
     }
 
     static func resume(_ card: AgentCard, readout: PanelReadout? = nil) -> ShellMsg? {
@@ -932,7 +933,7 @@ enum PanelSamples {
             AgentCard(agent: "A", app: "Safari", win: WindowRef(pid: 412, windowId: 9001), title: "",
                       state: .working, steps: [StepLine(text: "Opened", status: .done),
                                                StepLine(text: "Planning the next step", status: .active)], question: nil,
-                      goal: "Summarize a page"),
+                      goal: "Summarize a page", seat: 1),
             AgentCard(agent: "B", app: "Notes", win: WindowRef(pid: 530, windowId: 9107), title: "",
                       state: .paused, steps: [StepLine(text: "Typed", status: .done)], question: nil,
                       goal: "Update a note"),

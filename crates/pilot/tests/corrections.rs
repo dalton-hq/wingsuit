@@ -693,9 +693,18 @@ async fn a_window_the_loop_left_is_given_back() {
     idle(&p).await;
 }
 
+/// The run of the agent its card stands for, which Pause names.
+fn seat(p: &P) -> u64 {
+    status(p).agents[0].seat.expect("the loop is at work")
+}
+
 /// The user presses Pause on the loop's card.
 async fn hold_the_loop(p: &P) {
-    send(p, PilotEvent::Pause { agent: "A".into() }).await;
+    let pause = PilotEvent::Pause {
+        agent: "A".into(),
+        seat: seat(p),
+    };
+    send(p, pause).await;
     until(|| {
         status(p)
             .agents
@@ -755,6 +764,87 @@ async fn words_said_while_the_loop_is_paused_wait_for_resume() {
     idle(&p).await;
 
     assert_eq!(clicked(&p.fake), vec![BIGGER, SMALLER], "{:#?}", llm.seen());
+}
+
+/// Breaks if speaking over a loop the user paused, and then saying nothing, lets it go on: silence ends only the pause that speaking made.
+#[tokio::test(start_paused = true)]
+async fn silence_leaves_a_paused_loop_paused() {
+    let llm = script_after_a_step();
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 2).await;
+    hold_the_loop(&p).await;
+    send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
+    say(&p, 2, "").await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    still_held(&p, &llm);
+    say(&p, 3, "keep going").await;
+    idle(&p).await;
+
+    assert!(llm.seen().len() > 2, "the loop goes on once resumed");
+}
+
+/// Breaks if a Pause pressed as one task ends holds the next one, which the user never paused.
+#[tokio::test(start_paused = true)]
+async fn a_late_pause_never_holds_the_next_task() {
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(5), resize()),
+        (Duration::ZERO, finished()),
+        (Duration::from_secs(5), resize()),
+        (Duration::ZERO, finished()),
+    ]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    let old = seat(&p);
+    idle(&p).await;
+    type_in(&p, "now make it smaller").await;
+    until(|| llm.seen().len() == 3).await;
+    assert_ne!(seat(&p), old);
+    let late = PilotEvent::Pause {
+        agent: "A".into(),
+        seat: old,
+    };
+    send(&p, late).await;
+    idle(&p).await;
+
+    assert!(
+        !p.ui.rec.bars().iter().any(|b| b.text.contains("paused")),
+        "{:#?}",
+        p.ui.rec.bars()
+    );
+    assert_eq!(clicked(&p.fake), vec![BIGGER, SMALLER], "{:#?}", llm.seen());
+}
+
+/// Breaks if a Pause while the loop checks its last answer loses that answer: a paused agent shows nothing, so the answer has to come after Resume.
+#[tokio::test(start_paused = true)]
+async fn an_answer_checked_during_a_pause_is_shown_after_resume() {
+    const SAYS: &str = "Your note says: Old note";
+    let answered = || -> Turn {
+        let mut said = turn("Read it", vec![], true);
+        said["answer"] = json!(SAYS);
+        Box::new(move |_| said.to_string())
+    };
+    let llm = ScriptLlm::slow(vec![
+        (Duration::from_secs(5), answered()),
+        (Duration::ZERO, answered()),
+    ]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    let shown = || p.ui.rec.bars().iter().any(|b| b.text.contains(SAYS));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 1).await;
+    // The answer comes after 5 s, and its check then takes 2 s.
+    p.fake.set_latency_for("snapshot", Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    hold_the_loop(&p).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    assert!(!shown(), "answered while paused: {:#?}", p.ui.rec.bars());
+    say(&p, 2, "keep going").await;
+    idle(&p).await;
+
+    assert!(shown(), "the answer was lost: {:#?}", p.ui.rec.bars());
 }
 
 /// Breaks if text the loop took in but never read comes back as overheard speech instead of

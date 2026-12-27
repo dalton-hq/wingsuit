@@ -805,6 +805,7 @@ pub(crate) fn private_window(title: &str) -> bool {
 
 /// The caller has identified one matching page. Revalidate it before and after
 /// raising exactly its window. A wrong tab with the same title must not be used.
+/// [`StepOutcome::Cancelled`] when it was stopped, or paused meanwhile.
 pub(crate) async fn reveal_page(
     ctx: &AgentCtx,
     opener: &dyn Opener,
@@ -848,10 +849,11 @@ pub(crate) async fn reveal_page(
             .page_snapshot(&ctx.session, win.win)
             .await
             .map_err(|_| changed())?;
-        if page_address(&snap, win) != Some(address)
-            || ctx.gate.is_paused()
-            || !edit::leased(ctx, win.win)
-        {
+        // A pause says nothing of the page: the caller checks it again after Resume.
+        if !still_current() {
+            return Err(StepOutcome::Cancelled);
+        }
+        if page_address(&snap, win) != Some(address) || !edit::leased(ctx, win.win) {
             return Err(changed());
         }
         Ok(snap)

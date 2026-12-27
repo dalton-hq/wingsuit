@@ -99,6 +99,8 @@ pub enum FieldResult {
     OffDesktop,
     Unverified(String),
     Failed(&'static str),
+    /// The person used the window or paused the agent first, so nothing was typed.
+    Moved,
     Cancelled,
 }
 
@@ -140,7 +142,11 @@ impl FieldInput<'_> {
     /// whichever control happens to have focus. A lost receipt is terminal.
     pub async fn deliver(self) -> FieldResult {
         let ctx = self.ctx;
-        let changed = || FieldResult::Failed(copy::FIELD_CHANGED);
+        // Every way here is before anything was typed.
+        let changed = || match self.ticket.current(ctx) {
+            Ok(false) => FieldResult::Moved,
+            _ => FieldResult::Failed(copy::FIELD_CHANGED),
+        };
         let read = || {
             self.ticket
                 .read_only(ctx, read_window(ctx, self.win, self.page.is_some()))
@@ -452,6 +458,7 @@ pub(super) async fn input_in_front(
         }
         FieldResult::FocusRefused => stop(copy::FOCUS_REFUSED),
         FieldResult::Failed(why) => stop(why),
+        FieldResult::Moved => not_sent(scratch, copy::DRIVE_VIEW_MOVED.into()),
         FieldResult::Cancelled => Did::end(false, "stopped", DriveEnd::Cancelled),
         FieldResult::Unverified(why) => {
             scratch.cant_tell = Some(why.clone());
