@@ -310,7 +310,8 @@ async fn words_said_while_the_loop_waits_for_the_screen_end_the_wait() {
     send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
     say(&p, 2, "actually make it smaller").await;
     let said = tokio::time::Instant::now();
-    until(|| llm.seen().len() == 2).await;
+    // The last two turns can both run between two polls.
+    until(|| llm.seen().len() >= 2).await;
     assert!(
         said.elapsed() < Duration::from_secs(5),
         "{:?}",
