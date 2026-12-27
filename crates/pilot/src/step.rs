@@ -8,7 +8,7 @@
 //! Stop. Once dispatched it is never retried automatically. A second stale element means
 //! nothing landed: the loop looks again and plans afresh.
 //!
-//! A pause (barge-in, or the user taking the window back) holds the step before its commit point, both at the start and after the last read.
+//! A pause (barge-in, or the user's Pause) holds the step before its commit point, both at the start and after the last read.
 //! A paused step redraws its ghost cursor on resume.
 //! A step whose cursor was drawn more than half its TTL ago refreshes it too, so the cursor is on screen when the action lands.
 //!
@@ -526,7 +526,7 @@ async fn attempt(
         } => before,
     };
 
-    // 9. A pause (barge-in or the user taking the window back) still holds the step
+    // 9. A pause (barge-in or the user's Pause) still holds the step
     // before the commit point. There is no timed wait.
     // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
     let mut held = false;
@@ -552,7 +552,7 @@ async fn attempt(
                     running = app_running(ctx, &target.label) => was_running = Some(running),
                 }
             }
-            // A user who took over may have scrolled during the pause.
+            // The user may have scrolled during the pause.
             // Never count that movement toward this instruction.
             if viewport.is_some() {
                 viewport = scroll_position(ctx, win, &target).await;

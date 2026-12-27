@@ -97,6 +97,8 @@ pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has
 const MAX_REJECTIONS: u32 = 2;
 /// How many turns in a row the agent may stay in a browser tab that is hidden from it.
 const MAX_UNREAD: u32 = 3;
+/// How many looks in a row the person may spoil before their window counts as in use.
+const MAX_SPOILS: u32 = 2;
 /// How many times a goal's "done" is planned again because the window changed while the model
 /// planned it. A window that changed again after that re-read never settles (a feed, ads that
 /// rotate): another read would only cost a turn, so it is judged as it is.
@@ -585,21 +587,6 @@ impl Verb {
         matches!(self, Verb::File | Verb::Go | Verb::Open)
     }
 
-    /// A step that acts in the window, so that the person's own hand there takes it back.
-    fn works_in_window(self) -> bool {
-        matches!(
-            self,
-            Verb::Click
-                | Verb::Type
-                | Verb::Key
-                | Verb::Menu
-                | Verb::Scroll
-                | Verb::Select
-                | Verb::Set
-                | Verb::Drag
-        )
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Verb::Click => "click",
@@ -693,9 +680,13 @@ pub struct TurnAnswer {
 }
 
 impl TurnAnswer {
-    /// Its steps use nothing of the window the model was shown: a file, an address, an app.
-    fn needs_no_window(&self) -> bool {
-        !self.actions.is_empty() && self.actions.iter().all(|a| a.verb.needs_no_window())
+    /// Its steps use nothing of the view the model was shown.
+    /// They open a file, an address or an app, or only read the window afresh.
+    fn needs_no_view(&self) -> bool {
+        // These touch nothing, so the person's own clicks cannot spoil them.
+        let reads = |verb| matches!(verb, Verb::Wait | Verb::Look | Verb::Find | Verb::Think);
+        !self.actions.is_empty()
+            && (self.actions.iter()).all(|a| a.verb.needs_no_window() || reads(a.verb))
     }
 }
 
@@ -3688,12 +3679,12 @@ async fn decide(
                 );
             }
         }
-        // Only keep independent steps or targets we can verify again.
+        // Only keep independent steps, or words and targets a fresh read can verify.
         match ticket.standing(ctx) {
             Ok(Standing::Current) => {}
             Ok(Standing::Moved)
                 if parsed.as_ref().is_ok_and(|turn| {
-                    turn.needs_no_window() || observation::targeted(turn) || track::spots(turn)
+                    turn.needs_no_view() || observation::checkable(turn) || track::spots(turn)
                 }) => {}
             Ok(_) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
@@ -4931,11 +4922,6 @@ async fn go(
         return not_entered(ctx, &next);
     }
     *win = next;
-    // The tab is the agent's own: the person's click in its window takes it back.
-    {
-        let mut leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
-        leases.work(win.win);
-    }
     page_filled(ctx, win).await;
     scratch.delivered = Some(StepOutcome::Done {
         action: ActionKind::Open,
@@ -5593,10 +5579,6 @@ async fn act_one(
         } else {
             Did::failed(copy::DRIVE_HIDDEN_STEP)
         };
-    }
-    if act.verb.works_in_window() {
-        let mut leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
-        leases.work(win.win);
     }
     // Acting in a document the page embeds: from here on, what changes there counts.
     if obs.page {
@@ -8573,6 +8555,8 @@ async fn run(
     let mut inspecting = false;
     // The last look was spoiled before anything came of it.
     let mut spoiled = false;
+    // Looks in a row the person spoiled, with a pause between them each time.
+    let mut spoils: u32 = 0;
     // The last turn, planned without the person's window, only waited for it or tried to use it:
     // the agent needs that window, so they are given longer to leave it alone.
     let mut waits = false;
@@ -8610,11 +8594,15 @@ async fn run(
         // agent's. It is taken again once they leave the window alone. While they don't, the
         // agent plans without it: what it needs may be somewhere else.
         let mut theirs = false;
-        if std::mem::take(&mut spoiled) || waits {
+        // Whether the person spoiled the last look.
+        let again = std::mem::take(&mut spoiled);
+        spoils = if again { spoils + 1 } else { 0 };
+        if again || waits {
             *turns = turns.saturating_sub(1);
             if waits || matches!(ticket.standing(ctx), Ok(Standing::Moved)) {
                 match ticket.quiet(ctx, std::mem::take(&mut waits)).await {
-                    Ok(quiet) => theirs = !quiet,
+                    // Pauses too short to finish a look count as no pause at all.
+                    Ok(quiet) => theirs = !quiet || spoils > MAX_SPOILS,
                     Err(end) => return end,
                 }
             }
@@ -8625,8 +8613,7 @@ async fn run(
         if ends.passed() {
             return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
         }
-        // A pause (barge-in, or the user taking the window back) holds the loop here; Stop
-        // ends it.
+        // A pause (barge-in, or the user's Pause) holds the loop here; Stop ends it.
         match ticket.begin(ctx).await {
             Err(end) => return end,
             Ok(true) => {
@@ -9312,17 +9299,17 @@ async fn run(
         // Reuse a plan after movement only if its targets still match.
         let span = match ticket.standing(ctx) {
             Ok(Standing::Current) => span,
-            // A plan that touches no window still stands on the moved view.
-            Ok(Standing::Moved) if plan.needs_no_window() => {
+            // A plan that uses nothing of the view still stands on the moved one.
+            Ok(Standing::Moved) if plan.needs_no_view() => {
                 // A window-independent step still needs a valid lease.
                 if let Err(end) = ticket.rebase(ctx) {
                     return end;
                 }
                 span
             }
-            // Numbered targets and clicks at spots can be found again before anything is sent.
+            // Words, numbered targets and clicks at spots are checked on a fresh read first.
             Ok(Standing::Moved)
-                if !hidden && (observation::targeted(&plan) || track::spots(&plan)) =>
+                if !hidden && (observation::checkable(&plan) || track::spots(&plan)) =>
             {
                 let read = observe(
                     ctx,
@@ -10049,7 +10036,7 @@ async fn run(
             }
             match ticket.standing(ctx) {
                 Ok(Standing::Current) => {}
-                Ok(Standing::Moved) if plan.needs_no_window() => {
+                Ok(Standing::Moved) if plan.needs_no_view() => {
                     if let Err(end) = ticket.rebase(ctx) {
                         return end;
                     }

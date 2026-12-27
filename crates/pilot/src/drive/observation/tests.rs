@@ -203,7 +203,7 @@ impl Window {
         self.ctx.gate.resume();
     }
     fn wheel(&self) {
-        self.ctx.leases.lock().unwrap().scrolled(WIN);
+        self.ctx.leases.lock().unwrap().touched(WIN);
     }
     /// A wheel that moves what the window shows, as a real scroll does.
     fn scroll(&self) {
@@ -243,8 +243,8 @@ async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
                 }
             );
             assert_eq!(w.calls(), 2);
-            // Two turns' reads, the read that checks the answer's view, and a click's recheck.
-            let recheck = usize::from(reply == CLICK && !pause);
+            // Two turns' reads, the read that checks the answer's view, and a moved plan's recheck.
+            let recheck = usize::from(reply != "invalid JSON" && !pause);
             assert_eq!(w.snapshots(), 3 + recheck);
             assert!(w.clicks().is_empty());
             assert_eq!(w.model.0.requests()[1].1.messages.len(), 1);
@@ -252,18 +252,24 @@ async fn stale_answers_asks_actions_and_parse_retries_require_a_new_read() {
     }
 }
 
-/// A plan whose steps need nothing of the window (a file, an address) stands when the window
-/// scrolled while it was made: the person reads on, and the agent does not start over.
+/// A file, an address or a step that only reads the window stands when the window scrolled.
+/// The person reads on, and the agent does not start over.
 #[tokio::test(start_paused = true)]
 async fn a_plan_that_needs_no_window_stands_when_the_view_moved() {
     let file = r#"{"note":"Reading","actions":[{"do":"file","op":"read","name":"Work/plan.txt"}],"done":false}"#;
-    let w = Window::new(&[file, ANSWER, ANSWER]);
-    tokio::join!(w.run("What is in my plan?"), async {
-        until(|| w.calls() == 1).await;
-        w.wheel();
-    });
-    let second = format!("{:?}", w.model.0.requests()[1].1.messages);
-    assert!(second.contains("file read Work/plan.txt"), "{second}");
+    let find =
+        r#"{"note":"Finding","actions":[{"do":"find","text":"Preview ready"}],"done":false}"#;
+    // Each case: the plan, and what the next turn is told the step did.
+    for (plan, told) in [(file, "file read Work/plan.txt"), (find, "find")] {
+        let w = Window::new(&[plan, ANSWER, ANSWER]);
+        tokio::join!(w.run("What is in my plan?"), async {
+            until(|| w.calls() == 1).await;
+            w.wheel();
+        });
+        let second = format!("{:?}", w.model.0.requests()[1].1.messages);
+        let history = second.split("<history>").nth(1).unwrap_or_default();
+        assert!(history.contains(told), "{told}: {second}");
+    }
 }
 
 /// Live 2026-12-20: opening TextEdit "failed: that control changed or moved", because the person
@@ -437,7 +443,8 @@ async fn stale_verification_never_resends_an_action_or_uses_a_stale_answer() {
         .on_click("z0", |s| s.elements[0].value = Some("1".into()));
     let (end, ()) = tokio::join!(w.run(TASK), async {
         until(|| w.calls() == 2).await;
-        w.wheel();
+        // The claim was judged from a view that is gone.
+        w.scroll();
     });
     assert_eq!(end, DriveEnd::Done { answer: None });
     assert_eq!(w.clicks(), ["z0"]);
@@ -445,7 +452,7 @@ async fn stale_verification_never_resends_an_action_or_uses_a_stale_answer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn safe_and_risky_steps_cannot_dispatch_after_a_quick_takeover_or_wheel() {
+async fn safe_and_risky_steps_cannot_dispatch_after_a_quick_pause_or_wheel() {
     for risky in [false, true] {
         for pause in [false, true] {
             let w = Window::new(&[CLICK, ASK, ASK]);
@@ -473,7 +480,7 @@ async fn another_windows_wheel_or_lease_change_does_not_discard_this_plan() {
             ..WIN
         };
         leases.acquire("B", id).unwrap();
-        leases.scrolled(id);
+        leases.touched(id);
         leases.release("B", id);
     });
     assert_eq!(end, DriveEnd::Done { answer: None });
@@ -481,7 +488,7 @@ async fn another_windows_wheel_or_lease_change_does_not_discard_this_plan() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_receipt_during_takeover_still_ends_the_batch() {
+async fn a_lost_receipt_during_a_pause_still_ends_the_batch() {
     let w = Window::new(&[CLICK, CLICK, DONE]);
     w.driver.set_latency_for("click", Duration::from_millis(50));
     w.driver
@@ -570,6 +577,45 @@ async fn a_goal_in_the_window_the_person_works_in_waits_for_them() {
     assert!(said(0).contains("working in this window"), "{}", said(0));
     assert!(said(1).contains("Contours"), "{}", said(1));
     assert_eq!(w.clicks(), ["z0"]);
+}
+
+/// A click every 1.5 s leaves gaps that look quiet but are too short to finish a look.
+/// The agent then plans without that window instead of looking again and again.
+#[tokio::test(start_paused = true)]
+async fn a_person_who_keeps_coming_back_to_the_window_does_not_hold_up_a_goal_elsewhere() {
+    let file = r#"{"note":"Reading","actions":[{"do":"file","op":"read","name":"Work/plan.txt"}],"done":false}"#;
+    let w = Window::new(&[file, ANSWER, ANSWER]);
+    // A look takes longer than what is left of a gap once the window has been quiet.
+    w.driver
+        .set_latency_for("snapshot", Duration::from_millis(900));
+    let clicks = async {
+        // One click every 1.5 s, for a minute.
+        for _ in 0..40 {
+            w.wheel();
+            sleep(Duration::from_millis(1500)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = until_for(Duration::from_secs(15), || w.calls() == 1) => {}
+        end = w.run("What is in my plan?") => panic!("{end:?}"),
+        () = clicks => panic!("nothing was planned in a minute"),
+    }
+    let seen = format!("{:?}", w.model.0.requests()[0].1.messages);
+    assert!(seen.contains("working in this window right now"), "{seen}");
+}
+
+/// A click that changed nothing on screen makes no answer untrue.
+#[tokio::test(start_paused = true)]
+async fn an_answer_stands_when_a_fresh_read_shows_the_same_view() {
+    let w = Window::new(&[ANSWER]);
+    let (end, ()) = tokio::join!(w.run("What is visible?"), async {
+        until(|| w.calls() == 1).await;
+        w.wheel();
+    });
+    let answer = Some("Preview ready".into());
+    assert_eq!(end, DriveEnd::Done { answer });
+    assert_eq!(w.calls(), 1);
 }
 
 #[tokio::test(start_paused = true)]

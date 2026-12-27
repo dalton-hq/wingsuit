@@ -27,6 +27,18 @@ fn release_all_frees() {
     assert_eq!(t.acquire("B", win(1, 10)), Ok(()));
 }
 
+/// An agent that moves on frees the windows it left, and never another agent's.
+#[test]
+fn keep_only_frees_the_windows_left_behind() {
+    let mut t = LeaseTable::default();
+    t.acquire("A", win(1, 10)).unwrap();
+    t.acquire("A", win(2, 20)).unwrap();
+    t.acquire("B", win(3, 30)).unwrap();
+    t.keep_only("A", win(2, 20));
+    assert_eq!(t.windows_of("A"), vec![win(2, 20)]);
+    assert_eq!(t.windows_of("B"), vec![win(3, 30)]);
+}
+
 #[test]
 fn same_agent_reacquire_ok() {
     let mut t = LeaseTable::default();

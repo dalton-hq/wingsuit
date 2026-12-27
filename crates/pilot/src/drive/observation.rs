@@ -1,5 +1,5 @@
 //! A plan belongs to the window and viewport the model was shown. A
-//! takeover may end before the reply arrives, even on an identical screen.
+//! pause may end before the reply arrives, even on an identical screen.
 use super::{AgentCtx, DriveEnd, Observed, TurnAnswer, Verb, WindowInfo, element, web};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -202,16 +202,18 @@ pub(super) fn only_acts(plan: &TurnAnswer) -> bool {
     !plan.actions.is_empty() && plan.answer.is_none() && plan.ask.is_none() && plan.agents.is_none()
 }
 
-/// Only explicit targets can be checked again without guessing where input would land.
-pub(super) fn targeted(plan: &TurnAnswer) -> bool {
-    only_acts(plan)
-        && plan.actions.iter().all(|act| {
-            matches!(
-                act.verb,
-                Verb::Click | Verb::Set | Verb::Select | Verb::Type
-            ) && act.at.is_none()
-                && act.n.is_some()
-        })
+/// Whether a fresh read can prove that the plan still fits.
+/// Words about the view and explicit targets need no guess about where input would land.
+pub(super) fn checkable(plan: &TurnAnswer) -> bool {
+    plan.actions.is_empty()
+        || only_acts(plan)
+            && plan.actions.iter().all(|act| {
+                matches!(
+                    act.verb,
+                    Verb::Click | Verb::Set | Verb::Select | Verb::Type
+                ) && act.at.is_none()
+                    && act.n.is_some()
+            })
 }
 
 /// Whether a fresh read shows the same window and page, saying the same.
@@ -244,6 +246,13 @@ pub(super) fn same_view(shown: &Observed, now: &Observed) -> bool {
 pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) -> bool {
     if !same_view(shown, now) {
         return false;
+    }
+    // An answer can be about anything in view, so nothing may have moved.
+    if plan.actions.is_empty() {
+        // Where each element of a read is.
+        let places =
+            |obs: &Observed| -> Vec<_> { obs.snap.elements.iter().map(|e| e.frame).collect() };
+        return places(shown) == places(now);
     }
     plan.actions.iter().all(|act| {
         // Coordinates and focus alone cannot identify a control after a view change.

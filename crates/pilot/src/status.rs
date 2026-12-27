@@ -165,7 +165,7 @@ impl PilotStatus {
 fn progress_steps(agent: &AgentStatus, progress: Option<Progress>) -> Vec<StepLine> {
     let last = agent.steps.last();
     let current = match (agent.state, progress) {
-        (AgentState::Paused, _) => Some(("Paused while you’re in control", StepStatus::Question)),
+        (AgentState::Paused, _) => Some(("Paused", StepStatus::Question)),
         (AgentState::Confirm, _) => Some(("Confirming", StepStatus::Countdown)),
         (AgentState::Waiting, _) => Some(("Waiting for you", StepStatus::Question)),
         (AgentState::Working, Some(phase)) => Some((phase.label(), StepStatus::Active)),
@@ -352,11 +352,7 @@ mod tests {
                 StepStatus::Active,
                 "Checking the result",
             ),
-            (
-                AgentState::Paused,
-                StepStatus::Question,
-                "Paused while you’re in control",
-            ),
+            (AgentState::Paused, StepStatus::Question, "Paused"),
             (AgentState::Confirm, StepStatus::Countdown, "Confirming"),
             (AgentState::Waiting, StepStatus::Question, "Waiting for you"),
             (

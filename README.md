@@ -144,7 +144,8 @@ To remove it, run `claude mcp remove --scope user wingsuit`. Other MCP clients c
 | --- | --- |
 | Speak one request | Hold <kbd>⌥ Space</kbd> and release when finished |
 | Start or end hands-free listening | Tap <kbd>⌥ Space</kbd> |
-| Take over a window an agent is editing | Click or type in it to pause that agent |
+| Keep working while agents run | Click, type and scroll as usual. An agent looks at a window you used again before it acts there |
+| Pause one agent | Click **Pause** on its row, then **Resume** |
 | Stop one agent | Click **Stop** on its row |
 | Stop all agents | Press <kbd>Esc</kbd> twice quickly |
 

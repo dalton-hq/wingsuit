@@ -70,6 +70,11 @@ pub enum ShellMsg {
     UiAllowForeground { agent: String, borrow_id: u64 },
     #[serde(rename = "ui.retry_model")]
     UiRetryModel { agent: String },
+    /// The user paused one agent from the panel.
+    #[serde(rename = "ui.pause")]
+    UiPause {
+        agent: String, // agent letter, as on its card
+    },
     #[serde(rename = "ui.resume")]
     UiResume {
         agent: String,

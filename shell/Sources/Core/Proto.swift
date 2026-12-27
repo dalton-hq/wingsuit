@@ -615,6 +615,8 @@ enum ShellMsg: Codable, Equatable {
     /// `agent: nil` stops every agent.
     case uiStop(agent: String?, tNs: UInt64)
     case uiRetryModel(agent: String)
+    /// Hold one agent until the user resumes it.
+    case uiPause(agent: String)
     /// New Resume taps always set pausedOnly. Old messages still decode without it.
     case uiResume(agent: String, pausedOnly: Bool = false)
     case uiAllowForeground(agent: String, borrowId: UInt64)
@@ -640,7 +642,7 @@ enum ShellMsg: Codable, Equatable {
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
         "hotkey", "user.activity", "ui.answer",
-        "ui.stop", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
+        "ui.stop", "ui.pause", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
         "ui.intent", "mic.closed", "models.request", "models.use_local", "keys.rename", "keys.set",
     ]
 
@@ -657,6 +659,7 @@ enum ShellMsg: Codable, Equatable {
         case .uiAnswer: return "ui.answer"
         case .uiStop: return "ui.stop"
         case .uiRetryModel: return "ui.retry_model"
+        case .uiPause: return "ui.pause"
         case .uiResume: return "ui.resume"
         case .uiAllowForeground: return "ui.allow_foreground"
         case .uiConsent: return "ui.consent"
@@ -713,6 +716,8 @@ enum ShellMsg: Codable, Equatable {
                            tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         case "ui.retry_model":
             self = .uiRetryModel(agent: try c.decode(String.self, forKey: "agent"))
+        case "ui.pause":
+            self = .uiPause(agent: try c.decode(String.self, forKey: "agent"))
         case "ui.resume":
             self = .uiResume(agent: try c.decode(String.self, forKey: "agent"),
                              pausedOnly: try c.decodeIfPresent(Bool.self, forKey: "paused_only") ?? false)
@@ -784,6 +789,8 @@ enum ShellMsg: Codable, Equatable {
             try c.encodeNullable(agent, forKey: "agent")
             try c.encode(tNs, forKey: "t_ns")
         case let .uiRetryModel(agent):
+            try c.encode(agent, forKey: "agent")
+        case let .uiPause(agent):
             try c.encode(agent, forKey: "agent")
         case let .uiResume(agent, pausedOnly):
             try c.encode(agent, forKey: "agent")

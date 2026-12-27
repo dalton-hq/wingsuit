@@ -129,6 +129,7 @@ Open the panel to see each active agent’s goal above its current step. For exa
 A few things are settled without asking a model, because they must be instant or must never leave your Mac:
 
 - **Stopping and resuming.** Esc Esc works in any language. The spoken words are English: "stop", "cancel", "wait", "no" and "don't" stop; "keep going", "go on", "continue", "resume", "yes" and "go ahead" resume a paused agent.
+- **Working beside an agent.** Your clicks, typing and scrolling never pause it. It looks at a window you used again before it acts there. To hold it yourself, click **Pause** on its card in the panel.
 - **Your answer** to a question an agent asked goes to that agent.
 - **Passwords.** Words that hold a password, key or code never reach a model.
 - **Apps you keep private.** Apps on the "Never look at" list are never read, and neither is a private browser window (recognized by its English title).

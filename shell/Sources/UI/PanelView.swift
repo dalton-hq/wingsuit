@@ -11,6 +11,7 @@ enum PanelText {
     static let stopAll = "Stop all"
     static let jump = "Jump to window"
     static let stop = "Stop"
+    static let pause = "Pause"
     static let resume = "Resume"
     /// `changesTask`: text typed now joins the user's running task instead of queuing as another.
     static func prompt(active: Bool, readout: PanelReadout?, changesTask: Bool = false) -> String {
@@ -233,6 +234,11 @@ enum Callout: Equatable {
 enum PanelActions {
     static func stop(agent: String, tNs: UInt64) -> ShellMsg { .uiStop(agent: agent, tNs: tNs) }
     static func stopAll(tNs: UInt64) -> ShellMsg { .uiStop(agent: nil, tNs: tNs) }
+
+    /// Only an agent at work can be paused. One that waits for the user is already still.
+    static func pause(_ card: AgentCard) -> ShellMsg? {
+        card.state == .working ? .uiPause(agent: card.agent) : nil
+    }
 
     static func resume(_ card: AgentCard, readout: PanelReadout? = nil) -> ShellMsg? {
         guard card.state == .paused, card.agent != readout?.foregroundAgent else { return nil }
@@ -667,6 +673,11 @@ struct AgentCardView: View {
                 }
                 if card.retryable == true && card.state == .working {
                     SmallButton(title: "Retry now") { send(.uiRetryModel(agent: card.agent)) }
+                }
+                // Pause and Resume share one place: a card shows at most one of them.
+                if let pause = PanelActions.pause(card) {
+                    SmallButton(title: PanelText.pause) { send(pause) }
+                        .accessibilityLabel("Pause \(PanelText.agentName(card.agent))")
                 }
                 if let resume = PanelActions.resume(card, readout: readout) {
                     SmallButton(title: PanelText.resume) { send(resume) }

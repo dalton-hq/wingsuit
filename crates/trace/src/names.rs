@@ -42,8 +42,8 @@ pub const LLM_DONE: &str = "llm.done";
 /// A timed approval was granted automatically. Only the risk category is recorded.
 pub const CONFIRM_AUTO: &str = "confirm.auto";
 pub const CONFIRM_START: &str = "confirm.start";
-/// A user event took a leased window back. Only the input kind, never keys or coordinates.
-pub const TAKEOVER: &str = "agent.takeover";
+/// The user paused one agent from the panel.
+pub const AGENT_PAUSED: &str = "agent.paused";
 pub const STOP_ALL_REQUESTED: &str = "stop_all.requested";
 pub const STOP_ALL_DONE: &str = "stop_all.done";
 pub const TRUTH_UTTERANCE_END: &str = "truth.utterance_end";

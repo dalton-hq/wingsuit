@@ -97,7 +97,7 @@ Build and open the app (`make app && open shell/build/Wingsuit.app`). On first l
 |---|---|---|---|---|
 | 1 | **Microphone** | to hear voice commands and use Always listening on this Mac | a dialog: click **Allow** | Privacy & Security › Microphone |
 | 2 | **Accessibility** | to read controls, click buttons and type in other apps | a dialog, then turn on **Wingsuit** in Settings | Privacy & Security › Accessibility |
-| 3 | **Input Monitoring** | to stop all agents when you press Esc twice and pause an agent when you take over | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
+| 3 | **Input Monitoring** | to stop all agents when you press Esc twice and look again at a window you are using too | turn on **Wingsuit** in Settings; if macOS offers **Quit & Reopen**, choose **Later** | Privacy & Security › Input Monitoring |
 | 4 | **Screen & System Audio Recording** | to read text in windows that Accessibility cannot read | turn on **Wingsuit** in Settings, then **Quit & Reopen** (or quit and reopen it from the menu) | Privacy & Security › Screen & System Audio Recording |
 
 To open a pane yourself:

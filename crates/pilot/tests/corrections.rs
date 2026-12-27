@@ -592,12 +592,13 @@ async fn text_typed_over_a_running_loop_joins_its_goal() {
     );
 }
 
-async fn click_in_the_editor(p: &P) {
+/// The person's own `kind` of input lands in the editor.
+async fn use_the_editor(p: &P, kind: ActivityKind) {
     send(
         p,
         PilotEvent::Activity {
             win: EDITOR,
-            kind: ActivityKind::MouseDown,
+            kind,
             x: 1.0,
             y: 1.0,
             t_ns: now_ns(),
@@ -620,7 +621,7 @@ async fn a_click_in_a_window_the_loop_only_looked_at_pauses_nothing() {
     until(|| llm.seen().len() == 1).await;
     // Only a fresh read between user input and the planned click can validate the target.
     let before = p.fake.calls().len();
-    click_in_the_editor(&p).await;
+    use_the_editor(&p, ActivityKind::MouseDown).await;
     idle(&p).await;
 
     assert!(
@@ -638,9 +639,63 @@ async fn a_click_in_a_window_the_loop_only_looked_at_pauses_nothing() {
     assert_eq!(llm.seen().len(), 2, "kept the plan for the same button");
 }
 
-/// The user clicks in the editor while the loop works in it: it pauses for them.
-async fn hold_the_editor(p: &P) {
-    click_in_the_editor(p).await;
+/// Clicks and keys in a window the loop has already worked in hold nothing.
+/// The loop reads the window again and goes on without a Resume.
+#[tokio::test(start_paused = true)]
+async fn using_a_window_the_loop_works_in_pauses_nothing() {
+    // A click and a key are both the person's own work.
+    for kind in [ActivityKind::MouseDown, ActivityKind::KeyDown] {
+        // The second step is planned while the person works in the same window.
+        let smaller: Turn = Box::new(|seen: &str| {
+            let step = click(n_of(seen, "Smaller"));
+            turn("Changing the size", vec![step], false).to_string()
+        });
+        let llm = ScriptLlm::slow(vec![
+            (Duration::ZERO, resize()),
+            (Duration::from_secs(5), smaller),
+            (Duration::ZERO, finished()),
+        ]);
+        let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+        type_in(&p, "bump the font up a bit").await;
+        until(|| llm.seen().len() == 2).await;
+        use_the_editor(&p, kind).await;
+        idle(&p).await;
+
+        assert!(
+            !p.ui.rec.bars().iter().any(|b| b.text.contains("paused")),
+            "{kind:?}: {:#?}",
+            p.ui.rec.bars()
+        );
+        assert_eq!(clicked(&p.fake), vec![BIGGER, SMALLER], "{kind:?}");
+    }
+}
+
+/// A window the loop has left is free again, for the person and for the other agents.
+#[tokio::test(start_paused = true)]
+async fn a_window_the_loop_left_is_given_back() {
+    // Works in the editor, then moves to Mail and thinks there.
+    let to_mail: Turn = Box::new(|_| {
+        let open = serde_json::json!({"do": "open", "app": "Mail"});
+        turn("Opening Mail", vec![open], false).to_string()
+    });
+    let llm = ScriptLlm::slow(vec![
+        (Duration::ZERO, resize()),
+        (Duration::ZERO, to_mail),
+        (Duration::from_secs(5), finished()),
+    ]);
+    let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
+    type_in(&p, "bump the font up a bit").await;
+    until(|| llm.seen().len() == 3).await;
+
+    let agents = p.pilot.agents();
+    assert_eq!(agents.holder(MAIL).as_deref(), Some("A"));
+    assert_eq!(agents.holder(EDITOR), None, "the editor is still held");
+    idle(&p).await;
+}
+
+/// The user presses Pause on the loop's card.
+async fn hold_the_loop(p: &P) {
+    send(p, PilotEvent::Pause { agent: "A".into() }).await;
     until(|| {
         status(p)
             .agents
@@ -662,16 +717,16 @@ fn still_held(p: &P, llm: &ScriptLlm) {
     );
 }
 
-/// Breaks if a correction typed while the user holds the loop's window lets the loop go on
+/// Breaks if a correction typed while the user holds the loop paused lets the loop go on
 /// before they resume it, or takes the paused bar down: the typed words wait for the loop, and
 /// it stays paused.
 #[tokio::test(start_paused = true)]
-async fn text_typed_while_the_user_holds_the_loops_window_waits_for_resume() {
+async fn text_typed_while_the_loop_is_paused_waits_for_resume() {
     let llm = script_after_a_step();
     let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
     type_in(&p, "bump the font up a bit").await;
     until(|| llm.seen().len() == 2).await;
-    hold_the_editor(&p).await;
+    hold_the_loop(&p).await;
     panel_text(&p, "actually make it smaller").await;
     tokio::time::sleep(Duration::from_secs(30)).await;
 
@@ -682,15 +737,15 @@ async fn text_typed_while_the_user_holds_the_loops_window_waits_for_resume() {
     assert_eq!(clicked(&p.fake), vec![BIGGER, SMALLER], "{:#?}", llm.seen());
 }
 
-/// Breaks if a correction said while the user holds the loop's window lets the loop go on
+/// Breaks if a correction said while the user holds the loop paused lets the loop go on
 /// before they resume it, or takes the paused bar down, as a typed one must not.
 #[tokio::test(start_paused = true)]
-async fn words_said_while_the_user_holds_the_loops_window_wait_for_resume() {
+async fn words_said_while_the_loop_is_paused_wait_for_resume() {
     let llm = script_after_a_step();
     let p = pilot(llm.clone(), PilotConfig::default(), picker(&[]));
     type_in(&p, "bump the font up a bit").await;
     until(|| llm.seen().len() == 2).await;
-    hold_the_editor(&p).await;
+    hold_the_loop(&p).await;
     send(&p, PilotEvent::BargeIn { t_ns: now_ns() }).await;
     say(&p, 2, "actually make it smaller").await;
     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -746,7 +801,7 @@ fn changes_task(p: &P) -> bool {
 }
 
 /// Breaks if the panel's field misses the one loop of the user's own that typed text would
-/// change, while it runs or waits for the user's hand, or still says so once it is done.
+/// change, while it runs or is paused, or still says so once it is done.
 #[tokio::test(start_paused = true)]
 async fn the_panel_says_typed_text_changes_the_users_running_task() {
     let llm = script_after_a_step();
@@ -755,7 +810,7 @@ async fn the_panel_says_typed_text_changes_the_users_running_task() {
     type_in(&p, "bump the font up a bit").await;
     until(|| llm.seen().len() == 2).await;
     assert!(changes_task(&p), "the loop runs");
-    hold_the_editor(&p).await;
+    hold_the_loop(&p).await;
     assert!(changes_task(&p), "the held loop reads it once resumed");
     say(&p, 3, "keep going").await;
     idle(&p).await;

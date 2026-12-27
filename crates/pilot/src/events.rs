@@ -87,6 +87,10 @@ pub enum PilotEvent {
     RetryModel {
         agent: String,
     },
+    /// The panel's Pause: this agent waits until resumed, and the others go on.
+    Pause {
+        agent: String, // agent letter, as on its card
+    },
     /// Resume a pause only, even if an ask to borrow the screen has since arrived.
     Resume {
         agent: String,
