@@ -74,6 +74,16 @@ async fn a_conflicting_editor_gets_a_new_plan_before_any_write() {
     let checks = llm.reviewed.lock().unwrap();
     assert!(checks[0].contains("Message Design review") && checks[0].contains("wrong draft"));
     assert!(checks[1].contains("Message Launch planning"));
+    // The second look also knows what opened the item since.
+    let asked = checks[1].lines().next().unwrap();
+    let asked: serde_json::Value = serde_json::from_str(asked).unwrap();
+    let opened = asked["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step.as_str())
+        .any(|step| step.starts_with("click") && step.contains("Launch planning"));
+    assert!(opened, "{asked}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -469,6 +479,45 @@ async fn an_approval_must_connect_a_named_destination_to_the_observed_label() {
         h.s.fake.add_window(rooms());
         drive(&h.s.ctx, &rooms().info, &goal(goal_text), h.host.as_ref()).await;
         assert_eq!(typed(&h.s.fake).len(), usize::from(allowed), "{reply}");
+    }
+}
+
+/// "The next room" and a name heard wrong are written nowhere on screen.
+/// Breaks if code that looks for those words overrules a review that says which open item they mean.
+/// Breaks too if another item's own name, called a description, lets a message into this one.
+#[tokio::test(start_paused = true)]
+async fn a_described_or_misheard_destination_is_the_open_item_and_never_another_one() {
+    for (goal_text, requested, label, allowed) in [
+        ("ask the next room for news", "next room", 1, true),
+        ("ask Designer view for news", "Designer view", 2, true),
+        // The review points at no open item.
+        ("ask the next room for news", "next room", 0, false),
+        ("ask the next room for news", "next room", 99, false),
+        // Words that are not in the request.
+        ("ask the next room for news", "last room", 1, false),
+        // The name of an item in the list that is not the open one.
+        ("ask Launch planning for news", "Launch planning", 1, false),
+    ] {
+        let reply = json!({
+            "requested": requested, "described": true, "label": label,
+            "evidence": "The heading is Design review", "reason": "This is the item meant.",
+            "expects_reply": false, "decision": "proceed"
+        });
+        let llm = ScriptLlm::new(vec![write("Any news?"), says(answer_turn("Checked."))]);
+        llm.reviews
+            .lock()
+            .unwrap()
+            .push_back(reply.to_string().leak());
+        let h = harness(PilotConfig::default(), llm.clone(), vec![]);
+        h.s.fake.add_window(rooms());
+        drive(&h.s.ctx, &rooms().info, &goal(goal_text), h.host.as_ref()).await;
+        assert_eq!(typed(&h.s.fake).len(), usize::from(allowed), "{reply}");
+        let asked = llm.reviewed.lock().unwrap();
+        assert!(
+            asked[0].contains(r#""n":1"#) && asked[0].contains(r#""n":2"#),
+            "the open items are numbered: {}",
+            asked[0]
+        );
     }
 }
 

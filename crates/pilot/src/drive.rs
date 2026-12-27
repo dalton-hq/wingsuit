@@ -9936,6 +9936,7 @@ async fn run(
                 &plan,
                 &so_far,
                 &submissions,
+                &history,
                 seen,
                 &mut traced,
             );
