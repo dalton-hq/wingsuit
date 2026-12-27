@@ -797,6 +797,9 @@ async fn a_goal_in_the_window_the_person_works_in_waits_for_them() {
 #[tokio::test(start_paused = true)]
 async fn a_done_planned_without_the_window_waits_to_see_it() {
     let w = Window::new(&[CLICK, DONE, DONE, DONE, DONE]);
+    // A look takes long enough for the person to spoil it.
+    w.driver
+        .set_latency_for("snapshot", Duration::from_millis(400));
     let (end, ()) = tokio::join!(w.run(TASK), async {
         // The person starts to work in the window while the turn after the click is planned.
         until_for(Duration::from_secs(20), || w.calls() == 2).await;
@@ -811,7 +814,7 @@ async fn a_done_planned_without_the_window_waits_to_see_it() {
         "the run ended on what it did not see"
     );
     let seen = w.told(unseen + 1);
-    assert!(seen.contains("Contours"), "{seen}");
+    assert!(seen.contains("Texture"), "{seen}");
     assert_eq!(w.clicks(), ["z0"]);
 }
 
