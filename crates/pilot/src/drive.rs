@@ -6004,11 +6004,13 @@ async fn act_one(
             };
             // After a click with the person's mouse, text for what it focused goes in front,
             // unless that is a text field, which takes typing in the background and is read back.
+            // Longer text is tried in the background first, but only where that aims at what the mouse clicked, never at a guess.
             if let Some(at) = after_mouse
-                && text.chars().count() <= MAX_FRONT_TEXT
                 && let Some(keys) = front_text_keys(&text)
                 && let Some(target) = clicked_target(obs, at, act.n)
                 && target.is_none_or(|e| !commit::is_text_role(&e.role))
+                && (text.chars().count() <= MAX_FRONT_TEXT
+                    || (act.n.is_none() && target.is_none_or(|e| scratch.spot != Some(e.idx))))
             {
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
@@ -7623,7 +7625,7 @@ const KEYS_IN_FRONT: &str = "typed in front, as written, into what the mouse cli
 /// Text the app refused in the background, for a control that is no plain text field (a search box that lists results as you type).
 const NO_BACKGROUND_TYPING: &str = "the app takes no typing there in the background, so nothing was typed. In one batch, mouse_click it and then type with no n: text with no line break goes there in front";
 
-/// Typing holds the person's screen, so longer text goes in front only once the app refused it in the background.
+/// Typing holds the person's screen, so longer text for a listed control goes in front only once the app refused it in the background.
 const MAX_FRONT_TEXT: usize = 40;
 
 /// `text` as the stretches typed in front, exactly as written ("0730p" into a time field).
