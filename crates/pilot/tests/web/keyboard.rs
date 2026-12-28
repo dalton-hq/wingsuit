@@ -124,6 +124,22 @@ async fn refused_typing_cannot_follow_a_replacement_draft_or_document() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_selection_change_while_waiting_for_the_keyboard_cancels_the_write() {
+    let (p, _) = editor(&[DRAFT]);
+    let win = guide_page().info.win;
+    let id = keyboard_ask(&p).await;
+    let mut next = p.fake.snapshot_of(win).unwrap();
+    let mut row = el(32, "AXRow", "Another conversation", r(30., 40.));
+    row.selected = true;
+    next.elements.push(row);
+    p.fake.add_window(next);
+    allow_keyboard(&p, id).await;
+    assert_eq!(typed(&p.fake).len(), 1);
+    assert!(pressed(&p.fake).is_empty());
+    assert_eq!(p.fake.snapshot_of(win).unwrap().elements[1].value, None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn refused_typing_needs_readback_before_any_dependent_action() {
     let (p, llm) = editor(&[
         DRAFT,

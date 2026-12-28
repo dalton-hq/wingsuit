@@ -314,6 +314,51 @@ fn card(name: &str, app: &str, state: AgentState) -> (String, String, AgentState
 const GROCERIES: &str = "write a grocery list in Notes";
 const FLIGHTS: &str = "look up flights to Denver in Safari";
 
+#[tokio::test(start_paused = true)]
+async fn a_private_app_with_a_dash_is_blocked_even_when_the_share_adds_a_version() {
+    let d = desk();
+    d.set_installed(&[("Locker Plus - Secrets", "com.example.locker")]);
+    let brain = Arc::new(
+        Brain::new()
+            .shares(&[
+                (Some("Locker Plus - Secrets 8"), "open the locker"),
+                (Some("Notes"), GROCERIES),
+            ])
+            .word(GROCERIES, "milk"),
+    );
+    let cfg = PilotConfig {
+        blackout: vec!["com.example.locker".into()],
+        ..PilotConfig::default()
+    };
+    let p = harness_with(d, brain, cfg);
+    ask(&p, "Open the locker and write a grocery list in Notes").await;
+    assert!(status(&p).outcomes.iter().any(|(task, out)| {
+        task == "open the locker" && matches!(out, StepOutcome::Blocked(_))
+    }));
+    assert!(!p.fake.calls().iter().any(|c| c.method() == "open_app"));
+    assert_eq!(typed_in(&p.fake), [(NOTES, "milk".to_string())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_share_can_use_an_exact_window_but_never_launch_its_title() {
+    for (label, found) in [(r#"Notes — "Notes""#, true), (r#"Notes — "Gone""#, false)] {
+        let (p, _) = harness(
+            Brain::new()
+                .shares(&[(Some(label), GROCERIES), (Some("Safari"), FLIGHTS)])
+                .word(GROCERIES, "milk")
+                .word(FLIGHTS, "Denver flights"),
+        );
+        ask(&p, "Write my list and check flights").await;
+        assert_eq!(typed_in(&p.fake).contains(&(NOTES, "milk".into())), found);
+        assert!(
+            !p.fake
+                .calls()
+                .iter()
+                .any(|c| matches!(c, DriverCall::OpenApp { .. }))
+        );
+    }
+}
+
 // ---------------------------------------------------------------- separate tasks, separate agents
 
 #[tokio::test(start_paused = true)]

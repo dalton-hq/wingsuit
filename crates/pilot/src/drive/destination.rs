@@ -8,6 +8,8 @@ const PROMPT: &str = r#"Independently check where the proposed actions would lan
 First identify the destination the user intends for this edit. Then identify the destination that actually owns the receiving editor, using its label, window, heading, selection and any picture. Focus identifies the input control, never the intended recipient. A name in navigation, message history, draft or proposed text cannot establish which item is open. A plan that depends on changing destinations must see the new view before writing. Replan if the evidence is missing, contradictory or ambiguous.
 A menu_item is looked for in the menu that the action before it opens, and is clicked only if it is there. Judge what the menu opens on and what the item would do. An item that is not visible yet is never a reason to replan. Whether the app takes a drag or a drop is not yours to doubt: a result that does not show is seen after it. Judge what is dragged, and where it is let go.
 In requested put ONLY the full name of the intended item as it appears in the request, without surrounding quotes, app name or description. Never shorten it to shared words. Leave requested empty only when the action needs no named destination, such as searching, navigation or editing the current field. The request is often transcribed speech, so a name in it can be misheard: when it sounds like an item or app on screen and nothing else fits, it means that one. A name that neither matches nor sounds like the open item means another item: replan. Set described true when the request points to the intended item by its position, order or topic, or by a misheard name, and put those words of the request in requested. Set it false when requested is the item's own name. In label give the number of the active label that shows which item owns the receiving editor, or 0 if none does. steps lists what already ran, so it can show which item was open before and which one was opened since; a step that ran never proves by itself what is open now. In evidence identify the actual item using the active labels. Explain the comparison in reason, then decide. Only proceed if the proposed action fits the current view and the goal.
+Separate the recipient from the subject of the message. A reference the user wants to discuss is not a recipient. If a numbered reference identifies the chat, set described false, verify it in active labels and copy the visible spelling into evidence. Never infer a link from the draft. returned_to_editor supports an explicit return to the previous editor only. It cannot replace a named destination check.
+Follow the latest explicit correction. Preserve dictated wording exactly. If a proposed edit guesses between different words the user may have said, choose clarify. For a clear instruction with an incorrect draft choose replan. Allow paraphrasing when asked to compose a message.
 Check for prior submissions in this run. An empty draft, a missing reply or different wording cannot justify repeating a request. A distinct additional message the user requested is fine. Never suggest or perform actions.
 Decide expects_reply from the user's goal. Asking a conversation a question to learn something normally means getting the answer back, even if waiting was left implicit. This is true for an interactive exchange or an explicitly requested response. Set false for delivery alone, including dictating a message that contains a question, notifying someone or leaving a note.
 Keep evidence and reason to a few words each."#;
@@ -229,9 +231,21 @@ pub(super) enum Decision {
         titled: bool,
     },
     /// The batch must not run, for this reason.
-    Replan(String),
+    Replan {
+        reason: String,
+        missing_name: Option<String>,
+    },
+    /// Only the speaker can settle the wording.
+    Clarify,
     /// The reviewer gave no usable answer.
     Unavailable,
+}
+
+fn replan(reason: String) -> Decision {
+    Decision::Replan {
+        reason,
+        missing_name: None,
+    }
 }
 
 /// Keep navigation choices and arbitrary document text out of the evidence
@@ -279,6 +293,78 @@ fn cites(source: &str, name: &str) -> bool {
     })
 }
 
+fn numbered_spelling(name: &str) -> Option<String> {
+    let (prefix, number) = name.rsplit_once(' ')?;
+    let digits = number.strip_prefix('#').unwrap_or(number);
+    if !prefix.ends_with(char::is_alphabetic)
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let marker = if number == digits { "#" } else { "" };
+    Some(format!("{prefix} {marker}{digits}"))
+}
+
+/// Accept a number sign only when both the editor and its active context confirm it.
+fn confirms_numbered_label(
+    obs: &Observed,
+    name: &str,
+    visible: &str,
+    labels: &[(&str, String)],
+) -> bool {
+    let mut editor = false;
+    let mut context = false;
+    for (kind, line) in labels {
+        if *kind == "editor" {
+            if !cites(line, visible) {
+                return false;
+            }
+            editor = true;
+        } else if cites(line, visible) {
+            context = true;
+        }
+    }
+    // A separate item with the requested spelling makes the alternative ambiguous.
+    editor && context && !obs.snap.elements.iter().any(|e| cites(&e.label, name))
+}
+
+/// Evidence for returning to a previous editor within this run.
+#[derive(PartialEq)]
+pub(super) struct Origin {
+    window: WindowRef,
+    bundle: String,
+    field: Selector,
+    active: Vec<(&'static str, String)>,
+}
+
+impl Origin {
+    pub(super) fn of(obs: &Observed) -> Option<Self> {
+        if obs.page || obs.unread || obs.theirs {
+            return None;
+        }
+        let el = implicit_field(obs).filter(|e| editor(obs, e))?;
+        let field = Selector::of(el);
+        if field.by_text || field.label.is_empty() || field.find_unique(&obs.snap).is_none() {
+            return None;
+        }
+        let active = active_labels(obs, &str::to_owned);
+        // A generic editor in a persistent window can serve many different chats.
+        if !active
+            .iter()
+            .any(|(kind, label)| *kind != "window" && !label.trim().is_empty())
+        {
+            return None;
+        }
+        Some(Self {
+            window: obs.snap.info.win,
+            bundle: obs.snap.info.bundle_id.clone(),
+            field,
+            active,
+        })
+    }
+}
+
 /// Whether the words of the request are the name of something in the window.
 /// Such words were never a description, whatever the review says of them.
 fn names_an_item(obs: &Observed, words: &str) -> bool {
@@ -322,6 +408,7 @@ pub(super) async fn review(
     obs: &Observed,
     plan: &TurnAnswer,
     so_far: &SoFar,
+    previous_editor: Option<&Origin>,
     submissions: &[String],
     wishes: &[&str],
     history: &[String],
@@ -454,6 +541,14 @@ pub(super) async fn review(
         request["always_wants"] = json!(wishes);
     }
     let placing = plan.placement != Placement::None;
+    if let Some(origin) = previous_editor
+        && !placing
+        && field.is_some_and(|e| Selector::of(e) == origin.field)
+        && Origin::of(obs).as_ref() == Some(origin)
+    {
+        request["returned_to_editor"] = json!(true);
+        traced.push(("returned_to_editor", json!(true)));
+    }
     if placing {
         request["finishes_goal"] = json!(plan.done);
         request["prior_changes"] = json!(so_far.placements);
@@ -481,7 +576,7 @@ pub(super) async fn review(
                 "requested":{"type":"string"}, "described":{"type":"boolean"},
                 "label":{"type":"integer"}, "evidence":{"type":"string"},
                 "expects_reply":{"type":"boolean"},
-                "reason":{"type":"string"}, "decision":{"type":"string","enum":["proceed","replan"]}
+                "reason":{"type":"string"}, "decision":{"type":"string","enum":["proceed","replan","clarify"]}
             },
             "required":["requested","described","label","evidence","expects_reply","reason","decision"]
         })),
@@ -544,21 +639,56 @@ pub(super) async fn review(
                 if !cites(&goal.text, requested)
                     && !goal.whole.as_deref().is_some_and(|s| cites(s, requested))
                 {
-                    return Decision::Replan("The review could not identify the requested name in the user's words. Check the original request.".into());
+                    traced.push(("check", json!("not_in_request")));
+                    return replan("The review could not identify the requested name in the user's words. Check the original request.".into());
                 }
-                // "The next conversation" and a misheard name are in no label, so the review has to point at what is open instead.
-                if v["described"] == json!(true) && !names_an_item(obs, requested) {
+                let mut sources = Vec::new();
+                for (kind, _) in &labels {
+                    if !sources.contains(kind) {
+                        sources.push(*kind);
+                    }
+                }
+                traced.push(("sources", json!(sources)));
+                let exact = labels.iter().any(|(_, label)| cites(label, requested));
+                let numbered = numbered_spelling(requested);
+                // A description cannot override a name or a numbered reference.
+                if v["described"] == json!(true)
+                    && !exact
+                    && numbered.is_none()
+                    && !names_an_item(obs, requested)
+                {
                     let shown = v["label"]
                         .as_u64()
                         .and_then(|n| usize::try_from(n).ok()?.checked_sub(1))
                         .and_then(|i| labels.get(i));
                     if shown.is_none_or(|(_, label)| label.trim().is_empty()) {
-                        return Decision::Replan("The review could not say which open item the user's description means. Check where this edit would land.".into());
+                        traced.push(("check", json!("missing_active_label")));
+                        return replan("The review could not say which open item the user's description means. Check where this edit would land.".into());
                     }
-                } else if !labels.iter().any(|(_, label)| cites(label, requested)) {
-                    return Decision::Replan("The requested name does not appear in the active window, selection, heading or editor. Check where this edit would land.".into());
-                } else if !cites(evidence, requested) {
-                    return Decision::Replan("The observed destination did not confirm the requested name. Verify the active destination before editing.".into());
+                    traced.push(("check", json!("described")));
+                } else {
+                    let visible = if exact {
+                        requested
+                    } else if !placing
+                        && let Some(label) = numbered.as_deref()
+                        && confirms_numbered_label(obs, requested, label, &labels)
+                    {
+                        label
+                    } else {
+                        traced.push(("check", json!("missing_active_name")));
+                        return Decision::Replan {
+                            reason: "The requested name does not appear in the active window, selection, heading or editor. Check where this edit would land.".into(),
+                            missing_name: Some(requested.to_lowercase()),
+                        };
+                    };
+                    if !cites(evidence, visible) {
+                        traced.push(("check", json!("missing_evidence")));
+                        return replan("The observed destination did not confirm the requested name. Verify the active destination before editing.".into());
+                    }
+                    traced.push((
+                        "check",
+                        json!(if exact { "exact" } else { "number_format" }),
+                    ));
                 }
             }
             let mut effect = None;
@@ -579,7 +709,7 @@ pub(super) async fn review(
                         && let Some(path) = menu(obs, last)
                         && prior.iter().any(|a| menu(obs, a) == Some(path))
                     {
-                        return Decision::Replan(
+                        return replan(
                             "Check the result after one change before continuing.".into(),
                         );
                     }
@@ -589,7 +719,7 @@ pub(super) async fn review(
                         && v["missing"] != json!(true)
                         && so_far.placements.contains(&receipt)
                     {
-                        return Decision::Replan("This change was already attempted. Inspect the destination without repeating it.".into());
+                        return replan("This change was already attempted. Inspect the destination without repeating it.".into());
                     }
                     effect = Some(receipt);
                 }
@@ -603,7 +733,11 @@ pub(super) async fn review(
                 None => Decision::Unavailable,
             }
         }
-        Some("replan") => Decision::Replan(safe(reason)),
+        Some("clarify") if !placing && edits(obs, plan, so_far.picture) => {
+            traced.push(("check", json!("unclear_wording")));
+            Decision::Clarify
+        }
+        Some("replan") => replan(safe(reason)),
         _ => Decision::Unavailable,
     }
 }
