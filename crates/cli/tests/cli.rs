@@ -276,6 +276,34 @@ fn config_set_get_roundtrip() {
     );
 }
 
+#[test]
+fn saved_notes_can_be_read_and_deleted() {
+    use wingsuit_pilot::notes::Evidence;
+    use wingsuit_pilot::skills::SkillStore;
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let store = SkillStore::open(&h.join("skills.db")).unwrap();
+    for text in ["The first way works.", "The second way works."] {
+        let evidence = Evidence {
+            key: Evidence::digest(text),
+            worked: Some(true),
+        };
+        store.save_note("com.example.app ", evidence, text).unwrap();
+    }
+    let first = store.notes().unwrap()[0].id.to_string();
+
+    let listed = stdout(&wingsuit(h, &["memory", "list"]));
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    assert!(listed.contains("com.example.app\tThe first way works."));
+
+    stdout(&wingsuit(h, &["memory", "forget", &first]));
+    assert!(!wingsuit(h, &["memory", "forget", &first]).status.success());
+    assert_eq!(store.notes().unwrap().len(), 1);
+    assert_eq!(stdout(&wingsuit(h, &["memory", "forget"])), "1 deleted");
+    assert!(store.notes().unwrap().is_empty());
+}
+
 /// Task 39: `wingsuit mcp` takes no arguments (it serves on stdin and stdout).
 #[test]
 fn mcp_subcommand_parses() {

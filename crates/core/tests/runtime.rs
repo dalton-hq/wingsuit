@@ -1963,6 +1963,34 @@ async fn persistent_run_keeps_skills_in_home() {
     rt.shutdown().await;
 }
 
+/// Breaks if "Forget all" in Settings leaves a saved note behind.
+#[tokio::test]
+async fn forgetting_deletes_every_app_note() {
+    use wingsuit_pilot::notes::Evidence;
+    use wingsuit_pilot::skills::SkillStore;
+
+    let env = env().await;
+    let store = SkillStore::open(&env.home.path().join("skills.db")).unwrap();
+    let evidence = Evidence {
+        key: 1,
+        worked: None,
+    };
+    store.save_note("app ", evidence, "A note.").unwrap();
+    let mut r = rig(Some(env.socket()), EarsChoice::Off);
+    r.opts.trace = TraceChoice::Sqlite;
+    let rt = Runtime::start(ollama_at(NO_OLLAMA), r.opts).await.unwrap();
+    let mut shell = connect(&env).await;
+    shell.recv_until(is_settings, T).await.unwrap();
+    shell
+        .send(ShellMsg::MemoryForget(NoFields {}))
+        .await
+        .unwrap();
+    // The core reads messages in order: once this one is answered, the notes are gone.
+    models_report(&mut shell, 1).await;
+    assert!(store.notes().unwrap().is_empty());
+    rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn in_memory_run_keeps_no_skills() {
     let env = env().await;

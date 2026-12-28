@@ -16,6 +16,7 @@ use wingsuit_core::link::Inbound;
 use wingsuit_core::runtime::{EarsChoice, RunOpts, Runtime};
 use wingsuit_core::server::{ALREADY_RUNNING_EXIT, ServerError};
 use wingsuit_core::{bench, eval, parent, paths, relay, sidecars, sources};
+use wingsuit_pilot::skills::SkillStore;
 use wingsuit_proto::clock::now_ns;
 use wingsuit_proto::messages::{self as proto, TaskOverrides};
 use wingsuit_trace::{metrics, report, sqlite};
@@ -58,6 +59,11 @@ pub enum Cmd {
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
+    },
+    /// Read or delete what Wingsuit learned about apps and sites.
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
     },
     /// Latency traces.
     Traces {
@@ -145,6 +151,14 @@ pub enum ConfigCmd {
     Get { key: String },
     /// Change one setting. Numbers, booleans and lists are JSON; anything else is text.
     Set { key: String, value: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum MemoryCmd {
+    /// Print every note: its number, its app or site, and what it says.
+    List,
+    /// Delete one note by its number, or all of them.
+    Forget { id: Option<i64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -240,6 +254,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Doctor(a) => doctor_cmd(a).await,
         Cmd::Models { cmd } => models(cmd).await,
         Cmd::Config { cmd } => config(cmd),
+        Cmd::Memory { cmd } => memory(cmd),
         Cmd::Traces { cmd } => traces(cmd),
         Cmd::Bench { cmd } => bench_cmd(cmd).await,
         Cmd::Eval { cmd } => eval_cmd(cmd).await,
@@ -493,6 +508,26 @@ fn show(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+// ---------------------------------------------------------------- memory
+
+fn memory(cmd: MemoryCmd) -> Result<ExitCode> {
+    let store = SkillStore::open(&paths::skills_db())?;
+    match cmd {
+        MemoryCmd::List => {
+            for note in store.notes()? {
+                println!("{}\t{}\t{}", note.id, note.place.trim_end(), note.text);
+            }
+        }
+        MemoryCmd::Forget { id: Some(id) } => {
+            if !store.forget_note(id)? {
+                bail!("no note {id}");
+            }
+        }
+        MemoryCmd::Forget { id: None } => println!("{} deleted", store.forget_notes()?),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---------------------------------------------------------------- traces
