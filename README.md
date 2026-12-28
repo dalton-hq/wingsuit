@@ -20,7 +20,7 @@
   Free and open source · Apple silicon · macOS 26+ · Notarized by Apple
 </p>
 
-The venue changed. **One agent updates the event page in Chromium. Another drafts an email to 64 guests in TextEdit.** Click into the draft to rewrite the opening line. The writer pauses while the browser agent keeps going.
+The venue changed. **One agent updates the event page in Chromium. Another drafts an email to 64 guests in TextEdit.** Click into the draft to rewrite the opening line. The writer looks at the draft again before it goes on, and both agents keep working. Pause on an agent’s card holds that one.
 
 **Local by default.** You can talk or type and run one task at a time without an API key. To split one request between agents as shown below, [connect a cloud model](#models-and-privacy).
 
@@ -144,7 +144,8 @@ To remove it, run `claude mcp remove --scope user wingsuit`. Other MCP clients c
 | --- | --- |
 | Speak one request | Hold <kbd>⌥ Space</kbd> and release when finished |
 | Start or end hands-free listening | Tap <kbd>⌥ Space</kbd> |
-| Take over a window an agent is editing | Click or type in it to pause that agent |
+| Keep working while agents run | Click, type and scroll as usual. An agent looks at a window you used again before it acts there |
+| Pause one agent | Click **Pause** on its row, then **Resume** |
 | Stop one agent | Click **Stop** on its row |
 | Stop all agents | Press <kbd>Esc</kbd> twice quickly |
 

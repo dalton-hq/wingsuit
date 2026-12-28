@@ -826,6 +826,20 @@ func settingsTests() {
         expectEqual(PanelActions.mic(tNs: 3), .hotkey(action: .toggle, tNs: 3))
     }
 
+    test("Pause is offered only for an agent at work") {
+        var card = samplePanel().agents[0]
+        card.seat = 4
+        // Every other state is still already, waits for the user or is over.
+        for state in AgentState.allCases {
+            card.state = state
+            expectEqual(PanelActions.pause(card), state == .working ? .uiPause(agent: "A", seat: 4) : nil)
+        }
+        // An agent that has not started has nothing to pause.
+        card.state = .working
+        card.seat = nil
+        expectEqual(PanelActions.pause(card), nil)
+    }
+
     test("Resume targets one held agent and cannot grant a foreground request") {
         var card = samplePanel().agents[0]
         for state in AgentState.allCases {

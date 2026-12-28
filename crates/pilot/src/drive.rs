@@ -97,6 +97,8 @@ pub const VERIFY_PROMPT: &str = "You audit a computer-use agent that says it has
 const MAX_REJECTIONS: u32 = 2;
 /// How many turns in a row the agent may stay in a browser tab that is hidden from it.
 const MAX_UNREAD: u32 = 3;
+/// How many looks in a row the person may spoil before their window counts as in use.
+const MAX_SPOILS: u32 = 2;
 /// How many times a goal's "done" is planned again because the window changed while the model
 /// planned it. A window that changed again after that re-read never settles (a feed, ads that
 /// rotate): another read would only cost a turn, so it is judged as it is.
@@ -585,21 +587,6 @@ impl Verb {
         matches!(self, Verb::File | Verb::Go | Verb::Open)
     }
 
-    /// A step that acts in the window, so that the person's own hand there takes it back.
-    fn works_in_window(self) -> bool {
-        matches!(
-            self,
-            Verb::Click
-                | Verb::Type
-                | Verb::Key
-                | Verb::Menu
-                | Verb::Scroll
-                | Verb::Select
-                | Verb::Set
-                | Verb::Drag
-        )
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Verb::Click => "click",
@@ -693,9 +680,13 @@ pub struct TurnAnswer {
 }
 
 impl TurnAnswer {
-    /// Its steps use nothing of the window the model was shown: a file, an address, an app.
-    fn needs_no_window(&self) -> bool {
-        !self.actions.is_empty() && self.actions.iter().all(|a| a.verb.needs_no_window())
+    /// Its steps use nothing of the view the model was shown.
+    /// They open a file, an address or an app, or only read the window afresh.
+    fn needs_no_view(&self) -> bool {
+        // These touch nothing, so the person's own clicks cannot spoil them.
+        let reads = |verb| matches!(verb, Verb::Wait | Verb::Look | Verb::Find | Verb::Think);
+        !self.actions.is_empty()
+            && (self.actions.iter()).all(|a| a.verb.needs_no_window() || reads(a.verb))
     }
 }
 
@@ -2451,6 +2442,27 @@ async fn turn_image(
     crate::vision::fit_for_turn(png, area).map(|(png, size)| (png, Picture { area, size }))
 }
 
+/// Whether the pixels a turn was shown of the window still look the same in a later read of it, `now`.
+/// `seen` is the picture the turn got: one without it may have been given the words read from a capture.
+async fn same_pixels(
+    ctx: &AgentCtx,
+    win: &WindowInfo,
+    shown: &Observed,
+    seen: Option<&[u8]>,
+    now: &Observed,
+) -> bool {
+    match (seen, &shown.screen_read) {
+        (Some(seen), _) => turn_image(ctx, win, now, now.page)
+            .await
+            .is_some_and(|(png, _)| crate::vision::looks_same(seen, &png)),
+        (None, Some(was)) => now.screen_read.as_ref().is_some_and(|read| {
+            read.area == was.area && crate::vision::looks_same(&was.png, &read.png)
+        }),
+        // It was shown no pixels.
+        (None, None) => true,
+    }
+}
+
 /// The window's pixels (with a cut, only that part of them) and the screen area they show, with the password fields of `snap` covered.
 /// `None` when the window may not be captured, the shot no longer fits the cut, or a password field could show.
 async fn pixels(
@@ -3688,12 +3700,12 @@ async fn decide(
                 );
             }
         }
-        // Only keep independent steps or targets we can verify again.
+        // Only keep independent steps, or words and targets a fresh read can verify.
         match ticket.standing(ctx) {
             Ok(Standing::Current) => {}
             Ok(Standing::Moved)
                 if parsed.as_ref().is_ok_and(|turn| {
-                    turn.needs_no_window() || observation::targeted(turn) || track::spots(turn)
+                    turn.needs_no_view() || observation::checkable(turn) || track::spots(turn)
                 }) => {}
             Ok(_) => return (Err(NoPlan::Stale), model, ms_since(started)),
             Err(end) => return (Err(NoPlan::End(end)), model, ms_since(started)),
@@ -4931,11 +4943,6 @@ async fn go(
         return not_entered(ctx, &next);
     }
     *win = next;
-    // The tab is the agent's own: the person's click in its window takes it back.
-    {
-        let mut leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
-        leases.work(win.win);
-    }
     page_filled(ctx, win).await;
     scratch.delivered = Some(StepOutcome::Done {
         action: ActionKind::Open,
@@ -5159,7 +5166,7 @@ async fn click_drawn(
     match click_point(ctx, win, frame.center(), None, front, host, goal).await {
         Err(did) => did,
         Ok(None) => Did::end(false, "stopped", DriveEnd::Cancelled),
-        Ok(Some(Err(why))) => Did::failed(why),
+        Ok(Some(Err(why))) => not_sent(scratch, why),
         Ok(Some(Ok(()))) => {
             // Only the next picture shows the result.
             scratch.pictures = true;
@@ -5594,10 +5601,6 @@ async fn act_one(
             Did::failed(copy::DRIVE_HIDDEN_STEP)
         };
     }
-    if act.verb.works_in_window() {
-        let mut leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
-        leases.work(win.win);
-    }
     // Acting in a document the page embeds: from here on, what changes there counts.
     if obs.page {
         for el in [act.n, act.to].into_iter().flatten() {
@@ -5643,11 +5646,15 @@ async fn act_one(
         Verb::Wait => {
             let words =
                 |w: Option<&String>| w.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
-            if let Some(w) = words(act.text.as_ref()) {
-                return wait_for_words(ctx, win, obs, &w, true).await;
-            }
-            if let Some(w) = words(act.gone.as_ref()) {
-                return wait_for_words(ctx, win, obs, &w, false).await;
+            // The words to wait for, and whether they are to show or to go.
+            let wanted = words(act.text.as_ref()).map(|w| (w, true));
+            if let Some((w, show)) = wanted.or_else(|| Some((words(act.gone.as_ref())?, false))) {
+                let waited = wait_for_words(ctx, win, obs, &w, show);
+                return match ticket.read_only(ctx, waited).await {
+                    Ok(Some(did)) => did,
+                    Ok(None) => Did::ok(OVERTAKEN).looking(),
+                    Err(end) => Did::end(false, "stopped", end),
+                };
             }
             tokio::select! {
                 biased;
@@ -5658,7 +5665,21 @@ async fn act_one(
             }
             return Did::ok("done");
         }
-        Verb::Find => return reading::find(ctx, llm, win, obs, act, scratch).await,
+        Verb::Find => {
+            let mut shown = None; // the places found, for the next turn
+            let found = reading::find(ctx, llm, win, obs, act, &mut shown);
+            return match ticket.read_only(ctx, found).await {
+                Ok(Some(did)) => {
+                    // A find that shows nothing leaves what an earlier step read.
+                    if shown.is_some() {
+                        scratch.shown_next = shown;
+                    }
+                    did
+                }
+                Ok(None) => Did::ok(OVERTAKEN).looking(),
+                Err(end) => Did::end(false, "stopped", end),
+            };
+        }
         Verb::Look => {
             // In the cloud the next turn sees the picture itself; a second model's account of
             // it would only lose what matters (a sign between two cells, a colour).
@@ -5671,12 +5692,11 @@ async fn act_one(
                     area,
                 })),
             };
-            let seen = tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => {
-                    return Did::end(false, "stopped", DriveEnd::Cancelled);
-                }
-                s = look(ctx, llm, win, &obs.snap, goal, sight, !pictured) => s,
+            let seen = look(ctx, llm, win, &obs.snap, goal, sight, !pictured);
+            let seen = match ticket.read_only(ctx, seen).await {
+                Ok(Some(seen)) => seen,
+                Ok(None) => return Did::ok(OVERTAKEN).looking(),
+                Err(end) => return Did::end(false, "stopped", end),
             };
             scratch.looked = Some(seen);
             scratch.pictures |= pictured;
@@ -5707,7 +5727,9 @@ async fn act_one(
                 && mouse_lent(scratch, host, win)
             {
                 let risk = crate::risk::both(marked, risk);
-                return drag_in_front(ctx, win, host, scratch, goal, (x, y), ends.to, risk).await;
+                let to = ends.to;
+                return drag_in_front(ctx, win, host, scratch, ticket, goal, (x, y), to, risk)
+                    .await;
             }
             drop = Some(ends.to);
             (ActionKind::Drag, ends.from, intent(ends.label))
@@ -5982,15 +6004,21 @@ async fn act_one(
             };
             // After a click with the person's mouse, text for what it focused goes in front,
             // unless that is a text field, which takes typing in the background and is read back.
+            // Longer text is tried in the background first, but only where that aims at what the mouse clicked, never at a guess.
             if let Some(at) = after_mouse
                 && let Some(keys) = front_text_keys(&text)
                 && let Some(target) = clicked_target(obs, at, act.n)
                 && target.is_none_or(|e| !commit::is_text_role(&e.role))
+                && (text.chars().count() <= MAX_FRONT_TEXT
+                    || (act.n.is_none() && target.is_none_or(|e| scratch.spot != Some(e.idx))))
             {
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
-                return keys_in_front(ctx, win, host, scratch, goal, at, target, keys, true).await;
+                return keys_in_front(
+                    ctx, win, host, scratch, ticket, goal, at, target, keys, true,
+                )
+                .await;
             }
             let el = match act.n {
                 Some(_) => match by_n(act.n) {
@@ -6158,8 +6186,11 @@ async fn act_one(
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
                 }
-                return keys_in_front(ctx, win, host, scratch, goal, at, target, vec![key], false)
-                    .await;
+                let keys = vec![key];
+                return keys_in_front(
+                    ctx, win, host, scratch, ticket, goal, at, target, keys, false,
+                )
+                .await;
             }
             // In this app they stand for a menu command: it says what they do, in the app's own
             // words, and they carry the same risk.
@@ -6834,9 +6865,23 @@ async fn act_one(
             keyboard::input_in_front(ctx, obs, field, &intent, page, host, scratch, ticket, goal)
                 .await
         }
+        // The same for text meant for what the person's mouse just focused, however long.
+        StepOutcome::NeedsForeground(_)
+            if act.verb == Verb::Type
+                && let Some(at) = after_mouse
+                && let Some(keys) = intent.dictation.as_deref().and_then(front_text_keys)
+                && let Some(target) = clicked_target(obs, at, act.n) =>
+        {
+            keys_in_front(
+                ctx, win, host, scratch, ticket, goal, at, target, keys, true,
+            )
+            .await
+        }
         StepOutcome::NeedsForeground(_) => {
             // The app took nothing in the background.
             scratch.unsent = true;
+            // Where to click for the keyboard shows only in a picture.
+            scratch.pictures |= act.verb == Verb::Type;
             if win.other_desktop && matches!(act.verb, Verb::Click | Verb::Key | Verb::Select) {
                 return present(
                     scratch,
@@ -6852,6 +6897,7 @@ async fn act_one(
             Did::failed(match (act.verb, press_of(act)) {
                 (Verb::Menu, _) => copy::DRIVE_NO_MENUS,
                 (Verb::Drag, _) => NO_BACKGROUND_DRAG,
+                (Verb::Type, _) => NO_BACKGROUND_TYPING,
                 (_, Some(Press::Right)) => RIGHT_CLICK_REFUSED,
                 (_, Some(Press::Double)) => DOUBLE_CLICK_REFUSED,
                 (_, Some(Press::Cmd | Press::Shift)) => NO_BACKGROUND_MODIFIER,
@@ -7044,6 +7090,10 @@ async fn click_at(
                     }
                     Ok(true) => {
                         front = true;
+                        // They may have used the window while they were asked.
+                        if let Err(did) = unmoved(ctx, scratch, ticket) {
+                            return did;
+                        }
                         // The user lent the pointer for the same gesture.
                         clicked =
                             match click_point(ctx, win, (x, y), press, front, host, goal).await {
@@ -7062,7 +7112,7 @@ async fn click_at(
     }
     match clicked {
         None => Did::end(false, "stopped", DriveEnd::Cancelled),
-        Some(Err(why)) => Did::failed(why),
+        Some(Err(why)) => not_sent(scratch, why),
         Some(Ok(_)) => {
             // The next turn sees what the click did.
             scratch.pictures = true;
@@ -7572,17 +7622,22 @@ const MOUSE_SPOT: &str = "done with the person's mouse: the next picture shows w
 /// Keys that went to the window in front after a click with the person's mouse.
 const KEYS_IN_FRONT: &str = "typed in front, as written, into what the mouse click focused: the next picture shows what it took";
 
+/// Text the app refused in the background, for a control that is no plain text field (a search box that lists results as you type).
+const NO_BACKGROUND_TYPING: &str = "the app takes no typing there in the background, so nothing was typed. In one batch, mouse_click it and then type with no n: text with no line break goes there in front";
+
+/// Typing holds the person's screen, so longer text for a listed control goes in front only once the app refused it in the background.
+const MAX_FRONT_TEXT: usize = 40;
+
 /// `text` as the stretches typed in front, exactly as written ("0730p" into a time field).
 /// A Stop is heard between two stretches.
-/// Long text, and text with a line break or another key that is not a character, goes the usual way.
+/// Text with a line break or another key that is not a character has none, and goes the usual way.
 fn front_text_keys(text: &str) -> Option<Vec<String>> {
-    const MAX_FRONT_TEXT: usize = 40;
     /// Under a second of typing.
     const STRETCH: usize = 30;
     let chars: Vec<char> = text.chars().collect();
     // macOS names its arrow and function keys by the private characters F700 to F8FF.
     let typed = |c: &char| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c);
-    (chars.len() <= MAX_FRONT_TEXT && chars.iter().all(typed)).then(|| {
+    chars.iter().all(typed).then(|| {
         chars
             .chunks(STRETCH)
             .map(|run| run.iter().collect())
@@ -7630,6 +7685,7 @@ async fn keys_in_front(
     win: &WindowInfo,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
+    ticket: &observation::Ticket,
     goal: &Goal,
     at: (f64, f64),
     spot: Option<&Element>,
@@ -7638,6 +7694,10 @@ async fn keys_in_front(
 ) -> Did {
     if spot.is_some_and(|e| verify::is_secure(e) || crate::secrets::names_secret(&e.label)) {
         return Did::failed(copy::DRIVE_NO_PASSWORDS);
+    }
+    // The person's own click moves the focus these keys were meant for.
+    if let Err(did) = unmoved(ctx, scratch, ticket) {
+        return did;
     }
     scratch.refused = false;
     scratch.wrote = true;
@@ -7666,7 +7726,7 @@ async fn keys_in_front(
     );
     match done {
         None => Did::end(false, "stopped", DriveEnd::Cancelled),
-        Some(Err(why)) => Did::failed(why),
+        Some(Err(why)) => not_sent(scratch, why),
         Some(Ok(_)) => {
             scratch.front_keys = Some((win.win, at));
             scratch.delivered = Some(StepOutcome::Done {
@@ -7687,6 +7747,7 @@ async fn drag_in_front(
     win: &WindowInfo,
     host: &dyn DriveHost,
     scratch: &mut Scratch,
+    ticket: &observation::Ticket,
     goal: &Goal,
     from: (f64, f64),
     to: (f64, f64),
@@ -7696,6 +7757,9 @@ async fn drag_in_front(
     if let Err(did) = approve_direct(ctx, goal, risk).await {
         return did;
     }
+    if let Err(did) = unmoved(ctx, scratch, ticket) {
+        return did;
+    }
     // A failure may leave it dropped somewhere: it counts as sent, and the next turn looks.
     scratch.tried = true;
     scratch.pictures = true;
@@ -7703,7 +7767,7 @@ async fn drag_in_front(
     let drag = host.drag_in_front(&ctx.session, win.win, from, to);
     match step::follow_drag(ctx, cursor, win, from, to, drag).await {
         None => Did::end(false, "stopped", DriveEnd::Cancelled),
-        Some(Err(why)) => Did::failed(why),
+        Some(Err(why)) => not_sent(scratch, why),
         Some(Ok(_)) => {
             scratch.delivered = Some(StepOutcome::Done {
                 action: ActionKind::Drag,
@@ -7716,6 +7780,29 @@ async fn drag_in_front(
                 ..Did::ok("dragged with the person's mouse: the next picture shows where it landed")
             }
         }
+    }
+}
+
+/// What the agent is told of a read the person's own work in the window overtook.
+/// What it read may be of something they put in front, so nothing of it is kept.
+const OVERTAKEN: &str = "nothing was read, because the person used the window meanwhile: the next turn shows it as it is now";
+
+/// The step for input the host held back or could not send, said by `why`.
+fn not_sent(scratch: &mut Scratch, why: String) -> Did {
+    if why != copy::DRIVE_VIEW_MOVED {
+        return Did::failed(why);
+    }
+    // Nothing went out, and that is no mistake of the agent's: it only looks again.
+    scratch.unsent = true;
+    Did::guided(why).looking()
+}
+
+/// Refuses input aimed at a view the person has moved or used since the plan was made.
+fn unmoved(ctx: &AgentCtx, scratch: &mut Scratch, ticket: &observation::Ticket) -> Result<(), Did> {
+    match ticket.current(ctx) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(not_sent(scratch, copy::DRIVE_VIEW_MOVED.into())),
+        Err(end) => Err(Did::end(false, "stopped", end)),
     }
 }
 
@@ -7967,7 +8054,7 @@ async fn in_window_by_mouse(
                 Some(&ctx.name),
                 json!({"front": true, "error": why}),
             );
-            return Err(Did::failed(why));
+            return Err(not_sent(scratch, why));
         }
         Some(Ok(_)) => {}
     }
@@ -8254,7 +8341,7 @@ async fn by_pointer(
             );
             // In the background it is one rung of the ladder: the ask for the mouse comes next.
             if front {
-                return Err(Did::failed(why));
+                return Err(not_sent(scratch, why));
             }
             return Ok(Pointed::Still);
         }
@@ -8569,10 +8656,14 @@ async fn run(
     let mut doubted = false;
     // Whether a "done" after a failed step was already sent back for a check.
     let mut failure_doubted = false;
+    // Whether a "done" planned without the window already waited once to see it.
+    let mut unseen_done = false;
     // Whether a placement the audit couldn't confirm was already sent back once to be inspected.
     let mut inspecting = false;
     // The last look was spoiled before anything came of it.
     let mut spoiled = false;
+    // Looks in a row the person spoiled, with a pause between them each time.
+    let mut spoils: u32 = 0;
     // The last turn, planned without the person's window, only waited for it or tried to use it:
     // the agent needs that window, so they are given longer to leave it alone.
     let mut waits = false;
@@ -8610,11 +8701,16 @@ async fn run(
         // agent's. It is taken again once they leave the window alone. While they don't, the
         // agent plans without it: what it needs may be somewhere else.
         let mut theirs = false;
-        if std::mem::take(&mut spoiled) || waits {
+        let again = std::mem::take(&mut spoiled);
+        // Whether the person's own input spoiled it: a pause or a late redraw is none of that.
+        let moved = again && matches!(ticket.standing(ctx), Ok(Standing::Moved));
+        spoils = if moved { spoils + 1 } else { 0 };
+        if again || waits {
             *turns = turns.saturating_sub(1);
-            if waits || matches!(ticket.standing(ctx), Ok(Standing::Moved)) {
+            if waits || moved {
                 match ticket.quiet(ctx, std::mem::take(&mut waits)).await {
-                    Ok(quiet) => theirs = !quiet,
+                    // Pauses too short to finish a look count as no pause at all.
+                    Ok(quiet) => theirs = !quiet || spoils > MAX_SPOILS,
                     Err(end) => return end,
                 }
             }
@@ -8625,8 +8721,7 @@ async fn run(
         if ends.passed() {
             return limit_reached(expects_reply, copy::DRIVE_TOO_LONG);
         }
-        // A pause (barge-in, or the user taking the window back) holds the loop here; Stop
-        // ends it.
+        // A pause (barge-in, or the user's Pause) holds the loop here; Stop ends it.
         match ticket.begin(ctx).await {
             Err(end) => return end,
             Ok(true) => {
@@ -8758,6 +8853,8 @@ async fn run(
         let read_screen =
             (escalate && !deep) || (placement != Placement::None && (deep || scratch.pictures));
         let look = scratch.looked.take();
+        // Whether this turn reads what an earlier look said of the window.
+        let told = look.is_some();
         // The planner and the check of its "done" both see the screen.
         let sees = [mind.role(), LlmRole::Plan, LlmRole::Deep]
             .into_iter()
@@ -9260,7 +9357,8 @@ async fn run(
                 scratch.looked = None;
                 moves.held();
                 retry_plan = true;
-                spoiled = true;
+                // The wait was the model's: no turn is spent, and the person spoiled nothing.
+                *turns = turns.saturating_sub(1);
                 continue;
             }
             Err(no) => {
@@ -9309,44 +9407,71 @@ async fn run(
         };
         // A tracked plan replaces the picture its checks get.
         let mut seen = seen;
+        // Whether a step reads the window: only the page or document the plan was made for.
+        let reads_window = !hidden
+            && (plan.actions.iter())
+                .any(|a| matches!(a.verb, Verb::Wait | Verb::Look | Verb::Find));
         // Reuse a plan after movement only if its targets still match.
         let span = match ticket.standing(ctx) {
             Ok(Standing::Current) => span,
-            // A plan that touches no window still stands on the moved view.
-            Ok(Standing::Moved) if plan.needs_no_window() => {
-                // A window-independent step still needs a valid lease.
-                if let Err(end) = ticket.rebase(ctx) {
-                    return end;
+            // A plan that uses nothing of the view still stands on the moved one.
+            Ok(Standing::Moved) if plan.needs_no_view() => {
+                match ticket.follow(ctx, &obs, reads_window).await {
+                    Ok(true) => {
+                        // A page the person goes to from here on is no step's doing.
+                        moves.held();
+                        span
+                    }
+                    // Another page or document is in front: the plan was not made for it.
+                    Ok(false) => {
+                        expected = checked_target;
+                        span.attr("outcome", json!("view_changed")).end();
+                        spoiled = true;
+                        continue;
+                    }
+                    Err(end) => return end,
                 }
-                span
             }
-            // Numbered targets and clicks at spots can be found again before anything is sent.
+            // Words, numbered targets and clicks at spots are checked on a fresh read first.
             Ok(Standing::Moved)
-                if !hidden && (observation::targeted(&plan) || track::spots(&plan)) =>
+                if !hidden && (observation::checkable(&plan) || track::spots(&plan)) =>
             {
-                let read = observe(
-                    ctx,
-                    win,
-                    goal,
-                    None,
-                    scope,
-                    wide,
-                    read_screen,
-                    sees,
-                    checked_target.as_ref(),
-                );
+                let read = async {
+                    let now = observe(
+                        ctx,
+                        win,
+                        goal,
+                        None,
+                        scope,
+                        wide,
+                        read_screen,
+                        sees,
+                        checked_target.as_ref(),
+                    )
+                    .await;
+                    // An answer can be about the pixels, which the window's text says nothing of.
+                    // What a look said of them can't be compared, so such an answer never stands.
+                    let same = match &now {
+                        Ok(now) if plan.actions.is_empty() => {
+                            !told && same_pixels(ctx, win, &obs, seen.as_deref(), now).await
+                        }
+                        _ => true,
+                    };
+                    now.map(|now| (now, same))
+                };
                 // How far the clicked spots moved in the picture.
                 let mut shift = None;
-                let holds = |now: &Result<Observed, _>| {
-                    now.as_ref().is_ok_and(|now| {
+                let holds = |now: &Result<(Observed, bool), _>| {
+                    now.as_ref().is_ok_and(|(now, same)| {
                         shift = track::shift(&plan, &obs, now, scratch.picture);
-                        shift.is_some() || observation::same_targets(&plan, &obs, now)
+                        shift.is_some() || *same && observation::same_targets(&plan, &obs, now)
                     })
                 };
                 // Discard the result if another change occurred during the read.
                 match ticket.recheck(ctx, read, holds).await {
                     // Act on the fresh read so the driver tokens are current.
-                    Ok(Some(Ok(now))) => {
+                    Ok(Some(Ok((now, _)))) => {
+                        moves.held();
                         obs.snap = now.snap;
                         obs.list = now.list;
                         if let Some(by) = shift {
@@ -9430,6 +9555,21 @@ async fn run(
             .attr("note", json!(plan.note))
             .attr("checklist", checklist_counts(checklist.as_deref()))
             .end();
+        // A "done" after a change, planned while the window was not shown, says nothing of how the change turned out: it waits once to see the window.
+        if theirs
+            && !unseen_done
+            && actions.made
+            && plan.done
+            && plan.actions.is_empty()
+            && plan.ask.is_none()
+        {
+            unseen_done = true;
+            waits = true;
+            if checking_batch {
+                claimed = Some(plan);
+            }
+            continue;
+        }
         // A "done" read from a window that changed while the model planned (a page still
         // filling in when it was read) stands on a view that is gone: it is planned again from
         // the window as it is now, a bounded number of times, never judged from the old view.
@@ -9451,6 +9591,14 @@ async fn run(
                     } else {
                         retry_plan = true;
                         history.push(CHANGED_SINCE_READ.into());
+                    }
+                    continue;
+                }
+                // The person paused the agent or used the window during the read: it is read again, and a "done" is not lost.
+                Ok(None) => {
+                    spoiled = true;
+                    if checking_batch {
+                        claimed = Some(plan);
                     }
                     continue;
                 }
@@ -9828,6 +9976,7 @@ async fn run(
                 &plan,
                 &so_far,
                 &submissions,
+                &history,
                 seen,
                 &mut traced,
             );
@@ -10049,9 +10198,12 @@ async fn run(
             }
             match ticket.standing(ctx) {
                 Ok(Standing::Current) => {}
-                Ok(Standing::Moved) if plan.needs_no_window() => {
-                    if let Err(end) = ticket.rebase(ctx) {
-                        return end;
+                Ok(Standing::Moved) if plan.needs_no_view() => {
+                    match ticket.follow(ctx, &obs, reads_window).await {
+                        Ok(true) => moves.held(),
+                        // Another page or document is in front: the next turn looks at it first.
+                        Ok(false) => break,
+                        Err(end) => return end,
                     }
                 }
                 Ok(_) => break,

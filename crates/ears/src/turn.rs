@@ -9,8 +9,8 @@
 //! - **Speech.** After `pause_ms` of unvoiced frames, go to Pause and emit
 //!   [`EarEvent::SpeechPause`] at the end of the last voiced frame. Then ask
 //!   the turn model about the last `max_turn_audio_s` of the utterance (a
-//!   *look*). A sure look (`p >= turn_threshold`) ends the turn, with a
-//!   bounded chance to resume after a brief opening phrase.
+//!   *look*). A sure look (`p >= turn_threshold`) ends the turn once
+//!   `brief_pause_ms` of silence has passed, so a pause to think is not an end.
 //! - **Pause.** A voiced frame goes back to Speech
 //!   ([`EarEvent::SpeechResume`]). An unsure look (`recheck_threshold <= p <
 //!   turn_threshold`) is followed by a second look once `recheck_ms` more
@@ -28,7 +28,7 @@
 //!
 //! The one exception is the `turn.end` trace span. Its `start_ns` is the later
 //! of the acoustic decision (look time plus measured inference time) and
-//! the frame that released the opening guard. Its attrs
+//! the frame that ended the hold. Its attrs
 //! carry `audio_t_ns` (the event's time) and `infer_ms`.
 //!
 //! Every look is traced: the `vad.speech_end` mark carries the first look
@@ -82,13 +82,11 @@ const QUIET_WINDOWS: u32 = 5;
 /// Audio since the last reset needed for a VAD reset (2 s).
 const RESET_AFTER_SAMPLES: usize = 2 * SAMPLE_RATE;
 
-/// A short utterance like "can you" can sound conclusive. Only guard the
-/// opening two seconds of a request. Single-syllable replies still go through.
-const OPENING_NS: u64 = 2_000_000_000;
+/// Single-syllable replies are never held.
 const SHORT_REPLY_NS: u64 = 480_000_000;
 /// Two brief phrases separated by this much quiet have distinct cadence.
 const PHRASE_BREAK_NS: u64 = 400_000_000;
-/// A provisional command can end the opening guard only with strong acoustic
+/// A provisional command can end the hold early only with strong acoustic
 /// support. Allow three frames to correct it and 13 frames of quiet in all.
 const CUE_CONFIDENCE: f32 = 0.8;
 const CUE_STABILITY_NS: u64 = 3 * FRAME_NS;
@@ -117,8 +115,8 @@ pub struct TurnConfig {
     pub recheck_ms: u32,
     /// Second looks per pause, at most.
     pub max_rechecks: u32,
-    /// Silence to allow after a brief opening, at most. Zero disables the
-    /// opening guard and preserves the whole audio across pauses.
+    /// Silence a sure look waits for before it ends the turn.
+    /// Zero disables the hold and preserves the whole audio across pauses.
     pub brief_pause_ms: u32,
     /// Silence after the last voiced frame that ends the turn regardless.
     pub max_silence_ms: u32,
@@ -132,9 +130,8 @@ pub struct TurnConfig {
 /// first look at 300 ms of silence skips the short pauses inside a sentence.
 /// Smart Turn says "complete" at most pauses in that speech, real mid-turn
 /// pauses included, so a sure answer needs 0.7; an unsure one (0.3..0.7) gets
-/// one more look 96 ms later, which lands at 416 ms of silence and so still
-/// scores inside the 500 ms end-of-turn budget. The first pause of a short
-/// turn can still be held while the VAD listens for a continuation.
+/// one more look 96 ms later, at 416 ms of silence.
+/// A pause to think scores as sure as the end does, so a sure answer is held to 900 ms of silence: most people go on within that time.
 impl Default for TurnConfig {
     fn default() -> Self {
         Self {
@@ -202,9 +199,7 @@ pub struct Ears {
     audio_cap: usize,
     /// Start of the entire turn, including any resumed phrases.
     speech_start: u64,
-    /// The agent can become idle as soon as it gets the barge-in event.
-    interrupted: bool,
-    /// A sure model result waiting for the end of the opening guard.
+    /// A sure model result waiting for the end of the hold.
     pending_end: Option<(u64, Duration)>,
     /// The latest provisional cue, ordered by its receipt on the audio clock.
     cue: Option<(u64, OpeningCue)>,
@@ -255,7 +250,6 @@ impl Ears {
             audio: VecDeque::new(),
             audio_cap,
             speech_start: 0,
-            interrupted: false,
             pending_end: None,
             cue: None,
             last_voiced_end: 0,
@@ -514,7 +508,6 @@ impl Ears {
     fn start_speech(&mut self, start: u64, end: u64, events: &mut Vec<EarEvent>) {
         self.state = State::Speech;
         self.speech_start = start;
-        self.interrupted = self.busy;
         self.cue = None;
         self.utterance += 1;
         self.run_start = None;
@@ -595,13 +588,12 @@ impl Ears {
         self.check_max_silence(end, events);
     }
 
-    /// Keep listening while the utterance is young, unless this is an
-    /// interruption, a very short reply or a near-certain prediction.
+    /// Keep listening through a pause to think, unless this is a very short reply or a near-certain prediction.
+    /// A cue shortens the hold.
     /// This uses the existing score. No more model calls are scheduled.
     fn complete_if_ready(&mut self, end: u64, events: &mut Vec<EarEvent>) {
         let voiced = self.last_voiced_end.saturating_sub(self.speech_start);
-        let limit = ms_to_ns(self.cfg.brief_pause_ms.min(self.cfg.max_silence_ms));
-        let mut guard = limit.min(OPENING_NS.saturating_sub(voiced));
+        let mut guard = ms_to_ns(self.cfg.brief_pause_ms.min(self.cfg.max_silence_ms));
         if let Some((t, cue)) = self.cue.filter(|(t, _)| *t <= end) {
             match cue {
                 OpeningCue::Control => guard = 0,
@@ -613,11 +605,7 @@ impl Ears {
                 _ => {}
             }
         }
-        if !self.interrupted
-            && voiced > SHORT_REPLY_NS
-            && self.last_prob < 0.99
-            && self.silence(end) < guard
-        {
+        if voiced > SHORT_REPLY_NS && self.last_prob < 0.99 && self.silence(end) < guard {
             return;
         }
         if let Some((_, infer)) = self.pending_end {

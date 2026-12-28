@@ -1705,6 +1705,7 @@ impl Core {
             },
             ShellMsg::UiStop { agent, t_ns } => PilotEvent::Stop { agent, t_ns },
             ShellMsg::UiRetryModel { agent } => PilotEvent::RetryModel { agent },
+            ShellMsg::UiPause { agent, seat } => PilotEvent::Pause { agent, seat },
             ShellMsg::UiResume { agent, .. } => PilotEvent::Resume { agent },
             ShellMsg::UiAllowForeground { agent, borrow_id } => {
                 PilotEvent::AllowForeground { agent, borrow_id }

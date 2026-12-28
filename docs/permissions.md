@@ -18,7 +18,7 @@ All four are granted to **Wingsuit.app**. Wingsuit runs cua-driver embedded insi
 
 ## Input Monitoring
 
-**Why.** Esc Esc (two presses within 400 ms) must stop every agent no matter which app is in front. Wingsuit also notices clicks and typing in the window an agent is using so it can pause that agent. Scrolling lets it know to check the new view before acting.
+**Why.** Esc Esc (two presses within 400 ms) must stop every agent no matter which app is in front. Wingsuit also notices clicks, typing and scrolling in the window an agent is using, so the agent checks the new view before acting. They don’t pause it.
 
 **What it does not do.** The event tap is listen-only: it cannot change or swallow your keys. Wingsuit uses it for Esc Esc and for "the user touched this window". It does not log what you type, and it does not keep keystrokes.
 

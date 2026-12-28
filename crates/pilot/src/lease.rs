@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use wingsuit_proto::messages::ActivityKind;
 use wingsuit_proto::screen::WindowRef;
 
 #[derive(Debug, Default)]
@@ -12,11 +13,10 @@ pub struct LeaseTable {
 
 #[derive(Debug)]
 struct Holder {
-    agent: String,
-    generation: u64,
-    viewport: u64,
-    /// The agent acted in the window, not only looked at it.
-    worked: bool,
+    agent: String,   // agent letter: A, B, …
+    generation: u64, // lease serial, a different one per acquire
+    viewport: u64,   // counts the person's input in the window since then
+    uses: u64,       // the clicks and keys among that input
 }
 
 impl LeaseTable {
@@ -34,7 +34,7 @@ impl LeaseTable {
                         agent: agent.to_owned(),
                         generation: self.serial,
                         viewport: 0,
-                        worked: false,
+                        uses: 0,
                     },
                 );
                 Ok(())
@@ -53,27 +53,30 @@ impl LeaseTable {
         self.holders.retain(|_, holder| holder.agent != agent);
     }
 
-    pub(crate) fn scrolled(&mut self, win: WindowRef) {
+    /// Frees every window `agent` holds but `win`.
+    pub fn keep_only(&mut self, agent: &str, win: WindowRef) {
+        self.holders
+            .retain(|held, holder| holder.agent != agent || *held == win);
+    }
+
+    /// The person scrolled, clicked or typed in `win`: its holder reads it again before acting.
+    pub(crate) fn touched(&mut self, win: WindowRef, kind: ActivityKind) {
         if let Some(holder) = self.holders.get_mut(&win) {
             holder.viewport = holder.viewport.wrapping_add(1);
+            // A scroll only moves what the window shows.
+            if kind != ActivityKind::Scroll {
+                holder.uses = holder.uses.wrapping_add(1);
+            }
         }
-    }
-
-    /// Its holder is about to act in `win`. From here on the user's hand there takes it back.
-    pub(crate) fn work(&mut self, win: WindowRef) {
-        if let Some(holder) = self.holders.get_mut(&win) {
-            holder.worked = true;
-        }
-    }
-
-    /// Whether `win`'s holder acted in it. A window it only looked at (the one in front when the
-    /// request came) is still the user's own.
-    pub(crate) fn worked(&self, win: WindowRef) -> bool {
-        self.holders.get(&win).is_some_and(|h| h.worked)
     }
 
     pub(crate) fn viewport(&self, win: WindowRef) -> u64 {
         self.holders.get(&win).map_or(0, |h| h.viewport)
+    }
+
+    /// How often the person clicked or typed in `win` under this lease, which can put something else in it.
+    pub(crate) fn uses(&self, win: WindowRef) -> u64 {
+        self.holders.get(&win).map_or(0, |h| h.uses)
     }
 
     /// Scrolls and repeated checks keep the same lease. A release followed by
@@ -119,11 +122,15 @@ mod tests {
         };
         leases.acquire("A", window).unwrap();
         let first = leases.generation(window).unwrap();
-        leases.scrolled(window);
+        leases.touched(window, ActivityKind::Scroll);
         leases.release("B", window);
         leases.acquire("A", window).unwrap();
         assert_eq!(leases.generation(window), Some(first));
         assert_eq!(leases.viewport(window), 1);
+        // A scroll is no use of the window, and a click is.
+        assert_eq!(leases.uses(window), 0);
+        leases.touched(window, ActivityKind::MouseDown);
+        assert_eq!((leases.viewport(window), leases.uses(window)), (2, 1));
         leases.release_all("A");
         assert_eq!(leases.generation(window), None);
         leases.acquire("A", window).unwrap();

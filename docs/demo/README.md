@@ -36,7 +36,7 @@ Compare the two windows. In a test with local Qwen 3.5 4B, the draft said 7 PM b
 
 **Check both windows.** Look for “Changes saved” in the browser. The listing and the draft should both say **The Foundry**, **80 Water Street**, **7:00 PM**. The headings should still be in the draft. The page only saves changes in your browser.
 
-**Try taking over.** Close the draft, reload the page and repeat with a fresh copy of the document. While both agents are working, click into the email and rewrite a sentence. The writer should pause while the browser finishes the update. This is a separate test from the original recording.
+**Try taking over.** Close the draft, reload the page and repeat with a fresh copy of the document. While both agents are working, click into the email and rewrite a sentence. The writer should look at the email again and keep working, and so should the browser agent. Then press Pause on the writer’s card: it should wait for Resume while the browser finishes the update. This is a separate test from the original recording.
 
 ## Launch morning
 

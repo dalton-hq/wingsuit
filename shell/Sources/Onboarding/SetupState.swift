@@ -199,7 +199,7 @@ enum SetupCopy {
             return "to read controls, click buttons and type in other apps"
         // Name the safety shortcuts that depend on global input.
         case .inputMonitoring:
-            return "to stop all agents when you press Esc twice and pause an agent when you take over"
+            return "to stop all agents when you press Esc twice and look again at a window you are using too"
         // Explain when the agent needs a picture of the window.
         case .screenRecording:
             return "to read text in windows that Accessibility cannot read"

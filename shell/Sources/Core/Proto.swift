@@ -284,15 +284,17 @@ extension PanelState {
 }
 
 struct AgentCard: Codable, Equatable {
-    var agent: String
-    var app: String
-    var win: WindowRef?
-    var title: String
-    var state: AgentState
-    var steps: [StepLine]
-    var question: PanelQuestion?
-    var retryable: Bool? = nil
-    var goal: String? = nil
+    var agent: String // agent letter: A, B, …
+    var app: String // app it works in, empty when it may not be shown
+    var win: WindowRef? // window it works in, for a jump to it
+    var title: String // window title, empty when it may not be shown
+    var state: AgentState // what it is doing now
+    var steps: [StepLine] // what it did so far, oldest first
+    var question: PanelQuestion? // open question to the user
+    var retryable: Bool? = nil // waits for a busy model, which the user may retry
+    var goal: String? = nil // short goal of the task
+    /// The run of the agent this card stands for, which Pause names. None before it starts.
+    var seat: UInt64? = nil
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -305,6 +307,7 @@ struct AgentCard: Codable, Equatable {
         try c.encodeNullable(question, forKey: .question)
         try c.encodeIfPresent(retryable, forKey: .retryable)
         try c.encodeIfPresent(goal, forKey: .goal)
+        try c.encodeIfPresent(seat, forKey: .seat)
     }
 }
 
@@ -615,6 +618,8 @@ enum ShellMsg: Codable, Equatable {
     /// `agent: nil` stops every agent.
     case uiStop(agent: String?, tNs: UInt64)
     case uiRetryModel(agent: String)
+    /// Hold one agent until the user resumes it. A late tap names an old `seat` and does nothing.
+    case uiPause(agent: String, seat: UInt64)
     /// New Resume taps always set pausedOnly. Old messages still decode without it.
     case uiResume(agent: String, pausedOnly: Bool = false)
     case uiAllowForeground(agent: String, borrowId: UInt64)
@@ -640,7 +645,7 @@ enum ShellMsg: Codable, Equatable {
     static let allTypeNames = [
         "hello", "transcript.partial", "transcript.final", "user.typed", "user.task", "user.dismiss",
         "hotkey", "user.activity", "ui.answer",
-        "ui.stop", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
+        "ui.stop", "ui.pause", "ui.resume", "ui.allow_foreground", "ui.consent", "settings.set", "ocr.result", "doctor.request",
         "ui.intent", "mic.closed", "models.request", "models.use_local", "keys.rename", "keys.set",
     ]
 
@@ -657,6 +662,7 @@ enum ShellMsg: Codable, Equatable {
         case .uiAnswer: return "ui.answer"
         case .uiStop: return "ui.stop"
         case .uiRetryModel: return "ui.retry_model"
+        case .uiPause: return "ui.pause"
         case .uiResume: return "ui.resume"
         case .uiAllowForeground: return "ui.allow_foreground"
         case .uiConsent: return "ui.consent"
@@ -713,6 +719,9 @@ enum ShellMsg: Codable, Equatable {
                            tNs: try c.decode(UInt64.self, forKey: "t_ns"))
         case "ui.retry_model":
             self = .uiRetryModel(agent: try c.decode(String.self, forKey: "agent"))
+        case "ui.pause":
+            self = .uiPause(agent: try c.decode(String.self, forKey: "agent"),
+                            seat: try c.decode(UInt64.self, forKey: "seat"))
         case "ui.resume":
             self = .uiResume(agent: try c.decode(String.self, forKey: "agent"),
                              pausedOnly: try c.decodeIfPresent(Bool.self, forKey: "paused_only") ?? false)
@@ -785,6 +794,9 @@ enum ShellMsg: Codable, Equatable {
             try c.encode(tNs, forKey: "t_ns")
         case let .uiRetryModel(agent):
             try c.encode(agent, forKey: "agent")
+        case let .uiPause(agent, seat):
+            try c.encode(agent, forKey: "agent")
+            try c.encode(seat, forKey: "seat")
         case let .uiResume(agent, pausedOnly):
             try c.encode(agent, forKey: "agent")
             if pausedOnly { try c.encode(true, forKey: "paused_only") }

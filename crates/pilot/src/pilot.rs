@@ -10,11 +10,12 @@
 //! **Single flight.** Every task first waits for every task started before it, so one request
 //! runs at a time. Within a request whose tasks span apps, one agent per app (A, B, …) works
 //! side by side, each in its own driver session with its own token, pause gate, inbox and undo
-//! log (`agents`). An agent takes a window's lease before it works there; the user's hand in a
-//! leased window pauses that agent alone. A step the app refuses
+//! log (`agents`). An agent takes a window's lease before it works there.
+//! It gives back the window it left.
+//! The user's own clicks, keys and scrolling never pause an agent.
+//! It reads a window they touched again before it acts there.
+//! A step the app refuses
 //! in the background borrows the screen only after the user's yes, and always gives it back.
-//! Voice edits and dictation take no lease, so the user's hand in that window does not pause
-//! them (tracked for later).
 //!
 //! **Focus.** Only an interactive user asking to open something can bring it forward,
 //! once the turn ends. Probes, automatic launches, parallel agents and tagged tasks use
@@ -425,6 +426,18 @@ impl Shared {
         // Under the board's lock, so the last status sent says how things are. Nothing that
         // holds `steering` publishes the board.
         board.status.changes_task = steerable(&mut lock(&self.steering)).is_some();
+        for card in &mut board.status.agents {
+            // Nobody works under this name yet, or any more.
+            let Some((seat, held)) = self.agents.at_work(&card.name) else {
+                continue;
+            };
+            // A card keeps the seat it was made for, so its Pause never reaches a later task.
+            let own = *card.seat.get_or_insert(seat);
+            // A step that shows late never hides the user's Pause, nor the Resume with it.
+            if held && own == seat && card.state == AgentState::Working {
+                card.state = AgentState::Paused;
+            }
+        }
         self.status.send_replace(board.status.clone());
     }
 
@@ -444,6 +457,7 @@ impl Shared {
         }
         status.agents.push(AgentStatus {
             name: name.to_string(),
+            seat: None,
             goal: None,
             app: String::new(),
             win: None,
@@ -682,18 +696,18 @@ struct Group {
 }
 
 struct GroupAgent {
-    name: String,
+    name: String, // agent letter: A, B, …
     /// What it is doing, lower case.
     doing: String,
-    state: AgentState,
+    state: AgentState, // the state its dot shows
     /// Its ask on the bar, and when it went up (oldest shows first).
     ask: Option<(u64, BarState)>,
-    /// The user's hand paused it: its paused bar.
+    /// The user paused it: its paused bar.
     held: Option<BarState>,
 }
 
 impl GroupAgent {
-    /// Waiting on the user, unless the user's hand paused it: then its Paused dot stays.
+    /// Waiting on the user, unless the user paused it: then its Paused dot stays.
     fn wait(&mut self) {
         if self.held.is_none() {
             self.state = AgentState::Waiting;
@@ -737,7 +751,7 @@ impl Group {
     }
 
     /// Agent `name` asks the user something: shown ahead of the summary until it moves on.
-    /// An agent the user's hand paused stays paused: its ask waits behind its paused bar and
+    /// An agent the user paused stays paused: its ask waits behind its paused bar and
     /// comes up when it is resumed.
     fn ask(&self, name: &str, bar: BarState) {
         static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -759,7 +773,7 @@ impl Group {
         self.with(name, |a| a.ask = None);
     }
 
-    /// The user's hand paused agent `name`.
+    /// The user paused agent `name`.
     fn hold(&self, name: &str, bar: BarState) {
         self.with(name, |a| {
             a.held = Some(bar);
@@ -971,7 +985,9 @@ impl AgentUi {
                 BarKind::Acting => {
                     let doing = bar.text.to_lowercase();
                     group.moved_on(&self.name);
-                    group.set(&self.name, Some(doing), Some(AgentState::Working));
+                    // A paused agent stays paused in the group's bar.
+                    let state = (!self.gate.is_paused()).then_some(AgentState::Working);
+                    group.set(&self.name, Some(doing), state);
                     self.summary(group);
                     true
                 }
@@ -979,7 +995,8 @@ impl AgentUi {
                 // bar, never one agent's bar over the group's.
                 BarKind::Thinking => {
                     let doing = bar.text.to_lowercase();
-                    group.set(&self.name, Some(doing), Some(AgentState::Working));
+                    let state = (!self.gate.is_paused()).then_some(AgentState::Working);
+                    group.set(&self.name, Some(doing), state);
                     self.summary(group);
                     true
                 }
@@ -1400,6 +1417,7 @@ impl Controller {
                 }
             },
             PilotEvent::RetryModel { agent } => self.shared.agents.retry_model(&agent),
+            PilotEvent::Pause { agent, seat } => self.pause(&agent, seat),
             PilotEvent::Resume { agent } => {
                 if self.shared.agents.is_paused(&agent) {
                     self.addressed(&agent);
@@ -1754,7 +1772,8 @@ impl Controller {
                 return false;
             }
             if self.barged || self.shared.agents.any_paused() {
-                self.resume(true);
+                // Silence ends the barge-in alone: an agent the user paused waits for a word or Resume.
+                self.resume(!text.is_empty());
             } else if self.agents_busy() {
                 // Nothing to resume: put the agent's bar back over the ack.
                 self.restore_bar();
@@ -1773,14 +1792,14 @@ impl Controller {
             }
             return false;
         }
-        // Anything else resumes the agents and runs as a new request. An agent the user took a
-        // window from stays paused.
+        // Anything else resumes the agents and runs as a new request.
+        // An agent the user paused stays paused.
         if self.barged {
             self.resume(false);
         }
         let Some(u) = utterance else { return false };
         // A fresh typed command is neither a badge answer nor permission to
-        // resume the action the user took over. Voice keeps its barge-in rules.
+        // resume the action the user paused. Voice keeps its barge-in rules.
         if source != Source::Voice {
             for name in self.shared.agents.supersede_waits(&self.shared.asks) {
                 self.mark_stopped(&name);
@@ -1994,7 +2013,7 @@ impl Controller {
         if let Some(g) = self.shared.group() {
             self.shared.bar(g.bar());
         } else if let Some(held) = agents.live().into_iter().find(|n| agents.is_held(n)) {
-            // The user's hand still holds it: the bar says so, never its last step.
+            // The user still holds it: the bar says so, never its last step.
             let app = self.shared.agent_app(&held);
             self.shared
                 .bar(bar_paused(&held, &copy::paused(&held, &app)));
@@ -2013,54 +2032,41 @@ impl Controller {
         self.shared.agents.send(agent, input);
     }
 
-    /// The user's own mouse and keys. A click answers "Show me". Otherwise, in a window an
-    /// agent works in, they take it back (spec §7.4). The
-    /// agent pauses ("Agent B paused in Numbers") until Resume. The other agents go on. A
-    /// window no agent holds is the user's own business, and so is one an agent has only looked
-    /// at: the user goes on working where they asked from, and the agent reads it again.
+    /// The user's own mouse and keys never pause an agent.
+    /// An agent in the same window reads it again before it acts there.
     fn activity(&mut self, win: WindowRef, kind: ActivityKind) {
-        // Wheel and momentum events are observation changes. Keep the lease,
-        // refresh the target before input, and leave any manual hold intact.
+        lock(&self.shared.agents.leases()).touched(win, kind);
+        // Scrolling past a window is not turning to its agent.
         if kind == ActivityKind::Scroll {
-            lock(&self.shared.agents.leases()).scrolled(win);
             return;
         }
-        {
-            // Working in an agent's window is looking at that agent.
-            let looked = lock(&self.shared.last_agents)
-                .iter()
-                .find(|a| self.shared.agent_win(a) == Some(win))
-                .cloned();
-            if let Some(agent) = looked {
-                self.addressed(&agent);
-            }
+        // Working in an agent's window is looking at that agent.
+        let looked = lock(&self.shared.last_agents)
+            .iter()
+            .find(|a| self.shared.agent_win(a) == Some(win))
+            .cloned();
+        if let Some(agent) = looked {
+            self.addressed(&agent);
         }
-        let Some(holder) = self.shared.agents.holder(win) else {
-            return;
-        };
-        {
-            let leases = self.shared.agents.leases();
-            let mut leases = lock(&leases);
-            // While the agent has its window in front for a moment, keys and clicks meant for the
-            // person's own app land there. They change the view and never take the window back.
-            if !leases.worked(win) || self.shared.agents.has_screen(&holder) {
-                leases.scrolled(win);
-                return;
-            }
-        }
-        if !self.shared.agents.hold(&holder) {
+    }
+
+    /// The panel's Pause: `agent` waits ("Agent B paused in Numbers") until Resume.
+    /// The others go on. `seat` is the one its card was made for.
+    fn pause(&mut self, agent: &str, seat: u64) {
+        // Finished, stopped or already held: nothing to pause.
+        if !self.shared.agents.hold(agent, seat) {
             return;
         }
         self.shared
             .tracer
-            .mark(names::TAKEOVER, None, Some(&holder), json!({"kind": kind}));
-        self.shared.agent_state(&holder, AgentState::Paused);
-        let app = self.shared.agent_app(&holder);
-        let paused = bar_paused(&holder, &copy::paused(&holder, &app));
+            .mark(names::AGENT_PAUSED, None, Some(agent), json!({}));
+        self.shared.agent_state(agent, AgentState::Paused);
+        let app = self.shared.agent_app(agent);
+        let paused = bar_paused(agent, &copy::paused(agent, &app));
         match self.shared.group() {
             // An ask of another agent still outranks it.
             Some(g) => {
-                g.hold(&holder, paused);
+                g.hold(agent, paused);
                 self.shared.bar(g.bar());
             }
             None => self.shared.bar(paused),
@@ -2632,7 +2638,8 @@ impl Turn {
         // window the person already had changes its title while it loads, and can settle back
         // on the very title it had (the same page, asked again).
         let mut touched: Vec<WindowRef> = Vec::new();
-        let mut windows = before.to_owned();
+        let mut before = before.to_owned();
+        let mut windows = before.clone();
         let site = page.host().split('.').next().unwrap_or("");
         // Tabs Wingsuit opened lately for this very page: whatever their title says, each is
         // checked, and is the page while it shows where it was verified or a page within it.
@@ -2645,9 +2652,24 @@ impl Turn {
         // A warm tab can appear in tens of milliseconds. Back off while the
         // site loads so a slow network doesn't keep the driver busy.
         let mut poll_ms = 40;
-        loop {
+        'look: loop {
             if !self.checkpoint().await {
                 return Err(StepOutcome::Cancelled);
+            }
+            // After a pause the page is looked for among the windows as they are now.
+            if presentation.has_changed().unwrap_or(false) {
+                presentation.borrow_and_update();
+                windows = windows_for(
+                    &self.shared,
+                    self.cancel(),
+                    page.browser.as_ref().map(|b| b.bundle_id.as_str()),
+                )
+                .await
+                .map_err(|err| err.map_or(StepOutcome::Cancelled, |_| failed()))?;
+                // A window the person opened during the pause is not one this page opened.
+                if !opened {
+                    before.clone_from(&windows);
+                }
             }
             // A prompt that came up while the page opened may be the open's own: the user
             // answers it first. One already up before (another app's consent) is not this
@@ -2768,7 +2790,10 @@ impl Turn {
                     let url = tokio::select! {
                         biased;
                         () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
-                        _ = presentation.changed() => return Err(StepOutcome::Cancelled),
+                        _ = presentation.changed() => {
+                            presentation.mark_changed();
+                            continue;
+                        }
                         address=self.ctx.driver.browser_address(win)=>address,
                     };
                     // Native URL metadata can be absent. If AX already saw
@@ -2857,8 +2882,12 @@ impl Turn {
                     s = self.ctx.driver.page_snapshot(&self.ctx.session,win.win) => s,
                 };
                 if rechecking_title == Some(win.win) {
-                    if self.cancel().is_cancelled() || presentation.borrow().has_changed() {
+                    if self.cancel().is_cancelled() {
                         return Err(StepOutcome::Cancelled);
+                    }
+                    // A pause leaves this read behind.
+                    if presentation.has_changed().unwrap_or(false) {
+                        continue 'look;
                     }
                     if !drive::edit::leased(&self.ctx, win.win)
                         || !snap
@@ -3001,7 +3030,10 @@ impl Turn {
                         && tokio::select! {
                             biased;
                             () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
-                            _ = presentation.changed() => return Err(StepOutcome::Cancelled),
+                            _ = presentation.changed() => {
+                                presentation.mark_changed();
+                                continue;
+                            }
                             result = opener.window_exposed(&win) => result.map_err(|_| failed())?,
                         };
                     if !exposed {
@@ -3009,7 +3041,7 @@ impl Turn {
                             page.host(),
                             web::Browser::of(self.ctx.driver.as_ref(), &win).as_ref(),
                         );
-                        web::reveal_page(
+                        let shown = web::reveal_page(
                             &self.ctx,
                             opener.as_ref(),
                             &win,
@@ -3017,7 +3049,16 @@ impl Turn {
                             self.utterance,
                             &label,
                         )
-                        .await?;
+                        .await;
+                        match shown {
+                            Ok(_) => {}
+                            // Only a pause got in the way: the page is checked again after it.
+                            Err(StepOutcome::Cancelled) if !self.cancel().is_cancelled() => {
+                                presentation.mark_changed();
+                                continue;
+                            }
+                            Err(out) => return Err(out),
+                        }
                     }
                 }
                 // Bind subsequent reads to the actual verified destination after
@@ -3259,6 +3300,8 @@ impl Turn {
         )
         .await;
         drop(steering);
+        // A paused agent's bars are dropped, so what this one has to tell waits for Resume.
+        self.checkpoint().await;
         // Only the request's first loop may share it.
         *lock(&self.split) = match &driven.end {
             drive::DriveEnd::Split(shares) => Split::Handed(shares.clone()),
@@ -3479,6 +3522,10 @@ impl Turn {
         if drive::asks_first(&self.ctx, app).await {
             crate::confirm::direct(&self.ctx, self.utterance, RiskCategory::Other).await?;
         }
+        // A paused agent opens nothing until it is resumed.
+        if !self.checkpoint().await {
+            return Err(StepOutcome::Cancelled);
+        }
         let opened = tokio::select! {
             biased;
             () = self.cancel().cancelled() => return Err(StepOutcome::Cancelled),
@@ -3517,6 +3564,8 @@ impl Turn {
         if self.task.is_none() {
             self.shared.agents.start_user_turn(seat_id);
         }
+        // Its card was made before it had a seat, and can be paused from here on.
+        self.shared.board(|_| {});
         ctx.llm = self.ctx.llm.clone();
         ctx.capture = self.ctx.capture.clone();
         ctx.hand_off = ctx.llm.is_some();
@@ -3621,7 +3670,8 @@ impl Turn {
     /// whatever happens, a Stop or a panic included. One lend at a time: another agent's
     /// foreground step ends first, and the agent's line says whom it waits for meanwhile
     /// (`doing` again after). `None` when stopped or permission was withdrawn while waiting.
-    /// `Err` when the screen could not be lent.
+    /// `Err` when the screen could not be lent, or the person used `win` or paused the agent
+    /// meanwhile: `work` was chosen for the window as it was before.
     async fn in_front<T>(
         &self,
         win: WindowRef,
@@ -3629,6 +3679,10 @@ impl Turn {
         work: impl std::future::Future<Output = T>,
     ) -> Option<Result<T, String>> {
         let name = self.name().to_string();
+        let gate = self.ctx.gate.watch();
+        // Counts the person's input in the window.
+        let viewport = || lock(&self.ctx.leases).viewport(win);
+        let shown = viewport();
         let line = lock(&self.ui.line).clone();
         let mut waited = false;
         let turn = self
@@ -3648,6 +3702,14 @@ impl Turn {
                 .set_line(line, StepStatus::Active, Some(doing.to_string()), None);
         }
         let _turn = turn?;
+        // Only a Stop ends the agent here. After a pause or the person's own input it looks again.
+        if !self.cancel().is_cancelled()
+            && (viewport() != shown
+                || self.ctx.gate.is_paused()
+                || gate.has_changed().unwrap_or(true))
+        {
+            return Some(Err(copy::DRIVE_VIEW_MOVED.into()));
+        }
         // The user may have withdrawn access while another agent had the screen.
         if !self.input_allowed(win) {
             return None;
@@ -3878,6 +3940,10 @@ impl drive::DriveHost for PanelHost<'_> {
                 .await,
             Leased::Yes
         );
+        // The agent works in one window at a time: the one it came from is free again.
+        if acquired {
+            self.turn.shared.agents.keep_only(self.turn.name(), win.win);
+        }
         acquired
     }
 
@@ -4155,6 +4221,7 @@ impl drive::DriveHost for PanelHost<'_> {
             .await
         {
             Some(Ok(out)) => out,
+            Some(Err(why)) if why == copy::DRIVE_VIEW_MOVED => drive::FieldResult::Moved,
             Some(Err(_)) => drive::FieldResult::Failed(copy::BACKGROUND_TYPING),
             None => drive::FieldResult::Cancelled,
         }
@@ -4585,7 +4652,7 @@ fn done_bar(rest: &BarState) -> BarState {
 mod tests {
     use super::*;
 
-    /// Re-review N1: the user's hand pauses an agent just before its ask to borrow the screen
+    /// Re-review N1: the user pauses an agent just before its ask to borrow the screen
     /// goes up. The ask never replaces the paused bar or the Paused dot; it comes up on resume.
     #[test]
     fn a_borrow_ask_after_a_hold_waits_behind_the_paused_bar() {
