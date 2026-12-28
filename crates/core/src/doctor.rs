@@ -645,6 +645,11 @@ pub async fn picker_check(cfg: &Config) -> Check {
     let at = where_(&m.picker_endpoint);
     match systemone_health(cfg, &m.picker_endpoint, &m.picker_model).await {
         Ok(()) => Check::pass("picker", format!("{} answers at {at}", m.picker_model)),
+        // It leaves memory when nothing asks it, and Wingsuit starts it for Always listening.
+        Err(why) if !cfg.asks_picker() && is_loopback_url(&m.picker_endpoint) => Check::pass(
+            "picker",
+            format!("{at} {why}; only Always listening needs it"),
+        ),
         Err(why) if PACKAGED => Check::warn("picker", format!("{at} {why}"), OPTIONAL_KEV),
         Err(why) => Check::fail("picker", format!("{at} {why}"), FIX_MODELS_UP),
     }

@@ -67,7 +67,7 @@ printf '#!/bin/bash\nexit 0\n' > "$WORK/bin/uv"
 printf '#!/bin/bash\necho Darwin arm64\n' > "$WORK/bin/uname"
 cat > "$KEV_HOME/.venv/bin/python" <<'EOF'
 #!/bin/bash
-printf '%s\n' "$@"
+printf '%s\n' "$@" "allocators: $PYTHONMALLOC $MallocSpaceEfficient"
 EOF
 chmod +x "$WORK/bin/uv" "$WORK/bin/uname" "$KEV_HOME/.venv/bin/python"
 unset KEV_BACKEND KEV_DTYPE KEV_TEMPERATURE KEV_LORA_SCALE KEV_MERGE
@@ -76,6 +76,7 @@ port="$(free_port)"
 out="$(KEV_MODEL=jaredpalmer/kev-0.8b WINGSUIT_KEV_SPEECH=1 "$KEV_SH" --foreground "$port")"
 grep -Fxq "$ROOT/models/speech/speech_server.py" <<<"$out" || fail "missing speech server"
 grep -Fxq "$port" <<<"$out" || fail "missing port"
+grep -Fxq "allocators: malloc 1" <<<"$out" || fail "freed memory is not handed back"
 ok "uses the trained speech guard with local Kev 0.8B"
 for model in jaredpalmer/kev-4b custom/checkpoint; do
   out="$(KEV_MODEL="$model" "$KEV_SH" --foreground "$port")"

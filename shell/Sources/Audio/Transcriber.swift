@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import Foundation
 import Speech
@@ -383,6 +384,11 @@ final class Transcriber: @unchecked Sendable {
         jobs.run { [self] in await warm(install: true, ifCurrent: id) }
     }
 
+    /// App names as people say them: "T3 Code (Beta)" is "T3 Code".
+    static func spokenNames(_ apps: [String]) -> [String] {
+        apps.map { $0.prefix { $0 != "(" }.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
     /// Installs the locale's model on first run (unless `install` is false: then a missing model is a
     /// failure), then prepares one analyzer so the first utterance is fast. Safe to call again after a
     /// failure.
@@ -416,6 +422,12 @@ final class Transcriber: @unchecked Sendable {
             }
             let analyzer = SpeechAnalyzer(modules: [module],
                                           options: .init(priority: .userInitiated, modelRetention: .processLifetime))
+            // An unusual app name ("T3 Code") is heard wrong unless the model is told to expect it.
+            let context = AnalysisContext()
+            let open = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+            context.contextualStrings = [.general: Self.spokenNames(open.compactMap(\.localizedName))]
+            // Speech still works without the names.
+            try? await analyzer.setContext(context)
             try await analyzer.prepareToAnalyze(in: format)
             let (stream, input) = AsyncStream.makeStream(of: AnalyzerInput.self)
             let reader = Task { [weak self] in

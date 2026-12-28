@@ -14,7 +14,7 @@ cp models/kev.sh "$res/models/"
 speech="$res/models/speech"
 mkdir -p "$speech/weights"
 cp models/speech/{KEV-LICENSE,NOTICE.md} "$speech/"
-cp models/speech/{assets,audience,entry,guard,linguistic,linkage,listener,network,phrasing,policy,speech_server,turns}.py "$speech/"
+cp models/speech/{assets,audience,entry,guard,linguistic,linkage,listener,network,phrasing,policy,slim,speech_server,turns}.py "$speech/"
 python3 -B - "$speech/weights" <<'PY'
 import sys
 from pathlib import Path

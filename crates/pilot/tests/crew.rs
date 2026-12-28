@@ -488,6 +488,49 @@ async fn asking_for_agents_in_so_many_words_is_a_request_never_text_to_type() {
     );
 }
 
+/// The run of agent `name` its card stands for, once it has started.
+fn seat_of(p: &P, name: &str) -> Option<u64> {
+    status(p).agents.iter().find(|a| a.name == name)?.seat
+}
+
+/// Paused while it is still starting, an agent opens nothing and plans nothing, and its card keeps saying it is paused.
+/// The other agent goes on.
+#[tokio::test(start_paused = true)]
+async fn an_agent_paused_while_it_starts_waits_for_resume() {
+    use wingsuit_pilot::events::PilotEvent;
+    const JAZZ: &str = "put on some jazz in Spotify";
+    // Each case: whether the pause comes once its app is already being opened.
+    for opening in [false, true] {
+        let (p, brain) = harness(
+            Brain::new()
+                .shares(&[(Some("Notes"), GROCERIES), (Some("Spotify"), JAZZ)])
+                .word(GROCERIES, "milk")
+                .word(JAZZ, "jazz"),
+        );
+        // Looking the app up takes a moment, in which the agent can be paused.
+        p.fake.set_latency_for("list_apps", ms(500));
+        let opened = || p.fake.calls().iter().any(|c| c.method() == "open_app");
+        submit(&p, "write a grocery list in Notes and put on some jazz").await;
+        until(|| seat_of(&p, "B").is_some() && opened() == opening).await;
+        let pause = PilotEvent::Pause {
+            agent: "B".into(),
+            seat: seat_of(&p, "B").unwrap(),
+        };
+        send(&p, pause).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+
+        assert_eq!(opened(), opening);
+        assert!(!brain.goals().contains(&JAZZ.to_string()), "planned");
+        let states: Vec<_> = cards(&p).into_iter().map(|(_, _, state)| state).collect();
+        assert_eq!(states[1], AgentState::Paused, "opening {opening}");
+        assert_eq!(typed_in(&p.fake), [(NOTES, "milk".to_string())]);
+
+        send(&p, PilotEvent::Resume { agent: "B".into() }).await;
+        idle(&p).await;
+        assert!(typed_in(&p.fake).contains(&(SPOTIFY, "jazz".to_string())));
+    }
+}
+
 /// One share is no split: the second part needs what the first one finds, and the agent keeps
 /// the whole request.
 #[tokio::test(start_paused = true)]

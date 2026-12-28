@@ -147,7 +147,7 @@ pub(super) async fn find(
     win: &WindowInfo,
     obs: &Observed,
     act: &Act,
-    scratch: &mut Scratch,
+    shown: &mut Option<ReadView>, // where the places go for the next turn
 ) -> Did {
     let words = act.text.as_deref().unwrap_or_default().trim();
     if words.is_empty() {
@@ -162,6 +162,10 @@ pub(super) async fn find(
         Some(text) => text,
         None => {
             let snap = match read_window(ctx, win, obs.page).await {
+                // The tab went to another page after the turn saw it, and that one is not asked about.
+                Ok(snap) if obs.page && !observation::same_document(&obs.snap, &snap, true) => {
+                    return Did::ok(OVERTAKEN).looking();
+                }
                 Ok(snap) if obs.page => embedded::page(&snap, &obs.hidden).0,
                 Ok(snap) => snap,
                 Err(e) => return Did::failed(e.to_string()),
@@ -190,7 +194,7 @@ pub(super) async fn find(
             guided: false,
         };
     }
-    scratch.shown_next = Some(ReadView {
+    *shown = Some(ReadView {
         tag: "found",
         path: format!("what {} says", win.win.window_id),
         heading: format!(

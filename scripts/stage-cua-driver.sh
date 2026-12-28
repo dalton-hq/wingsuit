@@ -45,6 +45,9 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 export CARGO_TARGET_DIR="$cache/target"
 # Keep local paths out of the distributed binary.
 export RUSTFLAGS="--remap-path-prefix=$cache=/src/cua --remap-path-prefix=$HOME=/build"
+# Two dependencies build Swift packages, which leftover Command Line Tools files can break.
+swiftc="$(scripts/swift-clt.sh "$work")"
+if [[ -n $swiftc ]]; then export SWIFT_EXEC="$swiftc" SWIFT_EXEC_MANIFEST="$swiftc"; fi
 # CI checks an in-memory mouse event and builds the CLI without installing it.
 if [[ $1 == --test ]]; then
   cargo test --locked --manifest-path "$src/Cargo.toml" -p platform-macos --lib wingsuit_preserves_mouse_event_time

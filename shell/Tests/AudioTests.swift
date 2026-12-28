@@ -380,6 +380,10 @@ func audioTests() {
         expect(!t.finalize(), "turn end cannot leak into the next hold")
     }
 
+    test("speech input is told the open apps' names as people say them") {
+        expectEqual(Transcriber.spokenNames(["T3 Code (Beta)", "Notes", "", "(Beta)"]), ["T3 Code", "Notes"])
+    }
+
     test("speech input cancellation retires a partial and late callbacks cannot reuse its number") {
         var a = TranscriptAssembler()
         expectEqual(a.result(text: "open", isFinal: false, endSec: 0.1), .partial(utterance: 1, text: "open"))

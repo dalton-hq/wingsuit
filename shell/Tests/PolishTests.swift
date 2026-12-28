@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import Foundation
+import QuartzCore
 import SwiftUI
 
 // The polish pass: text readable on any wallpaper, a stop on the pill whenever Wingsuit works,
@@ -12,6 +14,22 @@ private func ratio(_ ink: RGBA, on fill: RGBA?, _ appearance: Appearance, over w
     let glass = Contrast.over(Palette.of(appearance).tint, wall)
     let surface = fill.map { Contrast.over($0, glass) } ?? glass
     return Contrast.ratio(Contrast.over(ink, surface), surface)
+}
+
+/// `view` laid out in a window that is never shown.
+@MainActor private func offscreen(_ view: some View) -> (NSWindow, NSView) {
+    let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 40, height: 40), styleMask: .borderless,
+                          backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    let host = NSHostingView(rootView: view)
+    window.contentView = host
+    host.layoutSubtreeIfNeeded()
+    return (window, host)
+}
+
+/// The views under `view` whose layer runs a loop.
+@MainActor private func loopingViews(in view: NSView) -> [NSView] {
+    view.subviews.flatMap { ($0.layer?.animation(forKey: MarkLoop.key) == nil ? [] : [$0]) + loopingViews(in: $0) }
 }
 
 func polishTests() {
@@ -317,13 +335,69 @@ func polishTests() {
 
     // MARK: Alive, not busy
 
-    test("the acting mark breathes slowly and softly; still under Reduce Motion or in snapshots") {
-        let samples = stride(from: 0.0, through: 4.0, by: 0.01).map { Breath.opacity(at: $0) }
-        expectEqual(samples.min()!, Breath.low, accuracy: 0.01)
-        expectEqual(samples.max()!, 1, accuracy: 0.01)
-        expect(Breath.low >= 0.55, "never fades out: \(Breath.low)")
-        expect(Breath.period >= 1.6 && Breath.period <= 3, "slow: \(Breath.period) s")
-        expectEqual(Breath.opacity(at: nil), 1, "still")
+    test("the acting mark breathes slowly and softly") {
+        let breath = MarkLoop.breath.animation(at: 0)
+        expectEqual(breath.keyPath, "opacity")
+        expectEqual(breath.fromValue as? Double, 1)
+        let low = breath.toValue as? Double ?? 0
+        expect(low >= 0.55 && low < 0.8, "never fades out: \(low)")
+        expect(breath.autoreverses, "back up as softly as down")
+        expect(MarkLoop.breath.cycle >= 1.6 && MarkLoop.breath.cycle <= 3, "slow: \(MarkLoop.breath.cycle) s")
+        expectEqual(breath.duration * 2, MarkLoop.breath.cycle, accuracy: 0.001)
+    }
+
+    test("a loop never ends and picks up where the clock is, so a redraw does not jump") {
+        for loop in [MarkLoop.breath, .spin] {
+            let start = loop.animation(at: 0)
+            expectEqual(start.repeatCount, .infinity)
+            expect(!start.isRemovedOnCompletion, "survives a hidden window")
+            expectEqual(start.timeOffset, 0, accuracy: 0.001)
+            expectEqual(loop.animation(at: loop.cycle * 7.25).timeOffset, loop.cycle / 4, accuracy: 0.001)
+        }
+        let spin = MarkLoop.spin.animation(at: 0)
+        expectEqual(spin.duration, MarkLoop.spin.cycle, accuracy: 0.001)
+        // A layer's y axis points up, so a clockwise turn is a negative one.
+        expectEqual((spin.toValue as? Double ?? 0) - (spin.fromValue as? Double ?? 0), -2 * .pi, accuracy: 0.001)
+    }
+
+    test("a looping mark turns about its middle, fills its frame and lets clicks through to the pill") {
+        MainActor.assumeIsolated {
+            for side in [13.0, 20.0] {
+                let (window, host) = offscreen(LoopingMark(loop: .spin) { Circle() }.frame(width: side, height: side))
+                guard let turning = loopingViews(in: host).first, let layer = turning.layer,
+                      let drawn = turning.subviews.first else {
+                    return expect(false, "no looping view at \(side) pt")
+                }
+                expectEqual(drawn.frame.size, CGSize(width: side, height: side))
+                func middle() -> CGPoint {
+                    drawn.layer!.convert(CGPoint(x: drawn.bounds.midX, y: drawn.bounds.midY), to: host.layer)
+                }
+                let still = middle()
+                // In a window on screen AppKit moves a layer's anchor back to its corner.
+                for anchor in [CGPoint(x: 0, y: 0), CGPoint(x: 0.5, y: 0.5), CGPoint(x: 1, y: 1)] {
+                    layer.anchorPoint = anchor
+                    layer.transform = CATransform3DMakeRotation(1, 0, 0, 1)
+                    expectEqual(middle().x, still.x, accuracy: 0.01)
+                    expectEqual(middle().y, still.y, accuracy: 0.01)
+                    layer.transform = CATransform3DIdentity
+                }
+                expect(host.hitTest(CGPoint(x: host.bounds.midX, y: host.bounds.midY)).map { $0 === host } ?? true,
+                       "clicks reach the pill")
+                window.contentView = nil
+            }
+        }
+    }
+
+    test("the spinner and the acting mark stand still in snapshots, and move on their own otherwise") {
+        MainActor.assumeIsolated {
+            for mark in [AnyView(Spinner()), AnyView(ActingMark())] {
+                let still = offscreen(mark.frame(width: 13, height: 13).environment(\.motion, false))
+                expect(loopingViews(in: still.1).isEmpty, "a still mark has no loop")
+                guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { continue }
+                let moving = offscreen(mark.frame(width: 13, height: 13))
+                expectEqual(loopingViews(in: moving.1).count, 1)
+            }
+        }
     }
 
     // MARK: Spacing on the 4 pt grid

@@ -96,6 +96,8 @@ echo "kev.sh: uv sync --extra serve"
 
 SPEECH_DIR="$(cd "$(dirname "$0")" && pwd -P)/speech"
 cd "$KEV_HOME"
+# Python and macOS otherwise hold on to memory the server freed: about 100 MB after loading.
+export PYTHONMALLOC=malloc MallocSpaceEfficient=1
 CMD=(.venv/bin/python -m kev.serve --run "$KEV_MODEL" --port "$PORT")
 # Serve custom checkpoints, backend overrides and 4B exactly as upstream.
 if [[ "$KEV_MODEL" == jaredpalmer/kev-0.8b && ${WINGSUIT_KEV_SPEECH:-1} == 1 &&

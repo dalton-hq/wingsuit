@@ -479,6 +479,8 @@ final class AppController: NSObject {
         inputTap.stop()
         connection.close()
         launcher.terminate()
+        // Last, because it may take a moment: the mic and the keys are off by now.
+        KevModel.shared.quit()
     }
 
     private func refreshSetupModel() {
