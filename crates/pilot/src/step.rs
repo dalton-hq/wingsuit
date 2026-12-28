@@ -8,7 +8,7 @@
 //! Stop. Once dispatched it is never retried automatically. A second stale element means
 //! nothing landed: the loop looks again and plans afresh.
 //!
-//! A pause (barge-in, or the user taking the window back) holds the step before its commit point, both at the start and after the last read.
+//! A pause (barge-in, or the user's Pause) holds the step before its commit point, both at the start and after the last read.
 //! A paused step redraws its ghost cursor on resume.
 //! A step whose cursor was drawn more than half its TTL ago refreshes it too, so the cursor is on screen when the action lands.
 //!
@@ -526,7 +526,7 @@ async fn attempt(
         } => before,
     };
 
-    // 9. A pause (barge-in or the user taking the window back) still holds the step
+    // 9. A pause (barge-in or the user's Pause) still holds the step
     // before the commit point. There is no timed wait.
     // Whether the step was held by a pause: the cursor's TTL may have run out meanwhile.
     let mut held = false;
@@ -552,7 +552,7 @@ async fn attempt(
                     running = app_running(ctx, &target.label) => was_running = Some(running),
                 }
             }
-            // A user who took over may have scrolled during the pause.
+            // The user may have scrolled during the pause.
             // Never count that movement toward this instruction.
             if viewport.is_some() {
                 viewport = scroll_position(ctx, win, &target).await;
@@ -682,6 +682,9 @@ async fn attempt(
     // at the top of a fixed list) must never put a risky action on another row.
     let may_refind = class == ActionClass::Safe;
 
+    // A page the person goes to after this is not the action's doing.
+    let uses = viewport::uses(ctx, win);
+
     // 11–12. Act; one re-snapshot and retry on a stale element, then ask.
     let mut current = target;
     let mut lost_scroll = None;
@@ -795,6 +798,7 @@ async fn attempt(
                     effect,
                     before_png: before_png.as_deref(),
                     menu: current.menu.is_some().then(|| windows_before.take()),
+                    uses,
                 },
             )
             .await;
@@ -1673,20 +1677,21 @@ enum Check<'a> {
 
 /// What landed, for the check.
 struct Acted<'a> {
-    action: ActionKind,
+    action: ActionKind, // what was done
     /// Binds any delayed check of a possible send to this observation.
     submission: Option<(&'a crate::drive::observation::Ticket, &'a Element)>,
     /// A whole value written with `set_value` (`set`): the check reads the value back.
     value: bool,
-    page: bool,
-    viewport: Option<ScrollPosition>,
-    lost_scroll: Option<&'a scroll::ReceiptGuard>,
-    target: &'a Target,
-    effect: Effect,
+    page: bool,                                    // it acted on a link of a web page
+    viewport: Option<ScrollPosition>,              // where the view was before a scroll
+    lost_scroll: Option<&'a scroll::ReceiptGuard>, // set when a scroll's receipt never came
+    target: &'a Target,                            // what it was done to
+    effect: Effect,                                // what the driver says it did
     /// The window's pixels before the action, when this agent may take them.
     before_png: Option<&'a [u8]>,
     /// For a menu command: the app's window ids before the press, when they could be read.
     menu: Option<Option<Vec<u32>>>,
+    uses: u64, // the person's clicks and keys in the window until the action
 }
 
 /// The ids of app `pid`'s windows on screen, sorted; `None` when they cannot be read.
@@ -1717,19 +1722,23 @@ async fn windows_moved(ctx: &AgentCtx, win: &WindowInfo, before: &Option<Vec<u32
 /// A browser often acknowledges a click well before the next page loads. A
 /// focus ring, a disappearing toolbar and unrelated pixel changes prove
 /// nothing. Poll only the leased window, and never dispatch the click again.
+/// `None` too once the person clicked or typed there: the page may be one they went to.
 async fn link_destination(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
     before: &WindowSnapshot,
+    uses: u64, // the person's clicks and keys there until the click
 ) -> Option<WindowSnapshot> {
     let old = crate::web::page_address(before, win)?;
+    let ours =
+        || !ctx.gate.is_paused() && edit::leased(ctx, win.win) && viewport::uses(ctx, win) == uses;
     let read = async {
         for delay in [0, 60, 100, 180, 300, 480, 550] {
             if delay > 0 {
                 sleep(Duration::from_millis(delay)).await;
             }
-            if ctx.gate.is_paused() || !edit::leased(ctx, win.win) {
+            if !ours() {
                 break;
             }
             let Ok(next) = read_snapshot(ctx, win.win, intent, true).await else {
@@ -1738,8 +1747,7 @@ async fn link_destination(
             if next.info.win != win.win
                 || next.info.bundle_id != win.bundle_id
                 || !sysprompt::usable(&next.info)
-                || ctx.gate.is_paused()
-                || !edit::leased(ctx, win.win)
+                || !ours()
             {
                 break;
             }
@@ -1761,15 +1769,18 @@ async fn link_destination(
 
 /// The page after a link click that kept its address, when the click changed the document in
 /// place (a tab, the next step of an exercise): the diff a button on the page is held to.
-/// `None` when paused, off the lease, in another window, or when nothing changed.
+/// `None` when paused, off the lease, in another window, used by the person since, or when nothing
+/// changed.
 async fn changed_in_place(
     ctx: &AgentCtx,
     win: &WindowInfo,
     intent: &Intent,
     before: &WindowSnapshot,
+    uses: u64, // the person's clicks and keys there until the click
 ) -> Option<WindowSnapshot> {
     let old = crate::web::page_address(before, win)?;
-    let ours = || !ctx.gate.is_paused() && edit::leased(ctx, win.win);
+    let ours =
+        || !ctx.gate.is_paused() && edit::leased(ctx, win.win) && viewport::uses(ctx, win) == uses;
     if !ours() {
         return None;
     }
@@ -1995,9 +2006,9 @@ async fn check_action(
         Check::Window(before)
             if acted.page && acted.action == ActionKind::Click && acted.target.role == "AXLink" =>
         {
-            seen_after = link_destination(ctx, win, intent, before).await;
+            seen_after = link_destination(ctx, win, intent, before, acted.uses).await;
             if seen_after.is_none() {
-                seen_after = changed_in_place(ctx, win, intent, before).await;
+                seen_after = changed_in_place(ctx, win, intent, before, acted.uses).await;
             }
             let moved = seen_after.is_some();
             (moved, Some(moved))

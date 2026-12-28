@@ -114,6 +114,7 @@ ok "the distribution executable and local update helper use separate entitlement
 models="$dist/Wingsuit.app/Contents/Resources/models"
 cmp -s "$ROOT/models/kev.sh" "$models/kev.sh" || fail "app missing the Kev launcher"
 cmp -s "$ROOT/models/speech/speech_server.py" "$models/speech/speech_server.py" || fail "missing Kev speech server"
+cmp -s "$ROOT/models/speech/slim.py" "$models/speech/slim.py" || fail "missing Kev memory savings"
 PYTHONPATH="$models/speech" python3 -B -c 'import assets; [assets.verified(k) for k in assets.FILES]'
 ok "the signed app includes the Kev launcher, speech server and verified model assets"
 

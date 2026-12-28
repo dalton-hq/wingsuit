@@ -7,11 +7,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use serde_json::json;
 use wingsuit_eyes::diff::diff;
 use wingsuit_eyes::pixels::change_fraction;
 use wingsuit_hands::DriverError;
 use wingsuit_proto::messages::{BarButton, BarState, CoreMsg};
 use wingsuit_proto::screen::{Element, WindowInfo, WindowSnapshot};
+use wingsuit_trace::names;
 
 use crate::agent::AgentCtx;
 use crate::copy;
@@ -143,8 +145,11 @@ pub async fn capture(ctx: &AgentCtx, win: &WindowInfo) -> Option<Vec<u8>> {
     if !may_capture(ctx, win) || ctx.capture.is_blocked() {
         return None;
     }
+    let span = ctx.tracer.start(names::DRIVER_CAPTURE).agent(&ctx.name);
     let shot = ctx.driver.capture_png(&ctx.session, win.win);
-    match tokio::time::timeout(CAPTURE_DEADLINE, shot).await {
+    let shot = tokio::time::timeout(CAPTURE_DEADLINE, shot).await;
+    span.attr("ok", json!(matches!(shot, Ok(Ok(_))))).end();
+    match shot {
         Ok(Ok(png)) => {
             ctx.capture.succeeded();
             Some(png)

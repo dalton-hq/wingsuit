@@ -1,6 +1,9 @@
 //! A plan belongs to the window and viewport the model was shown. A
-//! takeover may end before the reply arrives, even on an identical screen.
-use super::{AgentCtx, DriveEnd, Observed, TurnAnswer, Verb, WindowInfo, element, web};
+//! pause may end before the reply arrives, even on an identical screen.
+use super::{
+    AgentCtx, DriveEnd, Observed, TurnAnswer, Verb, WindowInfo, WindowSnapshot, element,
+    read_window, web,
+};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -122,6 +125,27 @@ impl Ticket {
         Ok(())
     }
 
+    /// Takes the window as it is now for a plan that uses nothing of the view it was shown.
+    /// One that `reads` the window goes on only while the page or document of `obs` is still in it.
+    /// False when it is not, or can't be told.
+    pub(super) async fn follow(
+        &mut self,
+        ctx: &AgentCtx,
+        obs: &Observed,
+        reads: bool,
+    ) -> Result<bool, DriveEnd> {
+        if !reads {
+            self.rebase(ctx)?;
+            return Ok(true);
+        }
+        let now = read_window(ctx, &obs.snap.info, obs.page);
+        let same = |now: &Result<WindowSnapshot, _>| {
+            now.as_ref()
+                .is_ok_and(|now| same_document(&obs.snap, now, obs.page))
+        };
+        Ok(self.recheck(ctx, now, same).await?.is_some())
+    }
+
     /// Reads the window again and takes that view as shown only when `holds` accepts the read.
     pub(super) async fn recheck<T>(
         &mut self,
@@ -197,43 +221,64 @@ impl Ticket {
     }
 }
 
-/// Only explicit targets can be checked again without guessing where input would land.
-pub(super) fn targeted(plan: &TurnAnswer) -> bool {
-    !plan.actions.is_empty()
-        && plan.answer.is_none()
-        && plan.ask.is_none()
-        && plan.agents.is_none()
-        && plan.actions.iter().all(|act| {
-            matches!(
-                act.verb,
-                Verb::Click | Verb::Set | Verb::Select | Verb::Type
-            ) && act.at.is_none()
-                && act.n.is_some()
-        })
+/// Whether the plan only acts: it says, asks and shares nothing that was judged from the old view.
+pub(super) fn only_acts(plan: &TurnAnswer) -> bool {
+    !plan.actions.is_empty() && plan.answer.is_none() && plan.ask.is_none() && plan.agents.is_none()
+}
+
+/// Whether a fresh read can prove that the plan still fits.
+/// Words about the view and explicit targets need no guess about where input would land.
+pub(super) fn checkable(plan: &TurnAnswer) -> bool {
+    plan.actions.is_empty()
+        || only_acts(plan)
+            && plan.actions.iter().all(|act| {
+                matches!(
+                    act.verb,
+                    Verb::Click | Verb::Set | Verb::Select | Verb::Type
+                ) && act.at.is_none()
+                    && act.n.is_some()
+            })
+}
+
+/// Whether a fresh read is of the same page, or of the same document in an app's own window.
+pub(super) fn same_document(before: &WindowSnapshot, after: &WindowSnapshot, page: bool) -> bool {
+    if before.info.win != after.info.win {
+        return false;
+    }
+    // An app's window names its document in the title.
+    if !page {
+        return before.info.title == after.info.title;
+    }
+    let url = web::page_address(before, &before.info);
+    // Two missing addresses cannot establish that this is the same page.
+    url.is_some() && url == web::page_address(after, &after.info)
+}
+
+/// Whether a fresh read shows the same window and page, saying the same.
+pub(super) fn same_view(shown: &Observed, now: &Observed) -> bool {
+    let before = &shown.snap;
+    let after = &now.snap;
+    // An unchanged Send button can belong to a different message or recipient.
+    same_document(before, after, shown.page)
+        && before.info.other_desktop == after.info.other_desktop
+        && before.info.on_screen == after.info.on_screen
+        && before.digest() == after.digest()
+        && shown.carets == now.carets
+        && shown.hidden == now.hidden
+        && shown.fronts == now.fronts
 }
 
 /// Whether a fresh read shows the same window, page and numbered targets the plan used.
 pub(super) fn same_targets(plan: &TurnAnswer, shown: &Observed, now: &Observed) -> bool {
-    let before = &shown.snap;
-    let after = &now.snap;
-    // An unchanged Send button can belong to a different message or recipient.
-    if before.info.win != after.info.win
-        || before.info.other_desktop != after.info.other_desktop
-        || before.info.on_screen != after.info.on_screen
-        || before.digest() != after.digest()
-        || shown.carets != now.carets
-        || shown.hidden != now.hidden
-        || shown.fronts != now.fronts
-    {
+    if !same_view(shown, now) {
         return false;
     }
-    // A web page must still be at the same address.
-    if shown.page {
-        let url = web::page_address(before, &before.info);
-        // Two missing addresses cannot establish that this is the same page.
-        if url.is_none() || url != web::page_address(after, &after.info) {
-            return false;
-        }
+    // An answer can be about anything in view, so nothing may have moved.
+    if plan.actions.is_empty() {
+        // Where each element of a read is.
+        let places =
+            |obs: &Observed| -> Vec<_> { obs.snap.elements.iter().map(|e| e.frame).collect() };
+        return places(shown) == places(now);
     }
     plan.actions.iter().all(|act| {
         // Coordinates and focus alone cannot identify a control after a view change.

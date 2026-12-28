@@ -319,9 +319,9 @@ Build to the PDF. Sample colors and sizes from it. Wingsuit has its own look and
 | Piece | Approx. resident | When |
 |---|---|---|
 | Wingsuit core + app | < 300 MB | Always |
-| Silero VAD + Smart Turn v3 | < 100 MB | Always |
+| Silero VAD + Smart Turn v3 | ~35 MB | While listening. They leave after a minute without audio and load again in about 35 ms |
 | Apple SpeechTranscriber | System-managed | While listening |
-| Kev-0.8B (MLX) | ~2 GB | Always, in local picker mode |
+| Kev-0.8B (MLX) | ~1.5 GB | Only while Always listening is on. No other mode asks it, so the app stops it |
 | Laya via Verdict (CPU, Docker) | ~1–2 GB including the VM share | Always, in local quick-question mode |
 | Holo-3.1-9B or qwen3.5:9b (Ollama, Q4) | ~6.5 GB | On demand only, unloaded after use, never both at once |
 

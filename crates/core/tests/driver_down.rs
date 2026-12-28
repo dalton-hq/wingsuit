@@ -91,6 +91,8 @@ fn old_version(dir: &Path) -> PathBuf {
 /// The default config with every model server where nothing listens.
 fn config() -> Config {
     let mut cfg = Config::default();
+    // The mode that needs the picker, so the doctor has a fix to give for it.
+    cfg.general.listen_mode = wingsuit_core::config::ListenMode::Always;
     cfg.models.picker_endpoint = "http://127.0.0.1:1/v1/systemone".into();
     cfg.models.quick_endpoint = "http://127.0.0.1:1/v1/systemone".into();
     cfg.models.ollama_url = "http://127.0.0.1:1".into();

@@ -119,19 +119,20 @@ fn turn_config_defaults() {
 
 #[test]
 fn the_default_config_looks_again_when_unsure() {
-    // On a full utterance, 0.5 gets another look at 416 ms of silence.
+    // On a full utterance, 0.5 gets another look at 416 ms of silence. Its
+    // sure answer is then held to 900 ms.
     let (mut e, lens) = counted(
         script(&[voiced(64), silent(1)]),
         vec![0.5, 0.75],
         TurnConfig::default(),
     );
-    let got = feed(&mut e, 0, 80);
+    let got = feed(&mut e, 0, 100);
     assert_eq!(
         got.last(),
         Some(&(
-            76,
+            92,
             EarEvent::TurnEnd {
-                t_ns: t(77),
+                t_ns: t(93),
                 prob: 0.75,
                 forced: false
             }
@@ -141,15 +142,18 @@ fn the_default_config_looks_again_when_unsure() {
 }
 
 #[test]
-fn the_default_second_look_lands_inside_the_end_of_turn_budget() {
-    // The first second look must decide within 500 ms of silence with room
-    // for Smart Turn's inference (p95 about 60 ms on this Mac): an unsure
-    // voice ends there, so it sets that voice's end-of-turn p50.
+fn the_default_second_look_adds_no_wait() {
+    // The second look must decide before the hold runs out, with room for
+    // Smart Turn's inference (p95 about 60 ms on this Mac), so an unsure
+    // voice waits no longer than a sure one.
     let cfg = TurnConfig::default();
     let frame_ms = 32;
     let first = cfg.pause_ms.div_ceil(frame_ms) * frame_ms;
     let second = (first + cfg.recheck_ms).div_ceil(frame_ms) * frame_ms;
-    assert!(second + 60 < 500, "second look at {second} ms of silence");
+    assert!(
+        second + 60 < cfg.brief_pause_ms,
+        "second look at {second} ms of silence"
+    );
 }
 
 #[test]
@@ -1282,7 +1286,7 @@ fn a_brief_opening_can_resume_even_after_a_confident_first_look() {
             EarEvent::SpeechResume { t_ns: t(49) },
             EarEvent::SpeechPause { t_ns: t(89) },
             EarEvent::TurnEnd {
-                t_ns: t(99),
+                t_ns: t(118),
                 prob: 0.93,
                 forced: false
             },
@@ -1291,6 +1295,31 @@ fn a_brief_opening_can_resume_even_after_a_confident_first_look() {
     // Keep one turn, but let the model judge the cadence of the latest
     // phrase, including 200 ms of pre-speech context.
     assert_eq!(*lens.lock().unwrap(), [34 * FRAME, 3200 + 50 * FRAME]);
+}
+
+/// Breaks if a long request is cut in two at a pause to think: the turn model
+/// is just as sure there as at the real end.
+#[test]
+fn a_pause_to_think_late_in_a_long_request_does_not_end_it() {
+    let vad = script(&[voiced(100), silent(25), voiced(100), silent(1)]);
+    for busy in [false, true] {
+        let (mut e, _) = ears_with(vad.clone(), vec![0.98], TurnConfig::default());
+        e.set_busy(busy);
+        let heard = events(&feed(&mut e, 0, 260));
+        let ends: Vec<_> = heard
+            .iter()
+            .filter(|e| matches!(e, EarEvent::TurnEnd { .. }))
+            .collect();
+        assert_eq!(
+            ends,
+            [&EarEvent::TurnEnd {
+                t_ns: t(225 + 29),
+                prob: 0.98,
+                forced: false
+            }],
+            "busy: {busy}"
+        );
+    }
 }
 
 #[test]
@@ -1308,7 +1337,7 @@ fn brief_opening_grace_expires_without_a_second_model_call() {
 }
 
 #[test]
-fn a_barge_in_and_a_mic_release_never_pay_for_opening_grace() {
+fn a_barge_in_is_heard_at_once_and_a_mic_release_is_never_held() {
     let (mut e, _) = ears_with(
         script(&[voiced(22), silent(1)]),
         vec![0.96],
@@ -1318,8 +1347,8 @@ fn a_barge_in_and_a_mic_release_never_pay_for_opening_grace() {
     let first = events(&feed(&mut e, 0, 8));
     assert!(first.contains(&EarEvent::BargeIn { t_ns: t(0) }));
     e.set_busy(false);
-    assert!(events(&feed(&mut e, 8, 32)).contains(&EarEvent::TurnEnd {
-        t_ns: t(32),
+    assert!(events(&feed(&mut e, 8, 51)).contains(&EarEvent::TurnEnd {
+        t_ns: t(51),
         prob: 0.96,
         forced: false,
     }));

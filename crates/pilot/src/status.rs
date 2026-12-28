@@ -49,14 +49,15 @@ pub struct TaskRecord {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentStatus {
-    pub name: String,
-    pub(crate) goal: Option<PanelGoal>,
-    pub app: String,
-    pub win: Option<WindowRef>,
-    pub state: AgentState,
+    pub name: String,                   // agent letter: A, B, …
+    pub seat: Option<u64>,              // context the card stands for, none before it registers
+    pub(crate) goal: Option<PanelGoal>, // short goal the card shows
+    pub app: String,                    // name of the app it works in
+    pub win: Option<WindowRef>,         // its window, when it may be shown
+    pub state: AgentState,              // what it is doing now
     /// The title of the window the agent works in.
     pub title: String,
-    pub steps: Vec<StepLine>,
+    pub steps: Vec<StepLine>, // what it did so far, oldest first
 }
 
 /// Local events, independent of the action descriptions supplied by a planner.
@@ -122,6 +123,7 @@ impl PilotStatus {
             })
             .map(|a| AgentCard {
                 agent: a.name.clone(),
+                seat: a.seat,
                 app: if self.interactive && a.win.is_some() {
                     a.app.clone()
                 } else {
@@ -165,7 +167,7 @@ impl PilotStatus {
 fn progress_steps(agent: &AgentStatus, progress: Option<Progress>) -> Vec<StepLine> {
     let last = agent.steps.last();
     let current = match (agent.state, progress) {
-        (AgentState::Paused, _) => Some(("Paused while you’re in control", StepStatus::Question)),
+        (AgentState::Paused, _) => Some(("Paused", StepStatus::Question)),
         (AgentState::Confirm, _) => Some(("Confirming", StepStatus::Countdown)),
         (AgentState::Waiting, _) => Some(("Waiting for you", StepStatus::Question)),
         (AgentState::Working, Some(phase)) => Some((phase.label(), StepStatus::Active)),
@@ -300,6 +302,7 @@ mod tests {
             you_said: "transcript payload".into(),
             agents: vec![AgentStatus {
                 name: "A".into(),
+                seat: Some(4),
                 goal: Some(PanelGoal::new("Type private payload")),
                 app: "private application".into(),
                 win: Some(WindowRef {
@@ -352,11 +355,7 @@ mod tests {
                 StepStatus::Active,
                 "Checking the result",
             ),
-            (
-                AgentState::Paused,
-                StepStatus::Question,
-                "Paused while you’re in control",
-            ),
+            (AgentState::Paused, StepStatus::Question, "Paused"),
             (AgentState::Confirm, StepStatus::Countdown, "Confirming"),
             (AgentState::Waiting, StepStatus::Question, "Waiting for you"),
             (

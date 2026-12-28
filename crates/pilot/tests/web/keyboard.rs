@@ -1117,6 +1117,59 @@ async fn always_allow_does_not_preempt_a_background_click() {
     assert_eq!(point_clicks(&p), [(60., 162., true)]);
 }
 
+/// A click that waits while another agent has the mouse was aimed at the window as it was.
+/// Once the person used that window meanwhile it is not sent, and the agent looks again.
+#[tokio::test(start_paused = true)]
+async fn a_click_queued_behind_another_agent_is_planned_again_once_the_person_used_the_window() {
+    let (probe, _, llm) = page_pilot_on(order_form(), &[SOLVED]);
+    panel(&probe, "tick bacon").await;
+    let bacon = number(&observation(&llm, 0), "Bacon");
+    let tick =
+        format!(r#"{{"note":"Ticking","actions":[{{"do":"click","n":{bacon}}}],"done":false}}"#);
+    let win = order_form().info.win;
+    // Planned blind, planned again seeing and pressed in the background, then pressed with the person's mouse.
+    let replies: [&str; 6] = [&tick, &tick, &tick, SOLVED, VERDICT, SOLVED];
+    let (p, _, llm) = page_pilot_on(order_form(), &replies);
+    // Only the person's mouse reaches the box.
+    p.fake.pointer_only(win);
+    p.fake.set_capture(win, drawn_board().1);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let holder = p.pilot.agents().lend("B", &cancel, |_| {}).await.unwrap();
+    send(&p, input_policy(true)).await;
+    let task = PilotEvent::UserTask {
+        text: "tick bacon".into(),
+        t_ns: now_ns(),
+    };
+    send(&p, task).await;
+    until(|| {
+        status(&p)
+            .agents
+            .iter()
+            .any(|a| a.steps.iter().any(|s| s.text == copy::waiting_for("B")))
+    })
+    .await;
+    // How many plans were made before the person's click.
+    let planned = turns(&llm).len();
+    send(
+        &p,
+        PilotEvent::Activity {
+            win,
+            kind: wingsuit_proto::messages::ActivityKind::MouseDown,
+            x: 1.0,
+            y: 1.0,
+            t_ns: now_ns(),
+        },
+    )
+    .await;
+    until(|| p.pilot.tx.capacity() == p.pilot.tx.max_capacity()).await;
+    drop(holder);
+    until(|| turns(&llm).len() > planned).await;
+    let told = shown(&turns(&llm)[planned].1);
+    assert!(told.contains(copy::DRIVE_VIEW_MOVED), "{told}");
+    idle(&p).await;
+    assert!(foreground_calls(&p).is_empty(), "the mouse was taken");
+}
+
 const PLAY: &str = "play the tango game that's open";
 const FOX: &str = "the quick brown fox jumps over the lazy";
 

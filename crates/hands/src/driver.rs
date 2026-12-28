@@ -277,6 +277,12 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// Whether field `el` of `win` is still where the last read showed it.
+    /// A driver that can't tell says no.
+    async fn field_stands(&self, _win: &WindowInfo, _el: &Element) -> bool {
+        false
+    }
+
     /// Local, exact browser window metadata only. Never log this address
     /// or fall back to a screen read, toolbar draft or page snapshot.
     async fn browser_address(&self, _win: &WindowInfo) -> Option<String> {

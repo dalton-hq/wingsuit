@@ -8,6 +8,14 @@ pub(super) fn revision(ctx: &AgentCtx, win: &WindowInfo) -> u64 {
         .viewport(win.win)
 }
 
+/// The person's clicks and keys in `win` so far: unlike a scroll, each can put another page there.
+pub(super) fn uses(ctx: &AgentCtx, win: &WindowInfo) -> u64 {
+    ctx.leases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .uses(win.win)
+}
+
 pub(super) async fn refresh(
     ctx: &AgentCtx,
     win: &WindowInfo,

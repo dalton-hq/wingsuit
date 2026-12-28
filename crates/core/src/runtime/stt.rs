@@ -77,13 +77,20 @@ impl EarsStt {
         self.opts.deadline + HOLD_MARGIN
     }
 
-    /// The next message. While an engine runs it waits at most [`POLL`] (`Ok(None)`), so
-    /// output due without audio still goes out. `Err` when the loop is gone.
-    pub(super) fn recv(&self, rx: &Receiver<ToEars>) -> Result<Option<ToEars>, ()> {
-        if self.engine.is_none() {
-            return rx.recv().map(Some).map_err(|_| ());
-        }
-        match rx.recv_timeout(POLL) {
+    /// The next message, or `Ok(None)` after `quiet` without one (`None` waits for as long as
+    /// it takes). While an engine runs it waits at most [`POLL`], so output due without audio
+    /// still goes out. `Err` when the loop is gone.
+    pub(super) fn recv(
+        &self,
+        rx: &Receiver<ToEars>,
+        quiet: Option<Duration>,
+    ) -> Result<Option<ToEars>, ()> {
+        let wait = match (self.engine.is_some(), quiet) {
+            (true, quiet) => quiet.map_or(POLL, |q| q.min(POLL)),
+            (false, Some(quiet)) => quiet,
+            (false, None) => return rx.recv().map(Some).map_err(|_| ()),
+        };
+        match rx.recv_timeout(wait) {
             Ok(msg) => Ok(Some(msg)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(()),

@@ -4,6 +4,7 @@
 pub mod error;
 pub mod mel;
 pub mod models;
+pub mod resting;
 pub mod stt;
 pub mod turn;
 pub mod turn_model;
@@ -11,6 +12,7 @@ pub mod vad;
 pub mod voxtral;
 
 pub use error::EarsError;
+pub use resting::Resting;
 pub use stt::{Stt, SttEvent};
 pub use turn::{EarEvent, Ears, TurnConfig};
 pub use turn_model::{ScriptedTurn, SmartTurn, TurnModel};

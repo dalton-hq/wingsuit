@@ -7,15 +7,13 @@
 //!   window leases (an agent waits for a window another one holds, never in a cycle, and gives
 //!   its windows back as soon as its own share ends, or once it is stopped and its last driver
 //!   call has returned), Stop for one agent or all,
-//!   and pauses (a barge-in pauses every agent; the user's hand in a leased window pauses its
-//!   holder only).
+//!   and pauses (a barge-in pauses every agent; the panel's Pause holds one).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{Notify, mpsc};
-use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use wingsuit_proto::screen::WindowRef;
 
@@ -30,9 +28,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------- assign
 
 // ---------------------------------------------------------------- the manager
-
-/// How long after a lend input made during it can still arrive from the shell.
-const LEND_ECHO: Duration = Duration::from_millis(150);
 
 /// Whether `from` waits, directly or through other waiting agents, on a window `on` holds.
 /// The graph has at most one edge per agent, so the walk ends within `waits.len()` steps.
@@ -76,17 +71,15 @@ pub enum Leased {
 
 /// One agent's turn with the screen lent ([`AgentManager::lend`]), until dropped.
 pub struct Lend<'a> {
-    lent_to: &'a Mutex<Option<String>>,
-    last_lend: &'a Mutex<Option<(String, Instant)>>,
-    _turn: tokio::sync::MutexGuard<'a, ()>,
+    lent_to: &'a Mutex<Option<String>>, // name of the agent that has the screen, cleared on drop
+    _turn: tokio::sync::MutexGuard<'a, ()>, // the one foreground turn, given up on drop
 }
 
 impl Drop for Lend<'_> {
     fn drop(&mut self) {
         // Cleared before the turn is given up (fields drop after this): the next agent's
         // `lend` sets its own name.
-        let agent = lock(self.lent_to).take();
-        *lock(self.last_lend) = agent.map(|agent| (agent, Instant::now()));
+        lock(self.lent_to).take();
     }
 }
 
@@ -98,18 +91,25 @@ pub struct Registration {
 
 /// One live agent context: a turn, a probe or one agent's share of a request.
 struct Live {
-    id: u64,
-    name: String,
-    cancel: CancellationToken,
-    gate: PauseGate,
+    id: u64,                   // context id, unique per registration
+    name: String,              // agent letter: A, B, …
+    cancel: CancellationToken, // stops this context
+    gate: PauseGate,           // where it waits while paused
     /// `None` for contexts nobody answers (probes).
     inbox: Option<mpsc::Sender<AgentInput>>,
     /// This user's turn has actually started. Queued seats, tagged tasks and probes stay false.
     user_turn: bool,
-    /// Paused by the user's hand in its window, not by a barge-in.
+    /// Paused by the user's Pause, not by a barge-in.
     held: bool,
     /// Cancelled once this context's work is over.
     done: CancellationToken,
+}
+
+impl Live {
+    /// Neither over nor stopped.
+    fn at_work(&self) -> bool {
+        !self.done.is_cancelled() && !self.cancel.is_cancelled()
+    }
 }
 
 struct Inner {
@@ -122,8 +122,8 @@ struct Inner {
 }
 
 pub struct AgentManager {
-    max_agents: AtomicUsize,
-    leases: Arc<Mutex<LeaseTable>>,
+    max_agents: AtomicUsize,        // most agents that work side by side
+    leases: Arc<Mutex<LeaseTable>>, // which agent holds which window
     /// Who waits for which window: the wait-for graph a new wait is checked against. Locked
     /// before `leases` whenever both are.
     waits: Mutex<HashMap<String, WindowRef>>,
@@ -133,9 +133,7 @@ pub struct AgentManager {
     lend: tokio::sync::Mutex<()>,
     /// The agent the screen is lent to, while it is.
     lent_to: Mutex<Option<String>>,
-    /// The agent the screen was last lent to, and when it gave it back.
-    last_lend: Mutex<Option<(String, Instant)>>,
-    inner: Mutex<Inner>,
+    inner: Mutex<Inner>, // live contexts and the pause that covers them all
 }
 
 impl AgentManager {
@@ -147,7 +145,6 @@ impl AgentManager {
             released: Notify::new(),
             lend: tokio::sync::Mutex::new(()),
             lent_to: Mutex::new(None),
-            last_lend: Mutex::new(None),
             inner: Mutex::new(Inner {
                 root,
                 live: Vec::new(),
@@ -222,7 +219,7 @@ impl AgentManager {
     }
 
     /// A new typed request supersedes only the user's unanswered badges and manual
-    /// holds. Queue Skip behind any answer already sent. Never lift a takeover gate
+    /// holds. Queue Skip behind any answer already sent. Never lift a held gate
     /// to let an old action through, or cancel productive agents sharing the turn.
     pub(crate) fn supersede_waits(&self, asks: &Asks) -> Vec<String> {
         let inner = lock(&self.inner);
@@ -328,7 +325,7 @@ impl AgentManager {
         }
     }
 
-    /// Ends a barge-in pause. Agents the user took a window from stay paused.
+    /// Ends a barge-in pause. Agents the user paused stay paused.
     pub fn resume_unheld(&self) {
         let mut inner = lock(&self.inner);
         inner.all_paused = false;
@@ -337,16 +334,25 @@ impl AgentManager {
         }
     }
 
-    /// The user took a window from agent `name`: it pauses until resumed. True when it was
-    /// not held already.
-    pub fn hold(&self, name: &str) -> bool {
+    /// The context at work as agent `name`, which its card stands for: its id, and whether the
+    /// user holds it.
+    pub(crate) fn at_work(&self, name: &str) -> Option<(u64, bool)> {
+        // Later requests may already have seats by this name: the first one is at work.
+        lock(&self.inner)
+            .live
+            .iter()
+            .find(|l| l.name == name && l.at_work())
+            .map(|l| (l.id, l.held))
+    }
+
+    /// The user paused agent `name` in context `id`: it waits until resumed. True when it was not
+    /// held already. A context that is over by now is left alone, and so is one that came after it.
+    pub fn hold(&self, name: &str, id: u64) -> bool {
         let mut inner = lock(&self.inner);
-        // Later requests may already have seats by this name, but only the
-        // current owner of the lease is being interrupted.
         let Some(l) = inner
             .live
             .iter_mut()
-            .find(|l| l.name == name && !l.done.is_cancelled() && !l.cancel.is_cancelled())
+            .find(|l| l.id == id && l.name == name && l.at_work())
         else {
             return false;
         };
@@ -385,7 +391,7 @@ impl AgentManager {
 
     /// The user changed the goal of context `id` while it works: a plan it is making without the
     /// change is dropped, and it looks again, as after a pause. A context that waits at its
-    /// gate (held by the user's hand, or paused by a barge-in) reads the change once resumed:
+    /// gate (held by the user, or paused by a barge-in) reads the change once resumed:
     /// this never resumes it.
     pub fn nudge(&self, id: u64) {
         // Under the lock, so no hold can land between the pause and the resume.
@@ -400,7 +406,7 @@ impl AgentManager {
         }
     }
 
-    /// Agent `name` waits at its gate: held by the user's hand, or paused by a barge-in.
+    /// Agent `name` waits at its gate: held by the user, or paused by a barge-in.
     pub fn is_paused(&self, name: &str) -> bool {
         lock(&self.inner)
             .live
@@ -503,18 +509,14 @@ impl AgentManager {
         *lock(&self.lent_to) = Some(agent.to_string());
         Some(Lend {
             lent_to: &self.lent_to,
-            last_lend: &self.last_lend,
             _turn: turn,
         })
     }
 
-    /// Whether `agent` has the screen lent, or gave it back so lately that input made during the
-    /// lend is still arriving.
-    pub fn has_screen(&self, agent: &str) -> bool {
-        lock(&self.lent_to).as_deref() == Some(agent)
-            || lock(&self.last_lend)
-                .as_ref()
-                .is_some_and(|(last, at)| last == agent && at.elapsed() < LEND_ECHO)
+    /// Gives back the windows `agent` left when it moved on to `win`.
+    pub fn keep_only(&self, agent: &str, win: WindowRef) {
+        lock(&self.leases).keep_only(agent, win);
+        self.released.notify_waiters();
     }
 
     /// Gives back every window `agent` holds.

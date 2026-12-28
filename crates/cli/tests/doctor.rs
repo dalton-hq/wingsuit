@@ -263,6 +263,12 @@ fn the_anthropic_line_says_where_ant_is_without_running_it() {
 fn off_path_the_fix_lines_name_the_binary_in_full() {
     let home = home();
     unreachable_models(home.path());
+    // The mode that needs the picker: the others have nothing to fix when it is not running.
+    let set = wingsuit(
+        home.path(),
+        &["config", "set", "general.listen_mode", "always"],
+    );
+    assert!(set.status.success(), "{set:?}");
     let run = |args: &[&str]| {
         let o = Command::new(env!("CARGO_BIN_EXE_wingsuit"))
             .args(args)

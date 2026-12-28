@@ -850,6 +850,9 @@ private func coreConnectionTests() {
 
     test("core is launched as wingsuit-core run --socket <path>") {
         expectEqual(CoreLauncher.arguments(socketPath: "/s/core.sock"), ["run", "--socket", "/s/core.sock"])
+        // Freed screenshots and models go back to macOS; the user's own environment stays.
+        expectEqual(CoreLauncher.environment(["PATH": "/bin"]), ["PATH": "/bin", "MallocSpaceEfficient": "1"])
+        expectEqual(CoreLauncher.environment(["MallocSpaceEfficient": "0"]), ["MallocSpaceEfficient": "0"])
         let exe = URL(fileURLWithPath: "/Applications/Wingsuit.app/Contents/MacOS/Wingsuit")
         expectEqual(CoreLauncher.coreURL(nextTo: exe).path, "/Applications/Wingsuit.app/Contents/MacOS/wingsuit-core")
     }

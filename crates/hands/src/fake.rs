@@ -1006,6 +1006,14 @@ impl Driver for FakeDriver {
         self.lock().secure_focus
     }
 
+    async fn field_stands(&self, win: &WindowInfo, el: &Element) -> bool {
+        self.lock().windows.get(&win.win).is_some_and(|now| {
+            now.elements
+                .iter()
+                .any(|e| e.role == el.role && e.frame == el.frame)
+        })
+    }
+
     async fn text_caret(&self, win: &WindowInfo, el: &Element) -> Option<(usize, usize)> {
         if el.secure {
             return None;

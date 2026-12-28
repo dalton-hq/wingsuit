@@ -3,13 +3,13 @@ import CoreGraphics
 import Foundation
 
 // The one listen-only session event tap (reference §5.4). It never consumes or changes an event.
-// - Mouse-down and key-down signal manual takeover in the target window.
-// - Wheel and trackpad scrolling report a changed viewport so the core can re-observe it.
+// - Mouse-down, key-down and scrolling tell the core to read that window again before an agent acts there.
+// - None of them pauses an agent.
 // - Every key-down also goes to Hotkeys for Esc Esc.
 // It needs Input Monitoring. `start()` creates the tap only when the silent check says it is granted;
 // it never asks (onboarding does). Activity inside Wingsuit stays local.
 
-/// A scroll cannot hide the next takeover, or the other way round.
+/// A scroll cannot hide the next click or key, or the other way round.
 struct ActivityThrottle {
     static let intervalNs: UInt64 = 100_000_000
     private struct Channel: Hashable {
@@ -81,7 +81,7 @@ enum ActivityFilter {
     }
 
     /// The person's keys go to the front app. A key-down aimed at an app in the background was
-    /// posted there by a program (the agent's own driver among them), so it is never a takeover
+    /// posted there by a program (the agent's own driver among them), so it is never typing
     /// or half of Esc Esc. Keys to Wingsuit's own panel count (it takes the keyboard without
     /// taking the front), and so does a key with no known target or no known front app.
     static func personTyped(targetPid: Int32, frontPid: Int32?, ownPid: Int32) -> Bool {
@@ -247,7 +247,7 @@ final class InputTap {
             return WindowRef(pid: pid, windowId: n)
         }
         // Never hit-test through our own controls. A click needs an identified destination
-        // before it can pause an agent or answer a Show Me request.
+        // before it can tell an agent that its window changed.
         guard pid != ownPid else { return nil }
         let n = UInt32(truncatingIfNeeded:
             event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent))

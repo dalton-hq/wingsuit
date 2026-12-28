@@ -366,6 +366,12 @@ pub(super) async fn press_all(
         }
         Err(end) => return Did::end(false, "stopped", end),
     }
+    // The person's own clicks and keys in the window so far.
+    let uses = || {
+        let leases = ctx.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases.uses(win.win)
+    };
+    let used = uses();
     if ctx.cfg.dry_run {
         scratch.delivered = Some(StepOutcome::WouldDo {
             action: ActionKind::Click,
@@ -428,6 +434,10 @@ pub(super) async fn press_all(
         }
         if deadline.passed() {
             break Ended::Time;
+        }
+        // A click or a key of theirs may have put another document there, so nothing more is pressed.
+        if uses() != used {
+            break Ended::Held;
         }
         let left = sample.left(&view, route);
         // A pressed one looks as before again, or the only one pressed may be about to.
@@ -523,6 +533,8 @@ pub(super) async fn press_all(
                 .map_err(|e| e.to_string())
         } else {
             match click_point(ctx, win, at, None, route == Route::Mouse, host, goal).await {
+                // Nothing was sent, and the next round reads the window again.
+                Ok(Some(Err(why))) if why == copy::DRIVE_VIEW_MOVED => continue,
                 Ok(Some(sent)) => sent,
                 Ok(None) => return stopped(),
                 Err(did) => return did,

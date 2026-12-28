@@ -219,6 +219,8 @@ pub const KEYBOARD_REFUSED: &str =
 pub const DRIVE_POINTER: &str = "Clicking with your mouse";
 /// The same, for keys typed in front after that click.
 pub const DRIVE_KEYS: &str = "Typing with your keyboard";
+/// What the agent is told when input was held back, because the person used the window or paused the agent first.
+pub const DRIVE_VIEW_MOVED: &str = "the person used the window or paused you before this could be sent, so nothing was sent. Look again and choose the target from the current view";
 
 /// Legacy spoken countdown copy: "Sending to Dana. Say stop to cancel."
 pub fn spoken_confirm(verb: &str, object: Option<&str>) -> String {

@@ -448,6 +448,24 @@ fn settled(
     })
 }
 
+/// Whether the one `role` element of `win` is still at `frame` (as the snapshot showed it).
+/// Reads roles and places in one quick look, never what a field holds.
+pub(crate) fn stands(win: &WindowInfo, role: &str, frame: Rect) -> bool {
+    let read = Read(Instant::now() + STYLE_BUDGET);
+    if win.win.pid <= 0 || win.win.window_id == 0 {
+        return false;
+    }
+    let Ok(app) = AxMenus::new(win.win.pid, MESSAGE) else {
+        return false;
+    };
+    let windows = windows_of(|name| read.get(&app.app, name));
+    let window = unique_window(&windows, win.win.window_id, |w| {
+        read.prepare(w)?;
+        window_id(w)
+    });
+    window.is_some_and(|window| find(&read, window, role, frame).is_ok())
+}
+
 /// The one `role` element under `window` at `frame`, breadth first and bounded. Two at the
 /// same place are refused: the selection would be a guess.
 fn find(read: &Read, window: &Cf, role: &str, frame: Rect) -> Result<Cf, DriverError> {

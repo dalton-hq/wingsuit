@@ -275,7 +275,7 @@ fn exit(ok: bool) -> ExitCode {
 
 async fn run_core(a: RunArgs) -> Result<ExitCode> {
     // Before anything slow: a shell that dies while the core starts is still noticed.
-    let parent_gone = parent::gone(parent::alive_probe());
+    let parent_gone = parent::gone();
     let cfg = load_config()?;
     let socket = (!a.headless).then(|| a.socket.clone().unwrap_or_else(paths::socket_path));
     // Headless with only a transcript has no audio to hear: the finals end the turns.
@@ -580,11 +580,14 @@ async fn bench_cmd(cmd: BenchCmd) -> Result<ExitCode> {
             let mut decide = decide;
             if decide {
                 let cfg = load_config()?;
-                let check = doctor::picker_check(&cfg).await;
-                if !check.ok {
+                let m = &cfg.models;
+                // The doctor passes a picker that sleeps outside Always listening; this needs it now.
+                if let Err(why) =
+                    doctor::systemone_health(&cfg, &m.picker_endpoint, &m.picker_model).await
+                {
                     eprintln!(
-                        "the picker is not answering ({}); deciding with the instant fake",
-                        check.detail
+                        "the picker is not answering ({} {why}); deciding with the instant fake",
+                        m.picker_endpoint
                     );
                     decide = false;
                 }

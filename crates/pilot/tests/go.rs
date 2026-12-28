@@ -13,10 +13,12 @@ use wingsuit_hands::fake::FakeDriver;
 use wingsuit_llm::Part;
 use wingsuit_llm::fake::FakeLlm;
 use wingsuit_pilot::config::PilotConfig;
+use wingsuit_pilot::events::PilotEvent;
 use wingsuit_pilot::pilot::{Pilot, PilotDeps};
 use wingsuit_pilot::step::StepOutcome;
 use wingsuit_pilot::ui::UiOut;
 use wingsuit_pilot::web::{Browser, OpenMode, Opener};
+use wingsuit_proto::messages::AgentState;
 use wingsuit_proto::screen::{WindowInfo, WindowRef, WindowSnapshot};
 use wingsuit_trace::{MemorySink, Tracer};
 
@@ -364,6 +366,51 @@ async fn from_a_tab_that_cannot_be_verified_the_agent_still_opens_the_page_it_ne
         "{:?}",
         status(&p)
     );
+}
+
+/// A pause while a page is checked and brought forward only delays it.
+/// After Resume it is checked again, shown and worked in.
+#[tokio::test(start_paused = true)]
+async fn a_pause_while_a_page_is_brought_forward_only_delays_it() {
+    let go = format!(
+        r#"{{"note":"Opening the pricing page","actions":[{{"do":"go","url":"{PRICING}","app":"Safari","front":true}}],"done":false,"answer":null,"ask":null}}"#
+    );
+    let answer = r#"{"note":"Found it","actions":[],"done":true,"answer":"The Pro plan is $12 a month.","ask":null}"#;
+    let verdict = r#"{"verdict":"achieved","reason":"the page shows $12 a month"}"#;
+    // While the page is looked for, before it is raised, and after.
+    for after in [250, 750, 1250] {
+        let (p, browser, brain) = go_pilot(&[&go, answer, verdict, answer, verdict]);
+        // Safari has the page open already, so it is only brought forward.
+        let mut open = page(PRICING);
+        open.info.title = "Pricing | Example".into();
+        p.fake.add_window(open);
+        // Every read of the page takes half a second.
+        p.fake.set_latency_for("snapshot", ms(500));
+        type_in(&p, "how much is the pro plan on their pricing page").await;
+        until(|| brain.requests().len() == 1).await;
+        tokio::time::sleep(ms(after)).await;
+        let pause = PilotEvent::Pause {
+            agent: "A".into(),
+            seat: status(&p).agents[0].seat.unwrap(),
+        };
+        send(&p, pause).await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(status(&p).agents[0].state, AgentState::Paused, "{after}");
+        assert_eq!(brain.requests().len(), 1, "{after}: planned while paused");
+
+        send(&p, PilotEvent::Resume { agent: "A".into() }).await;
+        idle(&p).await;
+        assert!(
+            matches!(
+                status(&p).outcomes.as_slice(),
+                [(_, StepOutcome::Answered { text })] if text.contains("$12")
+            ),
+            "{after}: {:?}",
+            status(&p)
+        );
+        assert!(*browser.shown.lock().unwrap() > 0, "{after}: never shown");
+        assert!(browser.opened.lock().unwrap().is_empty(), "{after}");
+    }
 }
 
 /// The browser's only window is on a desktop that isn't showing: the page opens there and is

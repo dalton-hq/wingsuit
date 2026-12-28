@@ -311,6 +311,55 @@ class MacReleaseTests(unittest.TestCase):
                     release.check_build(folder, self.version)
 
 
+class SwiftToolsTests(unittest.TestCase):
+    """scripts/swift-clt.sh on a stand-in tools folder. Nothing is compiled."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tools, self.work = Path(tmp.name, "tools"), Path(tmp.name, "work")
+        self.api = self.tools / "usr/lib/swift/pm/ManifestAPI/PackageDescription.swiftmodule"
+        for folder in (self.api, self.tools / "usr/include/swift", self.tools / "usr/bin", self.work):
+            folder.mkdir(parents=True)
+        self.interface("arm64-apple-macos.swiftinterface", "6.2.4")
+        swiftc = self.tools / "usr/bin/swiftc"
+        swiftc.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+        swiftc.chmod(0o755)
+
+    def interface(self, name, version):
+        self.api.joinpath(name).write_text(f"// swift-compiler-version: Apple Swift version {version}\n")
+
+    def wrapper(self):
+        script = Path(__file__).with_name("swift-clt.sh")
+        return subprocess.run([script, self.work, self.tools], check=True, text=True,
+                              capture_output=True).stdout.strip()
+
+    def test_matching_tools_are_used_as_they_are(self):
+        self.assertEqual(self.wrapper(), "")
+        self.interface("arm64-apple-macos.private.swiftinterface", "6.2.4")
+        self.assertEqual(self.wrapper(), "")
+
+    def test_a_leftover_interface_is_passed_over_for_the_current_one(self):
+        self.interface("arm64-apple-macos.private.swiftinterface", "5.10")
+        args = subprocess.run([self.wrapper(), "a b.swift"], check=True, text=True,
+                              capture_output=True).stdout.splitlines()
+        self.assertEqual(args[0], "-I")
+        clean = Path(args[1], "PackageDescription.swiftmodule")
+        self.assertEqual([p.name for p in clean.iterdir()], ["arm64-apple-macos.swiftinterface"])
+        self.assertIn("6.2.4", next(clean.iterdir()).read_text())
+        self.assertEqual(args[-1], "a b.swift")
+
+    def test_a_leftover_module_map_is_hidden(self):
+        stale = self.tools / "usr/include/swift/module.modulemap"
+        stale.write_text("module SwiftBridging {}")
+        args = subprocess.run([self.wrapper()], check=True, text=True,
+                              capture_output=True).stdout.splitlines()
+        overlay = json.loads(Path(args[args.index("-vfsoverlay") + 1]).read_text())
+        self.assertEqual(overlay["roots"][0]["name"], str(stale))
+        self.assertEqual(Path(overlay["roots"][0]["external-contents"]).read_text(), "")
+        self.assertEqual(stale.read_text(), "module SwiftBridging {}")
+
+
 class InterimRuntimeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

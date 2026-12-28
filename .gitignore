@@ -17,3 +17,6 @@ config.local.toml
 /docs/launch/media/test/
 /docs/launch/media/work/
 __pycache__/
+
+/windows/bin/
+/windows/obj/
