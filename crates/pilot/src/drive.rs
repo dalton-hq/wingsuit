@@ -6004,10 +6004,13 @@ async fn act_one(
             };
             // After a click with the person's mouse, text for what it focused goes in front,
             // unless that is a text field, which takes typing in the background and is read back.
+            // Longer text is tried in the background first, but only where that aims at what the mouse clicked, never at a guess.
             if let Some(at) = after_mouse
                 && let Some(keys) = front_text_keys(&text)
                 && let Some(target) = clicked_target(obs, at, act.n)
                 && target.is_none_or(|e| !commit::is_text_role(&e.role))
+                && (text.chars().count() <= MAX_FRONT_TEXT
+                    || (act.n.is_none() && target.is_none_or(|e| scratch.spot != Some(e.idx))))
             {
                 if let Err(did) = approve_direct(ctx, goal, marked).await {
                     return did;
@@ -6862,9 +6865,23 @@ async fn act_one(
             keyboard::input_in_front(ctx, obs, field, &intent, page, host, scratch, ticket, goal)
                 .await
         }
+        // The same for text meant for what the person's mouse just focused, however long.
+        StepOutcome::NeedsForeground(_)
+            if act.verb == Verb::Type
+                && let Some(at) = after_mouse
+                && let Some(keys) = intent.dictation.as_deref().and_then(front_text_keys)
+                && let Some(target) = clicked_target(obs, at, act.n) =>
+        {
+            keys_in_front(
+                ctx, win, host, scratch, ticket, goal, at, target, keys, true,
+            )
+            .await
+        }
         StepOutcome::NeedsForeground(_) => {
             // The app took nothing in the background.
             scratch.unsent = true;
+            // Where to click for the keyboard shows only in a picture.
+            scratch.pictures |= act.verb == Verb::Type;
             if win.other_desktop && matches!(act.verb, Verb::Click | Verb::Key | Verb::Select) {
                 return present(
                     scratch,
@@ -6880,6 +6897,7 @@ async fn act_one(
             Did::failed(match (act.verb, press_of(act)) {
                 (Verb::Menu, _) => copy::DRIVE_NO_MENUS,
                 (Verb::Drag, _) => NO_BACKGROUND_DRAG,
+                (Verb::Type, _) => NO_BACKGROUND_TYPING,
                 (_, Some(Press::Right)) => RIGHT_CLICK_REFUSED,
                 (_, Some(Press::Double)) => DOUBLE_CLICK_REFUSED,
                 (_, Some(Press::Cmd | Press::Shift)) => NO_BACKGROUND_MODIFIER,
@@ -7604,17 +7622,22 @@ const MOUSE_SPOT: &str = "done with the person's mouse: the next picture shows w
 /// Keys that went to the window in front after a click with the person's mouse.
 const KEYS_IN_FRONT: &str = "typed in front, as written, into what the mouse click focused: the next picture shows what it took";
 
+/// Text the app refused in the background, for a control that is no plain text field (a search box that lists results as you type).
+const NO_BACKGROUND_TYPING: &str = "the app takes no typing there in the background, so nothing was typed. In one batch, mouse_click it and then type with no n: text with no line break goes there in front";
+
+/// Typing holds the person's screen, so longer text for a listed control goes in front only once the app refused it in the background.
+const MAX_FRONT_TEXT: usize = 40;
+
 /// `text` as the stretches typed in front, exactly as written ("0730p" into a time field).
 /// A Stop is heard between two stretches.
-/// Long text, and text with a line break or another key that is not a character, goes the usual way.
+/// Text with a line break or another key that is not a character has none, and goes the usual way.
 fn front_text_keys(text: &str) -> Option<Vec<String>> {
-    const MAX_FRONT_TEXT: usize = 40;
     /// Under a second of typing.
     const STRETCH: usize = 30;
     let chars: Vec<char> = text.chars().collect();
     // macOS names its arrow and function keys by the private characters F700 to F8FF.
     let typed = |c: &char| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c);
-    (chars.len() <= MAX_FRONT_TEXT && chars.iter().all(typed)).then(|| {
+    chars.iter().all(typed).then(|| {
         chars
             .chunks(STRETCH)
             .map(|run| run.iter().collect())
@@ -8633,6 +8656,8 @@ async fn run(
     let mut doubted = false;
     // Whether a "done" after a failed step was already sent back for a check.
     let mut failure_doubted = false;
+    // Whether a "done" planned without the window already waited once to see it.
+    let mut unseen_done = false;
     // Whether a placement the audit couldn't confirm was already sent back once to be inspected.
     let mut inspecting = false;
     // The last look was spoiled before anything came of it.
@@ -9530,6 +9555,21 @@ async fn run(
             .attr("note", json!(plan.note))
             .attr("checklist", checklist_counts(checklist.as_deref()))
             .end();
+        // A "done" after a change, planned while the window was not shown, says nothing of how the change turned out: it waits once to see the window.
+        if theirs
+            && !unseen_done
+            && actions.made
+            && plan.done
+            && plan.actions.is_empty()
+            && plan.ask.is_none()
+        {
+            unseen_done = true;
+            waits = true;
+            if checking_batch {
+                claimed = Some(plan);
+            }
+            continue;
+        }
         // A "done" read from a window that changed while the model planned (a page still
         // filling in when it was read) stands on a view that is gone: it is planned again from
         // the window as it is now, a bounded number of times, never judged from the old view.
@@ -9936,6 +9976,7 @@ async fn run(
                 &plan,
                 &so_far,
                 &submissions,
+                &history,
                 seen,
                 &mut traced,
             );

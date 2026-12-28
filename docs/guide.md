@@ -62,7 +62,7 @@ If you switch macOS desktops, Wingsuit can still read the original window and us
 
 When you ask a conversation for information, Wingsuit looks for a new reply and reports the answer. It can wait for the reply without sending the question again. If you only want a message delivered, ask Wingsuit to send it. It can finish once it sees delivery.
 
-When a window shows several places you could write, Wingsuit checks which item owns the editor before it writes or sends. It uses the active window title, headings, selection and editor label, along with a screenshot when permitted. A name in a list of places you could open is insufficient. If the name you gave can’t be verified or the view changes, the agent takes another look. It remembers possible sends during the request, even after a draft clears. If the check is unavailable, it pauses before that step.
+When a window shows several places you could write, Wingsuit checks which item owns the editor before it writes or sends. It uses the active window title, headings, selection and editor label, along with a screenshot when permitted. A name in a list of places you could open is insufficient. You can also describe the place (“the next conversation”), and a name that speech input heard slightly wrong still counts when only the open item fits it. If the name you gave can’t be verified or the view changes, the agent takes another look. It remembers possible sends during the request, even after a draft clears. If the check is unavailable, it pauses before that step.
 
 In a field where Return could send a message, Wingsuit holds back a trailing line break and checks the draft before deciding whether to submit it. For multiline text in these fields, it looks for a way to insert line breaks safely. Document bodies keep their line breaks.
 
@@ -326,7 +326,7 @@ If you already use Cloud, Wingsuit stays with the accounts selected in your four
 
 | Role | Default | Where it runs | Notes |
 |---|---|---|---|
-| Speech-to-text | Apple `DictationTranscriber` | on device, in the app | Voxtral Realtime is opt-in on any Mac (a 9 GB download) |
+| Speech-to-text | Apple `DictationTranscriber` | on device, in the app | It gets the names of your open apps, so it can expect them. Voxtral Realtime is opt-in on any Mac (a 9 GB download) |
 | Voice activity | Silero VAD (ONNX) | the core | about 2 MB |
 | End of turn | Smart Turn v3 (ONNX) | the core | decides when you are done, on every pause |
 | "Is this for me?" (Always listening only) | Kev 0.8B (4B at 32 GB or more) | MLX on your Mac, started with `uv` | `http://127.0.0.1:8080/v1/systemone`; Laya through `docker compose` on `:8081` if it scores better on `make eval`. Hold and Tap never ask it |
